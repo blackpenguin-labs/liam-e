@@ -65,12 +65,23 @@ def test_imap_literal_is_the_mailbox_name_only_in_the_name_position_for_rename_a
         (b'(\\HasNoChildren \\Sent) "/" {9}', b"Mail/Sent"), b"",
     ]
     assert [wire for _, wire in imap_mutable_mailboxes(named)] == ["Plain"]
+    # Extension data may follow a literal name as it may follow any other name: imaplib hands it
+    # over as the next item. Such an answer is valid, so the other mailboxes stay changeable.
+    extended = [
+        (b'(\\HasNoChildren) "/" {5}', b"Plain"), b' ("CHILDINFO" ("SUBSCRIBED"))',
+        b'(\\HasChildren) "/" "Mail"',
+        (b'(\\HasNoChildren \\Sent) "/" {9}', b"Mail/Sent"), b' ("CHILDINFO" ("SUBSCRIBED"))',
+        b'(\\HasNoChildren) "/" "Other"',
+    ]
+    assert [wire for _, wire in imap_mutable_mailboxes(extended)] == ["Plain", "Other"]
     # A literal that is shorter or longer than announced is not the name the server stated.
     assert imap_mutable_mailboxes([(b'(\\HasNoChildren) "/" {9}', b"Plain"), b""]) == []
     # A marker without its literal names nothing.
     assert imap_mutable_mailboxes([b'(\\HasNoChildren) "/" {5}']) == []
     # A literal on a line that names its mailbox otherwise belongs to something else.
     assert imap_mutable_mailboxes([(b'(\\HasNoChildren) "/" Plain{5}', b"Plain"), b""]) == []
+    # So does a literal whose line does not end at the marker in the name position.
+    assert imap_mutable_mailboxes([(b'(\\HasNoChildren) "/" {5} ("OLDNAME" ({5}', b"Other"), b"))"]) == []
 
 
 def test_imap_readers_other_than_rename_and_delete_read_a_list_answer_as_before():
@@ -106,8 +117,10 @@ def test_imap_readers_other_than_rename_and_delete_read_a_list_answer_as_before(
 @pytest.mark.parametrize("uncertain", [
     # A literal inside extension data: read as the name, it would record the sent mailbox as "Other/Old".
     [(b'(\\HasNoChildren \\Sent) "/" "Mail/Sent" ("OLDNAME" ({9}', b"Other/Old"), b"))"],
-    # Extension data after a literal name is not interpreted either.
-    [(b'(\\HasNoChildren \\Sent) "/" {9}', b"Mail/Sent"), b' ("CHILDINFO" ("SUBSCRIBED"))'],
+    # The same after a literal name: the second literal belongs to the extension data.
+    [(b'(\\HasNoChildren \\Sent) "/" {9}', b"Mail/Sent"), (b' ("OLDNAME" ({9}', b"Other/Old"), b"))"],
+    # What follows a literal name is extension data or nothing.
+    [(b'(\\HasNoChildren \\Sent) "/" {9}', b"Mail/Sent"), b" Items"],
     # No closing quote: the line does not parse at all.
     [b'(\\HasNoChildren \\Sent) "/" "Mail/Sent'],
     # Two flags merged into one atom hide the role.
@@ -129,7 +142,8 @@ def test_imap_readers_other_than_rename_and_delete_read_a_list_answer_as_before(
     [rb'(\HasNoChildren \Sent) "/" "Mail\/Sent"'],
     # The invalid escape may also stand on another line than the system mailbox.
     [b'(\\HasNoChildren \\Sent) "/" "Mail/Sent"', rb'(\HasNoChildren) "/" "Oth\er"'],
-], ids=["literal-in-extension-data", "extension-data-after-literal-name", "unparseable", "merged-flags",
+], ids=["literal-in-extension-data", "literal-in-extension-data-after-literal-name",
+        "text-after-literal-name", "unparseable", "merged-flags",
         "non-ascii-name", "text-after-name", "empty-delimiter", "multi-character-delimiter",
         "non-ascii-delimiter", "empty-delimiter-on-another-line", "invalid-escape-in-name",
         "escaped-delimiter-in-name", "invalid-escape-on-another-line"])
@@ -171,27 +185,58 @@ def test_imap_quoted_name_escapes_only_a_quote_or_a_backslash_for_rename_and_del
             ("Plain", True)]
 
 
-def test_imap_nil_delimiter_stays_valid_for_a_flat_namespace():
+@pytest.mark.parametrize("nil", [b"NIL", b"nil", b"Nil"])
+def test_imap_nil_delimiter_stays_valid_for_a_flat_namespace(nil):
     listing = [
-        b'(\\HasNoChildren) NIL "Flat"',
-        b'(\\HasNoChildren \\Sent) NIL "Sent"',
+        b"(\\HasNoChildren) " + nil + b' "Flat"',
+        b"(\\HasNoChildren \\Sent) " + nil + b' "Sent"',
         b'(\\HasChildren) "/" "Mail"',
         b'(\\HasNoChildren \\Trash) "/" "Mail/Trash"',
         b'(\\HasNoChildren) "/" "Plain"',
     ]
-    # NIL is a valid answer, so the listing still establishes which mailboxes are safe to change.
+    # NIL is a valid answer in any case, so the listing still establishes which mailboxes are safe to change.
     assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ["Flat", "Plain"]
+    # The duplicate check and the checks after a rename or delete list these mailboxes too.
+    assert [wire for _, wire in imap_mailboxes(listing)] == ["Flat", "Sent", "Mail", "Mail/Trash", "Plain"]
 
 
-async def test_imap_rename_and_delete_of_a_flat_mailbox_still_reach_the_provider(store, fake_store, monkeypatch):
+@pytest.mark.parametrize("system_row_first", [True, False])
+def test_imap_mailbox_any_row_marks_as_a_system_mailbox_is_never_mutable(system_row_first):
+    # A server may list one mailbox in several rows. The role on any of them counts for the mailbox.
+    rows = [b'(\\HasNoChildren \\Archive) "/" "Ablage"', b'(\\HasNoChildren) "/" "Ablage"']
+    listing = [
+        *(rows if system_row_first else reversed(rows)),
+        b'(\\HasChildren) "/" "Mail"',
+        b'(\\HasNoChildren) "/" "Mail/Post"',
+        b'(\\HasNoChildren \\Sent) "/" "Mail/Post"',
+        b'(\\HasNoChildren) "/" "Plain"',
+    ]
+    assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ["Plain"]
+
+
+def flat_rows(boxes):
+    return [f'() NIL "{name}"'.encode() for name in sorted(boxes)]
+
+
+def lowercase_flat_rows(boxes):
+    # NIL is valid in any case. The checks after the command read these rows too.
+    return [f'() nil "{name}"'.encode() for name in sorted(boxes)]
+
+
+def literal_rows_with_extension_data(boxes):
+    # Every name as a literal with extension data after it, in the shape imaplib hands over.
+    rows = []
+    for name in sorted(boxes):
+        rows += [(f'(\\HasNoChildren) "/" {{{len(name)}}}'.encode(), name.encode()), b' ("CHILDINFO" ("SUBSCRIBED"))']
+    return rows
+
+
+@pytest.mark.parametrize("rows", [flat_rows, lowercase_flat_rows, literal_rows_with_extension_data])
+async def test_imap_rename_and_delete_against_a_valid_unusual_listing_still_reach_the_provider(
+        store, fake_store, monkeypatch, rows):
     server = FilingImapServer()
     server.boxes.update({"Alt", "Weg"})
-
-    def flat_list(*args):
-        return "OK", [f'() NIL "{name}"'.encode() for name in sorted(server.boxes)]
-
-    server.list = flat_list
-    server._untagged_response = flat_list
+    server.list = server._untagged_response = lambda *args: ("OK", rows(server.boxes))
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
     for name, kind, extra in (("Alt", "rename", {"new_name": "Neu"}), ("Weg", "delete", {"deletes_mail": True})):
@@ -202,6 +247,37 @@ async def test_imap_rename_and_delete_of_a_flat_mailbox_still_reach_the_provider
         confirmed = await proposals.confirm(card.id, selected_ids=[])
         assert proposals.proposal_view(confirmed).result.done == 1
     assert server.renamed == [("Alt", "Neu")] and server.deleted == ["Weg"]
+
+
+@pytest.mark.parametrize("system_row_first", [True, False])
+async def test_imap_confirm_of_a_mailbox_any_row_marks_as_a_system_mailbox_sends_nothing(
+        store, fake_store, monkeypatch, system_row_first):
+    server = FilingImapServer()
+    server.boxes.add("Ablage")
+
+    def listed_twice(*args):
+        rows = [f'() "/" "{name}"'.encode() for name in sorted(server.boxes)]
+        role = b'(\\HasNoChildren \\Archive) "/" "Ablage"'
+        return "OK", [role, *rows] if system_row_first else [*rows, role]
+
+    server.list = server._untagged_response = listed_twice
+    mock_imap(monkeypatch, server)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    for kind, extra in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
+        card = await proposals.create_proposal("chat", proposals.Proposal(
+            kind=f"provider_destination_{kind}", reason="", items=[],
+            provider_destination=provider_destinations.ProviderDestination(
+                account_id=row.id, name="Ablage", kind="folder", id="Ablage", action=kind, **extra)))
+        confirmed = await proposals.confirm(card.id, selected_ids=[])
+        assert confirmed.proposal_status == "failed"
+        assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    # The last check before the command reads the listing the same way.
+    backend = action_backends.ImapBackend(row)
+    with pytest.raises(LookupError):
+        await backend.rename_mailbox("Ablage", "Neu")
+    with pytest.raises(LookupError):
+        await backend.delete_mailbox("Ablage", deletes_mail=True)
+    assert not server.renamed and not server.deleted and "Ablage" in server.boxes
 
 
 async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store, fake_store, monkeypatch):
@@ -275,6 +351,11 @@ UNSAFE_LIST_LINES = {
         r'(\HasChildren) "/" "Mail"',
         '(\\HasNoChildren \\Sent) "/" "Mail/Sent" ("OLDNAME" ({9}\r\nOther/Old))',
     ],
+    # The same after a literal name: only the first literal is the name.
+    "literal-in-extension-data-after-literal-name": [
+        r'(\HasChildren) "/" "Mail"',
+        '(\\HasNoChildren \\Sent) "/" {9}\r\nMail/Sent ("OLDNAME" ({9}\r\nOther/Old))',
+    ],
     # A line that does not parse may be any mailbox, also a system mailbox below "Mail".
     "unparseable": [r'(\HasChildren) "/" "Mail"', r'(\HasNoChildren \Sent) "/" "Mail/Sent'],
     # A delimiter is one character. An empty one names no hierarchy at all, and "//" read
@@ -335,6 +416,50 @@ async def test_imap_literal_names_from_a_real_connection_are_read_and_protect_th
     row, _ = await setup(fake_store, "imap", "imap_password")
     folders = await action_backends.ImapBackend(row).list_folders(mutable_only=True)
     assert [folder.name for folder in folders] == ["Plain"]
+
+
+# Valid answers a server rarely sends: extension data after a literal name, NIL in lower case, and
+# one mailbox in two rows, of which one carries the role.
+VALID_UNUSUAL_LIST_LINES = [
+    '(\\HasNoChildren) "/" {5}\r\nPlain ("CHILDINFO" ("SUBSCRIBED"))',
+    r'(\HasChildren) "/" "Mail"',
+    '(\\HasNoChildren \\Sent) "/" {9}\r\nMail/Sent ("CHILDINFO" ("SUBSCRIBED"))',
+    r'(\HasNoChildren) nil "Flat"',
+    r'(\HasNoChildren) "/" "Ablage"',
+    r'(\HasNoChildren \Archive) "/" "Ablage"',
+]
+
+
+async def test_imap_valid_unusual_answers_from_a_real_connection_keep_other_mailboxes_changeable(fake_store, fake_imap):
+    fake_imap(list_lines=VALID_UNUSUAL_LIST_LINES)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    folders = await action_backends.ImapBackend(row).list_folders(mutable_only=True)
+    assert [folder.name for folder in folders] == ["Plain", "Flat"]
+
+
+@pytest.mark.parametrize("name,kind,extra,sent", [
+    ("Plain", "rename", {"new_name": "Neu"}, ['RENAME "Plain" "Neu"']),
+    ("Plain", "delete", {"deletes_mail": True}, ['DELETE "Plain"']),
+    # The parent of the sent mailbox and the mailbox one row marks as the archive stay protected.
+    ("Mail", "rename", {"new_name": "Neu"}, []),
+    ("Mail", "delete", {"deletes_mail": True}, []),
+    ("Ablage", "rename", {"new_name": "Neu"}, []),
+    ("Ablage", "delete", {"deletes_mail": True}, []),
+])
+async def test_imap_confirm_against_valid_unusual_answers_from_a_real_connection(
+        store, fake_store, fake_imap, name, kind, extra, sent):
+    server = fake_imap(list_lines=VALID_UNUSUAL_LIST_LINES, connections=4)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind=f"provider_destination_{kind}", reason="", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name=name, kind="folder", id=name, action=kind, **extra)))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    # The scripted server answers the same listing after the command, so a change that was sent is
+    # not confirmed there; what counts here is which command reached the server.
+    assert provider_changes(server) == sent
+    if not sent:
+        assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
 
 
 INBOX = {"id": "inbox", "displayName": "Inbox", "childFolderCount": 0, "isHidden": False}

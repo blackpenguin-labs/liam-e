@@ -82,7 +82,8 @@ destination by name (exact, then case-insensitive) and need the capability flags
 Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
 Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
 attributes and common German and English names after decoding the wire name, including on the
-last `LIST` before the write. A folder that contains a system folder is excluded too, because
+last `LIST` before the write. When a server lists one mailbox in several rows, a role on any of
+them makes it a system folder. A folder that contains a system folder is excluded too, because
 renaming or deleting it also changes the folders below it. On Graph the walk for that asks for
 hidden folders as well (`includeHiddenFolders=true`), because a well-known folder can be hidden.
 A hidden folder, and any folder below one, only protects its ancestors and is never offered
@@ -106,11 +107,15 @@ extension data after the name, merged flags, a name that is empty or not ASCII, 
 delimiter that is not exactly one ASCII character, such as `""` or `"//"`, a quoted name with
 a backslash before anything other than `"` or `\`, such as `"Mail\Sent"`), the listing
 offers nothing to rename or delete, and a confirmed card fails without a provider change.
-`NIL` stays a valid delimiter: that mailbox lies in a flat namespace and has no parent.
+`NIL`, in any case, stays a valid delimiter: that mailbox lies in a flat namespace and has no
+parent. A name sent as a literal is valid too, also with extension data after it; only a literal
+inside the extension data is one outside the name position.
 This reading of a `LIST` answer belongs to rename and delete alone and has its own parser
 (`imap_mutable_mailboxes`). Reading, moving, duplicate checks and the trash lookup for permanent
 deletion and empty trash keep their own readers (`imap_mailboxes`, `imap_listing_entries`), so
 none of these rules applies to them: an unrelated row of that kind refuses no deletion.
+`imap_mailboxes` reads `NIL` in any case as well, because the duplicate check and the checks after
+`RENAME` and `DELETE` read with it; the trash lookup is unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and
