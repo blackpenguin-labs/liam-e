@@ -617,10 +617,15 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
     nothing and keeps its row: the answer may be a partial member list, and nothing in it says
     that it is complete. A permanently deleted mail of a thread that still exists therefore
     stays in the index; the connector offers no read of a single mail that could prove it gone.
-    An answer that is no member list (another thread, no members, an entry without an ID) fails
-    the check.
+
+    A member without an ID that can be used names no mail and only leaves itself out
+    (`one_mail`): the mail it stands for has no answer and keeps its row, and the other members
+    of the thread and the threads after it still count. A log line gives the reason for each
+    such member and nothing of the answer. An answer that is no member list (another thread, no
+    members) fails the check.
     """
     gone: set[str] = set()
+    unknown: list[str] = []
     for thread_id, uids in threads.items():
         try:
             thread = await connectors.call_read_tool_json(account.provider, "get_thread",
@@ -630,14 +635,28 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
                 raise
             gone.update(uids)
             continue
-        members = _member_labels(thread) if isinstance(thread, dict) and thread.get("id") == thread_id else None
-        if not members:
+        listed = thread.get("messages") if isinstance(thread, dict) and thread.get("id") == thread_id else None
+        if not isinstance(listed, list) or not listed:
             raise ValueError("Incomplete connector thread")
+        members: dict[str, Any] = {}
+        for item in listed:
+            with one_mail(unknown):
+                members[_member_id(item)] = item.get("labelIds")
         for uid in uids:
             labels = members.get(uid)
             if isinstance(labels, list) and {"TRASH", "SPAM"}.intersection(label for label in labels if isinstance(label, str)):
                 gone.add(uid)
+    if unknown:
+        logger.warning("Connector history: thread member without a usable ID proves nothing (%s)", ", ".join(sorted(unknown)))
     return gone
+
+
+def _member_id(item) -> str:
+    """The ID of one entry of a thread's member list. Raises for an entry that has none a mail
+    could be found by: the entry is no object, or its ID is missing, empty or no text."""
+    if not isinstance(item["id"], str) or not item["id"]:
+        raise ValueError("Connector message without an ID")
+    return item["id"]
 
 
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
@@ -666,8 +685,7 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         for item in messages:
             # Before the labels of the members are looked up by their IDs.
             with one_mail(page.skipped):
-                if not isinstance(item["id"], str) or not item["id"]:
-                    raise ValueError("Connector message without an ID")
+                _member_id(item)
                 listed.append(item)
         missing = {item["id"] for item in listed if item.get("labelIds") is None and members.get(item["id"]) is None}
         if missing:

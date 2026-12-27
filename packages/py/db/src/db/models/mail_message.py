@@ -226,7 +226,8 @@ class MailMessage(SQLModel, table=True):
     # True only when the sync that stored body_text knows it is the whole text of that extraction
     # and lost nothing of it: not one it cut at MAIL_SYNC_MAX_BODY_CHARS, removed a character from
     # to store it (api.mail.sync_types.storable) or replaced a byte of while decoding it
-    # (api.mail.sync_imap._part_text). False also means unknown: every row from before
+    # (api.mail.sync_imap._part_text), and not one of a mail whose MIME structure has a defect
+    # (api.mail.sync_imap._intact). False also means unknown: every row from before
     # this column, and every provider whose rows are never compared. Only this proof lets two rows
     # count as one mail (db.accessors.mail_message._same_mail); the limit can change, so the
     # length of a text proves nothing.

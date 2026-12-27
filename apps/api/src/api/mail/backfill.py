@@ -357,7 +357,8 @@ async def _gone(account: MailAccount, state: MailSyncState, folder: str, rows: l
     """The provider IDs among ``rows`` whose mail the provider proves gone from ``folder``.
 
     Every provider answers from IDs, flags or labels and reads no mail content. An ID without an
-    answer keeps its row, also when Gmail or Graph refused the question for that one mail
+    answer keeps its row, also when Gmail or Graph refused the question for that one mail or a
+    Studio connector listed a thread member without an ID that can be used
     (`sync_types.one_mail`). A failure that concerns the whole account fails the whole check,
     which is then retried.
     """

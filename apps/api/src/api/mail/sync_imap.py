@@ -332,12 +332,25 @@ def _part_text(part) -> tuple[str, bool]:
     return content, kept
 
 
+def _intact(msg) -> bool:
+    """Whether the parser found the MIME structure of the mail in order, in every part of it.
+
+    The email package reads past a structure it cannot follow and reports a defect for the part
+    it belongs to. A multipart body without its opening boundary, for example, has no parts at
+    all, and nothing of what it says reaches the text: two such mails with different bodies read
+    the same. That defect is the container's and no text part carries it, so every part is
+    asked, the mail itself and the containers included. These defects are known once the mail is
+    parsed; what decoding a text part reports comes on top (`_part_text`).
+    """
+    return not any(part.defects for part in msg.walk())
+
+
 def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     msg = email.message_from_bytes(raw, policy=policy.default)
     texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
     files = []
     # Whether the text below holds everything the mail's text parts say (`body_complete`).
-    kept = True
+    kept = _intact(msg)
     for part in msg.walk():
         try:
             filename = part.get_filename()
@@ -392,7 +405,8 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             "recipients_json": json.dumps(to_addresses) if to_addresses is not None else addresses(header("to")),
             "cc_json": json.dumps(cc_addresses) if cc_addresses is not None else addresses(header("cc")),
             "reply_to_json": json.dumps(reply_to_addresses) if reply_to_addresses is not None else addresses(header("reply-to")),
-            # Whole only when nothing was lost on the way: not to decoding, not to the limit.
+            # Whole only when nothing was lost on the way: not to a broken structure, not to
+            # decoding, not to the limit.
             'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': kept and len(whole) <= max_body_chars,
             'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
             'internal_date': date, 'has_attachments': bool(files),
@@ -405,12 +419,13 @@ def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
 
     Version 0 joined the text/plain parts as they were, skipped a part in an unknown charset
     and ignored HTML. A text the limit would cut is left out, and so is one that lost something
-    to decoding or to a part that could not be read (`_part_text`): a text that is not whole is
-    compared with nothing (`mail_message._same_mail`).
+    to a broken MIME structure (`_intact`), to decoding or to a part that could not be read
+    (`_part_text`): a text that is not whole is compared with nothing
+    (`mail_message._same_mail`).
     """
     msg = email.message_from_bytes(raw, policy=policy.default)
     parts = []
-    kept = True
+    kept = _intact(msg)
     for part in msg.walk():
         try:
             if part.get_filename() or part.get_content_disposition() == "attachment":

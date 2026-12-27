@@ -1,5 +1,6 @@
 """Read-only provider contracts for historical pages."""
 
+import base64
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -318,7 +319,7 @@ async def test_connector_check_needs_a_missing_thread_or_a_trash_label_and_keeps
     from api.mail import sync_connector
 
     answers = {"broken": {"id": "other", "messages": [{"id": "y"}]}, "empty": {"id": "empty", "messages": []},
-               "unlisted": {"id": "unlisted"}, "nameless": {"id": "nameless", "messages": [{"labelIds": ["SENT"]}]}}
+               "unlisted": {"id": "unlisted"}, "text": "hidden"}
 
     async def call(provider, name, args):
         assert name == "get_thread" and args["messageFormat"] == "MINIMAL"
@@ -341,6 +342,83 @@ async def test_connector_check_needs_a_missing_thread_or_a_trash_label_and_keeps
     for thread_id in answers:
         with pytest.raises(ValueError):
             await sync_connector.gone_from(owner, "SENT", {thread_id: {"x"}})
+
+
+# Entries of a thread's member list that name no mail: no ID, an empty one, one that is no text,
+# and an entry that is no object.
+NO_MEMBERS = [{"labelIds": ["SENT", "TRASH"]}, {"id": "", "labelIds": ["TRASH"]}, {"id": 7, "labelIds": ["TRASH"]},
+              "hidden", None, ["hidden"]]
+
+
+def _connector_threads(monkeypatch, owner, threads):
+    """The connector answers the mailbox proof of ``owner`` and returns ``threads`` by ID."""
+    asked = []
+
+    async def call(provider, name, args):
+        assert name == "get_thread"
+        if args["threadId"] == "anchor":
+            return {"id": "anchor", "messages": [{"id": "proof", "sender": owner.email_address, "labelIds": ["SENT"]}]}
+        assert args["messageFormat"] == "MINIMAL"
+        asked.append(args["threadId"])
+        return {"id": args["threadId"], "messages": threads[args["threadId"]]}
+
+    monkeypatch.setattr(connectors, "call_read_tool_json", call)
+    return asked
+
+
+@pytest.mark.parametrize("unusable", NO_MEMBERS, ids=["no-id", "empty-id", "number-id", "text", "null", "list"])
+async def test_connector_check_goes_on_after_a_thread_member_without_a_usable_id(monkeypatch, caplog, unusable):
+    from api.mail import sync_connector
+
+    owner = account("gmail", connectors.CONNECTOR)
+    trashed = {"id": "trashed", "labelIds": ["SENT", "TRASH"]}
+    asked = _connector_threads(monkeypatch, owner, {
+        "thread": [unusable, trashed, {"id": "kept", "labelIds": ["SENT"]}],
+        "nameless": [unusable], "later": [{"id": "spam", "labelIds": ["SPAM"]}],
+    })
+    threads = {"thread": {"unknown", "trashed", "kept"}, "nameless": {"alone"}, "later": {"spam"}}
+    with caplog.at_level("WARNING"):
+        # The member without an ID names no mail, so the row it may stand for has no answer and
+        # stays. The member listed after it and the threads after that one still count.
+        assert await sync_connector.gone_from(owner, "SENT", threads) == {"trashed", "spam"}
+    assert asked == ["thread", "nameless", "later"]
+    # Reported with a reason and with nothing of the answer.
+    assert caplog.text.count("thread member without a usable ID proves nothing") == 1 and "hidden" not in caplog.text
+
+
+async def test_connector_check_step_keeps_the_unknown_row_removes_the_proven_one_and_moves_on(monkeypatch, caplog):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("gmail", connectors.CONNECTOR)
+    progress = backfill.Progress.resume("", owner, datetime.now(UTC))
+    progress.pages.clear()
+    progress.checks = {"SENT": ""}
+    state = MailSyncState(account_id=owner.id, status="ok", connector_verified=True, backfill_cursor=progress.encode(),
+                          connector_cursor=connector_mailbox.encode(("test-only", "anchor", "proof"), "7"))
+    # The answer for the thread lists a member without an ID and, after it, a mail in the trash.
+    asked = _connector_threads(monkeypatch, owner, {"thread": [{"labelIds": ["SENT"]}, {"id": "trashed", "labelIds": ["SENT", "TRASH"]}],
+                                                   "other": [{"id": "kept", "labelIds": ["SENT"]}]})
+    rows = [("m1", "unknown", "thread"), ("m2", "trashed", "thread"), ("m3", "kept", "other")]
+    dropped = []
+
+    async def drop_gone(session, account_id, folders, uids):
+        dropped.append((folders, set(uids)))
+
+    defer = AsyncMock()
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "defer_backfill", defer)
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "loaded_rows", AsyncMock(return_value=rows))
+    monkeypatch.setattr(backfill.mail_message, "drop_gone", drop_gone)
+    with caplog.at_level("WARNING"):
+        await backfill.run_page(owner)
+    # Only the mail the connector lists in the trash is removed. The row whose mail has no
+    # answer stays, and the thread after it was still read.
+    assert dropped == [(["SENT"], {"trashed"})] and asked == ["thread", "other"]
+    # The check went through and is stored as done: it does not start again at the same row.
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert not saved.checks and not saved.failures and not saved.retry and not saved.error
+    defer.assert_not_awaited()
+    assert "deferred" not in caplog.text and "thread member without a usable ID proves nothing (KeyError)" in caplog.text
 
 
 async def test_failing_step_backs_off_while_the_others_go_on_and_shows_in_the_account_status(monkeypatch):
@@ -696,6 +774,86 @@ def test_an_imap_text_part_that_cannot_be_read_leaves_the_text_unproven(monkeypa
     assert sync_imap.parse_rfc822(raw, max_body_chars=1000) | {"body_text": "", "body_complete": False} \
         == sync_imap.parse_rfc822(raw, max_body_chars=1000)
     assert sync_imap.earlier_texts(raw, max_body_chars=1000) == {}
+
+
+MIXED = b'Content-Type: multipart/mixed; boundary="part"\r\n'
+PLAIN_PART = b"--part\r\n" + UTF8 + b"\r\n"
+# The headers and the bodies of two different mails whose MIME structure the parser cannot
+# follow. It reads past what it cannot place, so both mails are stored with the same text.
+BROKEN_IMAP_MAILS = {
+    # Without its opening boundary a multipart has no parts, and nothing it says is text.
+    "no-opening-boundary": (MIXED, b"Pay 100 now\r\n", b"Pay 200 now\r\n"),
+    "no-boundary-parameter": (b"Content-Type: multipart/mixed\r\n", PLAIN_PART + b"Pay 100 now\r\n--part--\r\n",
+                              PLAIN_PART + b"Pay 200 now\r\n--part--\r\n"),
+    # The defect lies in a container below a text part that is read without loss.
+    "nested": (MIXED, *(PLAIN_PART + b'Dear customer\r\n--part\r\nContent-Type: multipart/alternative; boundary="inner"\r\n\r\n'
+                        + body + b"\r\n--part--\r\n" for body in (b"Pay 100 now", b"Pay 200 now"))),
+    # And in a mail that is attached to this one.
+    "attached-mail": (MIXED, *(PLAIN_PART + b"Dear customer\r\n--part\r\nContent-Type: message/rfc822\r\n\r\nSubject: Invoice\r\n"
+                               b'Content-Type: multipart/mixed; boundary="inner"\r\n\r\n' + body + b"\r\n--part--\r\n"
+                               for body in (b"Pay 100 now", b"Pay 200 now"))),
+}
+# Mails of several parts whose structure is in order.
+SOUND_IMAP_MAILS = {
+    "alternative": (b'Content-Type: multipart/alternative; boundary="part"\r\n', PLAIN_PART + b"Pay 100 now\r\n--part\r\n"
+                    b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Pay 100 now</p>\r\n--part--\r\n"),
+    "attached-mail": (MIXED, PLAIN_PART + b"Pay 100 now\r\n--part\r\nContent-Type: message/rfc822\r\n\r\nSubject: Invoice\r\n"
+                      b"Content-Type: text/plain; charset=utf-8\r\n\r\nDear customer\r\n--part--\r\n"),
+    # A file is no part of the text, also one whose content cannot be decoded.
+    "undecodable-file": (MIXED, PLAIN_PART + b"Pay 100 now\r\n--part\r\nContent-Type: application/pdf\r\n"
+                         b'Content-Disposition: attachment; filename="invoice.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\n'
+                         b"JVBERi0!\r\n--part--\r\n"),
+}
+
+
+@pytest.mark.parametrize(("part", "first", "second"), BROKEN_IMAP_MAILS.values(), ids=BROKEN_IMAP_MAILS)
+def test_an_imap_mail_with_a_broken_mime_structure_is_not_proven_whole(part, first, second):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    one, other = _imap_bytes(part, first), _imap_bytes(part, second)
+    # Two different mails, stored with the same text and equal in everything else that is compared.
+    assert first != second and one["body_text"] == other["body_text"] and "Pay" not in one["body_text"]
+    assert all(one[key] == other[key] for key in ("rfc_message_id", "sender_address", "subject", "internal_date"))
+    for mail in (one, other):
+        # Neither carries the proof, nor a text of the earlier extraction.
+        assert mail["body_complete"] is False and mail[EARLIER_TEXTS] == {}
+    # Whichever of the two the index holds, the other one keeps its own row.
+    assert not _same_mail(_stored(one), other, 1) and not _same_mail(_stored(other), one, 1)
+    assert not _same_mail(_stored(one), one, 1)
+    # A mail that really says nothing is not the mail of either.
+    empty = _imap_bytes(UTF8, b"")
+    assert empty["body_complete"] is True and _same_mail(_stored(empty), empty, 1)
+    assert not _same_mail(_stored(empty), dict(one, body_text=""), 1) and not _same_mail(_stored(one, text=""), empty, 1)
+
+
+# Mails whose text parts are read without loss, with a defect elsewhere in their structure.
+DEFECTIVE_IMAP_MAILS = {
+    # The mail may end before its last part.
+    "no-closing-boundary": (MIXED, PLAIN_PART + b"Pay 100 now\r\n"),
+    "nested-no-closing-boundary": (MIXED, PLAIN_PART + b'Pay 100 now\r\n--part\r\nContent-Type: multipart/alternative; boundary="inner"\r\n\r\n'
+                                   b"--inner\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Pay 100 now</p>\r\n--part--\r\n"),
+    "encoded-container": (MIXED + b"Content-Transfer-Encoding: base64\r\n", PLAIN_PART + b"Pay 100 now\r\n--part--\r\n"),
+    "headers-without-end": (MIXED, b"--part\r\n" + UTF8 + b"Pay 100 now\r\n--part--\r\n"),
+}
+
+
+@pytest.mark.parametrize(("part", "body"), DEFECTIVE_IMAP_MAILS.values(), ids=DEFECTIVE_IMAP_MAILS)
+def test_any_defect_in_the_mime_structure_of_an_imap_mail_leaves_its_text_unproven(part, body):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    mail = _imap_bytes(part, body)
+    # The text that was found is stored. Nothing says that it is all the mail holds.
+    assert mail["body_text"] == "Pay 100 now" and mail["body_complete"] is False and mail[EARLIER_TEXTS] == {}
+    assert not _same_mail(_stored(mail), mail, 1)
+
+
+@pytest.mark.parametrize(("part", "body"), SOUND_IMAP_MAILS.values(), ids=SOUND_IMAP_MAILS)
+def test_an_imap_mail_of_several_parts_with_a_sound_structure_is_proven_whole(part, body):
+    from db.accessors.mail_message import EARLIER_TEXTS, _same_mail
+
+    mail = _imap_bytes(part, body)
+    assert mail["body_text"].startswith("Pay 100 now") and mail["body_complete"] is True
+    assert mail[EARLIER_TEXTS] and _same_mail(_stored(mail), mail, 1)
 
 
 async def test_pages_carry_the_texts_stored_rows_are_compared_with(monkeypatch):
@@ -1199,6 +1357,91 @@ async def test_gmail_history_page_stops_at_a_failure_that_concerns_the_whole_acc
     with pytest.raises(httpx.HTTPError):
         await sync_gmail.fetch_history(account("google"), PAGE)
     assert asked == ["first"]
+
+
+def _gmail_html_only(monkeypatch, answers):
+    """A history page lists two mails whose only text is an HTML part that Gmail returns by
+    reference. The reads of that part are answered with ``answers`` in turn, then with the
+    content. Returns what was asked for after the listing."""
+    monkeypatch.setattr(sync_gmail.mail_message, "known_uids", AsyncMock(return_value={}))
+    content = base64.urlsafe_b64encode(b"<p>Pay 100 now</p>").decode()
+    mail = {"labelIds": ["SENT"], "internalDate": int(STAMP.timestamp()) * 1000,
+            "payload": {"mimeType": "text/html", "body": {"attachmentId": "body", "size": 18}}}
+    asked = []
+
+    def respond(req):
+        path = req.url.path.partition("/messages")[2].removeprefix("/")
+        if not path:
+            return httpx.Response(200, json={"messages": [{"id": "first"}, {"id": "second"}]})
+        asked.append(path)
+        if not path.endswith("/attachments/body"):
+            return httpx.Response(200, json=mail | {"id": path})
+        return _answer(answers.pop(0)) if answers else httpx.Response(200, json={"data": content})
+
+    http(monkeypatch, respond)
+    return asked
+
+
+@pytest.mark.parametrize("failure", [*ACCOUNT_FAILURES, 502, 504, httpx.ReadError("")], ids=_failure_name)
+async def test_gmail_history_page_fails_when_an_html_body_cannot_be_read_for_a_reason_of_the_account(monkeypatch, failure):
+    asked = _gmail_html_only(monkeypatch, [failure])
+    with pytest.raises(httpx.HTTPError):
+        await sync_gmail.fetch_history(account("google"), PAGE)
+    # The page fails as a whole and is read again: no mail is stored without its text.
+    assert asked == ["first", "first/attachments/body"]
+
+
+@pytest.mark.parametrize("status", [404, *OWN_FAILURES])
+async def test_gmail_history_page_goes_on_after_an_html_body_gmail_refuses_for_that_mail(monkeypatch, status):
+    asked = _gmail_html_only(monkeypatch, [status])
+    page = await sync_gmail.fetch_history(account("google"), PAGE)
+    # A client error for that one part is the mail's own: the page is not read again for it.
+    # The mail is stored without the part, marked as such, and the mail after it has its text.
+    assert [(row["provider_uid"], row["body_text"], row["html_status"]) for row in page.rows] \
+        == [("first", "", "pending"), ("second", "Pay 100 now", "available")]
+    assert asked == ["first", "first/attachments/body", "second", "second/attachments/body"]
+
+
+async def test_gmail_history_page_is_read_again_after_one_server_error_for_an_html_body_and_stores_the_text(monkeypatch):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("google")
+    clock = [STAMP + timedelta(hours=1)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    progress = backfill.Progress.resume("", owner, clock[0])
+    progress.pages = {"SENT": ""}
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="live", backfill_cursor=progress.encode())
+    waits = []
+
+    async def defer(previous, until, *, cursor=None):
+        waits.append(until)
+        state.backfill_cursor = cursor
+
+    stored = AsyncMock(return_value=[])
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "defer_backfill", defer)
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", stored)
+    # Gmail answers the read of the first mail's HTML body with one 500 and then returns it.
+    asked = _gmail_html_only(monkeypatch, [500])
+    await backfill.run_page(owner)
+    # Nothing of the page is stored, and the listing stays where it was, to be read again.
+    stored.assert_not_awaited()
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert saved.pages == {"SENT": ""} and saved.failures == {"SENT": 1} and waits == [clock[0] + backfill.RETRY_DELAY]
+    clock[0] = waits[0]
+    await backfill.run_page(owner)
+    # The retry reads the same page, and both mails are stored with their text.
+    assert asked == ["first", "first/attachments/body", "first", "first/attachments/body", "second", "second/attachments/body"]
+    assert [(row["provider_uid"], row["folder"], row["body_text"], row["html_status"]) for row in stored.await_args.args[2]] \
+        == [("first", "SENT", "Pay 100 now", "available"), ("second", "SENT", "Pay 100 now", "available")]
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert not saved.pages and not saved.failures and not saved.retry and not saved.error and len(waits) == 1
 
 
 # How a server refuses one mail and nothing else.

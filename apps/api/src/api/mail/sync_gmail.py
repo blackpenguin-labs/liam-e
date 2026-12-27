@@ -13,7 +13,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, concerns_account, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +151,15 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
 
 
 async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any], headers: dict[str, str], *, history: bool = False) -> None:
-    """Fetch only HTML body parts referenced by Gmail, with bounded bytes and part count."""
+    """Fetch only HTML body parts referenced by Gmail, with bounded bytes and part count.
+
+    A part that cannot be fetched stays without its content, and the mail is stored with
+    ``html_status`` ``pending``. The history import (``history``) stores a mail once and never
+    reads it again: a mail whose only text is that part would keep an empty text for good. There
+    a failure that says nothing about this mail (`concerns_account`: a server error, a timeout,
+    a lost connection, a rate limit, the sign-in) is raised and fails the page, which is then
+    read again.
+    """
     pending = [message.get('payload') or {}]
     checked = 0
     while pending:
@@ -184,7 +192,7 @@ async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any]
                     data = result.get('data') if isinstance(result, dict) else None
                     if isinstance(data, str): body['data'] = data
         except (httpx.HTTPError, ValueError, KeyError) as error:
-            if history and isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (403, 429, 503):
+            if history and concerns_account(error):
                 raise
             continue  # do not silently mark a failed HTML fetch as absent
 
