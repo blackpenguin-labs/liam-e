@@ -331,7 +331,8 @@ date; there is no relevance ranking.
 - **Field boundaries.** Each phrase or multi-part term must match in one field, recipient, Cc
   entry or attachment name. The existing indexes supply candidates. The query checks positions
   inside each value before accepting a positional match. The PostgreSQL query determines whether
-  a term has multiple parts. Separate terms can match in different fields.
+  a term has multiple parts. A code such as `Kunde:AB_12345` stays together when passed
+  to the German parser. Separate terms can match in different fields.
 - **Exclusion.** `-term` applies the whole German word or phrase search to subject, sender and
   body. A query such as `Stromrechnung -Jörg` keeps finding a mail that names Jörg only in Cc.
 - **Stop words.** A term the German dictionary drops (`der`, `und`) is ignored beside other terms
@@ -356,8 +357,9 @@ date; there is no relevance ranking.
   number acts on the hits at the moment of confirmation, as the card says.
 - **Cost.** A selective term or address is answered from the GIN indexes. A term that occurs in
   most mail, which includes most terms of one or two characters, is checked row by row within the
-  account and folder scope. For a phrase or code, the indexes look for its lexemes and the query
-  checks their positions within one value. The body uses its stored vector. If the vector places
+  account and folder scope. For a phrase or code, the indexes look for its lexemes. The query
+  tests the phrase on the indexed vectors first and checks individual values on a hit or when a
+  query lexeme has capped positions in those vectors. The body uses its stored vector. If it places
   a query word at position 16,383, or a missed match could involve a word with all 255 positions
   filled, the query checks parser positions across the full stored text. This also applies to
   excluded phrases. The query checks the body and scalar headers before
@@ -378,6 +380,11 @@ date; there is no relevance ranking.
   The generated migration upgraded the populated table in 41.3 s and downgraded it in 1.2 s.
   The table including TOAST grew from 196.6 to 322.4 MiB. Including indexes, it grew from 241.0
   to 366.8 MiB.
+
+  A separate PostgreSQL 16.16 test counted matches for a two-word quoted phrase across 60,000
+  synthetic mails with bodies of about 2,000 characters. Both words occurred in every body,
+  with 60 adjacent matches. The median of five warm counts was 217 ms before #597, 1,273 ms
+  after #597 and 489 ms with the restored positional fast path.
 - **Parsing before the search.** The server prepares the German version of the query and each
   term in a plain `SELECT`. Recovering alternatives from an oversized run can also ask how the
   server tokenizes non-ASCII characters. Read-only callers such as the agent read facade use a
