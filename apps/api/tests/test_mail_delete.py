@@ -619,6 +619,9 @@ async def test_imap_delete_live_refuses_a_failed_capability_refresh(fake_imap, f
     [r'(\Trash) "/" My Trash', r'(\HasNoChildren) "/" "Papierkorb"'],
     # A literal inside extension data is not the name of the trash mailbox.
     ['(\\Trash) "/" "Bin" ("OLDNAME" ({10}\r\nPapierkorb))', r'(\HasNoChildren) "/" "Papierkorb"'],
+    # A delimiter that is neither NIL nor exactly one character is no well-formed LIST line.
+    [r'(\Trash) "" "Bin"', r'(\HasNoChildren) "/" "Papierkorb"'],
+    [r'(\Trash) "//" "Bin"', r'(\HasNoChildren) "/" "Papierkorb"'],
 ])
 async def test_imap_delete_live_refuses_a_malformed_trash_designation(fake_imap, fake_store, via_empty_trash, listing):
     server = fake_imap(caps="IMAP4rev1 UIDPLUS", list_lines=listing)

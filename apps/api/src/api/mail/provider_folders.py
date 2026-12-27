@@ -172,6 +172,25 @@ _LIST_NAME = rb'("(?:[^"\\]|\\.)*"|\{\d+\+?\}|[^\s"]+)'
 _LIST_LINE = re.compile(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+' + _LIST_NAME + rb'(\s.*)?')
 
 
+# The hierarchy delimiter of a LIST answer is one quoted character (RFC 3501 QUOTED-CHAR: one
+# ASCII character, where only ``"`` and ``\`` are written with a backslash) or NIL.
+_LIST_DELIMITER = re.compile(rb'"(?:[^"\\\x00\r\n\x80-\xff]|\\["\\])"')
+
+
+def _list_delimiter(raw: bytes) -> tuple[str | None, bool]:
+    """The hierarchy delimiter of a matched LIST line, and whether the line establishes it.
+
+    NIL is valid and stands for a flat namespace. Any other delimiter must be exactly one
+    character: an empty or longer string, or one that is not ASCII, does not say which mailbox
+    lies below which, so it is answered as ``None`` and not established.
+    """
+    if raw == b"NIL":
+        return None, True
+    if not _LIST_DELIMITER.fullmatch(raw):
+        return None, False
+    return raw[-2:-1].decode("ascii"), True
+
+
 def _list_name(head: re.Match[bytes], literal: bytes | None) -> tuple[bytes, bool]:
     """The raw mailbox name of a matched LIST line, and whether the line establishes it.
 
@@ -193,21 +212,24 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name, well_formed)``.
 
     Unlike :func:`imap_mailboxes` this also keeps non-selectable mailboxes, NIL delimiters
-    and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and
-    ``name`` is ``None`` when the name is empty or not ASCII. A caller that must not miss a
-    special-use designation (a destructive command) needs the complete picture: a dropped
-    ``\\Trash`` entry would hide which mailbox the server actually marks as trash.
+    and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and for a
+    delimiter that is not valid, and ``name`` is ``None`` when the name is empty or not
+    ASCII. A caller that must not miss a special-use designation (a destructive command)
+    needs the complete picture: a dropped ``\\Trash`` entry would hide which mailbox the
+    server actually marks as trash.
 
     ``well_formed`` is false when the line does not parse as a LIST answer at all or its
     attribute list carries a token that is not a single flag atom — for example
     ``(\\Trash\\HasNoChildren)``, where two flags are merged into one invalid atom and the
     ``\\Trash`` designation would be missed. It is also false when the line does not
     establish its name (:func:`_list_name`): a literal that is not in the name position, or
-    anything other than extension data after the name. A destructive caller refuses such a
-    listing instead of falling back to another mailbox. Blank fragments that imaplib appends
-    after a literal, and ``None`` when no untagged answer arrived, are not entries and are
-    skipped; what follows a literal on the same answer is kept as an entry that is not well
-    formed.
+    anything other than extension data after the name. And it is false when the hierarchy
+    delimiter is neither NIL nor exactly one character (:func:`_list_delimiter`): an empty or
+    longer delimiter leaves open which mailbox lies below which. A destructive caller refuses
+    such a listing instead of falling back to another mailbox. Blank fragments that imaplib
+    appends after a literal, and ``None`` when no untagged answer arrived, are not entries and
+    are skipped; what follows a literal on the same answer is kept as an entry that is not
+    well formed.
     """
     entries = []
     for line in listing:
@@ -227,19 +249,13 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
         if not head:
             entries.append((flags, None, None, False))
             continue
-        raw_delimiter = head[2]
-        if raw_delimiter == b"NIL":
-            delimiter = None
-        elif raw_delimiter.startswith(b'"') and raw_delimiter.endswith(b'"'):
-            delimiter = re.sub(rb"\\(.)", rb"\1", raw_delimiter[1:-1]).decode("ascii", "replace")
-        else:
-            delimiter = None
+        delimiter, delimiter_established = _list_delimiter(head[2])
         raw, established = _list_name(head, literal)
         try:
             name = raw.decode("ascii") if raw and not any(c < 32 or c >= 127 for c in raw) else None
         except UnicodeDecodeError:
             name = None
-        entries.append((flags, delimiter, name, well_formed and established))
+        entries.append((flags, delimiter, name, well_formed and delimiter_established and established))
     return entries
 
 
@@ -249,8 +265,10 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
     ``mutable_only`` answers only the mailboxes this listing establishes as safe to rename or
     delete: no system mailbox and no mailbox that contains one. Every line counts for that. A
     line that is not well formed (:func:`imap_listing_entries`), or whose name is empty or not
-    printable ASCII, may be a system mailbox below any parent. Such a listing establishes
-    nothing, so no mailbox is answered and nothing is guessed.
+    printable ASCII, may be a system mailbox below any parent; so may one whose hierarchy
+    delimiter is not valid, because "below" is judged by that delimiter. Such a listing
+    establishes nothing, so no mailbox is answered and nothing is guessed. NIL is a valid
+    delimiter: the mailbox lies in a flat namespace and has no parent.
     """
     if mutable_only and any(not well_formed or name is None
                             for _, _, name, well_formed in imap_listing_entries(listing)):
@@ -267,9 +285,8 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
         if not match:
             continue
         flags = match[1].decode("ascii").lower().split()
-        entry_delimiter = None
-        if match[2] != b"NIL":
-            entry_delimiter = re.sub(rb"\\(.)", rb"\1", match[2][1:-1]).decode("ascii", "replace") or None
+        # With mutable_only every delimiter is valid here: the check above refused any other listing.
+        entry_delimiter, _ = _list_delimiter(match[2])
         raw, _ = _list_name(match, literal)
         if not raw or any(c < 32 or c >= 127 for c in raw):
             continue

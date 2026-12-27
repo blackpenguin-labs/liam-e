@@ -84,14 +84,67 @@ def test_imap_literal_is_the_mailbox_name_only_in_the_name_position():
     [b'(\\HasNoChildren \\Sent) "/" "Mail/Envoy\xc3\xa9s"'],
     # An unquoted name with a space: where the name ends is a guess.
     [b'(\\HasNoChildren \\Sent) "/" Mail/Sent Items'],
+    # A delimiter is one character: an empty or longer one does not say what lies below "Mail".
+    [b'(\\HasNoChildren \\Sent) "" "Mail/Sent"'],
+    [b'(\\HasNoChildren \\Sent) "//" "Mail/Sent"'],
+    [b'(\\HasNoChildren \\Sent) "\xc3\xa9" "Mail/Sent"'],
+    # The invalid delimiter may also stand on another line than the system mailbox.
+    [b'(\\HasNoChildren \\Sent) "/" "Mail/Sent"', b'(\\HasNoChildren) "" "Other"'],
 ], ids=["literal-in-extension-data", "extension-data-after-literal-name", "unparseable", "merged-flags",
-        "non-ascii-name", "text-after-name"])
+        "non-ascii-name", "text-after-name", "empty-delimiter", "multi-character-delimiter",
+        "non-ascii-delimiter", "empty-delimiter-on-another-line"])
 def test_imap_listing_that_does_not_establish_safety_offers_nothing(uncertain):
     listing = [b'(\\HasChildren) "/" "Mail"', *uncertain, b'(\\HasNoChildren) "/" "Plain"']
     # The uncertain line may be a system mailbox below any parent, so nothing is safe to change.
     assert imap_mailboxes(listing, mutable_only=True) == []
     # Reading and the existence checks still see the mailboxes that parse.
     assert {"Mail", "Plain"} <= {wire for _, wire in imap_mailboxes(listing)}
+
+
+def test_imap_delimiter_is_one_character_or_nil():
+    listing = [
+        b'(\\HasNoChildren) "/" "Slash"', b'(\\HasNoChildren) "." "Dot"', b'(\\HasNoChildren) "\\\\" "Backslash"',
+        b'(\\HasNoChildren) NIL "Flat"',
+        b'(\\HasNoChildren) "" "Empty"', b'(\\HasNoChildren) "//" "Double"', b'(\\HasNoChildren) "\\/" "Escaped"',
+        b'(\\HasNoChildren) "\xe9" "Latin"',
+    ]
+    assert [(delimiter, name, well_formed)
+            for _, delimiter, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
+        ("/", "Slash", True), (".", "Dot", True), ("\\", "Backslash", True), (None, "Flat", True),
+        (None, "Empty", False), (None, "Double", False), (None, "Escaped", False), (None, "Latin", False)]
+
+
+def test_imap_nil_delimiter_stays_valid_for_a_flat_namespace():
+    listing = [
+        b'(\\HasNoChildren) NIL "Flat"',
+        b'(\\HasNoChildren \\Sent) NIL "Sent"',
+        b'(\\HasChildren) "/" "Mail"',
+        b'(\\HasNoChildren \\Trash) "/" "Mail/Trash"',
+        b'(\\HasNoChildren) "/" "Plain"',
+    ]
+    # NIL is a valid answer, so the listing still establishes which mailboxes are safe to change.
+    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Flat", "Plain"]
+
+
+async def test_imap_rename_and_delete_of_a_flat_mailbox_still_reach_the_provider(store, fake_store, monkeypatch):
+    server = FilingImapServer()
+    server.boxes.update({"Alt", "Weg"})
+
+    def flat_list(*args):
+        return "OK", [f'() NIL "{name}"'.encode() for name in sorted(server.boxes)]
+
+    server.list = flat_list
+    server._untagged_response = flat_list
+    mock_imap(monkeypatch, server)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    for name, kind, extra in (("Alt", "rename", {"new_name": "Neu"}), ("Weg", "delete", {"deletes_mail": True})):
+        card = await proposals.create_proposal("chat", proposals.Proposal(
+            kind=f"provider_destination_{kind}", reason="", items=[],
+            provider_destination=provider_destinations.ProviderDestination(
+                account_id=row.id, name=name, kind="folder", id=name, action=kind, **extra)))
+        confirmed = await proposals.confirm(card.id, selected_ids=[])
+        assert proposals.proposal_view(confirmed).result.done == 1
+    assert server.renamed == [("Alt", "Neu")] and server.deleted == ["Weg"]
 
 
 async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store, fake_store, monkeypatch):
@@ -167,6 +220,10 @@ UNSAFE_LIST_LINES = {
     ],
     # A line that does not parse may be any mailbox, also a system mailbox below "Mail".
     "unparseable": [r'(\HasChildren) "/" "Mail"', r'(\HasNoChildren \Sent) "/" "Mail/Sent'],
+    # A delimiter is one character. An empty one names no hierarchy at all, and "//" read
+    # literally does not put "Mail/Sent" below "Mail": either way "Mail" would stay changeable.
+    "empty-delimiter": [r'(\HasChildren) "/" "Mail"', r'(\HasNoChildren \Sent) "" "Mail/Sent"'],
+    "multi-character-delimiter": [r'(\HasChildren) "/" "Mail"', r'(\HasNoChildren \Sent) "//" "Mail/Sent"'],
 }
 unsafe_list_lines = pytest.mark.parametrize("lines", list(UNSAFE_LIST_LINES.values()), ids=list(UNSAFE_LIST_LINES))
 
