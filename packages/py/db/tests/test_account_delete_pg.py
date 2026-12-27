@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
-from db.accessors import mail_account
+from db.accessors import mail_account, mail_insight, mail_message
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.mail_account import MailAccount
@@ -182,5 +182,31 @@ def test_shared_rule_stays_and_keeps_the_other_accounts_actions(pg_db):
         assert await _count(MailRule, MailRule.id == ids[0]) == 1
         assert await _count(MailRuleAction, MailRuleAction.message_id == ids[1]) == 0
         assert await _count(MailRuleAction, MailRuleAction.message_id == ids[2]) == 1
+
+    asyncio.run(run())
+
+
+def test_insight_of_mail_an_inbox_rebuild_removed_goes_with_the_account(pg_db):
+    async def run():
+        from api.routers.api.v1.mail import accounts as routes
+
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        other = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        removed = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1")
+        indexed = await mail_message.upsert_message(account_id=account.id, folder="ARCHIVE", provider_uid="2")
+        kept = await mail_message.upsert_message(account_id=other.id, folder="INBOX", provider_uid="1")
+        for message in (removed, indexed, kept):
+            await mail_insight.store_if_missing(message.id, points=["point"], deadline=None, needs_reply=False,
+                                                followups=[], model="test-only")
+
+        # An inbox rebuild removes the mail and leaves its insight, which then names no account.
+        assert await mail_message.delete_folder(account.id, "INBOX") == 1
+        assert await _count(MailMessage, MailMessage.id == removed.id) == 0
+        assert await _count(MailInsight, MailInsight.message_id == removed.id) == 1
+
+        await routes.delete_account(account.id)
+        assert await _count(MailInsight, MailInsight.message_id.in_([removed.id, indexed.id])) == 0
+        # The other account's mail is still in the index and keeps its insight.
+        assert await _count(MailInsight, MailInsight.message_id == kept.id) == 1
 
     asyncio.run(run())

@@ -1,6 +1,6 @@
 """Accessor for ``mail_account`` rows: the only place that reads or writes them."""
 
-from sqlalchemy import cast, delete, func, or_, select
+from sqlalchemy import cast, delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -136,6 +136,10 @@ async def delete_account(account_id: str) -> bool:
         # Everything below belongs to the account too. It goes in this one transaction, so a failure
         # leaves the account and all its rows in place and the delete can simply be repeated.
         await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(message_ids)))
+        # An insight names only its mail, and an inbox rebuild removes a mail without its insight.
+        # Such a row can no longer be matched to an account, and no insight is stored without its
+        # mail, so every insight whose mail is gone is removed here as well.
+        await session.execute(delete(MailInsight).where(~exists().where(MailMessage.id == MailInsight.message_id)))
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(message_ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(message_ids)))
         await session.execute(delete(MailMessage).where(MailMessage.account_id == account_id))
