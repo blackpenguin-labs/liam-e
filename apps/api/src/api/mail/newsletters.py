@@ -7,7 +7,7 @@ import json
 import logging
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -381,10 +381,9 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
         if sender is None and _may_have_route(row):
             # Only an older mail names a route: verification decides whether this is listed.
             sender = NewsletterSender(f'{row.account_id}|{row.sender_address}', row.account_id, row.sender_address, headers.sender_name(row.sender_display) or row.sender_address, row.total, row.unread, row.last_read_at, 'none', None)
+            provisional.add((row.account_id, row.sender_address))
         if sender is not None:
             candidates.append((sender, row))
-            if _sender(row, accounts.get(row.account_id), 'none', None, tracked=set(history)) is None:
-                provisional.add((row.account_id, row.sender_address))
     present = {(sender.account_id, sender.address) for sender, _ in candidates}
     for account, address in sorted(history.keys() - present):
         candidates.append((NewsletterSender(f'{account}|{address}', account, address, address, 0, 0, None, 'none', None), None))
@@ -410,7 +409,15 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
     limit = asyncio.Semaphore(VERIFY_PARALLEL)
 
     fetches = _Fetches(CHAT_FETCH_LIMIT)
-    unknown: list[NewsletterSender] = []  # the fetches ran out before their route was known
+    unknown: list[NewsletterSender] = []  # whether these are newsletters at all stays open
+
+    def unverified(sender: NewsletterSender) -> NewsletterSender | None:
+        """A sender whose check did not run: a certain newsletter is listed without a route,
+        any other is only counted."""
+        if (sender.account_id, sender.address) in provisional:
+            unknown.append(sender)
+            return None
+        return replace(sender, method='none', link=None, error_code='unsubscribe_unverified', message_id=None)
 
     async def verified(sender: NewsletterSender, row) -> NewsletterSender | None:
         if row is None:
@@ -422,9 +429,9 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
             async with limit:
                 method, link, error_code, message_id = await _resolve_route(accounts.get(row.account_id), row, chat_only=True, check=check)
         except _NotChecked:
-            unknown.append(sender)
-            return None
-        return _sender(row, accounts.get(row.account_id), method, link, error_code, message_id, tracked=set(history))
+            return unverified(sender)
+        listed = _sender(row, accounts.get(row.account_id), method, link, error_code, message_id, tracked=set(history))
+        return unverified(sender) if listed is None and error_code else listed
 
     # A sender verification drops must not take a place in the list: keep checking until the list
     # is full, within a budget that bounds the originals one question can fetch.
