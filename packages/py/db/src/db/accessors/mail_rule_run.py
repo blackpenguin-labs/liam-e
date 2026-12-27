@@ -31,7 +31,7 @@ _REARMABLE = {"skipped_unsupported", "skipped_permission", "skipped_stale"}
 
 
 class RuleGone(LookupError):
-    """The job refers to a rule that was removed after it was queued."""
+    """The rule job's rule, run or message no longer exists."""
 
 
 class RuleInactive(Exception):
@@ -416,11 +416,11 @@ async def _lock_live_run(session, run_id: str) -> MailRuleRun:
     await user_preference.lock(session)
     account_id = await session.scalar(select(MailRuleRun.account_id).where(MailRuleRun.id == run_id))
     if account_id is None:
-        raise LookupError("Mail rule run no longer exists")
+        raise RuleGone("Mail rule run no longer exists")
     await lock_for_write(session, account_id)
     run = await session.scalar(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())
     if run is None:
-        raise LookupError("Mail rule run no longer exists")
+        raise RuleGone("Mail rule run no longer exists")
     return run
 
 

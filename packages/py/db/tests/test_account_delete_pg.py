@@ -408,3 +408,62 @@ def test_body_refresh_finishing_after_delete_does_not_queue_an_insight_job(pg_db
         assert set((await _rows(account.id, message.id)).values()) == {0}
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["prepare", "dispatch"])
+def test_rule_job_continues_when_account_delete_removes_a_run(pg_db, monkeypatch, stage):
+    from api.mail import action_capabilities, actions, jobs, rules
+    from db.accessors import mail_rule, mail_rule_run
+
+    async def run():
+        removed = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        kept = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        message = await mail_message.upsert_message(account_id=kept.id, folder="INBOX", provider_uid="1")
+        first = await mail_rule.create(name="First", mark_read=True)
+        second = await mail_rule.create(name="Second", flag=True)
+        dispatched = []
+
+        async def require_action(account, kind):
+            assert account.id == kept.id
+
+        async def apply_action(message_id, kind):
+            assert message_id == message.id
+            dispatched.append(kind)
+
+        async def remove_account():
+            # Re-scoping a shared rule can leave historical runs on other accounts.
+            await mail_rule.update(first.id, first.version, account_id=removed.id)
+            assert await mail_account.delete_account(removed.id)
+
+        if stage == "prepare":
+            prepare = mail_rule_run.prepare
+
+            async def prepare_after_delete(run_id, matcher, *, snapshot):
+                if await _count(MailRuleRun, MailRuleRun.id == run_id, MailRuleRun.rule_id == first.id):
+                    await remove_account()
+                return await prepare(run_id, matcher, snapshot=snapshot)
+
+            monkeypatch.setattr(mail_rule_run, "prepare", prepare_after_delete)
+        else:
+            dispatch = rules.dispatch_rule_run
+
+            async def dispatch_after_delete(run, *, recover):
+                if run.rule_id == first.id:
+                    assert run.status == "local_done"
+                    await remove_account()
+                return await dispatch(run, recover=recover)
+
+            monkeypatch.setattr(rules, "dispatch_rule_run", dispatch_after_delete)
+
+        monkeypatch.setattr(action_capabilities, "require_action", require_action)
+        monkeypatch.setattr(actions, "apply_action", apply_action)
+        payload = {"account_id": kept.id, "message_id": message.id,
+                   "rules": [[first.id, first.version], [second.id, second.version]]}
+        for attempt in (1, 2):
+            await jobs._rules_with_lease(payload, "test-job", attempt)
+        assert dispatched == ["flag"]
+        assert await _count(MailRuleRun, MailRuleRun.rule_id == first.id) == 0
+        assert await _count(MailRuleAction, MailRuleAction.rule_id == first.id) == 0
+        assert await _count(MailRuleRun, MailRuleRun.rule_id == second.id, MailRuleRun.status == "done") == 1
+
+    asyncio.run(run())

@@ -70,7 +70,7 @@ async def prepare_rule_run(rule_id: str, expected_version: int, message_id: str,
 
     message = await mail_message.get_message(message_id)
     if message is None:
-        raise LookupError("Message not found")
+        raise mail_rule_run.RuleGone("Message not found")
     run, _ = await mail_rule_run.create_once(rule_id, expected_version, message.id, message.account_id)
     return await mail_rule_run.prepare(run.id, matches, snapshot=snapshot)
 

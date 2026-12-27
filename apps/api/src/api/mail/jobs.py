@@ -151,6 +151,7 @@ async def _sync_with_lease(payload: dict, job_id: str, attempt: int) -> None:
 
 
 async def _rules_with_lease(payload: dict, job_id: str, attempt: int) -> None:
+    from db.accessors.mail_account import AccountGone
     from db.accessors.mail_rule_run import RuleGone
 
     from api.mail import rules
@@ -161,10 +162,13 @@ async def _rules_with_lease(payload: dict, job_id: str, attempt: int) -> None:
         for rule_id, version in payload["rules"]:
             try:
                 prepared.append(await rules.prepare_rule_run(rule_id, version, payload["message_id"], snapshot=snapshot))
-            except RuleGone:
+            except (AccountGone, RuleGone):
                 continue
         for run in prepared:
-            await rules.dispatch_rule_run(run, recover=attempt > 1)
+            try:
+                await rules.dispatch_rule_run(run, recover=attempt > 1)
+            except (AccountGone, RuleGone):
+                continue
 
     async def heartbeat():
         interval = max(0.01, min(60.0, mail_env.mail_sync_stale_minutes * 20.0))
