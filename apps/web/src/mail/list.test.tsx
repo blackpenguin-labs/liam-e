@@ -660,6 +660,19 @@ test('named provider folders filter the list per account, unsupported accounts s
   await settleFetches(client)
 })
 
+test('an indexed provider folder with no known name stays selectable without showing its key', async () => {
+  const { client, list } = setup('row', '/mail', false, false, false, false, false, 1280, {
+    a: [{ key: 'PROVIDER:opaque-one', name: '' }, { key: 'PROVIDER:opaque-two', name: '' }],
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Anbieter-Ordner' }))
+  expect(await screen.findByRole('menuitemradio', { name: 'Ordner ohne verfügbaren Namen · 1' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Ordner ohne verfügbaren Namen · 2' }))
+  expect(await screen.findByRole('heading', { name: 'Ordner ohne verfügbaren Namen · 2' })).toBeTruthy()
+  expect(screen.queryByText(/opaque-/u)).toBeNull()
+  await waitFor(() => expect(list.mock.calls.some(([options]) => options?.query?.folder === 'PROVIDER:opaque-two' && options?.query?.account_id?.[0] === 'a')).toBe(true))
+  await settleFetches(client)
+})
+
 test('no provider folder menu while no account has a named folder', async () => {
   const { client } = setup('row', '/mail', false, false, true)
   await screen.findByText('Termin')

@@ -251,8 +251,6 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
     previous = {"folder": message.folder, "moved_to": folder.key}
-    if account.provider == providers.MICROSOFT:
-        previous["moved_to_name"] = stored_provider_destination_name(folder.name)
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
                         previous_json=json.dumps(previous))
     return await _commit_action(action, message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action))

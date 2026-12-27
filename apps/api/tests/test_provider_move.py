@@ -110,8 +110,8 @@ async def test_move_scope_and_unknown_folder_before_any_provider_request(store, 
     backend.assert_not_called()
 
 
-@pytest.mark.parametrize("changed", [None, "destination", "source"])
-async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake_store, monkeypatch, changed):
+@pytest.mark.parametrize(("changed", "legacy_receipt"), [(None, False), (None, True), ("destination", False), ("source", False)])
+async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake_store, monkeypatch, changed, legacy_receipt):
     account, mail, ctx = await setup_mail(fake_store, "microsoft")
     calls = []
     target = {"id": "child", "displayName": "April"}
@@ -160,7 +160,10 @@ async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake
     assert result.done == 1 and (mail.folder, mail.provider_uid) == ("PROVIDER:child", "moved")
     action = fake_store.actions[result.undo_action_ids[0]]
     assert action.inbox_source_uid == "12"
-    assert json.loads(action.previous_json)["moved_to_name"] == "Invoices/April"
+    previous = json.loads(action.previous_json)
+    assert previous == {"folder": "INBOX", "moved_to": "PROVIDER:child"}
+    if legacy_receipt:
+        action.previous_json = json.dumps({**previous, "moved_to_name": "Invoices/April"})
     search = AsyncMock(return_value=[])
     monkeypatch.setattr(agent_tools.mail_message, "list_page", search)
     await execute_tool("search_messages", {"account_id": account.id, "provider_folder": "Invoices/April"}, ctx)
