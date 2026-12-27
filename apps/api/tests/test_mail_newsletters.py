@@ -1061,7 +1061,7 @@ def test_newest_inbox_from_sender_limits_the_query_to_one_row(monkeypatch):
 # --- The chat listing is bounded and reuses verdicts (#570). ---
 
 
-def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | None = None):
+def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | None = None, unproven: int = 0):
     """``count`` one-click senders, largest first, each with its own signed newest mail."""
     pem, dns = _key_and_dns()
     signed = _sign(pem, _raw_message())
@@ -1082,8 +1082,15 @@ def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | 
         fetched.append(message.id)
         if fetch_error is not None:
             raise fetch_error
-        return signed, False
+        return (_raw_message() if message.id.startswith('old') else signed), False
 
+    # The ``unproven`` largest senders name a route only in an older, unsigned mail.
+    older = [NewsletterRow('a', f'old{index:02d}@beispiel-shop.test', 'Old', 1000 - index, 0, None, '', '', '[]',
+                           ((f'<{ONE_CLICK_URL}>', ONE_CLICK_POST),), ((f'old{index:02d}', f'old{index:02d}', 'INBOX'),))
+             for index in range(unproven)]
+    messages.update({row.older_mails[0][0]: SimpleNamespace(id=row.older_mails[0][0], account_id='a', folder='INBOX',
+                                                            provider_uid=row.older_mails[0][0]) for row in older})
+    rows = older + rows
     monkeypatch.setattr(dkimcheck, '_dns_txt', dns)
     monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=rows))
     monkeypatch.setattr(mail_message, 'newest_inbox_from_sender', newest)
@@ -1105,6 +1112,26 @@ def test_report_lists_and_verifies_only_the_first_senders(monkeypatch):
     fetched.clear()
     again, _ = run(newsletters.newsletter_report(['a']))
     assert fetched == [] and [(s.method, s.link) for s, _ in again] == [(s.method, s.link) for s, _ in rows]
+
+
+def test_report_fills_the_list_past_senders_verification_drops(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 30, unproven=20)
+    rows, more = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == addresses[:20] and more == 10
+    assert len(fetched) == newsletters.CHAT_CHECK_LIMIT
+
+
+def test_report_counts_no_dropped_sender_as_more(monkeypatch):
+    _addresses, fetched = _listing(monkeypatch, 0, unproven=21)
+    assert run(newsletters.newsletter_report(['a'])) == ([], 0)
+    assert len(fetched) == 21
+
+
+def test_report_stops_checking_at_its_budget(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 30, unproven=35)
+    rows, more = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == addresses[:5] and more == 25
+    assert len(fetched) == newsletters.CHAT_CHECK_LIMIT
 
 
 def test_report_finds_an_unlisted_sender_by_name(monkeypatch):

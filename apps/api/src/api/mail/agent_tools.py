@@ -1114,7 +1114,12 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
         rows, more = await newsletters.newsletter_report(scope, arguments.get('sender'))
-        ctx.newsletter_views = [view for _, view in rows]
+        views = [view for _, view in rows]
+        if arguments.get('sender'):
+            # A narrowed follow-up adds to the turn's list instead of replacing it.
+            shown = {(view.account_id, view.address) for view in ctx.newsletter_views}
+            views = ctx.newsletter_views + [v for v in views if (v.account_id, v.address) not in shown]
+        ctx.newsletter_views = views
         return result({'more_senders': more, 'untrusted_senders': [
             dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
                  last_read_at=s.last_read_at, method=s.method, **view.model_dump())
