@@ -1061,7 +1061,8 @@ def test_newest_inbox_from_sender_limits_the_query_to_one_row(monkeypatch):
 # --- The chat listing is bounded and reuses verdicts (#570). ---
 
 
-def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | None = None, unproven: int = 0):
+def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | None = None, unproven: int = 0,
+             older: int = 1):
     """``count`` one-click senders, largest first, each with its own signed newest mail."""
     pem, dns = _key_and_dns()
     signed = _sign(pem, _raw_message())
@@ -1085,12 +1086,13 @@ def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | 
         return (_raw_message() if message.id.startswith('old') else signed), False
 
     # The ``unproven`` largest senders name a route only in an older, unsigned mail.
-    older = [NewsletterRow('a', f'old{index:02d}@beispiel-shop.test', 'Old', 1000 - index, 0, None, '', '', '[]',
-                           ((f'<{ONE_CLICK_URL}>', ONE_CLICK_POST),), ((f'old{index:02d}', f'old{index:02d}', 'INBOX'),))
-             for index in range(unproven)]
-    messages.update({row.older_mails[0][0]: SimpleNamespace(id=row.older_mails[0][0], account_id='a', folder='INBOX',
-                                                            provider_uid=row.older_mails[0][0]) for row in older})
-    rows = older + rows
+    dropped = []
+    for index in range(unproven):
+        ids = [f'old{index:02d}-{mail:02d}' for mail in range(older)]
+        messages.update({id: SimpleNamespace(id=id, account_id='a', folder='INBOX', provider_uid=id) for id in ids})
+        dropped.append(NewsletterRow('a', f'old{index:02d}@beispiel-shop.test', 'Old', 1000 - index, 0, None, '', '', '[]',
+                                     ((f'<{ONE_CLICK_URL}>', ONE_CLICK_POST),) * older, tuple((id, id, 'INBOX') for id in ids)))
+    rows = dropped + rows
     monkeypatch.setattr(dkimcheck, '_dns_txt', dns)
     monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=rows))
     monkeypatch.setattr(mail_message, 'newest_inbox_from_sender', newest)
@@ -1105,38 +1107,59 @@ def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | 
 
 def test_report_lists_and_verifies_only_the_first_senders(monkeypatch):
     addresses, fetched = _listing(monkeypatch, 30)
-    rows, more = run(newsletters.newsletter_report(['a']))
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a']))
     assert [s.address for s, _ in rows] == addresses[:20] and more == 10
     assert sorted(fetched) == addresses[:20]
     # The DKIM checks of these synthetic senders fail alignment or pass alike; either is a verdict.
     fetched.clear()
-    again, _ = run(newsletters.newsletter_report(['a']))
+    again, _, _ = run(newsletters.newsletter_report(['a']))
     assert fetched == [] and [(s.method, s.link) for s, _ in again] == [(s.method, s.link) for s, _ in rows]
 
 
 def test_report_fills_the_list_past_senders_verification_drops(monkeypatch):
     addresses, fetched = _listing(monkeypatch, 30, unproven=20)
-    rows, more = run(newsletters.newsletter_report(['a']))
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a']))
     assert [s.address for s, _ in rows] == addresses[:20] and more == 10
     assert len(fetched) == newsletters.CHAT_CHECK_LIMIT
 
 
 def test_report_counts_no_dropped_sender_as_more(monkeypatch):
     _addresses, fetched = _listing(monkeypatch, 0, unproven=21)
-    assert run(newsletters.newsletter_report(['a'])) == ([], 0)
+    assert run(newsletters.newsletter_report(['a'])) == ([], 0, 0)
     assert len(fetched) == 21
 
 
-def test_report_stops_checking_at_its_budget(monkeypatch):
+def test_report_counts_unchecked_senders_apart(monkeypatch):
     addresses, fetched = _listing(monkeypatch, 30, unproven=35)
-    rows, more = run(newsletters.newsletter_report(['a']))
-    assert [s.address for s, _ in rows] == addresses[:5] and more == 25
+    rows, more, unchecked = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == addresses[:5] and (more, unchecked) == (25, 0)
     assert len(fetched) == newsletters.CHAT_CHECK_LIMIT
+    _listing(monkeypatch, 0, unproven=50)
+    newsletters._verdicts.clear()
+    assert run(newsletters.newsletter_report(['a'])) == ([], 0, 10)
+
+
+def test_report_bounds_originals_across_older_mails(monkeypatch):
+    _addresses, fetched = _listing(monkeypatch, 0, unproven=40, older=20)
+    rows, more, unchecked = run(newsletters.newsletter_report(['a']))
+    assert rows == [] and more == 0 and unchecked == 40
+    assert len(fetched) == newsletters.CHAT_FETCH_LIMIT
+    # Kept verdicts cost nothing, so asking again gets further.
+    seen = set(fetched)
+    fetched.clear()
+    run(newsletters.newsletter_report(['a']))
+    assert len(fetched) == newsletters.CHAT_FETCH_LIMIT and not seen & set(fetched)
+
+
+def test_report_checks_every_older_mail_of_the_one_sender_asked_for(monkeypatch):
+    _addresses, fetched = _listing(monkeypatch, 0, unproven=3, older=20)
+    assert run(newsletters.newsletter_report(['a'], 'old01')) == ([], 0, 0)
+    assert len(fetched) == 20
 
 
 def test_report_finds_an_unlisted_sender_by_name(monkeypatch):
     addresses, fetched = _listing(monkeypatch, 30)
-    rows, more = run(newsletters.newsletter_report(['a'], 'shop 27'))
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a'], 'shop 27'))
     assert [s.address for s, _ in rows] == [addresses[27]] and more == 0
     assert fetched == [addresses[27]]
 
@@ -1147,7 +1170,7 @@ def test_report_lists_still_sending_first_and_unsubscribed_last(monkeypatch):
                               latest_mail_at=datetime(2025, 6, 1, tzinfo=UTC), message_id=None)
     history = {('a', 'news00@beispiel-shop.test'): done, ('a', 'news29@beispiel-shop.test'): ignored}
     addresses, _ = _listing(monkeypatch, 30, history=history)
-    rows, more = run(newsletters.newsletter_report(['a']))
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a']))
     assert [s.address for s, _ in rows] == [addresses[29], *addresses[1:20]] and more == 10
     assert rows[0][1].still_sending
 
@@ -1155,7 +1178,7 @@ def test_report_lists_still_sending_first_and_unsubscribed_last(monkeypatch):
 def test_report_does_not_keep_a_check_that_could_not_run(monkeypatch):
     addresses, fetched = _listing(monkeypatch, 1, fetch_error=OSError('provider down'))
     for _ in range(2):
-        rows, _more = run(newsletters.newsletter_report(['a']))
+        rows, _more, _unchecked = run(newsletters.newsletter_report(['a']))
         assert [(s.method, s.error_code) for s, _ in rows] == [('none', 'unsubscribe_unverified')]
     assert fetched == addresses * 2
 

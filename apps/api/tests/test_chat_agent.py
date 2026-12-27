@@ -2016,9 +2016,12 @@ async def test_a_narrowed_newsletter_lookup_keeps_the_turns_list(store, monkeypa
     view = newsletters.NewsletterView(account_id='a', address='n@example.test', outcome=None, still_sending=False,
                                       message_id=None, can_retry=True)
     sender = newsletters.NewsletterSender('a|n@example.test', 'a', 'n@example.test', 'N', 1, 0, None, 'none', None)
-    monkeypatch.setattr(newsletters, 'newsletter_report', AsyncMock(side_effect=[([(sender, view)], 0), ([], 0)]))
+    updated = view.model_copy(update={'can_retry': False})
+    monkeypatch.setattr(newsletters, 'newsletter_report', AsyncMock(side_effect=[([(sender, view)], 0, 0), ([], 0, 0), ([(sender, updated)], 0, 0)]))
     ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
     tools_for_context(ctx)
     await execute_tool('find_newsletters', {}, ctx)
     await execute_tool('find_newsletters', {'sender': 'nobody'}, ctx)
     assert ctx.newsletter_views == [view]
+    await execute_tool('find_newsletters', {'sender': 'n@'}, ctx)
+    assert ctx.newsletter_views == [updated]
