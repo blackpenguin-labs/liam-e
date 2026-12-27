@@ -1223,26 +1223,129 @@ test.each([
   expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
 })
 
-test('a search that still makes progress on the open page is at work, not unknown', async () => {
+test('progress of a search does not start the 15 minutes again', async () => {
   const at = (processed: number) => runningCard({ proposal: {
     kind: 'archive', reason: 'Monatliche Abrechnungen', items: [], search: { accounts: { a: 'mail@example.org' }, folder: 'INBOX', query: 'Abrechnung', match_count: 270 },
     result: { done: processed, search_progress: { processed, total: 272, skipped: 0 } },
   } })
   let stored = at(50)
-  const clock = steppedClock(CLAIMED + 16 * MINUTE)
+  const clock = steppedClock(CLAIMED + 14 * MINUTE)
   setup(stored, clock, async () => [stored])
-  // Opened late, nothing has shown yet that the search is still at work.
-  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  expect(await screen.findByText(de.proposal.search.progress(50, 272))).toBeTruthy()
   stored = at(100)
   await clock.advance(3_000)
   expect(await screen.findByText(de.proposal.search.progress(100, 272))).toBeTruthy()
   expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
-  // No further progress for 15 minutes: the outcome is unknown again.
+  // The progress changed nothing about the wait: it still ends 15 minutes after the claim.
+  expect(clock.delays()).toEqual([3_000, MINUTE - 3_000])
+  await clock.advance(MINUTE - 3_000 - 1_000)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  await clock.advance(1_000)
+  expect(screen.getByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  // Later progress shows beside the hint and does not take it away.
+  stored = at(150)
+  await clock.advance(3_000)
+  expect(await screen.findByText(de.proposal.search.progress(150, 272))).toBeTruthy()
+  expect(screen.getByText(UNKNOWN_OUTCOME)).toBeTruthy()
+})
+
+test('the unknown outcome shows when the 15 minutes are over, before the history answers', async () => {
+  const running = runningCard()
+  const clock = steppedClock(CLAIMED + MINUTE)
+  let unanswered: Promise<ChatMessageOut[]> | undefined
+  const loadHistory = mock(() => unanswered ?? Promise.resolve([running]))
+  setup(running, clock, loadHistory)
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  // The polls of the first minute are over. From here on the history does not answer.
+  await clock.advance(2 * MINUTE)
+  const reads = loadHistory.mock.calls.length
+  unanswered = new Promise(() => {})
+  await clock.advance(12 * MINUTE)
+  expect(loadHistory.mock.calls.length).toBe(reads + 1)
+  expect(screen.getByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  expect(screen.queryByText('Wird ausgeführt …')).toBeNull()
+})
+
+const unanswered = () => new Promise<never>(() => {})
+const calendarCard = (): ChatMessageOut => ({ ...message(), proposal: { kind: 'calendar', reason: 'Test', items: [], calendar: { action: 'create', source_id: 'work', timezone: 'UTC', after: { title: 'Review', start_date: '2026-11-21', end_date: '2026-11-22' } } } })
+const searchCard = (): ChatMessageOut => ({ ...message(), proposal: { kind: 'archive', reason: 'Monatliche Abrechnungen', items: [], search: { accounts: { a: 'mail@example.org' }, folder: 'INBOX', query: 'Abrechnung', match_count: 270 } } })
+function calendarReady() {
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 'work', name: 'Work', is_active: true, chat_access: 'writable' }] } as never)
+  spyOn(sdk, 'calendarSettingsGet').mockResolvedValue({ data: { version: 1, default_source_id: 'work' } } as never)
+}
+
+test.each([
+  ['an unsubscribe', message, '2 abbestellen und archivieren'],
+  ['a send', () => sendMessage([]), 'Senden'],
+  ['a draft save on a send', () => sendMessage([]), 'Als Entwurf speichern'],
+  ['a Google Tasks', googleCard, 'Bestätigen'],
+  ['a calendar', calendarCard, de.calendar.cardConfirm],
+  ['a search', searchCard, 'Auf alle Treffer anwenden'],
+])('the tab that confirms %s card says after 15 minutes without an answer that the outcome is unknown', async (_kind, build, label) => {
+  calendarReady()
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation(unanswered as never)
+  spyOn(sdk, 'chatProposalSaveDraft').mockImplementation(unanswered as never)
+  const card = build()
+  const clock = steppedClock(CLAIMED)
+  // The history never shows the claim: the card reads pending for as long as the request is open.
+  const client = setup(card, clock, async () => [card])
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: label })
+  await waitFor(() => expect(button.disabled).toBe(false))
+  // Nothing counts before the click.
+  await clock.advance(20 * MINUTE)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  fireEvent.click(button)
   await clock.advance(15 * MINUTE - 1_000)
   expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
   await clock.advance(1_000)
-  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
-  expect(screen.getByText(de.proposal.search.progress(100, 272))).toBeTruthy()
+  expect(screen.getByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  // The card is as it was at the click, locked, and nothing changed the stored status.
+  expect(button.disabled).toBe(true)
+  expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('pending')
+})
+
+test('the unknown outcome of the confirming tab gives way to the result once the request answers', async () => {
+  let answer: (value: { data: ChatMessageOut }) => void = () => {}
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation((() => new Promise(resolve => { answer = resolve })) as never)
+  const clock = steppedClock(CLAIMED)
+  setup(message(), clock, async () => [message()])
+  fireEvent.click(await screen.findByRole('button', { name: '2 abbestellen und archivieren' }))
+  await clock.advance(15 * MINUTE)
+  expect(screen.getByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  await act(async () => { answer({ data: message('done', { done: 2 }) }) })
+  expect(await screen.findByText('2 Abmeldungen angefragt.')).toBeTruthy()
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+})
+
+test('once the card shows its claim, the confirming tab counts from the claim', async () => {
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation(unanswered as never)
+  let stored = searchCard()
+  const clock = steppedClock(CLAIMED + 5 * MINUTE)
+  setup(stored, clock, async () => [stored])
+  fireEvent.click(await screen.findByRole('button', { name: 'Auf alle Treffer anwenden' }))
+  // The poll brings the running card, claimed five minutes before this tab's clock read the click.
+  stored = { ...stored, proposal_status: 'running', claimed_at: new Date(CLAIMED).toISOString() }
+  await clock.advance(3_000)
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  expect(clock.delays()).toEqual([3_000, 10 * MINUTE - 3_000])
+})
+
+test.each([
+  ['an unsubscribe', message, '2 abbestellen und archivieren', () => Promise.reject({ detail: { code: 'proposal_context_revoked' } })],
+  ['a calendar', calendarCard, de.calendar.cardConfirm, () => Promise.resolve({ error: { detail: { code: 'proposal_context_revoked' } }, response: { status: 409 } })],
+])('a refused confirmation of %s card leaves no wait for an unknown outcome behind', async (_kind, build, label, refuse) => {
+  calendarReady()
+  spyOn(sdk, 'chatProposalConfirm').mockImplementation(refuse as never)
+  const card = build()
+  const clock = steppedClock(CLAIMED)
+  setup(card, clock, async () => [card])
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: label })
+  await waitFor(() => expect(button.disabled).toBe(false))
+  fireEvent.click(button)
+  expect(await screen.findByText(de.proposalErrors.proposal_context_revoked)).toBeTruthy()
+  await waitFor(() => expect(clock.delays()).toEqual([]))
+  await clock.advance(16 * MINUTE)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
 })
 
 test('a save refused for want of a drafts folder keeps the card open and stops offering the choice', async () => {

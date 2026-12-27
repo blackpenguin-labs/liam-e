@@ -289,25 +289,29 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   committed, see `_claimed`), the card's final write runs to its end. A search and a manual
   unsubscribe step are not stopped by a cancelled request at all; they run on (`_uninterrupted`).
   What a path cannot know it stores as unknown, never as done: `interrupted` for a folder or
-  label, for a mail whose action broke off without a record and for the mails a search that broke
-  off had not handled, `send_unconfirmed`, `draft_save_unconfirmed`, a calendar card as `unknown`
-  (as `failed` with `calendar_unavailable` when it has no write record), a Google Tasks card as
-  `unknown`. Google Tasks commits its claim together with the receipt, so its card is ended only
-  while it still runs under this confirmation's own `claimed_at`: a claim that was rolled back
-  leaves the card pending, and a card another request runs is not touched. A final write the
-  database refuses is tried twice more (`END_RETRY_DELAYS`), then logged as `proposal_end_failed`
-  with the card ID, the kind and the error class; that card stays `running`. Confirmations that
-  claim and change in one transaction (task, filing, rule, preference, skill, routine) need none of
-  this: a rollback leaves the card pending.
+  label, for a mail whose action broke off without a record, for the mails a search that broke
+  off had not handled and for a search that broke off before it knew its matches (that card is
+  `failed`, never an empty `done`), `send_unconfirmed`, `draft_save_unconfirmed`, a calendar card
+  as `unknown` (as `failed` with `calendar_unavailable` when it has no write record), a Google
+  Tasks card as `unknown`. Google Tasks commits its claim together with the receipt, so its card
+  is ended only while it still runs under this confirmation's own `claimed_at`: a claim that was
+  rolled back leaves the card pending, and a card another request runs is not touched. A final
+  write the database refuses is tried twice more (`END_RETRY_DELAYS`), then logged as
+  `proposal_end_failed` with the card ID, the kind and the error class; that card stays
+  `running`. Confirmations that claim and change in one transaction (task, filing, rule,
+  preference, skill, routine) need none of this: a rollback leaves the card pending.
 - **Still running after 15 minutes.** A claim stores `claimed_at`. The web app shows a card of any
   kind that is still `running` 15 minutes later with a hint that the outcome is unknown
   (`useRunningLong` in `ProposalCard.tsx`); a search keeps its progress line, a calendar or Google
-  Tasks card its own check. A row from before
-  `claimed_at` counts from `created_at`. A search counts from the last progress the open page saw
-  arrive, so one that is still at work is not called unknown. On an open page a timer shows the
-  hint; it first reads the card once more, because the page stops asking after a minute. The
-  stored status is not changed, and nothing ends a card of another request automatically (a card
-  whose process died stays `running`; tracked separately).
+  Tasks card its own check. The time counts from `claimed_at` and from nothing later: progress of
+  a search does not start it again. A row from before `claimed_at` counts from `created_at`. The
+  tab that sent the confirmation or the draft save counts from its click until the card shows
+  its claim, for every kind, also while the card still reads pending because the request has not
+  answered; the hint then stands below the card. On an open page a timer shows the hint the
+  moment the time is up. It also asks for the card once more, because the page stops asking after
+  a minute, and does not wait for that answer. The stored status is not changed, and nothing ends
+  a card of another request automatically (a card whose process died stays `running`; tracked
+  separately).
 - **Approvable kinds.** With undo: the mail actions (`archive`, `trash`, `mark_read`,
   `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`). Without undo: `filing`,
   `task`, `google_task` and `calendar`. `proposals.APPROVABLE_KINDS` is the one list; the settings

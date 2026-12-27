@@ -1579,6 +1579,8 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
     if not current:
         result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
     ids: list[str] = []
+    # Whether the lookup of the matches has answered: with matches, or with an error the result holds.
+    looked_up = not current
     # Mails of the batch under way whose outcome the result already holds, or that no longer match.
     settled: set[str] = set()
 
@@ -1593,12 +1595,17 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
         # The run broke off outside a batch's own handling: what it did not finish counts as not done.
         result = proposal.result
         assert result is not None and result.search_progress is not None
+        if not looked_up:
+            # Stopped before any match was known: no mail can stand for the break, and without
+            # this entry the card would read as a finished search that found nothing.
+            result.failed.append(ItemProblem(id=proposal_id, code="interrupted"))
         result.failed.extend(ItemProblem(id=id, code="interrupted")
                              for id in ids[result.search_progress.processed:] if id not in settled)
 
     async with _Ending(proposal_id, proposal.kind, settle, lost) as ending:
         try:
             ids = await mail_access.proposal_search_ids(filters) if current else []
+            looked_up = True
             progress.total = len(ids)
             if ids:
                 await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
@@ -1607,6 +1614,7 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
             logger.warning("proposal_search_failed %s", type(error).__name__)
             result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
             ids = []
+            looked_up = True
         command = proposal.filing
         label_lists: dict[str, dict[str, str]] = {}
         folder_lists: dict[str, list[ProviderFolder]] = {}

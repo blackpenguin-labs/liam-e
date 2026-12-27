@@ -306,6 +306,33 @@ async def test_a_search_whose_request_is_stopped_runs_on_and_stores_its_result(s
     assert row.proposal_status == "done" and proposals.proposal_view(row).result.done == 3
 
 
+async def test_a_search_stopped_while_it_looks_up_its_matches_ends_as_interrupted(store, fake_store, search_index, monkeypatch):  # noqa: F811
+    row = await search_card(store, fake_store)
+    reached, searching = asyncio.Event(), []
+
+    async def held_lookup(filters, *, ids=None, session=None):
+        searching.append(asyncio.current_task())
+        reached.set()
+        await asyncio.Event().wait()
+
+    applied = AsyncMock()
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_ids", held_lookup)
+    monkeypatch.setattr(proposals.actions, "apply_action", applied)
+    running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
+    await reached.wait()
+    assert row.proposal_status == "running"
+    # A stopped request leaves a search running. Here the search itself is stopped, as at shutdown.
+    searching[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    result = proposals.proposal_view(row).result
+    # Three mails match, but the search never learned of them: the card must not read as a
+    # finished search that found nothing.
+    assert row.proposal_status == "failed" and (result.done, result.search_progress.total) == (0, 0)
+    assert [(problem.id, problem.code) for problem in result.failed] == [(row.id, "interrupted")]
+    applied.assert_not_awaited()
+
+
 async def test_a_mail_that_breaks_off_unrecorded_counts_as_interrupted_with_the_rest(store, monkeypatch):  # noqa: F811
     archive(monkeypatch)
     apply = proposals._apply
