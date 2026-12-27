@@ -311,6 +311,9 @@ class HistoryRequest:
     limit: int
     max_body_chars: int
     cursor: str = ""
+    # Graph only: the window was listed before. The listing asks for IDs and dates, and the
+    # page holds only the mail the index does not hold yet (`backfill.SWEEP_INTERVAL`).
+    sweep: bool = False
 
     @contextmanager
     def listing(self):

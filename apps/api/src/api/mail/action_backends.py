@@ -689,6 +689,10 @@ def _message_uid(connection, message: MailMessage, *, expected: str | None = Non
         if generation and _uidvalidity(connection) != generation:
             raise RuntimeError("Indexed IMAP UIDVALIDITY changed")
         return message.provider_uid
+    if message.provider_uid.startswith(message_access.SEEN_IN_ARCHIVE):
+        # An archive action without COPYUID left this row without an ID of the archive mailbox.
+        # The copy it remembers was matched by content and never locates the mail.
+        return _search(connection, message)
     if ":" in message.provider_uid:
         validity, uid = message.provider_uid.split(":", 1)
         if not uid.isdigit() or _uidvalidity(connection) != validity:

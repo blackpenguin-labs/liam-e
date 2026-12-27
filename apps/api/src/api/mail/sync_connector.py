@@ -612,11 +612,13 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
     """Which loaded archive or sent mails, given per thread, the mailbox has deleted or moved to trash or spam.
 
     Called only inside the pinned, verified mailbox. One ``MINIMAL`` thread read per thread: labels,
-    no content. Proof is a thread the connector answers ``404`` for, a mail it lists with the
-    TRASH or SPAM label, or a mail missing from the members of a thread that still exists: Gmail
-    lists every mail of a thread, also trashed ones, so only a permanently deleted mail is
-    missing. The scan loaded the row from this same listing. An answer that is no member list
-    (another thread, no members, an entry without an ID) proves nothing and fails the check.
+    no content. Proof is a thread the connector answers ``404`` for, or a mail it lists with the
+    TRASH or SPAM label. A mail missing from the members of a thread that still exists proves
+    nothing and keeps its row: the answer may be a partial member list, and nothing in it says
+    that it is complete. A permanently deleted mail of a thread that still exists therefore
+    stays in the index; the connector offers no read of a single mail that could prove it gone.
+    An answer that is no member list (another thread, no members, an entry without an ID) fails
+    the check.
     """
     gone: set[str] = set()
     for thread_id, uids in threads.items():
@@ -633,8 +635,7 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
             raise ValueError("Incomplete connector thread")
         for uid in uids:
             labels = members.get(uid)
-            if uid not in members or (isinstance(labels, list) and {"TRASH", "SPAM"}.intersection(
-                    label for label in labels if isinstance(label, str))):
+            if isinstance(labels, list) and {"TRASH", "SPAM"}.intersection(label for label in labels if isinstance(label, str)):
                 gone.add(uid)
     return gone
 

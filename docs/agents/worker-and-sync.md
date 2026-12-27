@@ -94,7 +94,19 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
   Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next
-  links for archive and sent items ordered by receipt and sending time respectively.
+  links for archive and sent items ordered by receipt and sending time respectively. A move
+  into one of these folders leaves that time as it was and gives the mail a new ID, so a
+  later round, which lists only the time since the round before, never meets a mail that
+  was moved in. Once every 24 hours (`SWEEP_INTERVAL`) the worker therefore lists the whole
+  span of both folders again (a sweep): IDs and dates only, 25 per request, and one read for
+  each mail the index does not hold yet (`mail_message.held_uids`). A mail that enters the
+  archive or the sent folder with an older date is found within that interval plus the time
+  the listing takes. A sweep is a listing of its own (`sweep:<folder>` steps) with its own
+  window and position. It runs one request per turn behind the round's pages, in turn with
+  the check of loaded mail below, and holds back the next round no longer than a check
+  does. The next sweep begins 24 hours after the last one began, never beside a running
+  one. A refused continuation restarts only that listing, with the same growing wait as a
+  page. A checkpoint from before sweeps existed is swept in its next round.
 - IMAP opens each selectable mailbox read-only and uses descending UID ranges, the server's
   INTERNALDATE and BODY.PEEK. It checks the inbox generation and stops at the live poll's
   highest UID. Archive and sent have independent UIDVALIDITY and UIDNEXT values. A mailbox
@@ -118,20 +130,23 @@ archive. The copy the scan meets there is that mail and gets no second row. `_sa
 `db/accessors/mail_message.py` decides it. All of these must hold:
 
 - Message-ID (also when both have none), sender address and subject agree.
-- The texts agree: they are equal, or one only starts the other and is at least 1,000
-  characters long, which is a text cut at another `MAIL_SYNC_MAX_BODY_CHARS`.
+- The texts agree: they are equal, or the shorter one is exactly as long as the current
+  `MAIL_SYNC_MAX_BODY_CHARS` and the other one starts with it. The current limit then
+  stores both mails with that same text; the longer text was stored under a larger limit.
 - The mails share a Message-ID or a date.
 
 The Message-ID and the date never decide without the text, because a sender sets both: two
 mails that agree in Message-ID, sender, subject and date but not in their text both keep
-their row, and so do two mails that share only subject, sender and date.
+their row, and so do two mails that share only subject, sender and date. A common beginning
+is no agreement, however long it is: a longer mail can begin like a shorter one, and no row
+records where its text was cut.
 
 Texts are compared within one extraction version (`BODY_VERSION`), because another
 extraction can turn the same mail into any other text. An archive row without a provider ID
 is never re-read and keeps the text of the extraction that stored it. An IMAP or Graph
 archive page therefore also carries each mail's text as every earlier extraction stored it
 (`earlier_texts` in `sync_imap.py` and `sync_graph.py`), and the stored row is compared with
-the text of its own version. This holds with and without a Message-ID. Three cases are not
+the text of its own version. This holds with and without a Message-ID. Four cases are not
 recognized and can get a second row, because nothing proves the mail is the same:
 
 - The earlier extraction kept no text. Version 0 stored nothing for an IMAP mail without a
@@ -140,31 +155,51 @@ recognized and can get a second row, because nothing proves the mail is the same
   `BODY_VERSION` has to keep the replaced extraction in `earlier_texts`.
 - The loaded copy and the row that later joins it in the archive were stored by different
   extractions. Both texts are stored then, and loaded mail is not re-read.
+- The stored text was cut at a smaller `MAIL_SYNC_MAX_BODY_CHARS` than the current one, so
+  it only starts the copy's text. After the limit was raised, such a mail keeps two rows.
 
 The comparison never redirects a stored reference or authorizes actions on the new provider
 ID. It only lets the row remember where the scan saw its copy: the row's `provider_uid`
 becomes `archive:` plus the copy's provider ID (`SEEN_IN_ARCHIVE`). No provider accepts that
-as an ID, and `actions._unaddressable` refuses every provider action on such a row. A row that
-remembers a copy stands for that copy alone, so a second identical copy in the archive gets
-its own row. An IMAP row in `IMAP_RETIRED` remembers the copy as soon as the scan meets it.
-A Graph archive row from an owner action may still carry an ID that works; it keeps that ID
-and remembers no copy.
+as an ID. A row that remembers a copy stands for that copy alone, so a second identical copy
+in the archive gets its own row. A row never takes a copy as its own mail without
+remembering it, because only the remembered ID lets the check below notice that the copy
+is gone:
+
+- An IMAP row in `IMAP_RETIRED` holds an old inbox UID and remembers the copy as soon as
+  the scan meets it. No action reaches that folder.
+- An IMAP row that an archive action without COPYUID left in the `ARCHIVE` folder holds
+  the old inbox UID too and remembers the copy the same way. It stays in that folder, and
+  actions find its mail by Message-ID as before (`action_backends._message_uid`), never by
+  the remembered UID. An older row in that folder with the marker of an observed inbox
+  removal (`inbox:` or `retired:`), which no action could locate, moves to `IMAP_RETIRED`
+  when it remembers the copy.
+- A Graph archive row holds either the old inbox ID, from the live poll, or an ID that
+  works, from an owner action. Before a page is stored, the worker asks Graph for the IDs
+  of the stored rows a copy of that page may belong to (`backfill._dead_archive_uids`,
+  one `$select=id` read each, and none for a page without such a row). A row whose ID
+  Graph no longer has in the archive lost its mail to a new ID and remembers the copy. A
+  row whose ID still names a mail there is that mail: it keeps its ID, and the identical
+  copy under another ID gets its own row. `actions._unaddressable` refuses every provider
+  action on a Graph row that remembers a copy.
 
 A mail that is still in the inbox or in another folder does not hold back its archive copy:
 the scan stores the copy beside it, so the copy is found also after the other row is deleted.
 When the live poll later turns that other row into the archive row (the mail left the inbox),
 `absorb_loaded_copies` removes the loaded copy in the same commit. The row that stays keeps
 its ID, filing, labels and summary, and remembers the copy's provider ID as above (IMAP and
-Graph).
+Graph). When the scan meets the copy only after the other row moved, that row remembers it
+at that moment, as the list above says.
 
 ### Loaded mail the provider no longer has
 
 Rows the scan loaded carry the mail's own ID in the archive or sent folder, so the provider
 can say whether that mail is still there. The same holds for an archive row that remembers
 the copy the scan saw ([above](#one-archive-row-per-mail)): it is checked under the copy's
-ID. Once every 24 hours (`CHECK_INTERVAL`) the worker goes through these sent and archive
-rows of an account in batches, one batch per turn like a page, and removes the rows whose
-mail the provider proves gone. It reads IDs, flags or labels, never content. A mail without
+ID, whether the live poll or the scan first stored that row. Once every 24 hours
+(`CHECK_INTERVAL`) the worker goes through these sent and archive rows of an account in
+batches, one batch per turn like a page, and removes the rows whose mail the provider
+proves gone. It reads IDs, flags or labels, never content. A mail without
 an answer keeps its row; a provider error fails the batch, which is retried like a page. A
 row removed this way loses its filing, labels and summary, also when the mail only moved
 back to the inbox, where the live poll then indexes it as a new row.
@@ -175,28 +210,30 @@ back to the inbox, where the live poll then indexes it as a new row.
   loaded in the old one, and the scan loads the mailbox again, so one row per mail remains.
   An archive row from an owner action keeps its ID, filing and summary as a row without
   provider ID, and the copy the scan meets is recognized as that mail. A row that remembers
-  a copy of the old generation forgets it and remembers the copy the scan meets next. Loaded
+  a copy of the old generation forgets it and remembers the copy the scan meets next; one
+  in the `ARCHIVE` folder stays there (`UNBOUND_IN_ARCHIVE`). Loaded
   rows lose filing, labels and summary with their row, and loaded mail older than the
   current span is not loaded again.
 - Gmail asks for each mail's labels (`format=minimal`), 50 per batch: `404`, `TRASH` or
   `SPAM` removes the row. The live poll's history reports the same sooner: a deleted mail
   leaves the index, and a trashed sent mail moves to the trash like a trashed archive mail.
 - Microsoft Graph asks for each ID in its folder (`$select=id`), 50 per batch. Only `404`
-  removes the row.
+  removes the row. A mail that moved back in under a new ID is loaded again by the next
+  sweep.
 - The Studio Gmail connector reads each thread without content (`get_thread`, `MINIMAL`), 20
   rows per batch. A missing thread removes its rows, and so does a `TRASH` or `SPAM` label
-  on a listed message. A message missing from the members of a thread that still exists is
-  removed too: Gmail lists every message of a thread, trashed ones included, so only a
-  permanently deleted one is missing, and the scan loaded the row from the same listing. An
-  answer that is no member list (another thread, no members, an entry without an ID) fails
-  the batch. Not verified live: this rests on the connector passing on the complete member
-  list. A connector that shortened it would remove rows of mail that still exists, and only
-  a new scan (a changed span) would load them again.
+  on a listed message. A message missing from the members of a thread that still exists
+  keeps its row: the answer may be a partial member list, and nothing in it says that it is
+  complete. An answer that is no member list (another thread, no members, an entry without
+  an ID) fails the batch. Known limit: a permanently deleted message of a thread that still
+  exists stays in the index. The connector has no read of a single message (its read tools
+  are `search_threads`, `get_thread`, `list_labels` and `list_drafts`), so nothing short of
+  reading the whole thread again could show it, and that answer could be partial too.
 
 An archive row that neither was loaded nor remembers a copy is never checked: its old inbox
-ID proves nothing about the archive. That covers a Graph archive row the scan recognized
-without storing a copy, and an IMAP row in the `ARCHIVE` folder from an archive action
-without COPYUID.
+ID proves nothing about the archive. That is a row whose mail the scan has not met in the
+archive: the mail was deleted, lies in another folder or outside the span, or is one of the
+[unrecognized cases](#one-archive-row-per-mail).
 
 ### Leases and failures
 

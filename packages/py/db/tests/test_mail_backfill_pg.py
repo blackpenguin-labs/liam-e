@@ -202,6 +202,7 @@ def test_graph_quota_survives_restart_then_retries_same_link(pg_db, monkeypatch)
 @pytest.mark.parametrize(("provider", "source", "old_uid"), [
     ("imap", "ARCHIVE", "12"),             # Legacy archive action without COPYUID.
     ("imap", IMAP_RETIRED, "inbox:4:12"),
+    ("imap", "ARCHIVE", "inbox:4:12"),     # An observed inbox removal in its older shape.
     ("imap", "INBOX", "12"),               # History sees the move before live removal.
     ("microsoft", "ARCHIVE", "before"),
     ("microsoft", "INBOX", "before"),
@@ -217,9 +218,11 @@ def test_archive_replay_after_renumbering_keeps_the_original_reference(pg_db, pr
         moved = dict(original, folder="ARCHIVE", provider_uid="7:91" if imap else "after")
         rows = [moved, dict(moved, provider_uid="7:92", body_text="Another delivery"),
                 dict(moved, provider_uid="7:93", rfc_message_id=""), dict(moved, folder="SENT", provider_uid="7:94")]
+        # Graph no longer has a mail under the ID the stored archive row holds.
+        dead = {old_uid} if (provider, source) == ("microsoft", "ARCHIVE") else set()
         for _ in range(2):
             async with mail_message.writing() as session:
-                await mail_message.insert_history(session, account.id, rows, imap=imap, body_version=1)
+                await mail_message.insert_history(session, account.id, rows, imap=imap, body_version=1, dead=dead)
         if source == "INBOX":
             from api.mail import sync
             from api.mail.sync_types import SyncChanges
@@ -230,7 +233,13 @@ def test_archive_replay_after_renumbering_keeps_the_original_reference(pg_db, pr
         archived = await mail_message.list_page(folder="ARCHIVE")
         assert len(archived) == 3
         assert {m.id for m in archived if m.is_flagged} == {stored.id}
-        assert not (await mail_message.get_message(stored.id)).backfilled
+        kept = await mail_message.get_message(stored.id)
+        # Whichever way the row reached the archive, it remembers the copy the scan saw there.
+        assert not kept.backfilled and kept.provider_uid == mail_message.SEEN_IN_ARCHIVE + moved["provider_uid"]
+        # A row no action could locate before stays that way: it never becomes the archive-folder
+        # row that actions find by Message-ID.
+        unlocatable = imap and (source == "INBOX" or old_uid.startswith("inbox:"))
+        assert kept.folder == (IMAP_RETIRED if unlocatable else source if source != "INBOX" else "ARCHIVE")
         assert len(await mail_message.list_page(folder="SENT")) == 1
         await engine.dispose_engine()
 
@@ -447,7 +456,9 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
                                                     email_address="owner@example.test")
         date = datetime(2026, 11, 2, 9, tzinfo=UTC)
         common = dict(sender_address="sender@example.test", subject="Invoice", internal_date=date)
-        long_text = "x" * 1500
+        # The current MAIL_SYNC_MAX_BODY_CHARS, and a text it cuts.
+        limit = 1500
+        long_text = "x" * limit
 
         async def stored(number, **fields):
             # An archive row without the mail's ID in the archive: a live removal or an old action left it.
@@ -465,21 +476,27 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
         kept = [
             await stored(1, rfc_message_id="<old@example.test>", body_text="p { margin: 0 } Your invoice", body_version=0),
             await stored(2, subject="Reminder", body_text="No Message-ID"),
-            await stored(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text),
+            # Stored under a larger MAIL_SYNC_MAX_BODY_CHARS than the current one.
+            await stored(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text + "y" * 500),
             await stored(4, subject="Notice", body_text="p { margin: 0 } No Message-ID either", body_version=0),
+            await stored(5, rfc_message_id="<works@example.test>", subject="Offer", body_text="Our offer"),
         ]
         same = [
             copy(1, rfc_message_id="<old@example.test>", body_text="Your invoice", **earlier("p { margin: 0 } Your invoice")),
             copy(2, subject="Reminder", body_text="No Message-ID"),
-            # Stored under a smaller MAIL_SYNC_MAX_BODY_CHARS.
-            copy(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text + "y" * 500),
+            # The current limit cuts the copy's text where the stored text goes on.
+            copy(3, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text),
             # No Message-ID and a text of the older extraction: the date and that text decide.
             copy(4, subject="Notice", body_text="No Message-ID either", **earlier("p { margin: 0 } No Message-ID either")),
         ]
+        # Graph still has a mail under the ID of this stored row: the row is that mail, and the
+        # identical copy under another ID is a second one. An IMAP row holds no ID of the archive.
+        twin = copy(5, rfc_message_id="<works@example.test>", subject="Offer", body_text="Our offer")
+        prefix = await stored(6, rfc_message_id="<prefix@example.test>", subject="Report", body_text="z" * 1200)
         different = [
             # The same subject, sender and date as a stored mail, but another mail each time.
-            copy(5, rfc_message_id="<other@example.test>", body_text="Your invoice", **earlier("p { margin: 0 } Your invoice")),
-            copy(6, subject="Reminder", body_text="Another mail without Message-ID"),
+            copy(15, rfc_message_id="<other@example.test>", body_text="Your invoice", **earlier("p { margin: 0 } Your invoice")),
+            copy(16, subject="Reminder", body_text="Another mail without Message-ID"),
             copy(7, rfc_message_id="<old@example.test>", body_text="Reused Message-ID", internal_date=date + timedelta(seconds=1)),
             copy(8, rfc_message_id="<cut@example.test>", subject="Long", body_text="Short and different"),
             # Message-ID, sender, subject and date of a stored mail of the older extraction, another body.
@@ -487,24 +504,57 @@ def test_one_archive_row_per_mail_and_different_mails_both_stay(pg_db, provider)
             copy(10, subject="Notice", body_text="Another notice", **earlier("p { margin: 0 } Another notice")),
             # The older extraction cannot be reproduced for this copy: nothing proves it is the stored mail.
             copy(11, rfc_message_id="<old@example.test>", body_text="Your invoice"),
+            # Message-ID, sender, subject and date of a stored mail whose whole text only starts
+            # this one. Nothing says the stored text was cut: a long common beginning proves nothing.
+            copy(12, rfc_message_id="<prefix@example.test>", subject="Report", body_text="z" * 1200 + " and a postscript"),
+            # Nor does a text that only starts the stored one without reaching the current limit.
+            copy(13, rfc_message_id="<cut@example.test>", subject="Long", body_text=long_text[:1400]),
+            *([] if imap else [twin]),
         ]
+        recognized = same + ([twin] if imap else [])
+        # What Graph answers for the stored IDs: every mail but the one of the twin moved on.
+        dead = {f"before-{number}" for number in (1, 2, 3, 4, 6)}
         for _ in range(2):
             async with mail_message.writing() as session:
                 # The other mails come first, while no stored row has met its own copy yet.
-                await mail_message.insert_history(session, account.id, different + same, imap=imap, body_version=1)
+                await mail_message.insert_history(session, account.id, different + recognized, imap=imap, body_version=1,
+                                                  max_body_chars=limit, dead=dead)
         archived = await mail_message.list_page(folder="ARCHIVE")
-        assert {m.id for m in archived if not m.backfilled} == {m.id for m in kept}
+        assert {m.id for m in archived if not m.backfilled} == {m.id for m in [*kept, prefix]}
         assert sorted(m.provider_uid for m in archived if m.backfilled) == sorted(row["provider_uid"] for row in different)
-        # An IMAP row no action can reach remembers where the scan saw its copy; a Graph row keeps its ID.
-        seen = [f"{mail_message.SEEN_IN_ARCHIVE}7:{number}" if imap else f"before-{number}" for number in (1, 2, 3, 4)]
+        # A row that met its copy remembers where the scan saw it, so the copy's deletion is
+        # noticed. A Graph row whose own ID still works keeps it.
+        seen = [mail_message.SEEN_IN_ARCHIVE + row["provider_uid"] for row in same] + [
+            mail_message.SEEN_IN_ARCHIVE + "7:5" if imap else "before-5"]
         assert [(await mail_message.get_message(m.id)).provider_uid for m in kept] == seen
+        # The row whose text only starts another mail met no copy and keeps what it had.
+        assert (await mail_message.get_message(prefix.id)).provider_uid == ("inbox:4:6" if imap else "before-6")
+        # Every remembered copy is asked for under its own ID, next to the loaded rows.
+        checked = {uid for _, uid, _ in await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=50)}
+        assert checked == {row["provider_uid"] for row in different + recognized}
+        if not imap:
+            # The question the scan asks Graph first: the stored rows a copy may belong to.
+            fresh = await mail_account.create_account(provider=provider, auth_type="oauth2", email_address="other@example.test")
+            await mail_message.upsert_message(account_id=fresh.id, folder="ARCHIVE", provider_uid="before", body_version=1,
+                                              **{**common, "rfc_message_id": "<m@example.test>", "body_text": "One"})
+            await mail_message.upsert_message(account_id=fresh.id, folder="ARCHIVE", provider_uid="listed", body_version=1,
+                                              **{**common, "rfc_message_id": "<n@example.test>", "body_text": "Two"})
+            page = [dict(common, folder="ARCHIVE", provider_uid="after", rfc_message_id="<m@example.test>", body_text="One"),
+                    dict(common, folder="ARCHIVE", provider_uid="listed", rfc_message_id="<n@example.test>", body_text="Two"),
+                    dict(common, folder="ARCHIVE", provider_uid="else", rfc_message_id="<n@example.test>", body_text="Three"),
+                    dict(common, folder="SENT", provider_uid="sent", rfc_message_id="<m@example.test>", body_text="One")]
+            assert await mail_message.unproven_archive_uids(fresh.id, page, body_version=1) == ["before"]
+            assert await mail_message.unproven_archive_uids(fresh.id, page[3:], body_version=1) == []
+            assert await mail_message.held_uids(account.id, ["after-3", "after-7", "before-5", "unknown"]) == {
+                "after-3", "after-7", "before-5"}
         await engine.dispose_engine()
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("provider", ["imap", "microsoft"])
-def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone(pg_db, monkeypatch, provider):
+@pytest.mark.parametrize(("provider", "loaded"), [("imap", False), ("imap", True), ("microsoft", False)])
+def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone(pg_db, monkeypatch, provider, loaded):
+    """``loaded``: the history scan, not the live poll, imported the inbox mail (IMAP only)."""
     from api.mail import sync, sync_graph, sync_imap
     from api.mail.sync_types import SyncChanges
 
@@ -512,7 +562,7 @@ def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone
 
     async def gone_from(account, folder, uids):
         asked.append((folder, sorted(uids)))
-        return {uid for uid in uids if uid in ("7:12", "after-12")}
+        return {uid for uid in uids if uid in ("7:12", "after-12", "7:14", "after-14")}
 
     monkeypatch.setattr(sync_imap if provider == "imap" else sync_graph, "gone_from", gone_from)
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
@@ -522,31 +572,54 @@ def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone
         account = await mail_account.create_account(provider=provider, auth_type="imap_password" if imap else "oauth2",
                                                     email_address="owner@example.test")
 
-        async def both(number, subject):
-            mail = dict(rfc_message_id=f"<{number}@example.test>", sender_address="sender@example.test",
+        def mail(number, subject):
+            return dict(rfc_message_id=f"<{number}@example.test>", sender_address="sender@example.test",
                         subject=subject, body_text="Signed copy attached")
-            inbox = await mail_message.upsert_message(
-                account_id=account.id, folder="INBOX", provider_uid=str(number) if imap else f"before-{number}",
-                imap_uidvalidity="4" if imap else None, body_version=1, **mail)
-            row = dict(mail, folder="ARCHIVE", provider_uid=f"7:{number}" if imap else f"after-{number}")
+
+        def copy(number, subject):
+            return dict(mail(number, subject), folder="ARCHIVE", provider_uid=f"7:{number}" if imap else f"after-{number}")
+
+        async def in_inbox(number, subject):
+            uid = str(number) if imap else f"before-{number}"
+            fields = dict(mail(number, subject), folder="INBOX", provider_uid=uid, imap_uidvalidity="4" if imap else None)
+            if not loaded:
+                return await mail_message.upsert_message(account_id=account.id, body_version=1, **fields)
+            async with mail_message.writing() as session:
+                await mail_message.insert_history(session, account.id, [fields], imap=imap, body_version=1)
+            return await mail_message.get_message((await mail_message.known_uids(account.id, "INBOX"))[uid])
+
+        async def both(number, subject):
+            inbox = await in_inbox(number, subject)
             for _ in range(2):
                 async with mail_message.writing() as session:
-                    await mail_message.insert_history(session, account.id, [row], imap=imap, body_version=1)
+                    await mail_message.insert_history(session, account.id, [copy(number, subject)], imap=imap, body_version=1)
             return inbox
 
         moved, deleted = await both(12, "Contract"), await both(13, "Receipt")
+        # The scan has not met the archive copy of this one yet.
+        late = await in_inbox(14, "Invoice")
+        assert moved.backfilled == deleted.backfilled == late.backfilled == loaded
         # The archive copy is in the index while the other copy still exists.
-        assert all((await mail_message.list_page(folder="ARCHIVE", query=word))[0].backfilled for word in ("Contract", "Receipt"))
+        beside = [await mail_message.list_page(folder="ARCHIVE", query=word) for word in ("Contract", "Receipt")]
+        assert [len(found) for found in beside] == [1, 1] and all(found[0].backfilled for found in beside)
         # The inbox copy leaves the provider's inbox: the live poll turns its row into the archive row.
-        changes = SyncChanges(cursor="4:13" if imap else "delta", moved_out=[moved.provider_uid])
+        changes = SyncChanges(cursor="4:14" if imap else "delta", moved_out=[moved.provider_uid, late.provider_uid])
         async with mail_message.writing() as session:
             await sync._apply_changes(account, changes, session, False, {})
         assert [m.id for m in await mail_message.list_page(folder="ARCHIVE", query="Contract")] == [moved.id]
         # The row that stays remembers the copy's ID in the archive, in a form no provider accepts as an ID.
-        copies = ["7:12", "7:13"] if imap else ["after-12", "after-13"]
+        copies = ["7:12", "7:13", "7:14"] if imap else ["after-12", "after-13", "after-14"]
         absorbed = await mail_message.get_message(moved.id)
-        assert absorbed.provider_uid == mail_message.SEEN_IN_ARCHIVE + copies[0] and not absorbed.backfilled
+        assert absorbed.provider_uid == mail_message.SEEN_IN_ARCHIVE + copies[0] and absorbed.backfilled == loaded
         assert absorbed.folder == (IMAP_RETIRED if imap else "ARCHIVE")
+        # The scan meets the third mail's archive copy only now, after its inbox row moved.
+        # Graph answers that it no longer has a mail under that row's old ID. The row takes the
+        # copy as its own mail and remembers the copy's ID too.
+        async with mail_message.writing() as session:
+            await mail_message.insert_history(session, account.id, [copy(14, "Invoice")], imap=imap, body_version=1,
+                                              dead=() if imap else {late.provider_uid})
+        assert [m.id for m in await mail_message.list_page(folder="ARCHIVE", query="Invoice")] == [late.id]
+        assert (await mail_message.get_message(late.id)).provider_uid == mail_message.SEEN_IN_ARCHIVE + copies[2]
         # A later scan that meets the same copy again adds no second row.
         again = dict(rfc_message_id="<12@example.test>", sender_address="sender@example.test", subject="Contract",
                      body_text="Signed copy attached", folder="ARCHIVE", provider_uid=copies[0])
@@ -558,9 +631,9 @@ def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone
         found = await mail_message.list_page(folder="ARCHIVE", query="Receipt")
         assert len(found) == 1 and found[0].backfilled
         assert not await mail_message.list_page(folder="INBOX")
-        # The provider's archive copy of the moved mail is deleted: the check asks for it under
-        # the copy's own ID, and the row that absorbed the copy leaves search.
-        await mail_sync_state.save_state(account_id=account.id, cursor="4:13" if imap else "delta")
+        # The provider's archive copies of both moved mails are deleted: the check asks for each
+        # under the copy's own ID, and the rows that stand for them leave search.
+        await mail_sync_state.save_state(account_id=account.id, cursor="4:14" if imap else "delta")
         now = datetime.now(UTC)
         progress = backfill.Progress.resume("", account, now)
         progress.pages.clear()
@@ -571,8 +644,9 @@ def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone
             locked.backfill_after = now
         await backfill.run_page(account)
         assert asked == [("ARCHIVE", copies)]
-        assert not await mail_message.list_page(folder="ARCHIVE", query="Contract")
-        assert await mail_message.get_message(moved.id) is None
+        for word, row in (("Contract", moved), ("Invoice", late)):
+            assert not await mail_message.list_page(folder="ARCHIVE", query=word)
+            assert await mail_message.get_message(row.id) is None
         assert [m.id for m in await mail_message.list_page(folder="ARCHIVE", query="Receipt")] == [found[0].id]
         await engine.dispose_engine()
 
@@ -652,6 +726,7 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
 
     generation = ["7"]
     mail = dict(rfc_message_id="<kept@example.test>", sender_address="sender@example.test", subject="Lease", body_text="Signed lease")
+    deed = dict(rfc_message_id="<deed@example.test>", sender_address="sender@example.test", subject="Deed", body_text="Signed deed")
 
     async def fetch(account, state, progress, request):
         live = generation[0]
@@ -659,7 +734,8 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
             rows = [dict(folder="SENT", provider_uid=f"{live}:{uid}", imap_uidvalidity=live, subject=f"Sent {uid}") for uid in (1, 2)]
         elif request.folder == "ARCHIVE":
             rows = [dict(folder="ARCHIVE", provider_uid=f"{live}:1", imap_uidvalidity=live, subject="Old news"),
-                    dict(mail, folder="ARCHIVE", provider_uid=f"{live}:9", imap_uidvalidity=live)]
+                    dict(mail, folder="ARCHIVE", provider_uid=f"{live}:9", imap_uidvalidity=live),
+                    dict(deed, folder="ARCHIVE", provider_uid=f"{live}:5", imap_uidvalidity=live)]
         else:
             return HistoryPage()
         return HistoryPage(rows=rows, generation=live)
@@ -674,6 +750,10 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
         # Archived by the owner: the action stored the mail's ID in the archive mailbox.
         kept = await mail_message.upsert_message(account_id=account.id, folder="ARCHIVE", provider_uid="7:9",
                                                  imap_uidvalidity="7", body_version=1, is_flagged=True, **mail)
+        # Archived by the owner without COPYUID: the row still holds the old inbox UID, and
+        # actions find its mail in the archive mailbox by Message-ID.
+        legacy = await mail_message.upsert_message(account_id=account.id, folder="ARCHIVE", provider_uid="33",
+                                                   imap_uidvalidity="4", body_version=1, **deed)
 
         async def scan():
             state = await mail_sync_state.get_state(account.id)
@@ -681,25 +761,35 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
             for _ in range(3):
                 await backfill.run_page(account)
 
+        async def remembered(row):
+            row = await mail_message.get_message(row.id)
+            return row.folder, row.provider_uid
+
         await scan()
         assert set(await mail_message.known_uids(account.id, "SENT")) == {"7:1", "7:2"}
-        assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"7:1", "7:9"}
+        # That row remembers the copy the scan met and stays in the archive folder.
+        assert await remembered(legacy) == ("ARCHIVE", mail_message.SEEN_IN_ARCHIVE + "7:5")
+        assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"7:1", "7:9", mail_message.SEEN_IN_ARCHIVE + "7:5"}
         generation[0] = "8"
         for _ in range(2):
             await scan()
             assert set(await mail_message.known_uids(account.id, "SENT")) == {"8:1", "8:2"}
-            assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"8:1"}
+            assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {"8:1", mail_message.SEEN_IN_ARCHIVE + "8:5"}
             archived = await mail_message.list_page(folder="ARCHIVE")
             # The owner's row keeps its ID and state, and the copy the scan meets is that mail:
             # the row remembers it, so a later deletion of that copy is noticed.
-            assert sorted(m.subject for m in archived) == ["Lease", "Old news"]
+            assert sorted(m.subject for m in archived) == ["Deed", "Lease", "Old news"]
             assert [(m.id, m.folder, m.provider_uid) for m in archived if m.is_flagged] == [
                 (kept.id, IMAP_RETIRED, mail_message.SEEN_IN_ARCHIVE + "8:9")]
-        # Another new generation: the remembered copy names no mail any more and is forgotten
-        # until the scan meets the mail again.
+            assert await remembered(legacy) == ("ARCHIVE", mail_message.SEEN_IN_ARCHIVE + "8:5")
+        assert {uid for _, uid, _ in await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=10)} == {"8:1", "8:5", "8:9"}
+        # Another new generation: the remembered copies name no mail any more and are forgotten
+        # until the scan meets the mails again.
         async with mail_message.writing() as session:
-            assert await mail_message.retire_imap_generation(session, account.id, "ARCHIVE", "9") == 2
-        assert (await mail_message.get_message(kept.id)).provider_uid == f"retired:{kept.id}"
+            assert await mail_message.retire_imap_generation(session, account.id, "ARCHIVE", "9") == 3
+        assert await remembered(kept) == (IMAP_RETIRED, f"retired:{kept.id}")
+        # The row without COPYUID stays in the archive folder, again without an ID of the mailbox.
+        assert await remembered(legacy) == ("ARCHIVE", mail_message.UNBOUND_IN_ARCHIVE + legacy.id)
         assert not await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=10)
         await engine.dispose_engine()
 

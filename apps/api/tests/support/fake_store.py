@@ -386,7 +386,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "set_state", self.set_message_state)
         monkeypatch.setattr(mail_message, "delete_duplicate", self.delete_duplicate)
 
-        async def no_loaded_copies(session, *args):
+        async def no_loaded_copies(session, *args, **options):
             """This store holds no rows of the historical import."""
             return 0
 

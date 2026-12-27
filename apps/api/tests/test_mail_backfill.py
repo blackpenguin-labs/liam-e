@@ -313,7 +313,7 @@ async def test_gmail_and_graph_report_only_proven_deletions_without_reading_cont
         await sync_gmail.gone_from(account("google"), "ARCHIVE", ["b"])
 
 
-async def test_connector_check_needs_a_missing_thread_a_trash_label_or_a_mail_missing_from_its_thread(monkeypatch):
+async def test_connector_check_needs_a_missing_thread_or_a_trash_label_and_keeps_mail_a_thread_answer_omits(monkeypatch):
     from api.mail import sync_connector
 
     answers = {"broken": {"id": "other", "messages": [{"id": "y"}]}, "empty": {"id": "empty", "messages": []},
@@ -330,9 +330,12 @@ async def test_connector_check_needs_a_missing_thread_a_trash_label_or_a_mail_mi
 
     monkeypatch.setattr(connectors, "call_read_tool_json", call)
     owner = account("gmail", connectors.CONNECTOR)
-    # The thread still exists, and one of its mails was deleted for good: only that one is missing.
-    threads = {"thread": {"kept", "trashed", "unlabelled", "deleted"}, "gone": {"lost"}}
-    assert await sync_connector.gone_from(owner, "SENT", threads) == {"trashed", "lost", "deleted"}
+    # The thread still exists and its answer leaves one indexed mail out. That answer may be a
+    # partial member list, so it proves no deletion: the mail keeps its row.
+    threads = {"thread": {"kept", "trashed", "unlabelled", "omitted"}, "gone": {"lost"}}
+    assert await sync_connector.gone_from(owner, "SENT", threads) == {"trashed", "lost"}
+    # Also when the answer lists none of the indexed mails.
+    assert await sync_connector.gone_from(owner, "ARCHIVE", {"thread": {"omitted", "other"}}) == set()
     # An answer that is no member list of that thread proves nothing: the check fails and is retried.
     for thread_id in answers:
         with pytest.raises(ValueError):
@@ -510,6 +513,23 @@ def test_archive_copy_is_recognized_only_by_the_text_of_the_stored_extraction():
     assert _same_mail(stored(body_text=copy["body_text"], body_version=1), copy, 1)
     assert not _same_mail(stored(body_version=1), seen, 1)
 
+    # A common beginning is no evidence, however long: a longer mail can begin like a shorter one.
+    text = copy["body_text"]
+    assert len(text) > 1000
+    longer = stored(body_text=text + " One more paragraph.", body_version=1)
+    shorter = stored(body_text=text[:1100], body_version=1)
+    for limit in (None, 5000, len(text) + 1, 1099):
+        assert not _same_mail(longer, copy, 1, limit) and not _same_mail(shorter, copy, 1, limit)
+    # Only a text that is exactly as long as the current limit was cut there: the limit stores
+    # both mails with that text. The stored one came from a larger limit.
+    assert _same_mail(longer, copy, 1, len(text))
+    # A stored text cut at an earlier, smaller limit is not recorded as cut and proves nothing.
+    assert not _same_mail(shorter, copy, 1, len(text))
+    # The same for the text of an earlier extraction.
+    earlier_cut = sync_imap.earlier_texts(raw, max_body_chars=20)
+    assert _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut}, 1, 20)
+    assert not _same_mail(stored(), {**copy, EARLIER_TEXTS: earlier_cut}, 1, 5000)
+
     html = {"body": {"contentType": "html", "content": "<style>p { margin: 0 }</style><p>Dear   customer</p>"}}
     assert sync_graph.earlier_texts(html, max_body_chars=100) == {0: "p { margin: 0 } Dear customer"}
     assert sync_graph.earlier_texts({"body": {"contentType": "text", "content": " Plain "}}, max_body_chars=3) == {0: " Pl"}
@@ -553,6 +573,24 @@ async def test_archive_row_that_only_remembers_its_copy_takes_no_provider_action
     with pytest.raises(ActionUnsupportedError):
         await actions.apply_provider_labels(row, "label", add={"Label_1"}, remove=set())
 
+    # An IMAP row that an archive action without COPYUID left in the archive folder never held
+    # an ID of that mailbox. With a remembered copy it is found by its Message-ID as before,
+    # and never by the remembered UID.
+    from db.models.mail_message import IMAP_RETIRED
+
+    from api.mail import action_backends
+
+    imap = account("imap", "imap_password")
+    legacy = MailMessage(account_id=imap.id, folder="ARCHIVE", provider_uid=mail_message.SEEN_IN_ARCHIVE + "7:91",
+                         rfc_message_id="<kept@example.test>")
+    assert not actions._unaddressable(legacy, imap)
+    assert actions._unaddressable(MailMessage(account_id=imap.id, folder=IMAP_RETIRED, provider_uid=legacy.provider_uid), imap)
+    server = FakeIMAP([44])
+    assert action_backends._message_uid(server, legacy) == "44"
+    assert server.commands == [("search", None, "HEADER", "Message-ID", '"<kept@example.test>"')]
+    with pytest.raises(ActionUnsupportedError):
+        action_backends._message_uid(FakeIMAP([44]), MailMessage(account_id=imap.id, folder="ARCHIVE", provider_uid=legacy.provider_uid))
+
 
 async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_recovers(monkeypatch):
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
@@ -577,16 +615,198 @@ async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_reco
     assert second.pages["SENT"] == "" and second.window("SENT") == (first.until - 1, second.until)
     second.advance("SENT", HistoryPage(), catch_up=True)
     assert "SENT" not in second.pages and not second.windows
-    # A day after the last pass, a round also checks the loaded mail, after its pages.
+    # A day after the last pass, a round also checks the loaded mail, after its pages. A Graph
+    # account lists the whole span again as well.
     second.pages.clear()
     third = backfill.Progress.resume(second.encode(), owner, STAMP + backfill.CHECK_INTERVAL)
-    assert third.steps() == ["SENT", "ARCHIVE", "check:SENT", "check:ARCHIVE"]
+    assert third.steps() == ["SENT", "ARCHIVE", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
     third.checked_rows("SENT", [("a", "1", "")], 2)
     third.checked_rows("ARCHIVE", [("a", "1", ""), ("b", "2", "")], 2)
     assert third.checks == {"ARCHIVE": "b"}
     # A stored checkpoint from before these fields still loads.
     old = json.dumps({"days": 30, "since": 1, "until": 2, "pages": {"SENT": "x"}, "watermarks": {}, "next_watermarks": {}})
     assert backfill.Progress.resume(old, owner, STAMP).pages == {"SENT": "x"}
+
+
+async def test_graph_lists_the_whole_span_again_once_a_day_beside_its_rounds(monkeypatch):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("microsoft")
+    day = backfill.SWEEP_INTERVAL
+    first = backfill.Progress.resume("", owner, STAMP)
+    # The first round lists the whole span itself.
+    assert not first.sweeps and first.swept == int(STAMP.timestamp())
+    first.pages.clear()
+    # A later round lists only the time since the round before: a move leaves a mail's date as it was.
+    soon = backfill.Progress.resume(first.encode(), owner, STAMP + timedelta(minutes=10))
+    assert not soon.sweeps and soon.window("ARCHIVE") == (first.until - 1, soon.until)
+    soon.pages.clear()
+    # A day after the first round, a sweep of the whole span begins beside the round's own pages.
+    later = STAMP + day
+    stamp, span = int(later.timestamp()), int((later - timedelta(days=30)).timestamp())
+    swept = backfill.Progress.resume(soon.encode(), owner, later)
+    assert swept.sweeps == {"SENT": "", "ARCHIVE": ""} and swept.sweep_window == [span, stamp] and swept.swept == stamp
+    assert swept.window("ARCHIVE") == (soon.until - 1, stamp)
+    assert swept.steps() == ["SENT", "ARCHIVE", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
+    # Behind the pages, the sweep and the check of loaded mail take turns.
+    swept.pages.clear()
+    assert [swept.next_step(stamp) for _ in range(4)] == ["check:SENT", "sweep:SENT", "check:ARCHIVE", "sweep:ARCHIVE"]
+    swept.swept_page("SENT", HistoryPage())
+    swept.swept_page("ARCHIVE", HistoryPage(cursor="next"))
+    with pytest.raises(ValueError, match="Repeated"):
+        swept.swept_page("ARCHIVE", HistoryPage(cursor="next"))
+    # A sweep that is still listing does not hold back the next round, which lists the time
+    # since this one. The sweep keeps its window and position, and no second one begins beside it.
+    carried = backfill.Progress.resume(swept.encode(), owner, later + timedelta(minutes=5))
+    assert carried.pages == {"SENT": "", "ARCHIVE": ""} and carried.window("ARCHIVE") == (stamp - 1, stamp + 300)
+    assert carried.sweeps == {"ARCHIVE": "next"} and carried.sweep_window == [span, stamp] and carried.swept == stamp
+    # A refused continuation restarts that listing in the sweep's window and waits like a failed step.
+    carried.pages.clear()
+    carried.restart("sweep:ARCHIVE", stamp + 300)
+    assert carried.sweeps == {"ARCHIVE": ""} and carried.expired == {"sweep:ARCHIVE": 1}
+    assert carried.retry["sweep:ARCHIVE"] == stamp + 600 and "sweep:ARCHIVE" not in [carried.next_step(stamp + 300) for _ in range(3)]
+    kept = backfill.Progress.resume(carried.encode(), owner, later + timedelta(minutes=10))
+    assert kept.started == stamp + 600 and kept.expired == {"sweep:ARCHIVE": 1} and kept.sweep_window == [span, stamp]
+    kept.swept_page("ARCHIVE", HistoryPage())
+    assert not kept.sweeps and not kept.expired
+    # The next sweep is due a day after the last one began.
+    kept.pages.clear()
+    assert not backfill.Progress.resume(kept.encode(), owner, later + day - timedelta(minutes=1)).sweeps
+    again = backfill.Progress.resume(kept.encode(), owner, later + day)
+    assert again.sweeps == {"SENT": "", "ARCHIVE": ""} and again.sweep_window == [span + 86400, stamp + 86400]
+    # A checkpoint from before sweeps existed is swept in its next round.
+    old = json.dumps({"days": 30, "since": 1, "until": 2, "pages": {}, "started": 1})
+    assert list(backfill.Progress.resume(old, owner, STAMP).sweeps) == ["SENT", "ARCHIVE"]
+    # Providers that follow a mail by its ID, or list by UID, need no sweep.
+    for other in (account("google"), account("imap", "imap_password")):
+        start = backfill.Progress.resume("", other, STAMP)
+        start.pages.clear()
+        assert not backfill.Progress.resume(start.encode(), other, later).sweeps
+
+
+async def test_sweep_step_stores_what_it_finds_and_restarts_only_its_own_listing(monkeypatch):
+    from api.mail.sync_types import HistoryCursorExpired
+
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("microsoft")
+    progress = backfill.Progress.resume("", owner, datetime.now(UTC))
+    progress.pages.clear()
+    progress.sweeps, progress.sweep_window = {"ARCHIVE": "next"}, [5, 9]
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="delta", backfill_cursor=progress.encode())
+    rows = [{"folder": "ARCHIVE", "provider_uid": "moved-in"}]
+    requests, answers = [], [HistoryCursorExpired(), HistoryPage(rows=rows, cursor="more"), HistoryPage()]
+    stored = AsyncMock()
+
+    async def fetch(account, state, progress, request):
+        requests.append(request)
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", stored)
+    monkeypatch.setattr(backfill.mail_message, "unproven_archive_uids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    await backfill.run_page(owner)
+    # The refused continuation stores nothing and starts the sweep's listing again, after a wait.
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert saved.sweeps == {"ARCHIVE": ""} and saved.expired == {"sweep:ARCHIVE": 1} and not saved.pages
+    stored.assert_not_awaited()
+    saved.retry.clear()
+    state.backfill_cursor = saved.encode()
+    await backfill.run_page(owner)
+    assert backfill.Progress.load(state.backfill_cursor).sweeps == {"ARCHIVE": "more"}
+    await backfill.run_page(owner)
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert not saved.sweeps and not saved.expired and not saved.steps()
+    # Every request is a sweep of the sweep's own window, from where the listing stood.
+    assert [(request.folder, request.since, request.until, request.cursor, request.sweep) for request in requests] == [
+        ("ARCHIVE", 5, 9, "next", True), ("ARCHIVE", 5, 9, "", True), ("ARCHIVE", 5, 9, "more", True)]
+    assert [call.args[2] for call in stored.await_args_list] == [rows, []]
+
+
+async def test_graph_sweep_lists_ids_and_reads_only_mail_the_index_does_not_hold(monkeypatch):
+    held = AsyncMock(return_value={"held"})
+    monkeypatch.setattr(sync_graph.message_access, "held_uids", held)
+    calls = []
+
+    def respond(req):
+        calls.append(req.url)
+        uid = req.url.path.split("/")[-1]
+        if uid == "messages":
+            # The listing asks for no content.
+            assert req.url.params["$select"] == "id,isDraft,receivedDateTime" and "$expand" not in req.url.params
+            assert "receivedDateTime ge " in req.url.params["$filter"]
+            return httpx.Response(200, json={"value": [{"id": "held"}, {"id": "moved-in"}, {"id": "left"},
+                                                       {"id": "draft", "isDraft": True}]})
+        assert "/mailFolders/archive/messages/" in req.url.path and "body" in req.url.params["$select"]
+        if uid == "left":
+            return httpx.Response(404)
+        return httpx.Response(200, json={"id": uid, "receivedDateTime": STAMP.isoformat(), "subject": "Moved in",
+                                         "body": {"contentType": "text", "content": "Hello"}})
+
+    owner = account("microsoft")
+    with monkeypatch.context() as patch:
+        http(patch, respond)
+        page = await sync_graph.fetch_history(owner, replace(PAGE, folder="ARCHIVE", limit=4, sweep=True))
+    # The mail that entered the archive with its old date is read in full, with the texts an
+    # archive copy is compared by. The held one costs no request, the one that left none of ours.
+    assert [(row["provider_uid"], row["folder"], row["body_text"]) for row in page.rows] == [("moved-in", "ARCHIVE", "Hello")]
+    assert sync_graph.message_access.EARLIER_TEXTS in page.rows[0]
+    held.assert_awaited_once_with(owner.id, ["held", "moved-in", "left"])
+    assert [url.path.split("/")[-1] for url in calls] == ["messages", "moved-in", "left"]
+    # A failing read fails the page, which is retried.
+    http(monkeypatch, lambda req: httpx.Response(200, json={"value": [{"id": "x"}]}) if req.url.path.endswith("/messages")
+         else httpx.Response(503))
+    with pytest.raises(httpx.HTTPStatusError):
+        await sync_graph.fetch_history(owner, replace(PAGE, folder="ARCHIVE", sweep=True))
+
+
+async def test_graph_archive_page_asks_graph_which_stored_ids_are_gone_before_it_is_stored(monkeypatch):
+    owner = account("microsoft")
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="delta")
+    rows = [{"folder": "ARCHIVE", "provider_uid": "after"}]
+    stored = AsyncMock()
+    # As the accessor answers: the stored rows an archive copy of the page may belong to.
+    unproven = AsyncMock(side_effect=lambda account_id, page_rows, **options: ["before", "works"] if page_rows else [])
+    gone = AsyncMock(return_value={"before"})
+    pages = {"SENT": HistoryPage(), "ARCHIVE": HistoryPage(rows=rows)}
+
+    async def fetch(account, state, progress, request):
+        return pages[request.folder]
+
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", stored)
+    monkeypatch.setattr(backfill.mail_message, "unproven_archive_uids", unproven)
+    monkeypatch.setattr(sync_graph, "gone_from", gone)
+    monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    limit = backfill.mail_env.mail_sync_max_body_chars
+    await backfill.run_page(owner)
+    await backfill.run_page(owner)
+    gone.assert_awaited_once_with(owner, "ARCHIVE", ["before", "works"])
+    assert [call.kwargs["dead"] for call in stored.await_args_list] == [set(), {"before"}]
+    assert all(call.kwargs["max_body_chars"] == limit and not call.kwargs["imap"] for call in stored.await_args_list)
+    unproven.assert_awaited_with(owner.id, rows, body_version=backfill.BODY_VERSION, max_body_chars=limit)
+    # No stored row in question: no request. And only Graph renumbers a moved mail.
+    unproven.side_effect, unproven.return_value = None, []
+    assert await backfill._dead_archive_uids(owner, pages["ARCHIVE"]) == set()
+    unproven.reset_mock()
+    assert await backfill._dead_archive_uids(account("google"), pages["ARCHIVE"]) == set()
+    unproven.assert_not_awaited()
+    gone.assert_awaited_once()
+    # A failed question fails the page: nothing is stored, and the page is read again.
+    unproven.return_value = ["before"]
+    gone.side_effect = httpx.ConnectError("")
+    progress = backfill.Progress.resume("", owner, datetime.now(UTC))
+    progress.pages = {"ARCHIVE": ""}
+    state.backfill_cursor = progress.encode()
+    defer = AsyncMock()
+    monkeypatch.setattr(backfill.mail_sync_state, "defer_backfill", defer)
+    await backfill.run_page(owner)
+    assert stored.await_count == 2 and json.loads(defer.await_args.kwargs["cursor"])["failures"] == {"ARCHIVE": 1}
 
 
 async def test_check_step_removes_only_what_the_provider_proves_gone(monkeypatch):

@@ -31,6 +31,13 @@ SPAN_DAYS = {"30d": 30, "90d": 90, "1y": 365, "5y": 1825, "all": None}
 CHECK_INTERVAL = timedelta(hours=24)
 CHECK_FOLDERS = ("SENT", "ARCHIVE")
 CHECK = "check:"
+# Graph lists archive and sent mail by its date, and a move into the folder leaves that date as
+# it was. A later round, which lists only the time since the round before, never meets such a
+# mail. Once per interval the whole span is therefore listed again (a sweep): IDs and dates
+# only, and the content of the mail the index does not hold yet. A sweep is a step of its own
+# beside the round's pages, like a check, so it never holds back the next round.
+SWEEP_INTERVAL = timedelta(hours=24)
+SWEEP = "sweep:"
 # Rows per check: IMAP reads one FLAGS range, the others ask once per mail or thread.
 IMAP_CHECK_ROWS = 2_000
 CHECK_ROWS = 50
@@ -90,17 +97,27 @@ class Progress:
     checked: int = 0
     # The own [since, until) of a listing that outlived its round because its page keeps failing.
     windows: dict[str, list[int | None]] = field(default_factory=dict)
-    # Per step (a folder, or CHECK plus a folder): failures in a row, and the earliest retry.
+    # Per step (a folder, or SWEEP or CHECK plus a folder): failures in a row, and the earliest retry.
     failures: dict[str, int] = field(default_factory=dict)
     retry: dict[str, int] = field(default_factory=dict)
-    # Per folder: how often the provider refused the continuation of its listing since that
-    # listing last reached its end. The pages a restarted listing reads again do not clear it.
+    # Per listing (a folder, or SWEEP plus a folder): how often the provider refused its
+    # continuation since it last reached its end. The pages a restarted listing reads again do
+    # not clear it.
     expired: dict[str, int] = field(default_factory=dict)
     # The account status shows this code while a step has failed VISIBLE_FAILURES times in a row,
     # or a listing has expired that often.
     error: str = ""
     # When this round began. The next one may begin one round interval later.
     started: int = 0
+    # Graph only, the running sweep: per folder the continuation of its listing, the
+    # [since, until) all of them list, and when the sweep began. A checkpoint from before these
+    # fields is swept in its next round.
+    sweeps: dict[str, str] = field(default_factory=dict)
+    sweep_window: list[int | None] = field(default_factory=list)
+    swept: int = 0
+    # Whether the last step behind the pages was a check. A sweep and a check take turns, so
+    # neither waits for the end of the other in a large mailbox.
+    check_ran: bool = False
 
     @classmethod
     def load(cls, saved: str) -> "Progress | None":
@@ -122,8 +139,8 @@ class Progress:
                 upper = min(upper, previous.until)
             previous = None
         if previous and previous.steps():
-            # A round ends with its pages. A page that keeps failing, or a long check of loaded
-            # mail, holds the next round back for one round interval only.
+            # A round ends with its pages. A page that keeps failing, a sweep or a long check of
+            # loaded mail holds the next round back for one round interval only.
             page_due = any(previous.retry.get(folder, 0) <= stamp for folder in previous.pages)
             if page_due or stamp < previous.started + _round_seconds():
                 return previous
@@ -138,12 +155,16 @@ class Progress:
             folders.insert(0, "INBOX")
         else:
             upper = stamp
+        span = since
         if previous and account.provider != providers.IMAP:
             since = max(since, previous.until - 1) if since is not None else previous.until - 1
+        # The first round lists the whole span itself.
         current = cls(days, since, upper, dict.fromkeys(folders, ""),
-                      dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp)
+                      dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp, swept=stamp)
         if previous:
             current.carry(previous, stamp)
+            if account.provider == providers.MICROSOFT:
+                current.sweep(span, stamp)
         return current
 
     def carry(self, previous: "Progress", stamp: int) -> None:
@@ -160,25 +181,43 @@ class Progress:
         self.checks, self.checked = dict(previous.checks), previous.checked
         if not self.checks and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
             self.checks, self.checked = dict.fromkeys(CHECK_FOLDERS, ""), stamp
+        self.sweeps, self.sweep_window, self.swept = dict(previous.sweeps), list(previous.sweep_window), previous.swept
+        self.check_ran = previous.check_ran
         open_steps = set(self.steps())
         self.failures = {step: count for step, count in previous.failures.items() if step in open_steps}
         self.retry = {step: after for step, after in previous.retry.items() if step in open_steps}
-        self.expired = {folder: count for folder, count in previous.expired.items() if folder in previous.pages}
+        self.expired = {step: count for step, count in previous.expired.items() if step in open_steps}
         self.error = previous.error if self._standing() else ""
+
+    def sweep(self, since: int | None, stamp: int) -> None:
+        """Begin a sweep of the whole span from ``since`` when one is due and none is running."""
+        if not self.sweeps and stamp - self.swept >= SWEEP_INTERVAL.total_seconds():
+            self.sweeps, self.sweep_window, self.swept = dict.fromkeys(CHECK_FOLDERS, ""), [since, self.until], stamp
 
     def encode(self) -> str:
         return json.dumps(asdict(self))
 
     def steps(self) -> list[str]:
-        """What is still open: history pages first, then the checks of loaded mail."""
-        return [*self.pages, *(CHECK + folder for folder in self.checks)]
+        """What is still open: history pages first, then the sweep and the checks of loaded mail, whichever did not run last."""
+        behind = [[CHECK + folder for folder in self.checks], [SWEEP + folder for folder in self.sweeps]]
+        first, second = reversed(behind) if self.check_ran else behind
+        return [*self.pages, *first, *second]
+
+    def _queue(self, step: str) -> tuple[dict[str, str], str]:
+        """The steps of this step's kind, and the folder it stands for."""
+        for prefix, queue in ((SWEEP, self.sweeps), (CHECK, self.checks)):
+            if step.startswith(prefix):
+                return queue, step.removeprefix(prefix)
+        return self.pages, step
 
     def next_step(self, stamp: int) -> str | None:
         """Take the first step that may run now and move it behind the others of its kind."""
         step = next((step for step in self.steps() if self.retry.get(step, 0) <= stamp), None)
         if step is not None:
-            queue, folder = (self.checks, step.removeprefix(CHECK)) if step.startswith(CHECK) else (self.pages, step)
+            queue, folder = self._queue(step)
             queue[folder] = queue.pop(folder)
+            if queue is not self.pages:
+                self.check_ran = queue is self.checks
         return step
 
     def window(self, folder: str) -> tuple[int | None, int]:
@@ -206,16 +245,17 @@ class Progress:
         count = self.failures[step] = self.failures.get(step, 0) + 1
         self._wait(step, stamp, count, code)
 
-    def restart(self, folder: str, stamp: int) -> None:
-        """The provider refused the continuation: the listing starts again in its window.
+    def restart(self, step: str, stamp: int) -> None:
+        """The provider refused the continuation: the listing (a page or a sweep step) starts again in its window.
 
         A listing that expires again and again would otherwise start over without end. Each
         restart waits like a failed step, longer each time, and the account status shows it
         from the third one on. Only the end of the listing clears the count.
         """
-        self.pages[folder] = ""
-        count = self.expired[folder] = self.expired.get(folder, 0) + 1
-        self._wait(folder, stamp, count, "provider_error")
+        queue, folder = self._queue(step)
+        queue[folder] = ""
+        count = self.expired[step] = self.expired.get(step, 0) + 1
+        self._wait(step, stamp, count, "provider_error")
 
     def succeeded(self, step: str) -> None:
         self.failures.pop(step, None)
@@ -241,6 +281,16 @@ class Progress:
             self.windows[folder] = [window[1] - 1, self.until]
             self.pages[folder] = ""
 
+    def swept_page(self, folder: str, page: HistoryPage) -> None:
+        """A page of the sweep went through: continue its listing, or end it."""
+        if page.cursor and page.cursor == self.sweeps[folder]:
+            raise ValueError("Repeated history page")
+        if page.cursor:
+            self.sweeps[folder] = page.cursor
+            return
+        del self.sweeps[folder]
+        self.expired.pop(SWEEP + folder, None)
+
     def checked_rows(self, folder: str, rows: list[tuple[str, str, str]], limit: int) -> None:
         if len(rows) < limit:
             del self.checks[folder]
@@ -259,6 +309,22 @@ async def _fetch(account: MailAccount, state: MailSyncState, progress: Progress,
         return await sync_imap.fetch_history(account, request, state.cursor, progress.watermarks.get(request.folder, ""))
     provider = sync_gmail if account.provider == providers.GOOGLE else sync_graph
     return await provider.fetch_history(account, request)
+
+
+async def _dead_archive_uids(account: MailAccount, page: HistoryPage) -> set[str]:
+    """Graph: the IDs of stored archive rows, among those an archive copy of ``page`` may belong to, that Graph no longer has there.
+
+    Graph gives a mail a new ID when it moves. An archive row from the live poll still holds the
+    old inbox ID, and one from an owner action holds an ID that works until the mail moves
+    again. Only a row whose ID is gone may take the copy as its own mail
+    (`mail_message.insert_history`); a row whose ID still names a mail keeps it, and the copy
+    gets its own row. A page without such a row costs no request.
+    """
+    if account.provider != providers.MICROSOFT:
+        return set()
+    uids = await mail_message.unproven_archive_uids(account.id, page.rows, body_version=BODY_VERSION,
+                                                    max_body_chars=mail_env.mail_sync_max_body_chars)
+    return await sync_graph.gone_from(account, "ARCHIVE", uids) if uids else set()
 
 
 def _check_rows(account: MailAccount) -> int:
@@ -321,24 +387,31 @@ async def run_page(account: MailAccount) -> None:
                 locked.backfill_cursor = progress.encode()
                 locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)
             return
-        folder = step
-        since, until = progress.window(folder)
+        sweep, folder = step.startswith(SWEEP), step.removeprefix(SWEEP)
+        since, until = progress.sweep_window if sweep else progress.window(folder)
         request = HistoryRequest(folder, since, until, max(1, min(25, mail_env.mail_sync_page_size)),
-                                 mail_env.mail_sync_max_body_chars, progress.pages[folder])
+                                 mail_env.mail_sync_max_body_chars, (progress.sweeps if sweep else progress.pages)[folder],
+                                 sweep=sweep)
+        dead: set[str] = set()
         try:
             async with asyncio.timeout(PAGE_TIMEOUT):
                 page = await _fetch(account, state, progress, request)
+                dead = await _dead_archive_uids(account, page)
         except HistoryCursorExpired:
             # A provider may expire a continuation. Restart just that listing in its original window.
-            progress.restart(folder, int(datetime.now(UTC).timestamp()))
+            progress.restart(step, int(datetime.now(UTC).timestamp()))
             page = None
         async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
             if page is not None:
-                progress.advance(folder, page, catch_up=account.provider != providers.IMAP)
+                if sweep:
+                    progress.swept_page(folder, page)
+                else:
+                    progress.advance(folder, page, catch_up=account.provider != providers.IMAP)
                 if page.generation:
                     await mail_message.retire_imap_generation(session, account.id, folder, page.generation)
                 await mail_message.insert_history(session, account.id, page.rows,
-                                                  imap=account.provider == providers.IMAP, body_version=BODY_VERSION)
+                                                  imap=account.provider == providers.IMAP, body_version=BODY_VERSION,
+                                                  max_body_chars=request.max_body_chars, dead=dead)
                 progress.succeeded(step)
             locked.backfill_cursor = progress.encode()
             locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)

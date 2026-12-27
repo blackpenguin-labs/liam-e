@@ -10,7 +10,9 @@ an IMAP poll observes its flag cleared or the delivery expunged.
 ``IMAP_RETIRED`` is a local archive reference without a known physical provider folder.
 An archive row without the mail's own ID in the archive can hold ``archive:`` plus the provider ID
 of the copy the history scan saw there (``db.accessors.mail_message.SEEN_IN_ARCHIVE``). That is a
-reference for noticing the copy's deletion, never an ID for a provider action.
+reference for noticing the copy's deletion, never an ID for a provider action. An IMAP row in the
+``ARCHIVE`` folder that forgot such a copy holds ``unbound-`` plus its own ID
+(``db.accessors.mail_message.UNBOUND_IN_ARCHIVE``), which names no mail either.
 
 The search indexes use ``search_tsv`` (subject, sender and body in the German configuration: what a query
 has always matched as whole words, and what ``-term`` excludes) and three more generated columns.

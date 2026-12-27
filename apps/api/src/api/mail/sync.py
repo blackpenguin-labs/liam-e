@@ -356,7 +356,8 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
         else:
             await message_access.upsert_message(account_id=account_id, **row, body_version=BODY_VERSION, session=session)
     if changes.imap_hidden or changes.imap_retired:
-        await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired)
+        await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired,
+                                               max_body_chars=mail_env.mail_sync_max_body_chars)
         moved.difference_update(changes.imap_hidden)
     if changes.deleted:
         # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
@@ -428,7 +429,7 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
                 archived.append(known[uid])
     for message_id in archived:
         # The history scan may hold this mail's archive copy as a row of its own.
-        await message_access.absorb_loaded_copies(session, message_id)
+        await message_access.absorb_loaded_copies(session, message_id, max_body_chars=mail_env.mail_sync_max_body_chars)
     if imap_reset and changes.upserts:
         await mail_rule_run.record_imap_rebuild(session, account_id, imap_validity)
     if initial_import_id:

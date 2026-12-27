@@ -340,8 +340,42 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
     return gone
 
 
+_HISTORY_CONTENT = {"$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
+                    "$expand": "attachments($select=id,name,size,contentType)"}
+
+
+async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, folder: str,
+                  items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Of a sweep's listed IDs, the mail the index does not hold yet, read in full from ``folder``.
+
+    The index holds a mail under its own ID or as the copy an archive row remembers. A mail that
+    left the folder since the listing (``404``) is skipped; a later sweep meets it where it is.
+    """
+    uids = [item["id"] for item in items if isinstance(item.get("id"), str) and not item.get("isDraft") and "@removed" not in item]
+    held = await message_access.held_uids(account.id, uids)
+    found = []
+    for uid in uids:
+        if uid in held:
+            continue
+        response = await client.get(f"/me/mailFolders/{folder}/messages/{quote(uid, safe='')}", params=_HISTORY_CONTENT,
+                                    headers=headers, follow_redirects=False)
+        if response.status_code == 404:
+            continue
+        response.raise_for_status()
+        item = response.json()
+        if item.get("id") != uid:
+            raise ValueError("Unexpected Graph message")
+        found.append(item)
+    return found
+
+
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
-    """The inbox already has a paged delta. Read the other two well-known folders by date."""
+    """The inbox already has a paged delta. Read the other two well-known folders by date.
+
+    A move into a folder leaves a mail's date as it was, so a listing of the time since the
+    last round never meets it. A sweep (``request.sweep``) lists the whole span again, IDs and
+    dates only, and reads the content of the mail the index does not hold yet.
+    """
     folder = _HISTORY_FOLDERS[request.folder]
     url = f"/me/mailFolders/{folder}/messages"
     date_field = "sentDateTime" if request.folder == "SENT" else "receivedDateTime"
@@ -353,16 +387,16 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     params = {
         "$top": str(request.limit), "$orderby": f"{date_field} desc",
         "$filter": f"{lower}{date_field} lt {stamp(request.until)}",
-        "$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
-        "$expand": "attachments($select=id,name,size,contentType)",
+        **({"$select": f"id,isDraft,{date_field}"} if request.sweep else _HISTORY_CONTENT),
     }
     if request.cursor and not _safe_delta_url(request.cursor):
         raise ValueError("Invalid Graph history link")
     token = await service.valid_access_token(account, await service.load_credentials(account))
+    headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         with request.listing():
             response = await client.get(request.cursor or url, params=None if request.cursor else params,
-                                        headers={"Authorization": f"Bearer {token}"}, follow_redirects=False)
+                                        headers=headers, follow_redirects=False)
             if response.status_code == 404 and not request.cursor:
                 return HistoryPage()  # A mailbox can have no archive.
             response.raise_for_status()
@@ -372,7 +406,8 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         page = HistoryPage(cursor=listing.get("@odata.nextLink", ""))
         if page.cursor and not _safe_delta_url(page.cursor):
             raise ValueError("Invalid Graph history link")
-        for item in listing["value"]:
+        items = await _unheld(client, headers, account, folder, listing["value"]) if request.sweep else listing["value"]
+        for item in items:
             if item.get("isDraft") or "@removed" in item:
                 continue
             if request.folder == "SENT" and item.get("sentDateTime"):
