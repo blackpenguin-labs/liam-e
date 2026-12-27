@@ -124,7 +124,7 @@ class Progress:
     # too: every round begins with fresh pages, and a worker that reaches the account only as
     # often as a round has pages would otherwise never get to a sweep or a check.
     page_ran: bool = False
-    # Gmail's delta owns inbox arrivals from the start of the initial poll onward.
+    # Gmail's delta owns inbox arrivals from the start of the last rebuild onward.
     gmail_inbox_until: int | None = None
 
     @classmethod
@@ -142,21 +142,22 @@ class Progress:
         stamp = int(now.timestamp())
         poll_boundary = gmail_poll_started or last_sync_at
         upper = int(min(now, poll_boundary).timestamp()) if poll_boundary else stamp
-        inbox_until = upper
         gmail_inbox_until = None
         if account.provider == providers.GOOGLE:
             gmail_inbox_until = previous.gmail_inbox_until if previous else None
             if gmail_inbox_until is None:
-                # The first listing without a checkpoint can use the last sync time.
-                # A restart after a span change needs a bound from before later polls.
-                gmail_inbox_until = int(min(now, gmail_poll_started or account.created_at).timestamp())
+                # Retain the window of a legacy inbox listing when a span change restarts it.
+                # Without a known inbox window, a poll's completion time is unsafe: the next
+                # delta can still own arrivals during that poll.
+                gmail_inbox_until = (previous.window("INBOX")[1] if previous and "INBOX" in previous.pages
+                                     else int(min(now, gmail_poll_started or account.created_at).timestamp()))
             if previous:
                 previous.gmail_inbox_until = gmail_inbox_until
         if previous and previous.days != days:
             if gmail_inbox_until is not None:
                 upper = min(upper, previous.until)
-                inbox_until = min(upper, gmail_inbox_until)
             previous = None
+        inbox_until = min(upper, gmail_inbox_until) if gmail_inbox_until is not None else upper
         since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
         graph = account.provider == providers.MICROSOFT
         if previous and previous.steps():

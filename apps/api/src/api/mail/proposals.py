@@ -761,8 +761,13 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set
     account_id, _, address = item.id.partition("|")
     attempt_id = await attempts.begin(account_id, address, item.method or "none")
     outcome = newsletters.UnsubscribeOutcome(item.id, "failed", error_code="item_gone")
-    sender = await newsletters.sender_by_id(item.id, chat_only=True)
-    account = await account_access.get_account(sender.account_id) if sender else None
+    sender = account = None
+    try:
+        sender = await newsletters.sender_by_id(item.id, chat_only=True)
+        account = await account_access.get_account(sender.account_id) if sender else None
+    except Exception as error:
+        logger.warning("unsubscribe_preflight_failed %s", type(error).__name__)
+        outcome.error_code = "unsubscribe_failed"
     if sender and account:
         # Confirmation must still name the same route and exact verified message.
         if (sender.method != item.method or sender.link != item.target
@@ -770,8 +775,29 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set
                 or not newsletters.route_usable(sender.method, sender.link)):
             outcome.error_code = "item_changed"
         else:
-            outcome = await newsletters.unsubscribe(sender, account)
-    await attempts.finish(attempt_id, outcome.status)
+            try:
+                outcome = await newsletters.unsubscribe(sender, account)
+            except Exception as error:
+                # Dispatch may have started. Keep its receipt pending for an unknown outcome.
+                logger.warning("unsubscribe_unconfirmed %s", type(error).__name__)
+                result.failed.append(ItemProblem(id=item.id, code="interrupted"))
+                return
+    if outcome.status == "done":
+        # A receipt write failure cannot change the confirmed delivery.
+        result.done += 1
+        recorded.add(item.id)
+    try:
+        await attempts.finish(attempt_id, outcome.status)
+    except Exception as error:
+        logger.warning("unsubscribe_receipt_failed %s", type(error).__name__)
+        try:
+            # The update only takes a pending receipt, so a lost commit response is safe to retry.
+            await attempts.finish(attempt_id, outcome.status)
+        except Exception as retry_error:
+            logger.warning("unsubscribe_receipt_failed %s", type(retry_error).__name__)
+            if outcome.status == "manual":
+                # The manual step needs a stored receipt for its own confirmation.
+                outcome = newsletters.UnsubscribeOutcome(item.id, "failed")
     if outcome.status == "failed":
         result.failed.append(ItemProblem(id=item.id, code=outcome.error_code or "unsubscribe_failed"))
         return
@@ -779,10 +805,11 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set
         result.manual.append(ManualStep(id=item.id, link=outcome.link, attempt_id=attempt_id))
         return
     assert sender is not None
-    # Delivery and its receipt are complete. Keep each undo ID as the archive progresses.
-    result.done += 1
-    recorded.add(item.id)
-    await newsletters.archive_sender(sender.account_id, sender.address, result.undo_action_ids.append)
+    # Keep each undo ID as the archive progresses, even if a later archive fails.
+    try:
+        await newsletters.archive_sender(sender.account_id, sender.address, result.undo_action_ids.append)
+    except Exception as error:
+        logger.warning("unsubscribe_archive_failed %s", type(error).__name__)
 
 
 async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: str) -> ChatMessage:
@@ -1623,6 +1650,12 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
     settled: set[str] = set()
     checkpoint_unreadable = False
 
+    async def recover_checkpoint() -> bool | None:
+        nonlocal checkpoint_unreadable
+        committed = await _keep_stored_progress(proposal_id, proposal)
+        checkpoint_unreadable = committed is None
+        return committed
+
     async def settle() -> ChatMessage | None:
         if checkpoint_unreadable:
             return None
@@ -1681,8 +1714,7 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
                     # although its answer never arrived here. So the stored card is read before
                     # anything is written to it again, and a batch it holds stays in the result.
                     checkpoint_unreadable = True
-                    committed = await _uninterrupted(_keep_stored_progress(proposal_id, proposal))
-                    checkpoint_unreadable = committed is None
+                    committed = await _uninterrupted(recover_checkpoint())
                     if isinstance(error, asyncio.CancelledError):
                         raise
                     logger.warning("proposal_search_batch_failed %s", type(error).__name__)

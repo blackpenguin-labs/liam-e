@@ -2157,7 +2157,8 @@ async def test_account_span_replaces_the_default_and_resets_only_a_different_win
 
 
 @pytest.mark.parametrize("legacy_checkpoint", [False, True])
-async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypatch, fake_store, legacy_checkpoint):
+@pytest.mark.parametrize("rebuild", [False, True])
+async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypatch, fake_store, legacy_checkpoint, rebuild):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -2168,6 +2169,12 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     owner.created_at = now - timedelta(days=1)
     owner.backfill_span = "30d"
     fake_store.accounts[owner.id] = owner
+    if rebuild:
+        legacy = backfill.Progress(30, None, int(owner.created_at.timestamp()), {"INBOX": "old-page"})
+        saved = json.loads(legacy.encode())
+        del saved["gmail_inbox_until"]
+        fake_store.states[owner.id] = MailSyncState(account_id=owner.id, cursor="expired",
+            last_sync_at=STAMP - timedelta(hours=2), backfill_cursor=json.dumps(saved))
     fake_store.notification_settings.important_mail_since = now - timedelta(days=90)
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
     monkeypatch.setattr(backfill, "datetime", Clock)
@@ -2176,7 +2183,7 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
 
     async def claim_poll(**kwargs):
         previous = fake_store.states.get(owner.id)
-        claimed = await original_save(**kwargs, last_sync_at=now)
+        claimed = await original_save(**kwargs, last_sync_at=previous.last_sync_at if previous else None)
         if previous:
             claimed.backfill_cursor = previous.backfill_cursor
         return claimed.model_copy()
@@ -2215,6 +2222,9 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
 
     later_round = STAMP + timedelta(seconds=backfill._round_seconds())
     dates = {"old": STAMP - timedelta(days=45), "arrival": later_round - timedelta(seconds=1)}
+    if rebuild:
+        dates["gap"] = STAMP - timedelta(hours=1)
+        dates["during-rebuild"] = STAMP + timedelta(seconds=1)
 
     def respond(request):
         nonlocal now
@@ -2222,16 +2232,22 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
         if endpoint == "profile":
             return httpx.Response(200, json={"historyId": "1"})
         if endpoint == "history":
+            if request.url.params["startHistoryId"] == "expired":
+                return httpx.Response(404)
             if request.url.params["startHistoryId"] == "1":
                 # The poll captured its history before this arrival and returns after it.
                 now = later_round
-                return httpx.Response(200, json={"historyId": "2"})
+                events = [{"id": "2", "messagesAdded": [{"message": {"id": "during-rebuild"}}]}] if rebuild else []
+                return httpx.Response(200, json={"historyId": "2", "history": events})
             assert request.url.params["startHistoryId"] == "2"
             return httpx.Response(200, json={"historyId": "3", "history": [
                 {"id": "3", "messagesAdded": [{"message": {"id": "arrival"}}]},
             ]})
         if endpoint == "messages":
             query = request.url.params["q"].split()
+            if len(query) == 1 and rebuild:
+                # This arrival was outside the initial list and belongs to the cursor just taken.
+                now = STAMP + timedelta(seconds=2)
             if "in:inbox" not in query or len(query) == 1:
                 return httpx.Response(200, json={})
             bounds = dict(part.split(":", 1) for part in query if part.startswith(("after:", "before:")))
@@ -2245,12 +2261,21 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
 
     http(monkeypatch, respond)
     assert (await sync._sync_account(owner)).status == "ok"
+    assert backfill.Progress.load(fake_store.states[owner.id].backfill_cursor).window("INBOX")[1] == int(STAMP.timestamp())
     for _ in range(3):
         await backfill.run_page(owner)
         now += backfill.PAGE_DELAY
-    assert not fake_store.messages
+    assert set(fake_store.messages) == ({"gap"} if rebuild else set())
+    if rebuild:
+        assert fake_store.messages["gap"].backfilled
     now = dates["arrival"] - timedelta(seconds=1)
-    assert (await sync._sync_account(owner)).status == "ok"
+    rules.reset_mock()
+    result = await sync._sync_account(owner)
+    assert result.status == "ok"
+    if rebuild:
+        assert result.new_message_ids == ["during-rebuild"]
+        rules.assert_awaited_once_with(None, owner.id, ["during-rebuild"])
+        assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 1
     await backfill.run_page(owner)
     state = fake_store.states[owner.id]
     saved = json.loads(state.backfill_cursor)
@@ -2276,6 +2301,30 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     assert fake_store.messages["arrival"].important_notified_at == now
     assert fake_store.messages["old"].important_notified_at is None
     assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 0
+
+
+def test_gmail_first_scan_without_poll_start_leaves_arrivals_during_the_poll_for_delta():
+    owner = account("google")
+    owner.created_at = STAMP - timedelta(days=1)
+    arrived = STAMP + timedelta(seconds=10)
+    finished = STAMP + timedelta(seconds=20)
+    progress = backfill.Progress.resume("", owner, finished, last_sync_at=finished)
+    request = replace(PAGE, folder="INBOX", since=progress.window("INBOX")[0], until=progress.window("INBOX")[1])
+    assert request.contains(owner.created_at - timedelta(seconds=1))
+    assert not request.contains(arrived)
+
+
+def test_widening_a_legacy_gmail_first_scan_reuses_its_open_inbox_window():
+    owner = account("google")
+    owner.created_at = STAMP - timedelta(days=1)
+    saved = backfill.Progress(30, None, int(STAMP.timestamp()), {"INBOX": "old-page"})
+    checkpoint = json.loads(saved.encode())
+    del checkpoint["gmail_inbox_until"]
+    owner.backfill_span = "90d"
+    resumed = backfill.Progress.resume(json.dumps(checkpoint), owner, STAMP + timedelta(minutes=5))
+    assert resumed.pages["INBOX"] == ""
+    since, until = resumed.window("INBOX")
+    assert since < int(owner.created_at.timestamp()) < until == int(STAMP.timestamp())
 
 
 async def test_all_history_omits_provider_lower_bounds(monkeypatch):

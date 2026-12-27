@@ -5,6 +5,7 @@ import { tasksPreview } from '../api/generated/sdk.gen'
 import type { PreviewIn, TaskCreate } from '../api/generated/types.gen'
 import { unwrap } from '../api/unwrap'
 import { messagesInfiniteQuery } from '../api/queries'
+import { limitMailSearch } from '../mail/filters'
 import { Button, Chip, Notice, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { recurrenceRule, timedUntil, type Recurrence, type Weekday } from './recurrence'
@@ -77,7 +78,7 @@ export function TaskForm({ save, busy, error, initial, proposal = false, draft }
     <TextField label={labels.name} value={title} onChange={e => setTitle(e.target.value)} required maxLength={500} autoFocus />
     {!proposal && <TextField label={labels.note} multiline value={description} onChange={e => setDescription(e.target.value)} maxLength={10000} />}
     {!proposal && (mail ? <p>{labels.source}: {mail.subject || texts.mail.noSubject} <Button variant="ghost" onClick={() => setMail(undefined)}>{labels.removeMail}</Button></p> : <Button variant="secondary" onClick={() => setSelectingMail(value => !value)}>{labels.selectMail}</Button>)}
-    {selectingMail && !mail && <section aria-label={labels.selectMail}><TextField label={labels.searchMail} value={mailSearch} onChange={event => setMailSearch(event.target.value)} />{mails.isPending && <p role="status">{labels.mailLoading}</p>}{mails.isError && <Notice tone="danger" action={{ label: labels.retry, onClick: () => { void mails.refetch() } }}>{labels.mailError}</Notice>}<ul>{mails.data?.pages.flatMap(page => page.items).map(item => <li key={item.id}><Button variant="ghost" onClick={() => { setMail(item); setSelectingMail(false) }}>{item.subject || texts.mail.noSubject} · {item.sender_name || item.sender_address}</Button></li>)}</ul>{mails.hasNextPage && <Button variant="secondary" onClick={() => { void mails.fetchNextPage() }}>{labels.moreMail}</Button>}</section>}
+    {selectingMail && !mail && <section aria-label={labels.selectMail}><TextField label={labels.searchMail} value={mailSearch} onChange={event => setMailSearch(limitMailSearch(event.target.value))} />{mails.isPending && <p role="status">{labels.mailLoading}</p>}{mails.isError && <Notice tone="danger" action={{ label: labels.retry, onClick: () => { void mails.refetch() } }}>{labels.mailError}</Notice>}<ul>{mails.data?.pages.flatMap(page => page.items).map(item => <li key={item.id}><Button variant="ghost" onClick={() => { setMail(item); setSelectingMail(false) }}>{item.subject || texts.mail.noSubject} · {item.sender_name || item.sender_address}</Button></li>)}</ul>{mails.hasNextPage && <Button variant="secondary" onClick={() => { void mails.fetchNextPage() }}>{labels.moreMail}</Button>}</section>}
     <TextField label={labels.date} type="date" value={date} onChange={e => { setPreviewValid(false); setDate(e.target.value) }} required />
     <TextField label={labels.time} type="time" value={time} onChange={e => { setPreviewValid(false); setTime(e.target.value) }} />
     <TextField label={labels.zone} value={zone} onChange={e => { setPreviewValid(false); setZone(e.target.value) }} error={zone && !validZone ? labels.invalidZone : undefined} required />

@@ -150,12 +150,13 @@ After a round it checks for newer sent and archived mail at the sync interval, a
 five minutes apart. Search and chat accept `folder=SENT` explicitly. The default inbox,
 unread counts, newsletter detection and the INBOX-only agent read facade exclude sent mail.
 
-- Gmail lists messages in a fixed time window and follows page tokens. The first window
-  ends when the live poll started, so the next delta handles arrivals during that poll.
-  Even with the account switch off, the live poll saves that boundary without queuing pages.
-  An already-synced account without a checkpoint uses the last sync time as the upper bound
-  for its first scan. Later rounds keep the original poll boundary for an inbox scan after
-  a span change, falling back to the account creation time if the original poll start is unknown.
+- Gmail lists messages in a fixed time window and follows page tokens. The live poll that
+  initializes or rebuilds the history checkpoint bounds the scan at its start, so the next
+  delta handles arrivals during the poll.
+  Even with history import off, the live poll saves that boundary without queuing pages.
+  Later rounds keep the poll boundary for an inbox scan after a span change. A legacy checkpoint
+  can reuse its open inbox window. Without either boundary, an already-synced account uses its
+  creation time for the inbox and the last sync time for sent and archived mail.
   A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
   Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next

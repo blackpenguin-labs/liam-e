@@ -563,6 +563,41 @@ async def test_a_filing_search_whose_batch_fails_around_its_commit_keeps_exactly
     assert "proposal_search_batch_failed OSError" in caplog.text and "test-only" not in caplog.text
 
 
+@pytest.mark.parametrize(("where", "kept"), [("before the commit", 0), ("at the commit", 2)])
+async def test_stopping_during_checkpoint_read_still_settles_a_filing_search(
+        store, fake_store, search_index, monkeypatch, where, kept):  # noqa: F811
+    active_search = None
+
+    async def fail():
+        nonlocal active_search
+        active_search = asyncio.current_task()
+        raise OSError("test-only")
+
+    search = await filing_search(store, fake_store, monkeypatch, where, fail)
+    read, reached, release = held()
+    keep_progress = proposals._keep_stored_progress
+
+    async def read_checkpoint(*args):
+        await read()
+        return await keep_progress(*args)
+
+    monkeypatch.setattr(proposals, "_keep_stored_progress", read_checkpoint)
+    running = asyncio.create_task(proposals.confirm(search.row.id, selected_ids=[], acknowledge="search"))
+    await reached.wait()
+    assert active_search is not None
+    active_search.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    result = proposals.proposal_view(search.row).result
+    assert search.row.proposal_status == ("partial" if kept else "failed")
+    assert result.done == result.search_progress.processed == kept
+    assert [(item.id, item.code) for item in result.failed] == [(id, "interrupted") for id in search.ids[kept:]]
+    search.filed_later.assert_not_awaited()
+
+
 async def test_stored_search_progress_is_taken_over_only_from_a_readable_card_that_still_runs(store, monkeypatch, caplog):  # noqa: F811
     def card(processed):
         progress = proposals.SearchProgress(total=5, processed=processed)

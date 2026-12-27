@@ -1029,3 +1029,62 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
     assert attempt.outcome == "done" and result.done == 1 and not result.manual and result.undo_action_ids == ["undo"]
     assert len(fake_store.attempts) == 1
     archive.assert_awaited_once_with("inbox", "archive")
+
+
+@pytest.mark.parametrize("failure", ["route", "message", "unconfirmed", "receipt", "lost_receipt_reply", "unwritable_receipt"])
+async def test_unsubscribe_distinguishes_preflight_failure_and_confirmed_delivery(
+        store, fake_store, monkeypatch, failure):
+    newsletters = proposals.newsletters
+    address = "weekly@example.org"
+    sender_id = f"{store.id}|{address}"
+    method = "one_click" if failure == "message" else "mailto"
+    target = "https://example.org/leave" if method == "one_click" else "mailto:leave@example.org"
+    message_id = "carrying-mail" if method == "one_click" else None
+    sender = newsletters.NewsletterSender(sender_id, store.id, address, "Weekly", 1, 0, None, method, target)
+    sender.message_id = message_id
+    resolve = AsyncMock(return_value=sender, side_effect=OSError() if failure == "route" else None)
+    monkeypatch.setattr(newsletters, "sender_by_id", resolve)
+    send, post, archive = AsyncMock(), AsyncMock(), AsyncMock()
+    monkeypatch.setattr(newsletters.send, "send_message", send)
+    monkeypatch.setattr(newsletters.netguard, "safe_https_post", post)
+    monkeypatch.setattr(newsletters, "archive_sender", archive)
+    if failure == "message":
+        monkeypatch.setattr(newsletters.mail_message, "get_message", AsyncMock(side_effect=OSError()))
+    if failure == "unconfirmed":
+        monkeypatch.setattr(newsletters, "unsubscribe", AsyncMock(side_effect=OSError()))
+    finish = proposals.attempts.finish
+    writes = []
+
+    async def write(attempt_id, status):
+        writes.append((attempt_id, status))
+        if failure == "unwritable_receipt" or (failure == "receipt" and len(writes) == 1):
+            raise OSError()
+        if fake_store.attempts[attempt_id].outcome == "pending":
+            await finish(attempt_id, status)
+        if failure == "lost_receipt_reply":
+            raise OSError()
+
+    monkeypatch.setattr(proposals.attempts, "finish", write)
+    item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="",
+                                  method=method, target=target, message_id=message_id)
+    card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
+    await proposals.confirm(card.id, selected_ids=[sender_id])
+    attempt, = fake_store.attempts.values()
+    result = proposals.proposal_view(card).result
+    if failure in ("route", "message", "unconfirmed"):
+        assert card.proposal_status == "failed"
+        assert attempt.outcome == ("pending" if failure == "unconfirmed" else "failed")
+        assert result.failed[0].code == {
+            "route": "unsubscribe_failed", "message": "unsubscribe_unverified", "unconfirmed": "interrupted",
+        }[failure]
+        send.assert_not_awaited()
+        archive.assert_not_awaited()
+    else:
+        assert (card.proposal_status, result.done, result.failed) == ("done", 1, [])
+        assert attempt.outcome == ("pending" if failure == "unwritable_receipt" else "done")
+        assert writes == [(attempt.id, "done")] * 2
+        send.assert_awaited_once()
+        archive.assert_awaited_once()
+    post.assert_not_awaited()
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(card.id, selected_ids=[sender_id])
