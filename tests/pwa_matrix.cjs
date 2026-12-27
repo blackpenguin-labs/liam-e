@@ -286,7 +286,13 @@ function createSyntheticApiHandler() {
       return json(200, [{ id: IDS.pref1, key: "answer_length", scope: "*", value: "Kurz", status: "active", source: "manual", revision_id: "00000000-0000-4000-8000-000000000611", version: 1, confirmed_at: now }]);
     }
     if (p === "/api/v1/preferences/candidates") return json(200, []);
-    if (p === "/api/v1/skills") return json(200, []);
+    if (p === "/api/v1/skills") return json(200, [{
+      id: "skill-test", slug: "test_skill", origin: "custom", status: "active",
+      name: "Testskill", description: "Synthetic skill", version: 1, revision_id: "skill-rev-test",
+      instructions: "Synthetic instructions", content_hash: "synthetic", updated_at: now,
+      workflow_steps: [{ id: "step", title: "Test step", description: "Synthetic step", tool_names: [] }],
+      allowed_tools: [],
+    }]);
     if (p === "/api/v1/audio/capabilities") return json(200, { stt: { status: "disabled", formats: [] }, tts: { status: "disabled", formats: [] } });
     if (p === "/api/v1/calendar/sources") {
       return json(200, [{
@@ -556,6 +562,27 @@ async function run() {
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     await page.goto(`${origin}/`, { waitUntil: "networkidle" });
+
+    // A real layout at the narrowest phone width catches selectors that no longer match the chips.
+    await page.setViewportSize({ width: 320, height: 844 });
+    const composer = page.locator(".le-composer textarea");
+    await composer.fill("/test_skill");
+    await page.getByRole("option", { name: /Testskill/ }).click();
+    const actions = page.locator(".le-composer-active-actions");
+    const short = actions.locator(".le-steps-short");
+    const full = actions.locator(".le-steps-full");
+    await short.waitFor({ state: "visible" });
+    assert.equal(await short.innerText(), "1");
+    assert.equal(await full.isVisible(), false, "full steps label is hidden at 320 px");
+    const chips = actions.locator("button.le-chip");
+    assert.equal(await chips.count(), 2);
+    const first = await chips.nth(0).boundingBox();
+    const second = await chips.nth(1).boundingBox();
+    assert.ok(first && second && Math.abs(first.y - second.y) < 1 && first.x + first.width <= second.x + 1,
+      "duration and steps chips share a row at 320 px");
+    await page.reload({ waitUntil: "networkidle" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    pass("Composer skill chips fit on one row at 320 px");
 
     const cdp = await context.newCDPSession(page);
     const cdpManifest = await cdp.send("Page.getAppManifest");
