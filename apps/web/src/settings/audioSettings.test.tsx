@@ -189,6 +189,35 @@ test('a confirmed turn-off reads „aus“ even when the follow-up read fails', 
   expect(isOn(await toggle('dictation'))).toBe(false)
 })
 
+test('a delayed turn-off acknowledgement does not overwrite a newer snapshot or stamp it with an older revision', async () => {
+  let release: () => void = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  let released = false
+  const { client } = setup({
+    initial: checked({ revision: 4, dictation: { enabled: true, ready: true } }),
+    respond: async request => {
+      if (request.path.endsWith('/disable')) { await held; return Response.json({ feature: 'dictation', revision: 5 }) }
+      // The follow-up read fails once released, so only the cache decides what shows.
+      if (released && request.method === 'GET' && request.path.endsWith('/settings/audio')) return Response.json({ detail: 'test-only' }, { status: 500 })
+      return undefined
+    },
+  })
+  const dictation = await toggle('dictation')
+  fireEvent.click(dictation)
+  await waitFor(() => expect(posts()).toHaveLength(1))
+  // Meanwhile another switch changed: a newer snapshot (revision 7) has read-aloud on.
+  const key = audioSettingsQuery().queryKey
+  client.setQueryData<AudioSettingsOut>(key, checked({ revision: 7, dictation: { enabled: true, ready: true }, read_aloud: { enabled: true, ready: true } }))
+  released = true
+  release()
+  expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+  const cached = client.getQueryData<AudioSettingsOut>(key)
+  // The older acknowledgement (revision 5) neither lowers the revision nor undoes the newer snapshot.
+  expect(cached?.revision).toBe(7)
+  expect(cached?.read_aloud.enabled).toBe(true)
+  expect(cached?.dictation.enabled).toBe(true)
+})
+
 test('passed checks show model and stand, and dictation and read-aloud can turn on', async () => {
   setup({ initial: checked() })
   const dictation = await toggle('dictation')

@@ -168,8 +168,9 @@ A conversation whose turns pinned Google Tasks cannot continue after the connect
 reconnected (a different binding or revision): the pinned scope no longer equals the live one, so the
 server answers `conversation_scope_change_requires_new`. This is declined as a gap on purpose. The
 scope check does not tell a narrowing from a widening, and keeping one rule for every scope change is
-safer than a special case; the history stays readable and a new conversation starts without
-Google Tasks.
+safer than a special case; the history stays readable. After a reconnection a new conversation
+starts with Google Tasks again whenever the connection is usable and the saved default is still on;
+without a usable connection it starts without.
 
 ## Google Tasks in chat
 

@@ -57,7 +57,8 @@ export function AccessSettings() {
   const query = useQuery(agentAccessQuery())
   // Self-hosted installations have no outside access, so the account list is as moot as the switch.
   // The panel waits for the profile: until it is known the installation may still turn out self-hosted.
-  return <><AgentAccess />{query.isSuccess && !query.data.selfhosted && <McpAccountSettings />}</>
+  // A failed background poll keeps the last data, so test the data (not isSuccess) to keep the form mounted.
+  return <><AgentAccess />{query.data && !query.data.selfhosted && <McpAccountSettings />}</>
 }
 
 /**

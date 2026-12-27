@@ -150,9 +150,13 @@ export function AudioSettings() {
   const markOff = async (feature: AudioFeature, done: AudioSwitchDisabled) => {
     const { queryKey } = audioSettingsQuery()
     await client.cancelQueries({ queryKey, exact: true })
-    client.setQueryData<AudioSettingsOut>(queryKey, cached => cached && ({
-      ...cached, revision: Math.max(cached.revision, done.revision ?? 0), [feature]: { ...cached[feature], enabled: false },
-    }))
+    // A newer cached state (a later enable or a change to another switch) wins over this older
+    // acknowledgement. Otherwise only the confirmed switch flips and the revision is never stamped,
+    // because the snapshot may miss changes between; the refetch that follows supplies it.
+    client.setQueryData<AudioSettingsOut>(queryKey, cached => {
+      if (!cached || cached.revision > (done.revision ?? 0)) return cached
+      return { ...cached, [feature]: { ...cached[feature], enabled: false } }
+    })
   }
   const disable = (feature: AudioFeature) => run(feature, async () => {
     try { await markOff(feature, await disableAudioFeature(feature)) } finally { await query.refetch() }
