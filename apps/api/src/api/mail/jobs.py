@@ -151,13 +151,18 @@ async def _sync_with_lease(payload: dict, job_id: str, attempt: int) -> None:
 
 
 async def _rules_with_lease(payload: dict, job_id: str, attempt: int) -> None:
+    from db.accessors.mail_rule_run import RuleGone
+
     from api.mail import rules
 
     async def apply():
         prepared = []
         snapshot = dict(payload.get("snapshot", payload["rules"]))
         for rule_id, version in payload["rules"]:
-            prepared.append(await rules.prepare_rule_run(rule_id, version, payload["message_id"], snapshot=snapshot))
+            try:
+                prepared.append(await rules.prepare_rule_run(rule_id, version, payload["message_id"], snapshot=snapshot))
+            except RuleGone:
+                continue
         for run in prepared:
             await rules.dispatch_rule_run(run, recover=attempt > 1)
 

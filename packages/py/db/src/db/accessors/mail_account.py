@@ -9,6 +9,18 @@ from db.models._common import utcnow
 from db.models.mail_account import MailAccount
 
 
+class AccountGone(LookupError):
+    pass
+
+
+async def lock_for_write(session: AsyncSession, account_id: str) -> MailAccount:
+    """Keep the account alive until the transaction storing its dependent rows ends."""
+    account = await session.get(MailAccount, account_id, with_for_update=True)
+    if account is None:
+        raise AccountGone("Mail account no longer exists")
+    return account
+
+
 async def list_accounts(session: AsyncSession | None = None) -> list[MailAccount]:
     async def run(s: AsyncSession) -> list[MailAccount]:
         result = await s.execute(select(MailAccount).order_by(MailAccount.created_at))
@@ -109,7 +121,7 @@ async def delete_account(account_id: str) -> bool:
     from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
     async with get_session_maker()() as session:
         await user_preference.lock(session)
-        account = await session.get(MailAccount, account_id)
+        account = await session.get(MailAccount, account_id, with_for_update=True)
         if account is None:
             return False
         await chat_settings.remove_account(session, account_id)
@@ -117,23 +129,23 @@ async def delete_account(account_id: str) -> bool:
         await user_preference.remove_account_in_session(session, account_id)
         rule_ids = select(MailRule.id).where(MailRule.account_id == account_id)
         message_ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
-        run_ids = select(MailRuleRun.id).where(MailRuleRun.account_id == account_id)
+        removed_runs = or_(MailRuleRun.account_id == account_id, MailRuleRun.rule_id.in_(rule_ids))
+        run_ids = select(MailRuleRun.id).where(removed_runs)
+        # Filing and insight writers already lock their message. Wait for them before the
+        # dependent sweeps, and hold the locks until those messages are gone.
+        await session.execute(message_ids.order_by(MailMessage.id).with_for_update())
+        # Match the order of message merges, including for historical runs on other accounts.
+        await session.execute(run_ids.order_by(
+            MailRuleRun.rule_id, MailRuleRun.rule_version, MailRuleRun.id).with_for_update())
         # A rule that applies across accounts stays; only its actions on this account's mail or
         # claimed by this account's runs go (a run's action outlives its indexed message).
-        await session.execute(
-            delete(MailRuleAction).where(
-                or_(
-                    MailRuleAction.rule_id.in_(rule_ids),
-                    MailRuleAction.message_id.in_(message_ids),
-                    MailRuleAction.run_id.in_(run_ids),
-                )
-            )
-        )
-        await session.execute(delete(MailRuleRun).where(MailRuleRun.rule_id.in_(rule_ids)))
+        removed_actions = or_(MailRuleAction.rule_id.in_(rule_ids), MailRuleAction.message_id.in_(message_ids),
+                              MailRuleAction.run_id.in_(run_ids))
+        await session.execute(select(MailRuleAction.id).where(removed_actions).order_by(MailRuleAction.id).with_for_update())
+        await session.execute(delete(MailRuleAction).where(removed_actions))
+        await session.execute(delete(MailRuleRun).where(removed_runs))
         await session.execute(delete(MailRule).where(MailRule.account_id == account_id))
-        await session.refresh(account, with_for_update=True)
         await session.execute(delete(MailUnsubscribeAttempt).where(MailUnsubscribeAttempt.account_id == account_id))
-        await session.execute(delete(MailRuleRun).where(MailRuleRun.account_id == account_id))
         # Everything below belongs to the account too. It goes in this one transaction, so a failure
         # leaves the account and all its rows in place and the delete can simply be repeated.
         await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(message_ids)))

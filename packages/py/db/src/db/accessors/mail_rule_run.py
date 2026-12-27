@@ -15,6 +15,8 @@ all lower-priority matches are recorded as ``overridden`` and never dispatched.
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
+from db.accessors import user_preference
+from db.accessors.mail_account import AccountGone, lock_for_write
 from db.engine import get_session_maker
 from db.models.mail_rule_action import MailRuleAction
 from db.models.mail_rule_run import MailRuleRun
@@ -26,6 +28,10 @@ _OBSERVED_OUTCOMES = ("partial_permission", "partial", "reconciled_permission", 
 _TERMINAL_OUTCOMES = {"done", "skipped_permission", "skipped_unsupported", "skipped_stale", "overridden", *_OBSERVED_OUTCOMES}
 # Skips recorded before any dispatch; an explicit manual apply may claim these again.
 _REARMABLE = {"skipped_unsupported", "skipped_permission", "skipped_stale"}
+
+
+class RuleGone(LookupError):
+    """The job refers to a rule that was removed after it was queued."""
 
 
 class RuleInactive(Exception):
@@ -236,7 +242,13 @@ async def merge_verified(session, keep_id: str, duplicate_id: str) -> None:
 
 
 async def create_once(rule_id: str, rule_version: int, message_id: str, account_id: str) -> tuple[MailRuleRun, bool]:
+    from db.models.mail_rule import MailRule
+
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
+        await lock_for_write(session, account_id)
+        if await session.get(MailRule, rule_id) is None:
+            raise RuleGone("Rule not found")
         return await _create_once(session, rule_id, rule_version, message_id, account_id)
 
 
@@ -298,9 +310,19 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
     result = {"matched": 0, "app_changed": 0, "provider_skipped": 0, "provider_queued": 0, "conflicts": 0}
     realized = set()
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
+        live_accounts = set()
+        for account_id in sorted({message.account_id for message in candidates}):
+            try:
+                await lock_for_write(session, account_id)
+            except AccountGone:
+                continue
+            live_accounts.add(account_id)
         runs = {}
         # Reserve run identities before message and rule locks, matching the worker lock order.
         for message in sorted(candidates, key=lambda item: item.id):
+            if message.account_id not in live_accounts:
+                continue
             runs[message.id] = await _create_once(session, rule_id, version, message.id, message.account_id)
         ids = sorted(runs)
         locked_runs = (await session.scalars(select(MailRuleRun).where(MailRuleRun.id.in_([run.id for run, _ in runs.values()]))
@@ -320,6 +342,9 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
         active_rules = [item for item in rules if item.is_active]
         snapshot = [[item.id, item.version] for item in active_rules]
         for candidate in candidates:
+            if candidate.id not in runs:
+                result['conflicts'] += 1
+                continue
             original, created = runs[candidate.id]
             run = by_run_id[original.id]
             message = by_message_id.get(candidate.id)
@@ -385,6 +410,20 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
     return result
 
 
+async def _lock_live_run(session, run_id: str) -> MailRuleRun:
+    # Scoped rules can have historical runs on another account. Serialize with removal
+    # of either account, and take the message's account lock before its run lock.
+    await user_preference.lock(session)
+    account_id = await session.scalar(select(MailRuleRun.account_id).where(MailRuleRun.id == run_id))
+    if account_id is None:
+        raise LookupError("Mail rule run no longer exists")
+    await lock_for_write(session, account_id)
+    run = await session.scalar(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())
+    if run is None:
+        raise LookupError("Mail rule run no longer exists")
+    return run
+
+
 async def prepare(run_id: str, matcher, snapshot: dict[str, int] | None = None) -> MailRuleRun:
     """Claim a run and apply local assignments while the rule and message are locked."""
     import json
@@ -394,7 +433,7 @@ async def prepare(run_id: str, matcher, snapshot: dict[str, int] | None = None) 
     from db.models.mail_rule import MailRule
 
     async with get_session_maker().begin() as session:
-        run = (await session.scalars(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())).one()
+        run = await _lock_live_run(session, run_id)
         if run.status != "queued":
             return run
         message = (await session.scalars(select(MailMessage).where(MailMessage.id == run.message_id).with_for_update())).one_or_none()
@@ -439,7 +478,7 @@ async def record_action(run_id: str, kind: str, *, expected: str, result: str) -
     from db.models.mail_rule import MailRule
 
     async with get_session_maker().begin() as session:
-        run = (await session.scalars(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())).one()
+        run = await _lock_live_run(session, run_id)
         states = json.loads(run.provider_results_json)
         changed = states.get(kind) == expected
         if changed:

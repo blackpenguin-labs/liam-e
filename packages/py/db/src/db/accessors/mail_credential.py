@@ -3,6 +3,7 @@
 from sqlalchemy import select
 
 from db.accessors import mail_sync_state
+from db.accessors.mail_account import lock_for_write
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.mail_credential import MailCredential
@@ -31,6 +32,7 @@ async def store_credential(
 ) -> MailCredential:
     """Insert or replace the credential of one (account, kind)."""
     async with get_session_maker()() as session:
+        await lock_for_write(session, account_id)
         credential = await _store(session, account_id, kind, encrypted_payload)
         await session.commit()
         return credential
@@ -46,6 +48,7 @@ async def store_sign_in(
     (:func:`db.accessors.mail_sync_state.end_sign_in_episode`).
     """
     async with get_session_maker()() as session:
+        await lock_for_write(session, account_id)
         await mail_sync_state.end_sign_in_episode(session, account_id)
         credential = await _store(session, account_id, kind, encrypted_payload)
         await session.commit()

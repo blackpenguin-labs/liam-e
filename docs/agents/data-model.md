@@ -69,6 +69,13 @@ The list covers every table in `packages/py/db/src/db/models/`, which holds one 
 last, so a failed delete changes nothing and can be repeated. A new table that stores an account ID
 or a mail ID is added to that function, or to the last entry of this list.
 
+The delete locks the account before sweeping its rows. Transactions that create credentials,
+reconnect intents, undo receipts or standalone account jobs check the same lock before writing.
+Sync and history publishing already use it. Filing and summaries lock their live message, so the
+delete waits for those locks before sweeping the dependent rows. Scoped rule mutations, rule
+workers and sync also use the installation lock because a scoped rule can have runs from an
+earlier scope.
+
 - Removed by account ID: `mail_message`, `mail_credential`, `mail_sync_state`, `mail_oauth_intent`,
   `mail_action`, `mail_unsubscribe_attempt`, `mail_rule_run`, `mail_rule` (only rules of this
   account), `mail_job` (payload `account_id`) and, through its foreign key, `mail_reference_snapshot`.
