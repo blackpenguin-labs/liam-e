@@ -20,7 +20,7 @@ from db.accessors import mail_job
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
 from db.models.mail_job import MailJob
-from db.models.mail_message import MailMessage, storable_id
+from db.models.mail_message import MailMessage
 
 from api.mail import connectors
 from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, storable
@@ -44,8 +44,6 @@ async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
 
 
 async def _search(provider: str, query: str) -> list[dict[str, Any]]:
-    """The whole listing, without the threads no request can ask for (``storable_id``). No stored
-    mail belongs to such a thread, so it proves nothing about one and is never queued for a read."""
     threads = []
     seen = set()
     token = ""
@@ -54,7 +52,7 @@ async def _search(provider: str, query: str) -> list[dict[str, Any]]:
         if token:
             args["pageToken"] = token
         rows, token = await _thread_page(provider, args)
-        threads.extend(row for row in rows if storable_id(row["id"]))
+        threads.extend(rows)
         if not token:
             return threads
         if token in seen:
@@ -143,7 +141,6 @@ def merge_observations(current: SyncChanges, later: SyncChanges) -> None:
     current.read_updates.update(later.read_updates)
     current.flag_updates.update(later.flag_updates)
     current.deferred_threads.extend(later.deferred_threads)
-    current.unstorable_ids += later.unstorable_ids
     for thread, labels in later.restored_members.items():
         current.restored_members.setdefault(thread, {}).update(labels)
 
@@ -327,24 +324,15 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
         nonlocal page_token
         token = page_token if not valid else ""
         frontier = latest = None
-        pages = 10
-        unread_pages = set()
-        while pages:
+        for _ in range(10):
             args: dict[str, Any] = {"query": query, "pageSize": 50 if valid else min(50, limit)}
             if token:
                 args["pageToken"] = token
             threads, next_token = await _thread_page(account.provider, args)
-            asked = False
             for thread in threads:
                 if valid and len(changes.upserts) >= limit and frontier is not None:
                     return False, frontier, latest
                 thread_id = thread["id"]
-                if not storable_id(thread_id):
-                    # Every mail of the thread carries this id and the thread is asked for by it.
-                    # None of them can be stored, so the thread is left out and never waits for a retry.
-                    changes.unstorable_ids += 1
-                    continue
-                asked = True
                 messages = await _thread_messages(account.provider, thread_id)
                 if messages is None:
                     changes.deferred_threads.append(thread_id)
@@ -381,17 +369,6 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
                 return True, frontier, latest
             if not valid and len(changes.upserts) >= limit:
                 return False, frontier, latest
-            if valid and threads and not asked:
-                # A later poll resumes from the frontier, and only a thread that was read gives
-                # one. A page of nothing but threads left out reads none, so it does not use up
-                # this poll's pages: the scan follows the listing to the next thread it can read
-                # or to its end, and the watermark it saves lies behind these threads. The
-                # initial scan needs none of this: it saves the listing's own continuation.
-                if token in unread_pages:
-                    raise ValueError("Repeated connector page token")
-                unread_pages.add(token)
-            else:
-                pages -= 1
         return False, frontier, latest
 
     old_newest = newest
@@ -543,10 +520,6 @@ async def retry_threads(account: MailAccount, thread_ids: list[str], max_body_ch
     recovered = SyncChanges()
     recheck = {}
     for thread_id in thread_ids:
-        if not storable_id(thread_id):
-            # Queued before a scan left such threads out. Asking can never work, so it leaves the queue.
-            recovered.unstorable_ids += 1
-            continue
         messages = await _thread_messages(account.provider, thread_id)
         pending = messages is None
         evidence = {}
@@ -647,9 +620,6 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     page = HistoryPage(cursor=cursor)
     for thread in threads:
         thread_id = thread["id"]
-        if not storable_id(thread_id):
-            page.unstorable_ids += 1  # as in the live poll: no mail of this thread can be stored
-            continue
         messages = await _thread_messages(account.provider, thread_id, history=True)
         if messages is None:
             raise ValueError("Incomplete history thread")

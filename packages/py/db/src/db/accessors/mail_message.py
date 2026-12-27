@@ -26,7 +26,7 @@ from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_PUNCTUATION, MailMessage, storable_id
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_PUNCTUATION, MailMessage
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
@@ -954,8 +954,7 @@ async def known_uids(account_id: str, folder: str, *, verified_only: bool = Fals
                      candidates: Collection[str] | None = None) -> dict[str, str]:
     query = select(MailMessage.provider_uid, MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.folder == folder)
     if candidates is not None:
-        # A provider listing is asked for before any of its mails is parsed. An id no row can hold is not known.
-        query = query.where(MailMessage.provider_uid == any_(bindparam("uids", list(filter(storable_id, candidates)), type_=ARRAY(String))))
+        query = query.where(MailMessage.provider_uid == any_(bindparam("uids", list(candidates), type_=ARRAY(String))))
     if verified_only:
         query = query.where(MailMessage.unverified_connector.is_(False))
     async with (nullcontext(session) if session is not None else get_session_maker()()) as session:
@@ -1298,8 +1297,6 @@ async def commit_trash_move(
 
 async def archived_connector_members(account_id: str, listed: Collection[str], threads: Collection[str], since: datetime):
     """Find scoped archive candidates when a provider lists message IDs or just thread IDs."""
-    # Both come straight from a provider listing. An id no row can hold matches none.
-    listed, threads = list(filter(storable_id, listed)), list(filter(storable_id, threads))
     if not listed and not threads:
         return []
     async with get_session_maker()() as session:
@@ -1568,12 +1565,9 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
     mailbox-local, with the generation prefixed outside INBOX as for confirmed moves.
 
     A row the database refuses is left out and the page goes on. Returns the reason of each
-    such row: ``UnstorableMessage.reason``, or ``id`` for a row whose provider id no query can
-    take. That row is left out before the queries below bind the ids of the whole page.
+    such row (``UnstorableMessage.reason``).
     """
-    storable = [row for row in rows if storable_id(row["provider_uid"])]
-    refused: list[str] = ["id"] * (len(rows) - len(storable))
-    rows = storable
+    refused: list[str] = []
     if not rows:
         return refused
     # An external move can reach the archive before or after the live removal.

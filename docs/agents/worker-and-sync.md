@@ -59,36 +59,19 @@ were. The second pass refuses nothing, because every refused mail is known by th
 
 The provider's own ids (message id, thread id) are never cleaned: they are compared with the
 provider's answers and sent back to it, so a changed id would name another mail or none. A mail
-whose thread id the index cannot hold is refused with its row as above. A message id is also
-bound in queries over the whole page, where it would fail the statement and not one row, so a
-mail whose message id no query can take (`db.models.mail_message.storable_id`) is left out before
-those queries, with the reason `id`: `SyncChanges.drop_unstorable_ids` in the live poll, which
-also drops such ids from the removals and flag changes, and `insert_history` in the history
-import. Lookups by the ids of a provider listing (`known_uids` with candidates,
-`archived_connector_members`) ignore such ids. Only IMAP has no thread id of its own: the
-`Message-ID` header stands in, and one the index cannot hold is left out, so that mail is stored
-without a thread link.
+whose thread id the index cannot hold is refused with its row as above. Only IMAP has no thread
+id of its own: the `Message-ID` header stands in, and one the index cannot hold is left out, so
+that mail is stored without a thread link.
 
-Where a provider first lists ids and the sync then asks for each mail, the id is part of that
-request, and a request cannot carry such an id either. Gmail (the live poll and the history
-import) and the Studio connector (by thread id) therefore leave it out before the first request,
-again with the reason `id`: `SyncChanges.unstorable_ids` and `HistoryPage.unstorable_ids` count
-them. The rest of the listing is read and the cursor or continuation moves on; such a connector
-thread is not kept for a retry.
+The skip covers the write of a row and nothing before it. A message or thread id that no request
+or query can carry is not handled: a provider request built from a listed id, and the queries
+that bind the ids of a whole page before any row is written, fail as they did before, and the
+poll or history page is retried from the same place.
 
-The Studio connector asks for a listed thread in three more places, and none of them asks for
-such an id. The retry queue (`retry_threads`) drops one that an earlier poll queued. The
-14-day listings behind the archive recovery and the read state (`_search`) leave such threads
-out, so none is queued for a read. The mailbox anchor (`connector_mailbox._anchor`) takes the
-next sent thread, looking at up to five; a mailbox without a usable one is `MailboxUnproven`
-until it sends a mail. A later poll resumes a scan from the date of the last thread it read. A
-page of nothing but such threads reads none, so it does not count toward the ten pages of a
-poll: the scan follows the listing to the next thread it can read or to its end, and a listing
-that repeats such a page ends the poll with an error.
-
-Subject and From are stored cleaned and capped, so a stored header no longer equals the one the
-provider returns for the same mail. `connector_mailbox.bound_inbox_message`, which proves a mail
-by these two headers before a label change, compares both sides after `sync_types.stored_header`.
+Subject and From are stored cleaned and capped, so for such a mail the stored header differs
+from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail
+by these two headers before a label change on an incoming-only connector mailbox, compares them
+as they are: it refuses the change for a mail whose stored headers were cleaned or capped.
 
 The ids a mail states in its own headers (`rfc_message_id`, `references`) are compared as whole
 values: a copy in another folder is recognised by its Message-ID and a reply names it. Removing

@@ -13,11 +13,11 @@ from typing import Any
 
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MailMessage, storable_id
+from db.models.mail_message import MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, storable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, storable, unstorable
 
 
 def _open_inbox(connection, email_address: str, password: str) -> None:
@@ -343,7 +343,7 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     # not an id of the server, so one the index cannot hold is left out and the mail is stored
     # without it. It is never cleaned: a changed value would link the mail to another thread.
     thread_id = hdr.get("message-id", "")
-    return storable({**sender_fields, "thread_id": thread_id if storable_id(thread_id) else "",
+    return storable({**sender_fields, "thread_id": "" if unstorable(thread_id) else thread_id,
             "subject": header("subject"), "sender": sender,
             "recipients_json": json.dumps(to_addresses) if to_addresses is not None else addresses(header("to")),
             "cc_json": json.dumps(cc_addresses) if cc_addresses is not None else addresses(header("cc")),

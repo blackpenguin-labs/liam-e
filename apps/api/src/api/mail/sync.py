@@ -132,8 +132,6 @@ async def _sync_account(account: MailAccount) -> SyncResult:
 
                     async def save_checkpoint(current):
                         nonlocal checkpoint
-                        # Before the ids are copied and compared below: what is held back is looked up by id.
-                        current.drop_unstorable_ids()
                         if not progress.startswith("initial:"):
                             if not (known_deferred or current.restored_members or label_jobs):
                                 return
@@ -172,7 +170,6 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 options["poll"] = previous.connector_generation
             changes = await provider.fetch_changes(account, cursor=cursor, **options)
             stored_progress = changes.cursor
-            changes.drop_unstorable_ids()
             native_moves = await _check_native_returns(account, changes)
         async with sync_state_access.sync_transaction(account_id, previous, verified=verified, connector=is_connector) as (session, state):
             import_id = import_state.get('id', '')
@@ -303,7 +300,6 @@ async def _refine_connector_changes(
         changes.initial_history_uids.update(row['provider_uid'] for row in recovered.upserts
             if row.get('thread_id') in initial_threads)
         sync_connector.merge_observations(changes, recovered)
-    changes.drop_unstorable_ids()
     excluded = set(changes.moved_out) | changes.unconfirmed_uids
     changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in excluded]
     possible = {row["provider_uid"] for row in changes.upserts} | changes.read_updates.keys() | changes.flag_updates.keys()
@@ -338,11 +334,6 @@ async def _apply_changes(account, changes, session, verified, native_moves, *, i
     this time without doing anything for that mail. Every mail is refused at most once, so the
     second pass ends the loop.
     """
-    # Every query below binds the ids of the whole page. A mail whose id the database cannot take
-    # is left out first, so it costs the page nothing and the cursor moves past it.
-    changes.drop_unstorable_ids()
-    for _ in range(changes.unstorable_ids):
-        logger.warning("Mail skipped: the index cannot hold it (id)")
     refused: set[str] = set()
     while True:
         try:

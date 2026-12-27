@@ -9,7 +9,7 @@ from urllib.parse import quote
 import httpx
 from db.accessors import mail_message
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MailMessage, storable_id
+from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
 from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, reread_http, storable
@@ -70,13 +70,6 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
-        # A listed id becomes part of the address its mail is asked for under. An id no request or
-        # query can carry names a mail the index could never hold, so it is left out before the
-        # first request: the rest of the listing is read and the cursor moves past it.
-        unstorable = {uid for uid in ids if not storable_id(uid)}
-        changes.unstorable_ids += len(unstorable - deleted)
-        ids -= unstorable
-        deleted -= unstorable
         # A deletion is final: asking for those mails would only spend the per-minute quota.
         changes.moved_out.extend(deleted)
         changes.deleted = deleted
@@ -219,10 +212,6 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         ids = list(dict.fromkeys(ref["id"] for ref in listing.get("messages", [])))
         if len(ids) > request.limit:
             raise ValueError("Oversized Gmail history page")
-        # As in the live poll: an id no request can carry is left out before its mail is asked for.
-        listed = len(ids)
-        ids = [uid for uid in ids if storable_id(uid)]
-        page.unstorable_ids = listed - len(ids)
         known = await mail_message.known_uids(account.id, request.folder, candidates=ids) if ids else {}
         for uid in ids:
             if uid in known:

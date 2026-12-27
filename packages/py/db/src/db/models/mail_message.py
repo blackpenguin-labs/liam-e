@@ -26,7 +26,6 @@ So these expressions never hand a stored value to a conversion that can refuse i
 existing generated column, so a changed expression needs a new column.
 """
 
-import re
 from datetime import datetime
 
 from sqlalchemy import Column, Computed, Index, String, UniqueConstraint, text
@@ -65,21 +64,6 @@ MAX_PROVIDER_DESTINATION_NAME_CHARS = 2048
 def stored_provider_destination_name(name: str) -> str:
     """The display name a rule stores for a provider destination: shortened to the shared bound."""
     return name[:MAX_PROVIDER_DESTINATION_NAME_CHARS]
-
-
-# What no Postgres text value takes: U+0000, and a surrogate, which is half a character and has no
-# UTF-8 form.
-UNSTORABLE_CHARACTERS = re.compile("[\x00\ud800-\udfff]")
-
-
-def storable_id(value: object) -> bool:
-    """Whether a provider's id can be a value in a query at all.
-
-    An id the database cannot take names no stored row and can never be stored. Unlike any other
-    field of a mail, a message id is also bound in queries over a whole page, where it fails the
-    statement and not one row, so the sync leaves such an id out before it runs them.
-    """
-    return isinstance(value, str) and not UNSTORABLE_CHARACTERS.search(value)
 
 
 # How much of each JSON column is searched. A mail to thousands of recipients keeps its row within

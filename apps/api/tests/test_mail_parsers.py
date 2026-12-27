@@ -577,25 +577,5 @@ def test_storable_drops_a_stated_id_only_when_the_index_cannot_hold_it():
     row = sync_types.storable({"rfc_message_id": f"<a{NUL}b@example.org>", "references": "<ab@example.org>", "subject": "Subject"})
     assert row == {"rfc_message_id": "", "references": "<ab@example.org>", "subject": "Subject"}
     assert sync_types.storable({"subject": "Subject"}) == {"subject": "Subject"}
-
-
-def test_storable_id_names_what_the_database_takes_as_an_id():
-    assert all(map(sync_types.storable_id, ["", "18c2f0a1b2c3d4e5", "AAMkAGI2=_-", "7:42", "id 東京 🙂"]))
-    assert not any(map(sync_types.storable_id, [f"a{NUL}b", f"a{HALF}", "\udc00", None, 7]))
-
-
-def test_dropping_unstorable_ids_leaves_out_every_reference_to_them_and_counts_each_mail_once():
-    bad = [f"a{NUL}", f"b{HALF}"]
-    upserts, moved_out = [{"provider_uid": uid} for uid in ("1", *bad, "2")], ["3", *bad]
-    changes = sync_types.SyncChanges(
-        upserts=upserts, moved_out=moved_out, read_updates=dict.fromkeys(["1", *bad], True), flag_updates=dict.fromkeys(["2", *bad], False),
-        deleted={"3", *bad}, confirmed_inbox={"1", *bad}, trashed={"3", *bad}, unconfirmed_uids={"2", *bad})
-
-    changes.drop_unstorable_ids()
-    changes.drop_unstorable_ids()
-
-    assert [row["provider_uid"] for row in changes.upserts] == ["1", "2"] and changes.unstorable_ids == 2
-    # In place: a provider still filling the page keeps writing to the same collections.
-    assert changes.upserts is upserts and changes.moved_out is moved_out and moved_out == ["3"]
-    assert (changes.read_updates, changes.flag_updates) == ({"1": True}, {"2": False})
-    assert (changes.deleted, changes.confirmed_inbox, changes.trashed, changes.unconfirmed_uids) == ({"3"}, {"1"}, {"3"}, {"2"})
+    # A value that is no text is no id either.
+    assert sync_types.storable({"rfc_message_id": None})["rfc_message_id"] == ""

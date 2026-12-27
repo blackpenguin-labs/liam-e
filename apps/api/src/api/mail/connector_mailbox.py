@@ -9,10 +9,8 @@ from urllib.parse import quote
 import httpx
 from db.accessors import chat_settings, mail_sync_state
 from db.models.mail_account import inbox_only
-from db.models.mail_message import storable_id
 from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
 from api.mail import connectors
-from api.mail.sync_types import stored_header
 
 logger = logging.getLogger(__name__)
 
@@ -59,46 +57,21 @@ async def _credential(provider: str) -> str:
     raise MailboxUnproven()
 
 
-# Sent threads looked at for an anchor while the newer ones cannot be one.
-_ANCHOR_PAGES = 5
-
-
-def _same_header(live, stored: str) -> bool:
-    """Whether a header the provider returns now is the stored one. The index holds a subject or
-    From header cleaned and capped, so the live one is compared after the same clean-up. A row
-    stored before the cap may still hold the longer value, so the stored one goes through it too."""
-    return isinstance(live, str) and stored_header(live) == stored_header(stored)
-
-
 def _sent_by(message: dict, address: str) -> bool:
     return ('SENT' in (message.get('labelIds') or []) and
             parseaddr(message.get('sender') or '')[1].casefold() == address.casefold())
 
 
 async def _anchor(account) -> tuple[str, str]:
-    args = {'query': 'in:sent from:me', 'pageSize': 1}
-    unusable = False
-    for _ in range(_ANCHOR_PAGES):
-        data = await connectors.call_read_tool_json(account.provider, 'search_threads', args)
-        if not isinstance(data.get('threads'), list):
-            raise ValueError('Incomplete connector search response')
-        if not data['threads'] and not unusable:
-            raise MailboxUnproven()
-        for thread in data['threads']:
-            for message in thread.get('messages', []):
-                if thread.get('id') and message.get('id') and _sent_by(message, account.email_address):
-                    # The anchor is asked for again by these ids on every bound call and stored
-                    # in the cursor. Ids no request can carry are no anchor: the next sent
-                    # thread is looked at instead.
-                    if storable_id(thread['id']) and storable_id(message['id']):
-                        return thread['id'], message['id']
-                    unusable = True
-        token = data.get('nextPageToken')
-        if not unusable or not isinstance(token, str) or not token:
-            break
-        args = {**args, 'pageToken': token}
-    if unusable:
+    data = await connectors.call_read_tool_json(account.provider, 'search_threads', {'query': 'in:sent from:me', 'pageSize': 1})
+    if not isinstance(data.get('threads'), list):
+        raise ValueError('Incomplete connector search response')
+    if not data['threads']:
         raise MailboxUnproven()
+    for thread in data['threads']:
+        for message in thread.get('messages', []):
+            if thread.get('id') and message.get('id') and _sent_by(message, account.email_address):
+                return thread['id'], message['id']
     raise MailboxUnavailable()
 
 
@@ -210,8 +183,8 @@ async def bound_inbox_message(account, message):
         thread = await connectors.call_read_tool_json(account.provider, 'get_thread',
             {'threadId': message.thread_id, 'messageFormat': 'MINIMAL'})
         if thread.get('id') != message.thread_id or not any(
-                row.get('id') == message.provider_uid and _same_header(row.get('sender', ''), message.sender)
-                and _same_header(row.get('subject', ''), message.subject) for row in thread.get('messages', [])):
+                row.get('id') == message.provider_uid and row.get('sender', '') == message.sender
+                and row.get('subject', '') == message.subject for row in thread.get('messages', [])):
             raise MailboxUnavailable()
         yield
     finally:

@@ -152,8 +152,8 @@ async def run_page(account: MailAccount) -> None:
         async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
             if page is not None:
                 progress.advance(folder, page)
-                refused = ["id"] * page.unstorable_ids + await mail_message.insert_history(
-                    session, account.id, page.rows, imap=account.provider == providers.IMAP, body_version=BODY_VERSION)
+                refused = await mail_message.insert_history(session, account.id, page.rows,
+                                                            imap=account.provider == providers.IMAP, body_version=BODY_VERSION)
             locked.backfill_cursor = progress.encode()
             delay = PAGE_DELAY if progress.pages else timedelta(minutes=max(5, mail_env.mail_sync_interval_minutes))
             locked.backfill_after = datetime.now(UTC) + delay
