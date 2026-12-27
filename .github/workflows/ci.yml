@@ -56,6 +56,8 @@ jobs:
           enable-cache: true
       - name: Install Python dependencies
         run: bash tools/uv.sh sync --all-packages --frozen
+      - name: Check chat app uses the shared lockfile
+        run: test ! -e apps/chat-app/package-lock.json
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
       - name: Build and check (includes the generated API client drift gate)
