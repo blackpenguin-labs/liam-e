@@ -26,6 +26,10 @@ def test_read_services_use_only_selects_and_scope_every_query(pg_db, monkeypatch
         two = await mail_message.upsert_message(account_id=first.id, folder="INBOX", provider_uid="2", subject="Example", internal_date=now - timedelta(seconds=1), is_read=True)
         foreign = await mail_message.upsert_message(account_id=second.id, folder="INBOX", provider_uid="3", subject="Example", internal_date=now)
         trashed = await mail_message.upsert_message(account_id=first.id, folder="TRASH", provider_uid="4", subject="Example", internal_date=now)
+        unverified = await mail_message.upsert_message(
+            account_id=first.id, folder="INBOX", provider_uid="5", subject="Example", internal_date=now,
+            unverified_connector=True,
+        )
         await agent_access.enable(1)
 
         def forbidden(*args, **kwargs):
@@ -54,6 +58,9 @@ def test_read_services_use_only_selects_and_scope_every_query(pg_db, monkeypatch
             assert error.value.status_code == 404
             with pytest.raises(Exception) as error:
                 await mail.liam_mail_read(grant, trashed.id)
+            assert error.value.status_code == 404
+            with pytest.raises(Exception) as error:
+                await mail.liam_mail_read(grant, unverified.id)
             assert error.value.status_code == 404
             summary = await mail.liam_mail_summary(grant)
             assert (summary.total, summary.unread) == (2, 1)

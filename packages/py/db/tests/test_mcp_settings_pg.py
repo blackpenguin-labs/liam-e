@@ -69,3 +69,49 @@ def test_mcp_settings_version_conflict_effective_grant_and_account_deletion(pg_d
             assert cleared.status_code == 200 and cleared.json() == {"account_ids": [], "version": 5}
 
     asyncio.run(run())
+
+
+def test_mcp_settings_enforces_connector_verification_like_chat(pg_db):
+    async def run():
+        from db.accessors import mail_sync_state
+        from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX
+
+        connector = await mail_account.create_account(
+            provider="gmail", auth_type="mistral_connector",
+            email_address="mcp-connector@example.org", display_name="Connector",
+        )
+        inbox_only = await mail_account.create_account(
+            provider="gmail", auth_type="mistral_connector",
+            email_address="placeholder@connector.mistral", display_name="Inbox Only",
+        )
+
+        # Unverified and inbox-only Studio connectors are rejected from the MCP grant even while active.
+        await mail_sync_state.save_state(
+            account_id=connector.id, cursor="1", connector_cursor="1", connector_verified=False,
+        )
+        with pytest.raises(mcp_settings.AccountNotAvailable):
+            await mcp_settings.update(1, [connector.id])
+        with pytest.raises(mcp_settings.AccountNotAvailable):
+            await mcp_settings.update(1, [inbox_only.id])
+
+        # Once verified with a bound connector cursor, the connector can be granted.
+        bound = f"{CONNECTOR_CURSOR_PREFIX}bound"
+        await mail_sync_state.save_state(
+            account_id=connector.id, cursor="2", connector_cursor=bound, connector_verified=True,
+        )
+        await mail_sync_state.save_state(
+            account_id=inbox_only.id, cursor="2", connector_cursor=bound, connector_verified=True,
+        )
+        with pytest.raises(mcp_settings.AccountNotAvailable):
+            await mcp_settings.update(1, [inbox_only.id])
+        granted = await mcp_settings.update(1, [connector.id])
+        assert (granted.version, granted.account_ids) == (2, [connector.id])
+        assert await mcp_settings.effective_account_ids() == frozenset({connector.id})
+
+        # Losing connector verification drops the account from the effective MCP grant immediately.
+        await mail_sync_state.save_state(
+            account_id=connector.id, cursor="3", connector_cursor=bound, connector_verified=False,
+        )
+        assert await mcp_settings.effective_account_ids() == frozenset()
+
+    asyncio.run(run())

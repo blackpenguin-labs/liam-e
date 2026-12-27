@@ -100,12 +100,15 @@ def completion(content):
 
 @pytest.fixture(autouse=True)
 def model_settings_unset(monkeypatch):
-    """MAIL_CHAT_MODEL and MAIL_INSIGHT_MODEL count as unset unless a test sets them.
+    """MAIL_CHAT_MODEL, MAIL_INSIGHT_MODEL and MAIL_INSIGHT_MAX_TOKENS count as unset unless a test sets them.
 
     Assigning a settings field marks it as set, and monkeypatch restores a value by assigning it, so
-    an earlier test (or a local `.env`) must not decide whether `api.llm` sees an explicit model.
+    an earlier test (or a local `.env`) must not decide whether `api.llm` sees an explicit model or
+    a non-default insight token budget.
     """
     monkeypatch.setattr(mail_env, '__pydantic_fields_set__', set(mail_env.model_fields_set) - MODEL_FIELDS)
+    monkeypatch.delenv('MAIL_INSIGHT_MAX_TOKENS', raising=False)
+    monkeypatch.setattr(insights, 'insight_env', InsightEnv(_env_file=None))
 
 
 @pytest.fixture

@@ -6,7 +6,8 @@ The [liam-e mail app](../../README.md) has its own entry point.
 
 ## Prerequisites
 
-- Bun 1.4.0
+- Bun 1.4.0 (to install dependencies from the shared `bun.lock`)
+- Node.js >= 20 (used by `tsx` to run `src/server.ts`)
 - A Mistral API key ([console.mistral.ai](https://console.mistral.ai))
 
 ## Installation
