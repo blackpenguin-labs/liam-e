@@ -169,7 +169,7 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
         if mutable_only:
             # Deleting a folder removes the folders below it, so an ancestor of a system folder is
             # as protected as the system folder itself.
-            root = by_alias["msgfolderroot"]
+            root, root_parent = systems["msgfolderroot"]
             outside_parents: dict[str, str | None] = {}
             for alias, (uid, parent) in systems.items():
                 if uid is None or alias == "msgfolderroot":
@@ -179,11 +179,13 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                         raise ValueError("Inconsistent Graph system folder parent")
                     continue
                 # An unlisted system folder may live outside the message root. Follow its
-                # ancestry until Graph confirms the end of the chain.
+                # ancestry to the parent of the message root or a confirmed end of the chain.
                 seen = {uid}
                 while parent is not None:
                     if parent == root or parent in parents or parent in seen or parent in (".", ".."):
                         raise ValueError("Inconsistent Graph system folder parent")
+                    if parent == root_parent:
+                        break
                     seen.add(parent)
                     if parent not in outside_parents:
                         if len(outside_parents) >= 500:

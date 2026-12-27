@@ -349,17 +349,23 @@ async def test_graph_complete_paginated_listing_keeps_safe_folders_mutable(monke
     assert [item.name for item in await graph_folders({}, mutable_only=True)] == ["Other"]
 
 
-async def test_graph_system_folder_outside_the_message_root_keeps_safe_folders_mutable(monkeypatch):
+@pytest.mark.parametrize("alias_parents", [
+    {"sent": "outside", "outside": None},
+    {"sent": "outside", "outside": "mailbox-root", "root": "mailbox-root"},
+])
+async def test_graph_system_folder_outside_the_message_root_keeps_safe_folders_mutable(monkeypatch, alias_parents):
     tree = {"/me/mailFolders": [graph_folder("other", "Other"), graph_folder("inbox", "Inbox")]}
-    serve_graph(monkeypatch, tree, alias_parents={"sent": "outside", "outside": None})
+    calls = serve_graph(monkeypatch, tree, alias_parents=alias_parents)
     assert [item.name for item in await graph_folders({}, mutable_only=True)] == ["Other"]
+    assert all(not path.endswith("/mailbox-root") for _, path, _ in calls)
 
 
 @BOTH_ACTIONS
 @pytest.mark.parametrize("problem", ["missing_count", "null_count", "string_count", "bool_count", "negative_count",
                                      "short_child_page", "short_root_page", "missing_value", "bad_next_link",
                                      "alias_parent", "missing_system_child", "missing_system_grandchild",
-                                     "unreadable_system_ancestor", "cyclic_system_ancestors", "missing_root_branch"])
+                                     "unreadable_system_ancestor", "cyclic_system_ancestors", "missing_root_branch",
+                                     "listed_root_parent"])
 async def test_graph_confirm_with_an_uncertain_listing_sends_nothing(store, fake_store, monkeypatch, kind, extra, problem):
     root_path = "/me/mailFolders"
     tree = {**NESTED_TREE, root_path: [item.copy() for item in NESTED_TREE[root_path]]}
@@ -383,7 +389,7 @@ async def test_graph_confirm_with_an_uncertain_listing_sends_nothing(store, fake
     elif problem == "bad_next_link":
         pages[root_path] = {"value": tree[root_path], "@odata.nextLink": ""}
     elif problem in {"missing_system_child", "missing_system_grandchild", "unreadable_system_ancestor",
-                     "cyclic_system_ancestors", "missing_root_branch"}:
+                     "cyclic_system_ancestors", "missing_root_branch", "listed_root_parent"}:
         tree[root_path][0]["childFolderCount"] = 0
         del tree["/me/mailFolders/top/childFolders"]
         del tree["/me/mailFolders/mid/childFolders"]
@@ -395,6 +401,7 @@ async def test_graph_confirm_with_an_uncertain_listing_sends_nothing(store, fake
                 "unreadable_system_ancestor": {},
                 "cyclic_system_ancestors": {"unlisted": "sent"},
                 "missing_root_branch": {"unlisted": "root"},
+                "listed_root_parent": {"unlisted": "other", "root": "other"},
             }[problem])
     else:
         alias_parents["sent"] = "other"
