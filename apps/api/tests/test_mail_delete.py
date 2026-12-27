@@ -615,29 +615,71 @@ async def test_imap_delete_live_refuses_a_failed_capability_refresh(fake_imap, f
     # the benignly named second mailbox.
     [r'(\Trash \HasNoChildren "/" "Trash"', r'(\HasNoChildren) "/" "Papierkorb"'],
     [r'(\Trash) "Trash"', r'(\HasNoChildren) "/" "Papierkorb"'],
-    # Text after the name that is not extension data: where the name ends would be a guess.
-    [r'(\Trash) "/" My Trash', r'(\HasNoChildren) "/" "Papierkorb"'],
-    # A literal inside extension data is not the name of the trash mailbox.
-    ['(\\Trash) "/" "Bin" ("OLDNAME" ({10}\r\nPapierkorb))', r'(\HasNoChildren) "/" "Papierkorb"'],
 ])
 async def test_imap_delete_live_refuses_a_malformed_trash_designation(fake_imap, fake_store, via_empty_trash, listing):
     server = fake_imap(caps="IMAP4rev1 UIDPLUS", list_lines=listing)
     await _assert_refused_live(fake_store, via_empty_trash, server)
 
 
+# Rows a mailbox rename or delete refuses, because they do not say for certain where the mailbox
+# lies in the hierarchy. The trash is resolved by role or name, so none of them concerns it.
+NONSTANDARD_ROWS = {
+    "empty-delimiter": r'(\HasNoChildren) "" "Other"',
+    "multi-character-delimiter": r'(\HasNoChildren) "//" "Other"',
+    "invalid-escape-in-name": r'(\HasNoChildren) "/" "Oth\er"',
+    "text-after-unquoted-name": r'(\HasNoChildren) "/" Other Folder',
+    "text-after-quoted-name": r'(\HasNoChildren) "/" "Other" Folder',
+    "extension-data-after-name": r'(\HasNoChildren) "/" "Other" ("CHILDINFO" ("SUBSCRIBED"))',
+    "non-ascii-name": '(\\HasNoChildren) "/" "Entw\u00fcrfe"',
+    "empty-name": r'(\HasNoChildren) "/" ""',
+}
+
+
 @pytest.mark.parametrize("via_empty_trash", [False, True])
-@pytest.mark.parametrize("unrelated", [r'(\HasNoChildren) "" "Other"', r'(\HasNoChildren) "//" "Other"'],
-                         ids=["empty-delimiter", "multi-character-delimiter"])
+@pytest.mark.parametrize("unrelated", list(NONSTANDARD_ROWS.values()), ids=list(NONSTANDARD_ROWS))
 @pytest.mark.parametrize("trash_line,trash", [
     (r'(\Trash) "/" "Bin"', "Bin"),
     # No \Trash designation on a plain LIST server: the known trash name is used.
     (r'(\HasNoChildren) "/" "Papierkorb"', "Papierkorb"),
 ], ids=["designated", "name-fallback"])
-async def test_imap_delete_live_resolves_the_trash_next_to_a_row_with_an_unusual_delimiter(
+async def test_imap_delete_live_resolves_the_trash_next_to_an_unrelated_nonstandard_row(
         fake_imap, fake_store, via_empty_trash, unrelated, trash_line, trash):
-    # Only a mailbox rename or delete judges the hierarchy. The trash is resolved by role or
-    # name, so a delimiter that is not one character on an unrelated row refuses nothing.
+    # The stricter reading of a LIST answer belongs to mailbox rename and delete alone. Permanent
+    # deletion and empty trash read the answer as they always did.
     server = fake_imap(caps="IMAP4rev1 UIDPLUS", list_lines=[unrelated, trash_line])
+    assert await _run_delete_live(fake_store, via_empty_trash)
+    assert f'SELECT "{trash}"' in server.rests()
+    assert server.destructive() == [r"UID STORE 12 +FLAGS (\Deleted)", "UID EXPUNGE 12"]
+
+
+@pytest.mark.parametrize("kind", ["delete", "empty_trash"])
+@pytest.mark.parametrize("unrelated", list(NONSTANDARD_ROWS.values()), ids=list(NONSTANDARD_ROWS))
+async def test_imap_trash_cards_confirm_next_to_an_unrelated_nonstandard_row(
+        store, fake_store, fake_imap, kind, unrelated):  # noqa: F811
+    # Both card kinds, confirmed as the owner does: the mail goes at the provider and in the index.
+    server = fake_imap(caps="IMAP4rev1 UIDPLUS", list_lines=[unrelated, r'(\Trash) "/" "Bin"'], connections=4)
+    account_ = await fake_store.create_account(provider="imap", auth_type="imap_password", email_address="ada@example.test")
+    fake_store.messages["m"] = message(account_id=account_.id, folder="TRASH", provider_uid="7:12")
+    row = await proposals.create_proposal("chat", delete_proposal("m", kind=kind))
+    confirmed = await proposals.confirm(row.id, selected_ids=["m"], acknowledge=kind)
+    assert confirmed.proposal_status == "done" and proposals.proposal_view(confirmed).result.done == 1
+    assert "m" not in fake_store.messages
+    assert 'SELECT "Bin"' in server.rests()
+    assert server.destructive() == [r"UID STORE 12 +FLAGS (\Deleted)", "UID EXPUNGE 12"]
+
+
+@pytest.mark.parametrize("via_empty_trash", [False, True])
+@pytest.mark.parametrize("trash_line,trash", [
+    (r'(\Trash) "" "Bin"', "Bin"),
+    (r'(\Trash) "//" "Bin"', "Bin"),
+    (r'(\Trash) "/" "B\in"', "Bin"),
+    (r'(\Trash) "/" My Trash', "My Trash"),
+], ids=["empty-delimiter", "multi-character-delimiter", "invalid-escape-in-name", "text-after-unquoted-name"])
+async def test_imap_delete_live_reads_a_nonstandard_designated_trash_row_as_before(
+        fake_imap, fake_store, via_empty_trash, trash_line, trash):
+    # The designated row itself is read as before too: any quoted delimiter, a dropped backslash,
+    # and an unquoted name up to the end of the line.
+    server = fake_imap(caps="IMAP4rev1 UIDPLUS", list_lines=[trash_line, r'(\HasNoChildren) "/" "Papierkorb"'])
     assert await _run_delete_live(fake_store, via_empty_trash)
     assert f'SELECT "{trash}"' in server.rests()
     assert server.destructive() == [r"UID STORE 12 +FLAGS (\Deleted)", "UID EXPUNGE 12"]

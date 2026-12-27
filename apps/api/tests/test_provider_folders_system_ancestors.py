@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from api.mail import action_backends, proposals, provider_destinations, provider_folders
-from api.mail.provider_folders import graph_folders, imap_mailboxes
+from api.mail.provider_folders import graph_folders, imap_listing_entries, imap_mailboxes, imap_mutable_mailboxes
 from test_chat_proposals import store  # noqa: F401
 from test_destination_rename_delete import FilingImapServer
 from test_mail_delete import fake_imap  # noqa: F401
@@ -23,7 +23,7 @@ def test_imap_parent_of_a_special_use_mailbox_is_not_mutable():
         b'(\\HasNoChildren) "/" "Projects"',
         b'(\\HasNoChildren) "/" "Mail2"',
     ]
-    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Projects", "Mail2"]
+    assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ["Projects", "Mail2"]
     # Reading and the existence checks still see every selectable mailbox.
     assert [wire for _, wire in imap_mailboxes(listing)] == ["Mail", "Mail/Sent", "Projects", "Mail2"]
 
@@ -34,7 +34,7 @@ def test_imap_grandparent_of_a_system_mailbox_is_not_mutable():
         b'(\\HasChildren) "." "A.B"',
         b'(\\HasNoChildren \\Trash) "." "A.B.Bin"',
     ]
-    assert imap_mailboxes(listing, mutable_only=True) == []
+    assert imap_mutable_mailboxes(listing) == []
 
 
 def test_imap_mixed_namespaces_use_the_delimiter_of_each_system_mailbox():
@@ -45,31 +45,62 @@ def test_imap_mixed_namespaces_use_the_delimiter_of_each_system_mailbox():
         b'(\\HasNoChildren) "/" "Other/Plain"',
     ]
     # The first LIST answer uses "/", but Mail.Sent lives in a "." namespace.
-    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Other", "Other/Plain"]
+    assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ["Other", "Other/Plain"]
 
 
-def test_imap_list_extension_data_is_not_part_of_the_mailbox_name():
+def test_imap_list_extension_data_is_not_part_of_the_mailbox_name_for_rename_and_delete():
     listing = [
         b'(\\HasChildren) "/" "Mail" ("CHILDINFO" ("SUBSCRIBED"))',
         b'(\\HasNoChildren \\Sent) "/" "Mail/Sent" ("CHILDINFO" ("SUBSCRIBED"))',
         b'(\\HasNoChildren) "/" Plain ("CHILDINFO" ("SUBSCRIBED"))',
     ]
-    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Plain"]
-    assert [wire for _, wire in imap_mailboxes(listing)] == ["Mail", "Mail/Sent", "Plain"]
-    assert [name for _, _, name, _ in provider_folders.imap_listing_entries(listing)] == [
-        "Mail", "Mail/Sent", "Plain"]
+    assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ["Plain"]
 
 
-def test_imap_literal_is_the_mailbox_name_only_in_the_name_position():
+def test_imap_literal_is_the_mailbox_name_only_in_the_name_position_for_rename_and_delete():
     # imaplib answers a line that ends in a literal marker as (line, literal), then the rest of the answer.
-    listing = [
+    named = [
         (b'(\\HasNoChildren) "/" {5}', b"Plain"), b"",
-        (b'(\\HasNoChildren \\Sent) "/" "Mail/Sent" ("OLDNAME" ({9}', b"Other/Old"), b"))",
+        b'(\\HasChildren) "/" "Mail"',
+        (b'(\\HasNoChildren \\Sent) "/" {9}', b"Mail/Sent"), b"",
     ]
-    assert [wire for _, wire in imap_mailboxes(listing)] == ["Plain", "Mail/Sent"]
-    # The second literal is extension data, so that line and its remainder are not parsed with certainty.
-    assert [(name, well_formed) for _, _, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
-        ("Plain", True), ("Mail/Sent", False), (None, False)]
+    assert [wire for _, wire in imap_mutable_mailboxes(named)] == ["Plain"]
+    # A literal that is shorter or longer than announced is not the name the server stated.
+    assert imap_mutable_mailboxes([(b'(\\HasNoChildren) "/" {9}', b"Plain"), b""]) == []
+    # A marker without its literal names nothing.
+    assert imap_mutable_mailboxes([b'(\\HasNoChildren) "/" {5}']) == []
+    # A literal on a line that names its mailbox otherwise belongs to something else.
+    assert imap_mutable_mailboxes([(b'(\\HasNoChildren) "/" Plain{5}', b"Plain"), b""]) == []
+
+
+def test_imap_readers_other_than_rename_and_delete_read_a_list_answer_as_before():
+    # Every row here is refused for a rename or delete. Reading, moving, duplicate checks and the
+    # trash lookup keep the reading they always had: the name runs to the end of the line, a
+    # literal replaces it wherever its marker stands, any quoted delimiter is taken as it is and
+    # a backslash in a quoted name is dropped.
+    rows = {
+        b'(\\HasNoChildren) "" "A"': ("", "A"),
+        b'(\\HasNoChildren) "//" "B"': ("//", "B"),
+        rb'(\HasNoChildren) "/" "C\d"': ("/", "Cd"),
+        b'(\\HasNoChildren) "/" E F': ("/", "E F"),
+        b'(\\HasNoChildren) "/" "G" H': ("/", '"G" H'),
+        b'(\\HasNoChildren) "/" {5}': ("/", "{5}"),
+        (b'(\\HasNoChildren) "/" "J" ("OLDNAME" ({1}', b"K"): ("/", "K"),
+    }
+    for row, (delimiter, name) in rows.items():
+        assert imap_mutable_mailboxes([row]) == []
+        assert imap_mailboxes([row]) == [(["\\hasnochildren"], name)]
+        assert imap_listing_entries([row]) == [(["\\hasnochildren"], delimiter, name, True)]
+    # Extension data is told from the name for a rename or delete only.
+    row = b'(\\HasNoChildren) "/" "I" ("CHILDINFO" ("SUBSCRIBED"))'
+    assert imap_mutable_mailboxes([row]) == [(["\\hasnochildren"], "I")]
+    assert imap_mailboxes([row]) == [(["\\hasnochildren"], '"I" ("CHILDINFO" ("SUBSCRIBED"))')]
+    assert imap_listing_entries([row]) == [(["\\hasnochildren"], "/", '"I" ("CHILDINFO" ("SUBSCRIBED"))', True)]
+    # A name that is empty or not ASCII is no selectable mailbox, and its line stays well formed.
+    for row in (b'(\\HasNoChildren) "/" ""', b'(\\HasNoChildren) "/" "Envoy\xc3\xa9s"'):
+        assert imap_mutable_mailboxes([row]) == []
+        assert imap_mailboxes([row]) == []
+        assert imap_listing_entries([row]) == [(["\\hasnochildren"], "/", None, True)]
 
 
 @pytest.mark.parametrize("uncertain", [
@@ -105,7 +136,7 @@ def test_imap_literal_is_the_mailbox_name_only_in_the_name_position():
 def test_imap_listing_that_does_not_establish_safety_offers_nothing(uncertain):
     listing = [b'(\\HasChildren) "/" "Mail"', *uncertain, b'(\\HasNoChildren) "/" "Plain"']
     # The uncertain line may be a system mailbox below any parent, so nothing is safe to change.
-    assert imap_mailboxes(listing, mutable_only=True) == []
+    assert imap_mutable_mailboxes(listing) == []
     # Reading and the existence checks still see the mailboxes that parse.
     assert {"Mail", "Plain"} <= {wire for _, wire in imap_mailboxes(listing)}
 
@@ -113,13 +144,13 @@ def test_imap_listing_that_does_not_establish_safety_offers_nothing(uncertain):
 def test_imap_delimiter_is_one_character_or_nil_for_rename_and_delete_only():
     for valid in (b'"/"', b'"."', b'"\\\\"', b"NIL"):
         listing = [b"(\\HasNoChildren) " + valid + b' "Plain"']
-        assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Plain"]
+        assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ["Plain"]
     for invalid in (b'""', b'"//"', b'"\\/"', b'"\xe9"'):
         listing = [b"(\\HasNoChildren) " + invalid + b' "Plain"']
-        assert imap_mailboxes(listing, mutable_only=True) == []
+        assert imap_mutable_mailboxes(listing) == []
         # Reading, moving and the trash lookup do not judge the hierarchy: the line stays well formed.
         assert [wire for _, wire in imap_mailboxes(listing)] == ["Plain"]
-        assert [(name, well_formed) for _, _, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
+        assert [(name, well_formed) for _, _, name, well_formed in imap_listing_entries(listing)] == [
             ("Plain", True)]
 
 
@@ -130,13 +161,13 @@ def test_imap_quoted_name_escapes_only_a_quote_or_a_backslash_for_rename_and_del
         rb'(\HasNoChildren) "\\" "Say \"hi\""',
     ]
     # Valid escapes are read: the sent mailbox lies below "Mail", and the other name keeps its quotes.
-    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ['Say "hi"']
+    assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ['Say "hi"']
     for invalid in (rb'"Pla\in"', rb'"\Plain"'):
         listing = [rb'(\HasNoChildren) "/" ' + invalid]
-        assert imap_mailboxes(listing, mutable_only=True) == []
+        assert imap_mutable_mailboxes(listing) == []
         # Reading, moving and the trash lookup read such a name as before: the line stays well formed.
         assert [wire for _, wire in imap_mailboxes(listing)] == ["Plain"]
-        assert [(name, well_formed) for _, _, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
+        assert [(name, well_formed) for _, _, name, well_formed in imap_listing_entries(listing)] == [
             ("Plain", True)]
 
 
@@ -149,7 +180,7 @@ def test_imap_nil_delimiter_stays_valid_for_a_flat_namespace():
         b'(\\HasNoChildren) "/" "Plain"',
     ]
     # NIL is a valid answer, so the listing still establishes which mailboxes are safe to change.
-    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Flat", "Plain"]
+    assert [wire for _, wire in imap_mutable_mailboxes(listing)] == ["Flat", "Plain"]
 
 
 async def test_imap_rename_and_delete_of_a_flat_mailbox_still_reach_the_provider(store, fake_store, monkeypatch):

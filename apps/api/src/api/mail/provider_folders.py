@@ -255,76 +255,6 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
 _FLAG_ATOM = re.compile(rb"\\?[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
 
 
-# The mailbox name of a LIST answer: a quoted string, a literal marker or an atom. Extension data
-# (RFC 5258, e.g. ``("CHILDINFO" ("SUBSCRIBED"))``) may follow it and is not part of the name.
-_LIST_NAME = rb'("(?:[^"\\]|\\.)*"|\{\d+\+?\}|[^\s"]+)'
-# One LIST answer line: attributes, delimiter, the name position and whatever follows it.
-_LIST_LINE = re.compile(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+' + _LIST_NAME + rb'(\s.*)?')
-
-
-# The hierarchy delimiter of a LIST answer is one quoted character (RFC 3501 QUOTED-CHAR: one
-# ASCII character, where only ``"`` and ``\`` are written with a backslash) or NIL.
-_LIST_DELIMITER = re.compile(rb'"(?:[^"\\\x00\r\n\x80-\xff]|\\["\\])"')
-
-
-def _list_delimiter(raw: bytes) -> tuple[str | None, bool]:
-    """The hierarchy delimiter of a matched LIST line, and whether the line establishes it.
-
-    NIL is valid and stands for a flat namespace. Any other delimiter must be exactly one
-    character: an empty or longer string, or one that is not ASCII, does not say which mailbox
-    lies below which, so it is answered as ``None`` and not established.
-    """
-    if raw == b"NIL":
-        return None, True
-    if not _LIST_DELIMITER.fullmatch(raw):
-        return None, False
-    return raw[-2:-1].decode("ascii"), True
-
-
-# A quoted mailbox name (RFC 3501 quoted): a backslash stands only before ``"`` or ``\``.
-_LIST_QUOTED_NAME = re.compile(rb'"(?:[^"\\]|\\["\\])*"')
-
-
-def _hierarchy_established(listing: list) -> bool:
-    """Whether every LIST line that parses says exactly where its mailbox lies in the hierarchy.
-
-    That needs a valid hierarchy delimiter and, for a quoted name, only valid escapes. Any
-    other escape, as in ``"Mail\\Sent"`` for a mailbox below ``Mail`` on a server whose
-    delimiter is the backslash, leaves open whether the backslash belongs to the name:
-    dropping it would record the mailbox as ``MailSent``, outside its parent.
-
-    Only a rename or delete of a mailbox asks this, because it also changes the mailboxes
-    below. Resolving a mailbox by its role or name does not depend on the hierarchy.
-    """
-    for line in listing:
-        if isinstance(line, tuple):
-            line = line[0]
-        if not isinstance(line, bytes) or not (head := _LIST_LINE.fullmatch(line)):
-            continue
-        if not _list_delimiter(head[2])[1]:
-            return False
-        if head[3].startswith(b'"') and not _LIST_QUOTED_NAME.fullmatch(head[3]):
-            return False
-    return True
-
-
-def _list_name(head: re.Match[bytes], literal: bytes | None) -> tuple[bytes, bool]:
-    """The raw mailbox name of a matched LIST line, and whether the line establishes it.
-
-    imaplib hands over a line that ends in a literal marker as ``(line, literal)``. The literal
-    is the name only when its marker stands in the name position, so that the line ends there.
-    A literal further right belongs to extension data: the name is then the token in the name
-    position, and the line does not establish it, because what follows is not interpreted. The
-    same holds when anything other than parenthesized extension data follows the name.
-    """
-    token, tail = head[3], head[4] or b""
-    marker = re.fullmatch(rb"\{(\d+)\+?\}", token)
-    if literal is not None and marker and not tail:
-        return literal, len(literal) == int(marker[1])
-    name = re.sub(rb"\\(.)", rb"\1", token[1:-1]) if token.startswith(b'"') else token
-    return name, literal is None and not marker and re.fullmatch(rb"\s*(?:\(.*\))?\s*", tail) is not None
-
-
 def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None, bool]]:
     """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name, well_formed)``.
 
@@ -337,18 +267,9 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     ``well_formed`` is false when the line does not parse as a LIST answer at all or its
     attribute list carries a token that is not a single flag atom — for example
     ``(\\Trash\\HasNoChildren)``, where two flags are merged into one invalid atom and the
-    ``\\Trash`` designation would be missed. It is also false when the line does not
-    establish its name (:func:`_list_name`): a literal that is not in the name position, or
-    anything other than extension data after the name. A destructive caller refuses such a
-    listing instead of falling back to another mailbox. Any quoted delimiter is reported as
-    it stands and leaves the line well formed: which mailbox a role or name designates does
-    not depend on the hierarchy, and only a mailbox rename or delete judges the delimiter
-    (:func:`imap_mailboxes` with ``mutable_only``). The same holds for a backslash before
-    anything other than ``"`` or ``\\`` in a quoted name: it is dropped here as before, and
-    only a mailbox rename or delete refuses it. Blank fragments that imaplib appends
-    after a literal, and ``None`` when no untagged answer arrived, are not entries and are
-    skipped; what follows a literal on the same answer is kept as an entry that is not well
-    formed.
+    ``\\Trash`` designation would be missed. A destructive caller refuses such a listing
+    instead of falling back to another mailbox. Blank fragments that imaplib appends after
+    a literal, and ``None`` when no untagged answer arrived, are not entries and are skipped.
     """
     entries = []
     for line in listing:
@@ -359,7 +280,7 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
             # None (no untagged answer) or the blank trailer imaplib appends after a
             # literal: not a LIST entry.
             continue
-        head = _LIST_LINE.fullmatch(line)
+        head = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
         flags_match = re.match(rb"\(([^)]*)\)", line)
         raw_flags = flags_match[1] if flags_match else None
         flags = raw_flags.decode("ascii", "replace").lower().split() if raw_flags is not None else []
@@ -375,70 +296,143 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
             delimiter = re.sub(rb"\\(.)", rb"\1", raw_delimiter[1:-1]).decode("ascii", "replace")
         else:
             delimiter = None
-        raw, established = _list_name(head, literal)
+        raw = literal if literal is not None else head[3]
+        if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = re.sub(rb"\\(.)", rb"\1", raw[1:-1])
         try:
             name = raw.decode("ascii") if raw and not any(c < 32 or c >= 127 for c in raw) else None
         except UnicodeDecodeError:
             name = None
-        entries.append((flags, delimiter, name, well_formed and established))
+        entries.append((flags, delimiter, name, well_formed))
     return entries
 
 
-def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
+def imap_mailboxes(listing: list) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals.
 
-    ``mutable_only`` answers only the mailboxes this listing establishes as safe to rename or
-    delete: no system mailbox and no mailbox that contains one. Every line counts for that. A
-    line that is not well formed (:func:`imap_listing_entries`), or whose name is empty or not
-    printable ASCII, may be a system mailbox below any parent; so may one whose hierarchy
-    delimiter is not valid (:func:`_list_delimiter`), because "below" is judged by that
-    delimiter, and one whose quoted name carries a backslash before anything other than ``"``
-    or ``\\`` (:func:`_hierarchy_established`), because the name is then a guess. Such a
-    listing establishes nothing, so no mailbox is answered and nothing is guessed. NIL is a
-    valid delimiter: the mailbox lies in a flat namespace and has no parent. The delimiter and
-    the escapes are judged here and nowhere else: without ``mutable_only`` an unusual one
-    changes nothing.
+    Which mailbox may be renamed or deleted is not decided here: see :func:`imap_mutable_mailboxes`.
     """
-    if mutable_only and (not _hierarchy_established(listing) or any(
-            not well_formed or name is None for _, _, name, well_formed in imap_listing_entries(listing))):
-        return []
     parsed = []
-    system: list[tuple[str, str | None]] = []
     for line in listing:
         literal = None
         if isinstance(line, tuple):
             line, literal = line
         if not isinstance(line, bytes):
             continue
-        match = _LIST_LINE.fullmatch(line)
+        match = re.fullmatch(rb'\(([^)]*)\)\s+(?:"(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
         if not match:
             continue
         flags = match[1].decode("ascii").lower().split()
-        # With mutable_only every delimiter is valid here: the check above refused any other listing.
-        entry_delimiter, _ = _list_delimiter(match[2])
-        raw, _ = _list_name(match, literal)
-        if not raw or any(c < 32 or c >= 127 for c in raw):
+        raw = literal if literal is not None else match[2]
+        if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
+            raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
+        if not raw or any(c < 32 or c >= 127 for c in raw) or {"\\noselect", "\\nonexistent"}.intersection(flags):
             continue
         wire = raw.decode("ascii")
-        if mutable_only:
-            # Match decoded names only at the root or in common provider namespaces.
-            # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
-            name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
-            if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
-                system.append((wire, entry_delimiter))
-                continue
-        if {"\\noselect", "\\nonexistent"}.intersection(flags):
-            continue
         parsed.append((flags, wire))
-    if mutable_only and system:
-        # Renaming or deleting a parent also renames or deletes the mailboxes below it, so a
-        # mailbox that contains a system mailbox is as protected as the system mailbox itself.
-        def contains_system(wire: str) -> bool:
-            # Each system mailbox is judged by the delimiter of its own namespace.
-            return any(delim is not None and other.startswith(wire + delim) for other, delim in system)
-
-        parsed = [(flags, wire) for flags, wire in parsed if not contains_system(wire)]
     return parsed
+
+
+# Renaming or deleting a mailbox also changes every mailbox below it. That decision therefore
+# reads a LIST answer with its own, stricter line grammar. The readers above serve reading,
+# moving, duplicate checks and the trash lookup; they do not use it and read an answer as they
+# always did.
+#
+# One LIST answer line (RFC 3501 mailbox-list): the attributes, the hierarchy delimiter, the name
+# position and what follows it.
+_MUTABLE_LIST_LINE = re.compile(
+    rb'\((?P<flags>[^)]*)\)\s+'
+    # NIL, or one QUOTED-CHAR: a single ASCII character, where only ``"`` and ``\`` are written
+    # with a backslash.
+    rb'(?:NIL|"(?P<delimiter>[^"\\\x00\r\n\x80-\xff]|\\["\\])")\s+'
+    # A quoted string with those two escapes only, a literal marker, or an atom.
+    rb'(?:"(?P<quoted>(?:[^"\\]|\\["\\])*)"|\{(?P<literal>\d+)\+?\}|(?P<atom>[^\s"]+))'
+    rb'(?P<tail>\s.*)?'
+)
+# What may follow the name: parenthesized extension data (RFC 5258, e.g.
+# ``("CHILDINFO" ("SUBSCRIBED"))``). It is not interpreted.
+_LIST_EXTENSION_DATA = re.compile(rb"\s*(?:\(.*\))?\s*")
+
+
+def _mutable_list_entry(line: bytes, literal: object) -> tuple[list[str], str | None, str] | None:
+    """Read one LIST line for a rename or delete: ``(flags, delimiter, name)``, or ``None``.
+
+    ``None`` means the line does not establish which mailbox it names or where that mailbox
+    lies in the hierarchy:
+
+    - the attribute list carries a token that is not a single flag atom, as in
+      ``(\\Sent\\HasNoChildren)``, which would hide the role;
+    - the delimiter is neither NIL nor exactly one ASCII character, as in ``""`` or ``"//"``,
+      so it does not say which mailbox lies below which;
+    - a quoted name carries a backslash before anything other than ``"`` or ``\\``, as in
+      ``"Mail\\Sent"`` on a server whose delimiter is the backslash: dropping it would record
+      the mailbox as ``MailSent``, outside its parent;
+    - the name is empty or not printable ASCII;
+    - a literal stands anywhere but in the name position, or does not have the announced
+      length. imaplib hands over a line that ends in a literal marker as ``(line, literal)``,
+      so the literal is the name only when the line ends at a marker in the name position. A
+      literal further right belongs to extension data;
+    - anything other than parenthesized extension data follows the name.
+
+    ``delimiter`` is ``None`` for NIL: that mailbox lies in a flat namespace and has no parent.
+    """
+    match = _MUTABLE_LIST_LINE.fullmatch(line)
+    if not match or not all(_FLAG_ATOM.fullmatch(token) for token in match["flags"].split()):
+        return None
+    tail = match["tail"] or b""
+    if match["literal"] is not None:
+        if not isinstance(literal, bytes) or tail or len(literal) != int(match["literal"]):
+            return None
+        raw = literal
+    elif literal is not None or not _LIST_EXTENSION_DATA.fullmatch(tail):
+        return None
+    elif match["quoted"] is not None:
+        raw = re.sub(rb'\\(.)', rb'\1', match["quoted"])
+    else:
+        raw = match["atom"]
+    if not raw or any(c < 32 or c >= 127 for c in raw):
+        return None
+    delimiter = match["delimiter"]
+    return (match["flags"].decode("ascii").lower().split(),
+            delimiter[-1:].decode("ascii") if delimiter else None, raw.decode("ascii"))
+
+
+def imap_mutable_mailboxes(listing: list) -> list[tuple[list[str], str]]:
+    """The selectable mailboxes a LIST answer establishes as safe to rename or delete.
+
+    That is no system mailbox and no mailbox that contains one. Every line of the answer counts
+    for it: a line that :func:`_mutable_list_entry` does not read with certainty may be a
+    system mailbox below any parent. The answer then establishes nothing, so no mailbox is
+    answered and nothing is guessed.
+    """
+    entries = []
+    for line in listing:
+        literal = None
+        if isinstance(line, tuple):
+            line, literal = line
+        elif not line:
+            # None (no untagged answer) or the blank trailer imaplib appends after a literal:
+            # not a LIST entry.
+            continue
+        entry = _mutable_list_entry(line, literal) if isinstance(line, bytes) else None
+        if entry is None:
+            return []
+        entries.append(entry)
+    candidates = []
+    system: list[tuple[str, str | None]] = []
+    for flags, delimiter, wire in entries:
+        # Match decoded names only at the root or in common provider namespaces.
+        # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
+        name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
+        if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
+            system.append((wire, delimiter))
+        elif not {"\\noselect", "\\nonexistent"}.intersection(flags):
+            candidates.append((flags, wire))
+    # Renaming or deleting a mailbox also renames or deletes the mailboxes below it, so one that
+    # contains a system mailbox is as protected as the system mailbox itself. Each system mailbox
+    # is judged by the delimiter of its own namespace.
+    return [(flags, wire) for flags, wire in candidates
+            if not any(delimiter is not None and other.startswith(wire + delimiter) for other, delimiter in system)]
 
 
 def imap_display_name(wire: str) -> str:

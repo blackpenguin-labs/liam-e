@@ -107,9 +107,10 @@ delimiter that is not exactly one ASCII character, such as `""` or `"//"`, a quo
 a backslash before anything other than `"` or `\`, such as `"Mail\Sent"`), the listing
 offers nothing to rename or delete, and a confirmed card fails without a provider change.
 `NIL` stays a valid delimiter: that mailbox lies in a flat namespace and has no parent.
-The delimiter rule and the escape rule belong to rename and delete alone; the trash lookup for
-permanent deletion applies neither and drops such a backslash as before. These restrictions
-leave reading, moving and duplicate checks unchanged.
+This reading of a `LIST` answer belongs to rename and delete alone and has its own parser
+(`imap_mutable_mailboxes`). Reading, moving, duplicate checks and the trash lookup for permanent
+deletion and empty trash keep their own readers (`imap_mailboxes`, `imap_listing_entries`), so
+none of these rules applies to them: an unrelated row of that kind refuses no deletion.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and
@@ -241,16 +242,13 @@ explicitly (`LIST ... RETURN (SPECIAL-USE)` with the SPECIAL-USE capability, `XL
 servers, sent as a raw command line because imaplib's command table omits `XLIST`; a rejected or
 failed role discovery refuses) and resolves the trash mailbox as a positive rule: only the
 mailbox the server marks `\Trash` is used — a `\Trash` entry that is not selectable, has a NIL
-delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed or
-whose name is not established (a literal outside the name position, anything other than
-extension data after the name) refuses the whole listing (two flags merged into one atom, as in
-`\Trash\HasNoChildren`, would otherwise hide the `\Trash` designation and send the deletion to
-another mailbox; the blank trailers imaplib appends after a literal are not entries; a quoted
-hierarchy delimiter that is not one character, such as `""` or `"//"`, refuses nothing, because
-the trash is resolved by role or name and not by its place in the hierarchy) — and when
-the server marks none, the known trash name is used only on a plain LIST server and only if that
-mailbox carries nothing but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`,
-`\Unmarked`, `\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
+delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed
+refuses the whole listing (two flags merged into one atom, as in `\Trash\HasNoChildren`, would
+otherwise hide the `\Trash` designation and send the deletion to another mailbox; the blank
+trailers imaplib appends after a literal are not entries) — and when the server marks none, the
+known trash name is used only on a plain LIST server and only if that mailbox carries nothing
+but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked`,
+`\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
 `\Trash`, the designation may have been removed, and the deletion is refused; any other flag
 refuses too. The move paths keep their own, weaker name fallback.
 
