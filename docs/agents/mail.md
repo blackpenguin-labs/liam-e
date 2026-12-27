@@ -365,7 +365,10 @@ date; there is no relevance ranking.
 in the agent read list. HTML has its own version and state; only INBOX rows are backfilled by
 the existing provider readers, with retry backoff and identity/revision checks. Archived rows
 remain pending until restored to INBOX. Text search, insights, chat and speech use `body_text`.
-The web view sanitizes HTML and uses a scriptless opaque-origin sandbox; remote images are off
+The web view sanitizes HTML and uses a scriptless opaque-origin sandbox. Inline layout and
+typography styles and legacy presentation attributes survive (sender stylesheets and positioning do
+not), and fixed widths above 320 px become maximum widths so a phone does not cut the message off.
+Remote images are off
 until explicitly enabled for that view, and CID images are placeholders. Dark appearance adapts
 inline colours and accepts only literal colour declarations in simple dark-media selectors;
 the original light view is available per message without persisting the choice.
