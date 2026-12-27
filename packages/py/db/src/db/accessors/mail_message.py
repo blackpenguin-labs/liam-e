@@ -327,6 +327,48 @@ async def setup_counts(account_ids: list[str]) -> dict[str, int]:
         return {account_id: count for account_id, count in await session.execute(stmt)}
 
 
+@dataclass(frozen=True)
+class SetupSentMail:
+    id: str
+    text: str
+    html: str | None
+    html_status: str
+    reply_or_forward: bool = False
+
+
+def _setup_sent_scope():
+    sender = func.lower(func.btrim(MailMessage.sender_address))
+    address = func.lower(func.btrim(MailAccount.email_address))
+    return (MailMessage.account_id == MailAccount.id, MailMessage.folder == "SENT",
+            MailMessage.unverified_connector.is_(False), sender != "", sender == address)
+
+
+async def setup_sent_accounts(account_ids: list[str]) -> set[str]:
+    if not account_ids:
+        return set()
+    stmt = select(MailAccount.id).where(
+        MailAccount.id.in_(account_ids), exists(select(MailMessage.id).where(*_setup_sent_scope())),
+    )
+    async with get_session_maker()() as session:
+        return set((await session.scalars(stmt)).all())
+
+
+async def setup_sent_mail(account_id: str, *, limit: int, text_chars: int, html_chars: int) -> list[SetupSentMail]:
+    """Only indexed Sent rows from the account's own address, excluding unverified copies."""
+    stmt = (
+        select(MailMessage.id, func.left(MailMessage.body_text, text_chars),
+               func.left(MailMessage.body_html, html_chars), MailMessage.html_status,
+               or_(MailMessage.references != "",
+                   MailMessage.subject.op("~*")("^[[:space:]]*(re|aw|sv|fwd?|wg|tr)[[:space:]]*:")))
+        .join(MailAccount, MailAccount.id == MailMessage.account_id)
+        .where(MailAccount.id == account_id, *_setup_sent_scope())
+        .order_by(MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc())
+        .limit(limit)
+    )
+    async with get_session_maker()() as session:
+        return [SetupSentMail(*row) for row in await session.execute(stmt)]
+
+
 _GMAIL_LABELS = ("INBOX", "UNREAD", "STARRED", "IMPORTANT", "SENT", "DRAFT", "TRASH", "SPAM", "CHAT", "ALL", "ARCHIVE")
 _SETUP_CANDIDATE_LIMIT = 30
 

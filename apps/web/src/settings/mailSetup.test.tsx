@@ -1,6 +1,7 @@
 // i18n-exempt: API paths and synthetic fixtures.
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
 import type { MailSetup as SetupResponse } from '../api/generated/types.gen'
@@ -13,7 +14,7 @@ const originalFetch = globalThis.fetch, originalConfig = api.getConfig()
 afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(originalConfig) })
 
 const fixture: SetupResponse = {
-  accounts: [{ id: 'one', name: 'Work', count: 7 }, { id: 'empty', name: 'Empty', count: 0 }],
+  accounts: [{ id: 'one', name: 'Work', count: 7, has_sent_mail: true }, { id: 'empty', name: 'Empty', count: 0, has_sent_mail: false }],
   destinations: [
     { kind: 'folder', name: 'example.org', reason: 'sender_domain', count: 4 },
     { kind: 'label', name: 'Newsletter', reason: 'newsletter', count: 2 },
@@ -27,22 +28,35 @@ const fixture: SetupResponse = {
   ],
 }
 
-function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response) {
+const analysisPath = '/api/v1/settings/setup/preferences'
+const preferencesPath = '/api/v1/preferences'
+const existing = { id: 'existing', scope: 'one', key: 'signature', value: 'Regards\nAlex\nExample', status: 'active' }
+
+function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response, initial = [existing]) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
   const methods: string[] = []
   const writes: [string, Record<string, unknown>][] = []
+  const preferences = [...initial]
   globalThis.fetch = (async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init)
     const url = new URL(request.url)
     methods.push(`${request.method} ${url.pathname}${url.search}`)
-    if (request.method === 'GET') return Response.json(url.searchParams.has('analyse')
-      ? fixture : { accounts: fixture.accounts, destinations: [], rules: [] })
+    if (request.method === 'GET') {
+      if (url.pathname === preferencesPath) return Response.json(preferences)
+      if (url.pathname === '/api/v1/settings') return Response.json({ personalization: {
+        recipient: { id: 'mistral', provider: 'mistral' }, use_preferences: false, suggest_preferences: false, version: 1,
+      } })
+      return Response.json(url.searchParams.has('analyse') ? fixture : { accounts: fixture.accounts, destinations: [], rules: [] })
+    }
     const body = await request.json() as Record<string, unknown>
     writes.push([url.pathname, body])
-    return post(url.pathname, body)
+    const response = post(url.pathname, body)
+    if (url.pathname === preferencesPath && response.ok) preferences.push(await response.clone().json())
+    return response
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><I18nProvider locale={locale}><MailSetup /></I18nProvider></QueryClientProvider>)
+  const router = createRouter({ routeTree: createRootRoute({ component: MailSetup }), history: createMemoryHistory() })
+  render(<QueryClientProvider client={client}><I18nProvider locale={locale}><RouterProvider router={router} /></I18nProvider></QueryClientProvider>)
   return { methods, writes }
 }
 
@@ -52,7 +66,7 @@ test.each([['de', de], ['en', en]] as const)('opens read-only and creates exactl
   const { methods, writes } = open(locale, path => Response.json({ id: path === folders ? 'new-folder' : 'new-rule' }))
   await screen.findByText(t.member('Work', t.count(7)))
   expect(screen.getByText(t.member('Empty', t.count(0)))).toBeTruthy()
-  expect(methods).toEqual(['GET /api/v1/settings/setup'])
+  expect(methods.sort()).toEqual(['GET /api/v1/preferences', 'GET /api/v1/settings', 'GET /api/v1/settings/setup'])
   expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
   fireEvent.click(screen.getByRole('button', { name: t.analyse }))
   expect(await screen.findAllByText(t.sender_domain(t.count(4), 'example.org'))).toHaveLength(2)
@@ -76,6 +90,88 @@ test.each([['de', de], ['en', en]] as const)('opens read-only and creates exactl
     [folders, { name: 'Projects', kind: 'folder' }],
     [rules, { name: 'File projects', sender_domain: ['example.org'], folder_id: 'new-folder' }],
   ])
+})
+
+const style = {
+  accounts: [
+    { account_id: 'one', sample: 'ready', suggestions: [
+      { key: 'salutation', value: 'Hello,', source_message_id: 'sent-one' },
+      { key: 'signature', value: 'Cheers\nAlex', source_message_id: 'sent-one' },
+    ] },
+    { account_id: 'empty', sample: 'empty', suggestions: [] },
+  ],
+  answer_length: 'short',
+}
+
+test.each([['de', de], ['en', en]] as const)('names the recipient, then saves only checked and edited values (%s)', async (locale, texts) => {
+  const t = texts.mailSetupPreferences, p = texts.preferences
+  const { writes } = open(locale, (path, body) => path === analysisPath
+    ? Response.json(style) : Response.json({ ...body, id: 'created', status: 'active' }))
+  await screen.findByText(t.transfer(p.recipientMistral))
+  expect(await screen.findByText(t.empty('Empty'))).toBeTruthy()
+  expect(await screen.findByText(existing.value.replaceAll('\n', ' '))).toBeTruthy()
+  expect(screen.getByRole('link', { name: t.settings }).getAttribute('href')).toBe('/settings/preferences')
+  expect(writes).toEqual([])
+
+  const analyse = screen.getByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  const label = t.field(p.keys.salutation, 'Work')
+  const greeting = await screen.findByRole<HTMLInputElement>('checkbox', { name: t.select(label) })
+  const length = screen.getByRole<HTMLInputElement>('checkbox', { name: t.select(t.field(p.keys.answer_length, p.global)) })
+  expect(greeting.checked).toBe(false)
+  expect(length.checked).toBe(false)
+  expect(screen.queryByRole('textbox', { name: t.field(p.keys.signature, 'Work') })).toBeNull()
+  expect(screen.getByRole('link', { name: t.sourceFor(label) }).getAttribute('href')).toBe('/mail/sent-one')
+  expect(writes).toEqual([[analysisPath, { recipient: 'mistral' }]])
+  fireEvent.change(screen.getByRole('textbox', { name: label }), { target: { value: 'Hello everyone,' } })
+  fireEvent.click(greeting)
+  fireEvent.click(screen.getByRole('button', { name: t.save }))
+  await screen.findByText(t.saved(1))
+  expect(screen.getByText('Hello everyone,')).toBeTruthy()
+  expect(writes).toEqual([
+    [analysisPath, { recipient: 'mistral' }],
+    [preferencesPath, { key: 'salutation', scope: 'one', value: 'Hello everyone,' }],
+  ])
+})
+
+test('a failed model request leaves filing analysis and previously saved preferences available', async () => {
+  const { writes } = open('en', () => Response.json({}, { status: 504 }))
+  const t = en.mailSetupPreferences, filing = en.mailSetup
+  await screen.findByText(t.transfer(en.preferences.recipientMistral))
+  const analyse = screen.getByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  await screen.findByText(t.analysisError)
+  expect(await screen.findByText(existing.value.replaceAll('\n', ' '))).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: filing.analyse }))
+  expect(await screen.findAllByText(filing.sender_domain(filing.count(4), 'example.org'))).toHaveLength(2)
+  expect(writes).toEqual([[analysisPath, { recipient: 'mistral' }]])
+})
+
+test('a partial save retries only the selected preference still missing', async () => {
+  const t = en.mailSetupPreferences
+  let reject = true
+  const { writes } = open('en', (path, body) => {
+    if (path === analysisPath) return Response.json(style)
+    if (body.key === 'signature' && reject) return Response.json({}, { status: 409 })
+    return Response.json({ ...body, id: body.key, status: 'active' })
+  }, [])
+  const analyse = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  fireEvent.click(await screen.findByRole('checkbox', { name: t.select(t.field(en.preferences.keys.salutation, 'Work')) }))
+  const signature = t.field(en.preferences.keys.signature, 'Work')
+  fireEvent.click(screen.getByRole('checkbox', { name: t.select(signature) }))
+  fireEvent.click(screen.getByRole('button', { name: t.save }))
+  await screen.findByText(t.saveError)
+  expect(screen.getByText('Hello,')).toBeTruthy()
+  await waitFor(() => expect(screen.getByRole('button', { name: t.save })).toHaveProperty('disabled', false))
+  reject = false
+  fireEvent.click(screen.getByRole('button', { name: t.save }))
+  await waitFor(() => expect(screen.queryByRole('textbox', { name: signature })).toBeNull())
+  expect(writes.filter(([path]) => path === preferencesPath).map(([, body]) => body.key))
+    .toEqual(['salutation', 'signature', 'signature'])
 })
 
 test('reports individual failures, skips a dependent rule, and retries with the corrected destination', async () => {

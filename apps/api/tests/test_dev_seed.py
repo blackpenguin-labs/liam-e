@@ -185,7 +185,7 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
         seeded = [row for row in chats.values() if row.conversation_id != outsider_conversation.id]
         assert seeded and all(row.context_id in contexts for row in seeded)
         assert all(contexts[row.context_id].conversation_id == row.conversation_id for row in seeded)
-        assert (result.accounts, result.mails, result.unread, result.insights, result.conversations, result.proposals) == (4, 67, 47, 1, 5, 2)
+        assert (result.accounts, result.mails, result.unread, result.insights, result.conversations, result.proposals) == (4, 69, 47, 1, 5, 2)
         assert skill_card.await_args.args[0].id == dev_seed.seed_id("conversation", "skill-offene-rechnungen")
         assert len(conversations) == 6
         assert len(chats) == 8
@@ -220,7 +220,8 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
         assert all(fake_store.messages[mail_id].account_id != connector for mail_id in extras.mails)
         assert conversations[first_id].updated_at == datetime(2026, 11, 13, 7, 57, tzinfo=UTC)
         assert len(fake_store.accounts) == 5
-        assert len(fake_store.messages) == 68
+        assert len(fake_store.messages) == 70
+        assert sum(mail.folder == "SENT" for mail in fake_store.messages.values()) == 2
         assert len(insights) == 1
         assert sum(not mail.is_read and mail.folder == "INBOX" for mail in fake_store.messages.values() if mail.id != "other-mail") == 47
         assert fake_store.states[dev_seed.seed_id("account", "arbeit")].last_error == "auth_expired"

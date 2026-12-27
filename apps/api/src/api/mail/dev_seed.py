@@ -219,6 +219,21 @@ async def seed(now: datetime | None = None) -> SeedResult:
                 list_unsubscribe=f"<mailto:abmelden@{slug}.example>", is_read=read,
                 internal_date=(local_now - timedelta(days=5 + 115 * index / 59)).astimezone(UTC)))
             index += 1
+    for key, subject, body in (
+        ("arbeit", "Termin für die Besprechung",
+         "Guten Tag,\n\nder vorgeschlagene Termin passt für mich.\n\n"
+         "Am Montag schrieb das Planungsteam:\n> Ist der Termin für dich möglich?\n\n"
+         "Mit freundlichen Grüßen\nAlex Beispiel"),
+        ("verein", "Hallenplan",
+         "Hallo zusammen,\n\nich bringe den neuen Hallenplan zum nächsten Treffen mit.\n\n"
+         "Viele Grüße\nAlex"),
+    ):
+        account = by_key[key]
+        messages.append(MailMessage(
+            id=seed_id("mail", f"sent-{key}"), provider_uid=f"seed-sent-{key}", account_id=account.id,
+            folder="SENT", sender=account.email_address, sender_address=account.email_address, subject=subject,
+            body_text=body, html_status="absent", internal_date=at(1, "10:00"), is_read=True,
+        ))
     tomorrow = today + timedelta(days=1)
     deadline = tomorrow + timedelta(days=(4 - tomorrow.weekday()) % 7)
     insight = mail_insight.seed_row(id=seed_id("insight", "hausverwaltung-nebenkosten"),

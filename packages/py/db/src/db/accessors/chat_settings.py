@@ -36,8 +36,15 @@ async def get() -> ChatSettings:
 
 async def granted_ids() -> list[str]:
     """The granted accounts a new turn could read right now."""
+    _, ids = await granted_scope()
+    return ids
+
+
+async def granted_scope() -> tuple[int, list[str]]:
+    """Include the grant revision so callers can detect a revoke followed by a re-grant."""
     async with get_session_maker()() as session:
-        return await active_ids(session, (await in_session(session)).account_ids)
+        settings = await in_session(session)
+        return settings.version, await active_ids(session, settings.account_ids)
 
 
 ChatEligibility = Literal["eligible", "inactive", "inbox_only", "awaiting_verification"]
