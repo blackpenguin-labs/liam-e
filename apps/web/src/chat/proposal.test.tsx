@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { useState, type ReactNode } from 'react'
 import * as sdk from '../api/generated/sdk.gen'
 import type { CandidateOut, ChatMessageOut, ProposalResult } from '../api/generated/types.gen'
+import { de } from '../i18n/de'
 import { I18nProvider } from '../i18n/I18n'
 import { startText } from '../settings/routineText'
 import { ProposalCard } from './ProposalCard'
@@ -1100,6 +1101,148 @@ test('a card still running after 15 minutes says the outcome is unknown and keep
   expect(await screen.findByText(/Das Ergebnis ist unbekannt/)).toBeTruthy()
   expect(old.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
   expect(young).not.toBe(old)
+})
+
+const CLAIMED = Date.parse('2026-01-01T10:00:00Z')
+const MINUTE = 60_000
+const UNKNOWN_OUTCOME = /Das Ergebnis ist unbekannt\. Die Aktion läuft seit über 15 Minuten\./
+/** Lets a history read that a timer started arrive before the test goes on. */
+const settle = () => new Promise(resolve => setTimeout(resolve, 0))
+/** A clock the test moves: `advance` runs every timer that comes due on the way, in order. */
+function steppedClock(start: number) {
+  let now = start, next = 0
+  const timers = new Map<number, { fn: () => void; at: number }>()
+  return {
+    now: () => now,
+    setTimeout: (fn: () => void, ms: number) => { const id = ++next; timers.set(id, { fn, at: now + ms }); return id as unknown as ReturnType<typeof setTimeout> },
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => { timers.delete(id as unknown as number) },
+    delays: () => [...timers.values()].map(timer => timer.at - now).sort((a, b) => a - b),
+    advance: async (ms: number) => {
+      const target = now + ms
+      for (;;) {
+        const due = [...timers.entries()].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at)[0]
+        if (!due) break
+        timers.delete(due[0])
+        now = due[1].at
+        await act(async () => { due[1].fn(); await settle() })
+      }
+      now = target
+    },
+  }
+}
+function runningCard(fields: Partial<ChatMessageOut> = {}): ChatMessageOut {
+  return { ...message('running'), claimed_at: new Date(CLAIMED).toISOString(), ...fields }
+}
+
+test('an open page shows the unknown outcome once its card has been running for 15 minutes', async () => {
+  const running = runningCard()
+  const clock = steppedClock(CLAIMED + MINUTE)
+  const loadHistory = mock(async () => [running])
+  const client = setup(running, clock, loadHistory)
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  // Besides the poll, one timer waits for the moment the card has been running for 15 minutes.
+  expect(clock.delays()).toEqual([3_000, 14 * MINUTE])
+  await clock.advance(14 * MINUTE - 1_000)
+  expect(screen.getByText('Wird ausgeführt …')).toBeTruthy()
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  const reads = loadHistory.mock.calls.length
+  await clock.advance(1_000)
+  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  expect(screen.queryByText('Wird ausgeführt …')).toBeNull()
+  // The page had stopped asking: the timer read the card once more, and the stored status is as it was.
+  expect(loadHistory.mock.calls.length).toBe(reads + 1)
+  expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
+  expect(clock.delays()).toEqual([])
+})
+
+test('a timer that fires a little early still shows the unknown outcome', async () => {
+  const running = runningCard()
+  let due: (() => void) | undefined
+  // The time stands still a second before the 15 minutes are over; only the timer says they are.
+  const clock = { now: () => CLAIMED + 15 * MINUTE - 1_000, setTimeout: (fn: () => void, ms: number) => { if (ms === 1_000) due = fn; return 0 as unknown as ReturnType<typeof setTimeout> }, clearTimeout: () => {} }
+  setup(running, clock, async () => [running])
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  await act(async () => { due!(); await settle() })
+  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+})
+
+test('a card that settled while the page no longer asked shows its result, not the unknown outcome', async () => {
+  let stored = runningCard()
+  const clock = steppedClock(CLAIMED)
+  setup(stored, clock, async () => [stored])
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  await clock.advance(2 * MINUTE)
+  // The polls ended after the first minute, so the page does not know yet.
+  stored = message('done', { done: 2 })
+  expect(clock.delays()).toEqual([13 * MINUTE])
+  expect(screen.getByText('Wird ausgeführt …')).toBeTruthy()
+  await clock.advance(13 * MINUTE)
+  expect(await screen.findByText('2 Abmeldungen angefragt.')).toBeTruthy()
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+})
+
+test('a row without a claim time counts from its creation', async () => {
+  const legacy = { ...message('running'), created_at: new Date(CLAIMED).toISOString() }
+  const clock = steppedClock(CLAIMED + 14 * MINUTE)
+  setup(legacy, clock, async () => [legacy])
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  await clock.advance(MINUTE)
+  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  cleanup()
+  // Opened later, the same row says so at once.
+  setup(legacy, steppedClock(CLAIMED + 16 * MINUTE), async () => [legacy])
+  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+})
+
+test('a card whose start cannot be read shows no unknown outcome and sets no timer for it', async () => {
+  const undated = message('running')
+  const clock = steppedClock(CLAIMED + 60 * MINUTE)
+  setup(undated, clock, async () => [undated])
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  expect(clock.delays()).toEqual([3_000])
+  await clock.advance(20 * MINUTE)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+})
+
+test.each([
+  ['Google Tasks', (): ChatMessageOut => runningCard({ proposal: googleCard().proposal }), () => screen.getByRole('button', { name: de.googleTasks.check })],
+  ['calendar', (): ChatMessageOut => runningCard({ proposal: { kind: 'calendar', reason: 'Test', items: [], calendar: { action: 'create', source_id: 'work', timezone: 'UTC', after: { title: 'Review', start_date: '2026-11-21', end_date: '2026-11-22' } } } }), () => screen.getByRole('button', { name: de.calendar.check })],
+  ['search', (): ChatMessageOut => runningCard({ proposal: { kind: 'archive', reason: 'Monatliche Abrechnungen', items: [], search: { accounts: { a: 'mail@example.org' }, folder: 'INBOX', query: 'Abrechnung', match_count: 270 }, result: { done: 50, search_progress: { processed: 50, total: 272, skipped: 0 } } } }), () => screen.getByText(de.proposal.search.progress(50, 272))],
+  ['newer server', (): ChatMessageOut => runningCard({ proposal: { kind: 'later_kind' as never, reason: 'Test', items: [] } }), () => screen.getByText(de.proposal.unsupported)],
+])('a %s card still running after 15 minutes says the outcome is unknown and keeps what it showed', async (_kind, build, own) => {
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [{ id: 'work', name: 'Work', is_active: true, chat_access: 'writable' }] } as never)
+  const card = build()
+  const clock = steppedClock(CLAIMED + 14 * MINUTE)
+  const client = setup(card, clock, async () => [card])
+  await waitFor(() => expect(own()).toBeTruthy())
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  await clock.advance(MINUTE)
+  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  expect(own()).toBeTruthy()
+  expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
+})
+
+test('a search that still makes progress on the open page is at work, not unknown', async () => {
+  const at = (processed: number) => runningCard({ proposal: {
+    kind: 'archive', reason: 'Monatliche Abrechnungen', items: [], search: { accounts: { a: 'mail@example.org' }, folder: 'INBOX', query: 'Abrechnung', match_count: 270 },
+    result: { done: processed, search_progress: { processed, total: 272, skipped: 0 } },
+  } })
+  let stored = at(50)
+  const clock = steppedClock(CLAIMED + 16 * MINUTE)
+  setup(stored, clock, async () => [stored])
+  // Opened late, nothing has shown yet that the search is still at work.
+  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  stored = at(100)
+  await clock.advance(3_000)
+  expect(await screen.findByText(de.proposal.search.progress(100, 272))).toBeTruthy()
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  // No further progress for 15 minutes: the outcome is unknown again.
+  await clock.advance(15 * MINUTE - 1_000)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  await clock.advance(1_000)
+  expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
+  expect(screen.getByText(de.proposal.search.progress(100, 272))).toBeTruthy()
 })
 
 test('a save refused for want of a drafts folder keeps the card open and stops offering the choice', async () => {

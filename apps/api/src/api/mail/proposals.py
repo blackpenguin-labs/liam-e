@@ -10,7 +10,7 @@ import json
 import logging
 from datetime import datetime
 from itertools import batched
-from typing import Annotated, Any, Coroutine, Literal, Sequence
+from typing import Annotated, Any, Awaitable, Callable, Coroutine, Literal, Sequence
 
 from db.accessors import chat_approval as approval_access
 from db.accessors import chat_settings, mail_unsubscribe_attempt as attempts
@@ -692,7 +692,8 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
         raise ProposalSelectionError("selection_invalid")
     mail_ids = {proposal.draft.reply_to_message_id} if proposal.draft.reply_to_message_id else set()
     try:
-        claimed = await message_access.claim_proposal(proposal_id, required_accounts={proposal.draft.account_id}, mail_ids=mail_ids)
+        claimed = await _claimed(message_access.claim_proposal(
+            proposal_id, required_accounts={proposal.draft.account_id}, mail_ids=mail_ids))
     except chat_settings.AccountNotGranted:
         raise ProposalContextRevokedError from None
     if claimed is None:
@@ -708,39 +709,48 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     for attachment in proposal.draft.attachments:
         attachment.selected = attachment.id in selection
     failure: DraftSaveError | None = None
-    updated = None
+    slot_taken = False
     # Until the provider answers, the outcome counts as unknown (also for an interrupted call).
     proposal.result = ProposalResult(failed=[ItemProblem(id="draft", code="draft_save_unconfirmed")])
     status = "failed"
-    try:
-        await _store_draft(proposal.draft)
-        proposal.result = ProposalResult(done=1, draft_saved=True)
-        status = "done"
-    except DraftSaveError as error:
-        failure = error
-    except drafts.DraftUnconfirmedError:
-        logger.warning("draft_save_unconfirmed")
-    finally:
+
+    async def settle() -> ChatMessage | None:
+        nonlocal slot_taken
         if failure is None:
-            updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+            stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
             # The card left the pending state: its browser uploads are released.
             await draft_attachment_access.delete_for_proposal(proposal_id)
-    if failure is not None:
-        if failure.code == "draft_save_unsupported":
-            # No drafts folder was found: the reopened card no longer offers a choice that fails.
-            stored = json.loads(stored_json)
-            stored["draft"]["draft_save_supported"] = False
-            stored_json = json.dumps(stored, ensure_ascii=False)
+            return stored
+        # Certainly nothing was stored: the card is open again, unchanged and with its uploads.
         try:
-            await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="pending", expected_statuses=("running",))
+            return await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="pending", expected_statuses=("running",))
         except IntegrityError:
             # A newer card took the conversation's one open slot while this save ran.
-            await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="cancelled", expected_statuses=("running",))
+            slot_taken = True
+            stored = await message_access.set_proposal(proposal_id, proposal_json=stored_json, proposal_status="cancelled", expected_statuses=("running",))
             await draft_attachment_access.delete_for_proposal(proposal_id)
+            return stored
+
+    async with _Ending(proposal_id, proposal.kind, settle) as ending:
+        try:
+            await _store_draft(proposal.draft)
+            proposal.result = ProposalResult(done=1, draft_saved=True)
+            status = "done"
+        except DraftSaveError as error:
+            if error.code == "draft_save_unsupported":
+                # No drafts folder was found: the reopened card no longer offers a choice that fails.
+                stored = json.loads(stored_json)
+                stored["draft"]["draft_save_supported"] = False
+                stored_json = json.dumps(stored, ensure_ascii=False)
+            failure = error
+        except drafts.DraftUnconfirmedError:
+            logger.warning("draft_save_unconfirmed")
+    if failure is not None:
+        if slot_taken:
             raise ProposalStateError from None
         raise failure
-    assert updated is not None
-    return updated
+    assert ending.stored is not None
+    return ending.stored
 
 
 async def _unsubscribe(item: ProposalItem, result: ProposalResult) -> None:
@@ -778,7 +788,7 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
         raise ProposalStateError
     account_id, _, address = step.id.partition("|")
     try:
-        claimed = await message_access.claim_manual_unsubscribe(message, attempt_id, account_id, address)
+        claimed = await _claimed(message_access.claim_manual_unsubscribe(message, attempt_id, account_id, address))
     except chat_settings.AccountNotGranted:
         raise ProposalContextRevokedError from None
     if not claimed:
@@ -787,12 +797,17 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
         raise ProposalStateError
     result.manual.remove(step)
     result.done += 1
-    result.undo_action_ids.extend(await newsletters.archive_sender(account_id, address))
-    updated = await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(),
-        proposal_status="partial" if result.failed else "done", expected_statuses=("running",))
-    if updated is None:
+
+    async def settle() -> ChatMessage | None:
+        return await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(),
+            proposal_status="partial" if result.failed else "done", expected_statuses=("running",))
+
+    # The claim has taken the step: the card ends with it done, whatever becomes of the archiving.
+    async with _Ending(message.id, proposal.kind, settle) as ending:
+        result.undo_action_ids.extend(await newsletters.archive_sender(account_id, address))
+    if ending.stored is None:
         raise ProposalStateError
-    return updated
+    return ending.stored
 
 
 async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
@@ -1179,9 +1194,9 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
     """Create, rename or delete exactly one folder or label at the provider; nothing local changes on a refusal."""
     assert proposal.provider_destination is not None
     try:
-        claimed = await message_access.claim_proposal(
+        claimed = await _claimed(message_access.claim_proposal(
             message.id, required_accounts={proposal.provider_destination.account_id},
-            **_claim_options(proposal.kind, standing))
+            **_claim_options(proposal.kind, standing)))
     except ProviderActionPermissionMissing:
         raise action_capabilities.permission_missing() from None
     except ProviderActionUnsupported:
@@ -1201,50 +1216,59 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
     proposal.result = result
     status = "failed"
     account_gone = False
-    try:
-        account = await account_access.get_account(destination.account_id)
-        if account is None:
-            raise LookupError("account gone")
-        if destination.action == "create":
-            await action_capabilities.require_action(account, "create_destination")
-            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.name):
-                raise DestinationExistsError(destination.name)
-            created = await provider_destinations.create_destination(account, destination.name, destination.kind)
-            destination.id = created.id
-            destination.name = created.name
-        elif destination.action == "rename":
-            await action_capabilities.require_action(account, "rename_destination")
-            assert destination.new_name is not None
-            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
-                raise DestinationExistsError(destination.new_name)
-            renamed = await provider_destinations.rename_destination(account, destination)
-            destination.id = renamed.id  # name stays the original, new_name carries the new one
-        else:
-            await action_capabilities.require_action(account, "delete_destination")
-            await provider_destinations.delete_destination(account, destination)
-            destination.id = None
-        result.done = 1
-        status = "done"
-    except LookupError as error:
-        if str(error) == "account gone":
-            account_gone = True
-        result.failed.append(ItemProblem(id=message.id, code="account_gone" if account_gone else "destination_gone"))
-    except DestinationExistsError:
-        result.failed.append(ItemProblem(id=message.id, code="destination_exists"))
-    except actions.FolderNotEmptyError:
-        result.failed.append(ItemProblem(id=message.id, code="folder_not_empty"))
-    except actions.ActionUnsupportedError:
-        result.failed.append(ItemProblem(id=message.id, code="action_unsupported"))
-    except write_result.PermissionMissing as error:
-        result.failed.append(ItemProblem(id=message.id, code=error.code))
-    except HTTPException as error:
-        code = error.detail.get("code") if isinstance(error.detail, dict) else None
-        result.failed.append(ItemProblem(id=message.id, code=code if code in (action_capabilities.ERROR_CODE, write_result.PERMISSION_MISSING) else "action_failed"))
-    except Exception as error:
-        logger.warning("%s", type(error).__name__)
-        result.failed.append(ItemProblem(id=message.id, code="provider_failed"))
-    updated = await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(), proposal_status=status)
-    return updated or await _get_proposal(message.id)
+
+    async def settle() -> ChatMessage | None:
+        return await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+
+    def lost() -> None:
+        # Stopped during the provider call: the folder or label may or may not have changed.
+        if not result.done and not result.failed:
+            result.failed.append(ItemProblem(id=message.id, code="interrupted"))
+
+    async with _Ending(message.id, proposal.kind, settle, lost) as ending:
+        try:
+            account = await account_access.get_account(destination.account_id)
+            if account is None:
+                raise LookupError("account gone")
+            if destination.action == "create":
+                await action_capabilities.require_action(account, "create_destination")
+                if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.name):
+                    raise DestinationExistsError(destination.name)
+                created = await provider_destinations.create_destination(account, destination.name, destination.kind)
+                destination.id = created.id
+                destination.name = created.name
+            elif destination.action == "rename":
+                await action_capabilities.require_action(account, "rename_destination")
+                assert destination.new_name is not None
+                if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+                    raise DestinationExistsError(destination.new_name)
+                renamed = await provider_destinations.rename_destination(account, destination)
+                destination.id = renamed.id  # name stays the original, new_name carries the new one
+            else:
+                await action_capabilities.require_action(account, "delete_destination")
+                await provider_destinations.delete_destination(account, destination)
+                destination.id = None
+            result.done = 1
+            status = "done"
+        except LookupError as error:
+            if str(error) == "account gone":
+                account_gone = True
+            result.failed.append(ItemProblem(id=message.id, code="account_gone" if account_gone else "destination_gone"))
+        except DestinationExistsError:
+            result.failed.append(ItemProblem(id=message.id, code="destination_exists"))
+        except actions.FolderNotEmptyError:
+            result.failed.append(ItemProblem(id=message.id, code="folder_not_empty"))
+        except actions.ActionUnsupportedError:
+            result.failed.append(ItemProblem(id=message.id, code="action_unsupported"))
+        except write_result.PermissionMissing as error:
+            result.failed.append(ItemProblem(id=message.id, code=error.code))
+        except HTTPException as error:
+            code = error.detail.get("code") if isinstance(error.detail, dict) else None
+            result.failed.append(ItemProblem(id=message.id, code=code if code in (action_capabilities.ERROR_CODE, write_result.PERMISSION_MISSING) else "action_failed"))
+        except Exception as error:
+            logger.warning("%s", type(error).__name__)
+            result.failed.append(ItemProblem(id=message.id, code="provider_failed"))
+    return ending.stored or await _get_proposal(message.id)
 
 
 async def _confirm_skill(message: ChatMessage, edit: SkillEdit | None) -> ChatMessage:
@@ -1321,6 +1345,10 @@ async def _confirm_skill(message: ChatMessage, edit: SkillEdit | None) -> ChatMe
 async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: bool = False, standing: bool = False) -> ChatMessage:
     command = proposal.google_task
     assert command is not None
+    # The time of this confirmation's own claim, once its checks passed. The claim commits inside
+    # ``google_write.execute`` together with the receipt, or not at all.
+    claim_times: list[datetime | None] = []
+    outcome: google_write.TaskWriteOut | None = None
 
     async def claim(session):
         claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("google_task", standing))
@@ -1338,27 +1366,42 @@ async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: 
         if (scope.get("binding_id") != command.binding_id or scope.get("revision") != command.revision
                 or command.list_id not in scope.get("list_ids", [])):
             raise ProposalContextRevokedError
+        claim_times.append(claimed.claimed_at)
+
+    async def store(result: google_write.TaskWriteOut) -> ChatMessage | None:
+        if standing:
+            proposal.standing_approval = True
+        proposal.result = ProposalResult(done=int(result.status == "done"), google_task=result)
+        return await message_access.set_proposal(
+            message.id, proposal_json=proposal.model_dump_json(),
+            proposal_status="failed" if result.status == "conflict" else result.status,
+            expected_statuses=("running", "unknown"),
+        )
+
+    async def settle() -> ChatMessage | None:
+        if outcome is not None:
+            return await store(outcome)
+        # The write gave no answer (an error or a cancellation). Only a card that still runs under
+        # this very claim is ended, as unknown: its receipt is committed, so its check reads it back.
+        # A claim that was rolled back left the card pending, perhaps for another request by now.
+        current = await message_access.get_message(message.id) if claim_times else None
+        if current is None or current.proposal_status != "running" or current.claimed_at != claim_times[0]:
+            return None
+        return await store(google_write.TaskWriteOut(write_id=message.id, status="unknown", current=None))
 
     try:
         if check:
             if message.proposal_status not in {"running", "unknown"}:
                 raise ProposalStateError
-            outcome = await google_write.check(command.binding_id, command.revision, message.id)
+            updated = await store(await google_write.check(command.binding_id, command.revision, message.id))
         else:
-            outcome = await google_write.execute(command.request(message.id), claim_card=claim)
+            async with _Ending(message.id, proposal.kind, settle) as ending:
+                outcome = await google_write.execute(command.request(message.id), claim_card=claim)
+            updated = ending.stored
     except google_connection.StaleConnection:
         raise refuse(409, "google_tasks_stale", "Check the selected Google Tasks lists and the current task.") from None
     except google_provider.ProviderUnavailable:
         raise refuse(503, "google_tasks_unavailable", "Google Tasks is unavailable. Try again shortly.") from None
-
-    if standing:
-        proposal.standing_approval = True
-    proposal.result = ProposalResult(done=int(outcome.status == "done"), google_task=outcome)
-    status = "failed" if outcome.status == "conflict" else outcome.status
-    updated = await message_access.set_proposal(
-        message.id, proposal_json=proposal.model_dump_json(), proposal_status=status,
-        expected_statuses=("running", "unknown"),
-    )
     return updated or await _get_proposal(message.id)
 
 
@@ -1397,7 +1440,7 @@ async def _unclaimed_outcome(proposal_id: str) -> calendar_writes.WriteOutcome:
 
 async def _confirm_calendar(message: ChatMessage, *, standing: bool = False) -> ChatMessage:
     from db.accessors import calendar_source, calendar_write
-    claimed = await message_access.claim_proposal(message.id, **_claim_options("calendar", standing))
+    claimed = await _claimed(message_access.claim_proposal(message.id, **_claim_options("calendar", standing)))
     if claimed is None:
         current = await message_access.get_message(message.id)
         if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
@@ -1407,33 +1450,46 @@ async def _confirm_calendar(message: ChatMessage, *, standing: bool = False) -> 
     assert proposal is not None and proposal.calendar is not None
     proposal.standing_approval = standing
     command = proposal.calendar
-    try:
-        context = await context_access.get_context(claimed.context_id) if claimed.context_id else None
-        if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
-            raise calendar_writes.WriteError("proposal_context_revoked")
-        if command.source_id not in json.loads(context.calendar_scope_json):
-            raise calendar_writes.WriteError("calendar_out_of_scope", 403)
-        entries = await calendar_source.catalog(ids=[command.source_id])
-        if not entries or calendar_source.chat_access(*entries[0]) != "writable":
-            raise calendar_writes.WriteError("calendar_not_writable", 403)
-        source, _ = entries[0]
-        if source.connection_ref != command.connection_ref:
-            raise calendar_writes.WriteError("reconnect_required")
-        outcome = await calendar_writes.execute(command.request(message.id), write_id=message.id)
-    except calendar_writes.WriteError as error:
-        outcome = calendar_writes.WriteOutcome(write_id=message.id, status="failed", error_code=error.code)
-        if error.code == "calendar_write_conflict":
-            stored = await calendar_write.get(message.id)
-            # A card check may have settled the claim while this confirm was still alive.
-            if (stored is not None and stored.request_hash == calendar_write.ABANDONED_REQUEST_HASH
-                    and stored.source_id == command.source_id and stored.operation == command.action
-                    and stored.status == "not_applied"):
-                outcome = calendar_writes.WriteOutcome(write_id=message.id, status="not_applied", error_code=stored.error_code)
-    except Exception as error:
-        # The write may already have reached the provider. Never release the card for retry.
-        logger.warning("calendar_confirm_failed %s", type(error).__name__)
-        outcome = await _unclaimed_outcome(message.id)
-    return await _store_calendar(message, proposal, outcome)
+    outcome: calendar_writes.WriteOutcome | None = None
+
+    async def settle() -> ChatMessage | None:
+        try:
+            # Without an outcome the confirmation was stopped: the write record says what is known,
+            # and a card it leaves unknown is resolved by its check.
+            return await _store_calendar(message, proposal, outcome or await _unclaimed_outcome(message.id))
+        except ProposalNotFoundError:
+            return None
+
+    async with _Ending(message.id, proposal.kind, settle) as ending:
+        try:
+            context = await context_access.get_context(claimed.context_id) if claimed.context_id else None
+            if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
+                raise calendar_writes.WriteError("proposal_context_revoked")
+            if command.source_id not in json.loads(context.calendar_scope_json):
+                raise calendar_writes.WriteError("calendar_out_of_scope", 403)
+            entries = await calendar_source.catalog(ids=[command.source_id])
+            if not entries or calendar_source.chat_access(*entries[0]) != "writable":
+                raise calendar_writes.WriteError("calendar_not_writable", 403)
+            source, _ = entries[0]
+            if source.connection_ref != command.connection_ref:
+                raise calendar_writes.WriteError("reconnect_required")
+            outcome = await calendar_writes.execute(command.request(message.id), write_id=message.id)
+        except calendar_writes.WriteError as error:
+            outcome = calendar_writes.WriteOutcome(write_id=message.id, status="failed", error_code=error.code)
+            if error.code == "calendar_write_conflict":
+                stored = await calendar_write.get(message.id)
+                # A card check may have settled the claim while this confirm was still alive.
+                if (stored is not None and stored.request_hash == calendar_write.ABANDONED_REQUEST_HASH
+                        and stored.source_id == command.source_id and stored.operation == command.action
+                        and stored.status == "not_applied"):
+                    outcome = calendar_writes.WriteOutcome(write_id=message.id, status="not_applied", error_code=stored.error_code)
+        except Exception as error:
+            # The write may already have reached the provider. Never release the card for retry.
+            logger.warning("calendar_confirm_failed %s", type(error).__name__)
+            outcome = await _unclaimed_outcome(message.id)
+    if ending.stored is None:  # The card vanished concurrently, e.g. with its conversation.
+        raise ProposalNotFoundError
+    return ending.stored
 
 
 async def recheck_calendar_card(proposal_id: str) -> ChatMessage:
@@ -1466,7 +1522,7 @@ async def recheck_calendar_card(proposal_id: str) -> ChatMessage:
 
 async def _claim_mail_card(proposal_id: str, **targets) -> None:
     try:
-        claimed = await message_access.claim_proposal(proposal_id, **targets)
+        claimed = await _claimed(message_access.claim_proposal(proposal_id, **targets))
     except ProviderActionPermissionMissing:
         raise action_capabilities.permission_missing() from None
     except ProviderActionUnsupported:
@@ -1522,58 +1578,73 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
     current = search.matcher == mail_access.SEARCH_MATCHER
     if not current:
         result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
-    try:
-        ids = await mail_access.proposal_search_ids(filters) if current else []
-        progress.total = len(ids)
-        if ids:
-            await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
-                                              proposal_status="running", expected_statuses=("running",))
-    except Exception as error:
-        logger.warning("proposal_search_failed %s", type(error).__name__)
-        result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
-        ids = []
-    command = proposal.filing
-    label_lists: dict[str, dict[str, str]] = {}
-    folder_lists: dict[str, list[ProviderFolder]] = {}
-    for batch in batched(ids, SEARCH_BATCH_SIZE):
+    ids: list[str] = []
+    # Mails of the batch under way whose outcome the result already holds, or that no longer match.
+    settled: set[str] = set()
+
+    async def settle() -> ChatMessage | None:
+        result = proposal.result
+        assert result is not None
+        status = "done" if not result.failed else "partial" if result.done or any(item.outcome for item in result.failed) else "failed"
+        return await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
+                                                 proposal_status=status, expected_statuses=("running",))
+
+    def lost() -> None:
+        # The run broke off outside a batch's own handling: what it did not finish counts as not done.
         result = proposal.result
         assert result is not None and result.search_progress is not None
-        progress = result.search_progress
-        if command is not None:
-            try:
-                command = await _file_search_batch(proposal_id, proposal, command, filters, batch)
-                continue
-            except Exception as error:
-                logger.warning("proposal_search_batch_failed %s", type(error).__name__)
-                code = "folder_not_found" if isinstance(error, ValueError) else "action_failed"
-                result.failed.extend(ItemProblem(id=id, code=code) for id in batch)
-        else:
-            try:
-                matches = await mail_access.proposal_search_ids(filters, ids=batch)
-            except Exception as error:
-                logger.warning("proposal_search_batch_failed %s", type(error).__name__)
-                result.failed.extend(ItemProblem(id=id, code="search_failed") for id in batch)
-            else:
-                progress.skipped += len(batch) - len(matches)
-                mail_targets: set[str] = set()
-                for id in matches:
-                    item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
-                    await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
-        progress.processed += len(batch)
+        result.failed.extend(ItemProblem(id=id, code="interrupted")
+                             for id in ids[result.search_progress.processed:] if id not in settled)
+
+    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending:
         try:
-            await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
-                                              proposal_status="running", expected_statuses=("running",))
+            ids = await mail_access.proposal_search_ids(filters) if current else []
+            progress.total = len(ids)
+            if ids:
+                await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
+                                                  proposal_status="running", expected_statuses=("running",))
         except Exception as error:
-            logger.warning("proposal_search_checkpoint_failed %s", type(error).__name__)
-            result.failed.extend(ItemProblem(id=id, code="interrupted") for id in ids[progress.processed:])
-            break
-    result = proposal.result
-    assert result is not None
-    status = "done" if not result.failed else "partial" if result.done or any(item.outcome for item in result.failed) else "failed"
-    updated = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
-                                               proposal_status=status, expected_statuses=("running",))
-    assert updated is not None
-    return updated
+            logger.warning("proposal_search_failed %s", type(error).__name__)
+            result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
+            ids = []
+        command = proposal.filing
+        label_lists: dict[str, dict[str, str]] = {}
+        folder_lists: dict[str, list[ProviderFolder]] = {}
+        for batch in batched(ids, SEARCH_BATCH_SIZE):
+            result = proposal.result
+            assert result is not None and result.search_progress is not None
+            progress = result.search_progress
+            if command is not None:
+                try:
+                    command = await _file_search_batch(proposal_id, proposal, command, filters, batch)
+                    continue
+                except Exception as error:
+                    logger.warning("proposal_search_batch_failed %s", type(error).__name__)
+                    code = "folder_not_found" if isinstance(error, ValueError) else "action_failed"
+                    result.failed.extend(ItemProblem(id=id, code=code) for id in batch)
+            else:
+                try:
+                    matches = await mail_access.proposal_search_ids(filters, ids=batch)
+                except Exception as error:
+                    logger.warning("proposal_search_batch_failed %s", type(error).__name__)
+                    result.failed.extend(ItemProblem(id=id, code="search_failed") for id in batch)
+                else:
+                    progress.skipped += len(batch) - len(matches)
+                    settled.update(set(batch).difference(matches))
+                    mail_targets: set[str] = set()
+                    for id in matches:
+                        item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
+                        await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
+                        settled.add(id)
+            progress.processed += len(batch)
+            try:
+                await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
+                                                  proposal_status="running", expected_statuses=("running",))
+            except Exception as error:
+                logger.warning("proposal_search_checkpoint_failed %s", type(error).__name__)
+                result.failed.extend(ItemProblem(id=id, code="interrupted") for id in ids[progress.processed:])
+                break
+    return ending.stored or await _get_proposal(proposal_id)
 
 
 async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None = None,
@@ -1683,7 +1754,8 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     proposal.result = result
     proposal.standing_approval = standing
     status = "failed"
-    started: set[str] = set()
+    # The items whose outcome the result holds: done with its undo ID, or failed with its code.
+    recorded: set[str] = set()
 
     def outcome() -> str:
         return "done" if not result.failed else "partial" if result.done or result.manual else "failed"
@@ -1694,7 +1766,20 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         await draft_attachment_access.delete_for_proposal(proposal_id)
         return stored
 
-    try:
+    def lost() -> None:
+        nonlocal status
+        if proposal.kind != "send":
+            # Stopped part-way: what ran keeps its result and undo IDs, the rest counts as not done.
+            # That includes an item that broke off with an error nothing recorded.
+            result.failed.extend(ItemProblem(id=item.id, code="interrupted")
+                                 for item in proposal.items if item.selected and item.id not in recorded)
+            status = outcome()
+        elif not result.done and not result.failed:
+            # The provider may already hold the mail: the card ends with an outcome that is unknown.
+            result.failed.append(ItemProblem(id="draft", code="send_unconfirmed"))
+
+    # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
+    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending:
         for item in proposal.items:
             item.selected = item.id in selected
         if proposal.kind == "send":
@@ -1708,28 +1793,19 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             mail_targets: set[str] = set()
             label_lists: dict[str, dict[str, str]] = {}
             folder_lists: dict[str, list[ProviderFolder]] = {}
+
+            async def apply(item: ProposalItem) -> None:
+                await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
+                recorded.add(item.id)
+
             for item in proposal.items:
                 if item.selected:
-                    started.add(item.id)
                     # A stopped answer ends the run between two items, never inside one: an item
                     # the provider has changed is always recorded with its undo ID.
-                    await _uninterrupted(_apply(item, proposal, result, mail_targets, label_lists, folder_lists))
+                    await _uninterrupted(apply(item))
         status = outcome()
-    except asyncio.CancelledError:
-        if proposal.kind != "send":
-            # Stopped part-way: what ran keeps its result and undo IDs, the rest counts as not done.
-            result.failed.extend(ItemProblem(id=item.id, code="interrupted")
-                                 for item in proposal.items if item.selected and item.id not in started)
-            status = outcome()
-        elif not result.done and not result.failed:
-            # The provider may already hold the mail: the card ends with an outcome that is unknown.
-            result.failed.append(ItemProblem(id="draft", code="send_unconfirmed"))
-        raise
-    finally:
-        # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
-        updated = await _uninterrupted(settle())
-    assert updated is not None
-    return updated
+    assert ending.stored is not None
+    return ending.stored
 
 
 async def _uninterrupted[T](work: Coroutine[Any, Any, T]) -> T:
@@ -1750,6 +1826,86 @@ async def _uninterrupted[T](work: Coroutine[Any, Any, T]) -> T:
     if cancelled:
         raise asyncio.CancelledError
     return value
+
+
+async def _claimed[T](claim: Coroutine[Any, Any, T]) -> T:
+    """Run a claim that commits on its own to its end and hand back its answer, even if the caller
+    is cancelled meanwhile.
+
+    A cancellation that arrives while the claim commits must not leave a card ``running`` that no
+    code ends. It is delivered at the caller's next await instead. After a successful claim that
+    await lies inside the caller's :class:`_Ending` block, which ends the card.
+    """
+    task = asyncio.ensure_future(claim)
+    caller = asyncio.current_task()
+    assert caller is not None
+    stops = 0
+    try:
+        while True:
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    raise
+                stops += 1
+    finally:
+        for _ in range(stops):
+            # Hand each request back unchanged, so a time limit around the caller still counts its own.
+            caller.uncancel()
+            caller.cancel()
+
+
+# Pauses before the final write of a card is tried again. After the last one the failure is logged.
+END_RETRY_DELAYS = (0.5, 2.0)
+
+
+class _Ending:
+    """The one way a card leaves ``running`` after its claim was committed on its own.
+
+    Every confirmation path that commits its claim before the effect (send, draft save, serial
+    mail actions, unsubscribe and its manual step, search, provider folders and labels, calendar,
+    Google Tasks) does the rest inside ``async with _Ending(...)``. A path that keeps claim, effect
+    and result in one transaction needs none: its rollback restores the pending card.
+
+    ``write`` stores the card's final state from what the path holds at that moment and returns
+    the stored row. It runs on every way out of the block: after the work, after an error and
+    after a cancellation. For the last two ``lost`` first records, in the path's own result, that
+    the outcome is unknown. The write runs to its end even when the request is cancelled again
+    meanwhile and is tried again when the database refuses it. When it still fails, that is
+    logged: the card then stays ``running`` and the web app says after 15 minutes that the outcome
+    is unknown. Nothing here ever touches the card of another request.
+    """
+
+    def __init__(self, proposal_id: str, kind: str, write: Callable[[], Awaitable[ChatMessage | None]],
+                 lost: Callable[[], None] | None = None) -> None:
+        self._proposal_id, self._kind, self._write, self._lost = proposal_id, kind, write, lost
+        self.stored: ChatMessage | None = None
+
+    async def __aenter__(self) -> "_Ending":
+        return self
+
+    async def __aexit__(self, error_type, error, traceback) -> None:
+        try:
+            self.stored = await _uninterrupted(self._end(lost=error is not None))
+        except Exception:
+            # The failed write is logged. An error or cancellation of the work itself goes on as it is.
+            if error is None:
+                raise
+
+    async def _end(self, *, lost: bool) -> ChatMessage | None:
+        if lost and self._lost is not None:
+            self._lost()
+        for delay in (*END_RETRY_DELAYS, None):
+            try:
+                return await self._write()
+            except Exception as failure:
+                if delay is None:
+                    logger.error("proposal_end_failed proposal=%s kind=%s error=%s",
+                                 self._proposal_id, self._kind, type(failure).__name__)
+                    raise
+                logger.warning("proposal_end_retry kind=%s error=%s", self._kind, type(failure).__name__)
+                await asyncio.sleep(delay)
+        return None
 
 
 async def confirm_by_standing_approval(message: ChatMessage) -> ChatMessage:

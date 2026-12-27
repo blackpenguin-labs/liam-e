@@ -1316,7 +1316,7 @@ export const en = {
     },
     partialChanged: n => ' ' + plural(n, { one: '# sender changed how to unsubscribe.', other: '# senders changed how to unsubscribe.' }),
     undo: 'Undo', undone: 'Action undone.', cancelled: 'Canceled. Everything stays as it was.', running: 'Applying change …',
-    runningLong: 'The outcome is unknown. The action has been running for over 15 minutes. Check your mailbox to see whether it went through before you try again.',
+    runningLong: 'The outcome is unknown. The action has been running for over 15 minutes. Check with your provider whether it went through before you try again.',
     checkingStatus: 'Checking what happened to the proposal …', statusCheckFailed: 'The proposal status is unavailable right now.', retryStatusCheck: 'Check status again',
     uploading: 'Uploading …', attachmentsUnavailable: 'Attachments are not available for this account.',
     saveDraft: 'Save as draft', draftSaved: 'Draft saved to the account’s drafts folder. Nothing was sent.',

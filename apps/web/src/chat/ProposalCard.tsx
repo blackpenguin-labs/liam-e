@@ -25,6 +25,35 @@ type Clock = { now: () => number; setTimeout: (fn: () => void, ms: number) => Re
 const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) }
 // A card still running after this long shows that its outcome is unknown; its stored status stays.
 const RUNNING_UNKNOWN_MS = 15 * 60_000
+/**
+ * Whether a card, of any kind, still runs `RUNNING_UNKNOWN_MS` after its confirmation began.
+ * The time counts from the claim; a row from before claim times were stored counts from its
+ * creation, and a time that cannot be read shows no hint. Progress that arrives on this page shows
+ * a search still at work, so the time starts again from there. A timer brings the hint to an open
+ * page. That page may have stopped asking long ago, so the timer first reads the card once more:
+ * one that settled meanwhile shows its result instead.
+ */
+function useRunningLong(client: QueryClient, message: ChatMessageOut, clock: Clock) {
+  const running = message.proposal_status === 'running'
+  const processed = message.proposal?.result?.search_progress?.processed
+  const [progress, setProgress] = useState<{ processed?: number; at?: number }>({ processed })
+  if (progress.processed !== processed) setProgress({ processed, at: clock.now() })
+  const claimed = Date.parse(message.claimed_at ?? message.created_at)
+  const since = Math.max(claimed, progress.at ?? claimed)
+  // The start a timer ran out for: a timer that fires a little early still shows the hint.
+  const [reached, setReached] = useState<number>()
+  const conversation = message.conversation_id
+  useEffect(() => {
+    if (!running || Number.isNaN(since)) return
+    const remaining = since + RUNNING_UNKNOWN_MS - clock.now()
+    if (remaining <= 0) return
+    const timer = clock.setTimeout(() => {
+      void client.invalidateQueries({ queryKey: ['history', conversation] }).catch(() => {}).then(() => setReached(since))
+    }, remaining)
+    return () => clock.clearTimeout(timer)
+  }, [client, clock, conversation, running, since])
+  return running && (reached === since || clock.now() - since >= RUNNING_UNKNOWN_MS)
+}
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
@@ -339,6 +368,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const restart = useRestartConversation(current.conversation_id)
   const proposal = current.proposal
   const approval = useStandingApproval(current, !oldGrant)
+  const runningLong = useRunningLong(client, current, clock)
   // Confirmed by a standing approval, without a click on this card.
   const unasked = Boolean(proposal?.standing_approval) && current.proposal_status !== 'pending' && current.proposal_status !== 'cancelled'
   if (unasked && fresh && (current.proposal_status === 'done' || current.proposal_status === 'partial')) cardState(client, current.id).deadline ??= clock.now() + STANDING_UNDO_MS
@@ -488,9 +518,11 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       <Notice tone="info" action={busy ? undefined : { label: texts.controls.cancel, onClick: () => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) } }}>{skillRevoked ? texts.skills.cancelOnly : proposal.kind === 'calendar' ? texts.calendarSettings.cancelOnly : texts.chatAccounts.cancelOnly}</Notice>
       {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
     </>
-    if (!KNOWN_KINDS.has(proposal.kind)) return <Notice tone="info">{texts.proposal.unsupported}</Notice>
+    // Still running after RUNNING_UNKNOWN_MS: the stored status stays, the card of every kind says that the outcome is unknown.
+    const longRunning = runningLong && <Notice tone="info">{texts.proposal.runningLong}</Notice>
+    if (!KNOWN_KINDS.has(proposal.kind)) return <><Notice tone="info">{texts.proposal.unsupported}</Notice>{longRunning}</>
     const unaskedNote = unasked && <StandingApprovalNote carriedOut={current.proposal_status === 'done' || current.proposal_status === 'partial'} />
-    if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={approval.beforeConfirm} onConfirmed={approval.afterConfirm} />{unaskedNote}{approval.outcome}</>
+    if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={approval.beforeConfirm} onConfirmed={approval.afterConfirm} />{longRunning}{unaskedNote}{approval.outcome}</>
     const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}{unaskedNote}{approval.outcome}</div>
     if (proposal.kind === 'google_task') {
       const path = { proposal_id: current.id }
@@ -498,17 +530,16 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         confirm={() => { void apply(() => unwrap(chatProposalConfirm({ path, body: { selected_ids: [] }, throwOnError: true })), true) }}
         cancel={() => { void apply(() => unwrap(chatProposalCancel({ path, throwOnError: true }))) }}
         check={() => { void apply(() => unwrap(chatProposalCheck({ path, throwOnError: true }))) }}
-      />{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}</>
+      />{longRunning}{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}</>
       return current.proposal_status === 'pending' ? card : settled(card)
     }
     if (current.proposal_status === 'running') {
       const progress = proposal.result?.search_progress
-      // Still running after RUNNING_UNKNOWN_MS: the stored status stays, only the hint changes.
-      const claimed = current.claimed_at ? Date.parse(current.claimed_at) : NaN
-      if (!progress && !searchCard && clock.now() - claimed > RUNNING_UNKNOWN_MS) return settled(<Notice tone="info">{texts.proposal.runningLong}</Notice>)
-      return settled(<p className="le-hint" role={searchCard ? 'status' : undefined}>
+      // A search keeps the count it reached; any other card has nothing to show but the hint.
+      if (longRunning && !progress) return settled(longRunning)
+      return settled(<><p className="le-hint" role={searchCard ? 'status' : undefined}>
         {progress ? texts.proposal.search.progress(progress.processed ?? 0, progress.total) : texts.proposal.running}
-      </p>)
+      </p>{longRunning}</>)
     }
     if (current.proposal_status === 'cancelled') return settled(<p className="le-hint">{texts.proposal.cancelled}</p>)
     if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {

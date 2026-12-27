@@ -3,6 +3,7 @@
 Every backend test also asserts the negative: no send endpoint and no SMTP connection is used.
 """
 
+import asyncio
 import base64
 import imaplib
 import json
@@ -691,6 +692,66 @@ async def test_unconfirmed_save_settles_the_card_instead_of_inviting_a_second_dr
         await proposals.save_draft(card.id)
     provider.saved.assert_awaited_once()
     provider.sent.assert_not_awaited()
+
+
+async def test_a_save_stopped_at_the_provider_and_again_while_it_is_stored_ends_as_unconfirmed(store, fake_store, provider, monkeypatch):
+    saving, storing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    set_proposal = proposals.message_access.set_proposal
+
+    async def held_save(*args, **kwargs):
+        saving.set()
+        await asyncio.Event().wait()
+
+    async def slow_store(proposal_id, **changes):
+        storing.set()
+        await release.wait()
+        return await set_proposal(proposal_id, **changes)
+
+    provider.saved.side_effect = held_save
+    monkeypatch.setattr(proposals.message_access, "set_proposal", slow_store)
+    card = await proposals.create_proposal("chat", send_card(store))
+    running = asyncio.ensure_future(proposals.save_draft(card.id))
+    await saving.wait()
+    running.cancel()
+    await storing.wait()
+    # The second stop arrives while the card's result is written: the write still goes through.
+    running.cancel()
+    await asyncio.sleep(0)
+    assert fake_store.rows[card.id].proposal_status == "running"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    row = fake_store.rows[card.id]
+    view = proposals.proposal_view(row)
+    # The provider may hold the draft, so the card neither reopens nor reads as saved.
+    assert row.proposal_status == "failed" and not view.result.draft_saved
+    assert [(problem.id, problem.code) for problem in view.result.failed] == [("draft", "draft_save_unconfirmed")]
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.save_draft(card.id)
+    provider.saved.assert_awaited_once()
+    provider.sent.assert_not_awaited()
+
+
+async def test_a_reopening_that_the_database_refuses_once_is_tried_again(store, fake_store, provider, monkeypatch):
+    monkeypatch.setattr(proposals, "END_RETRY_DELAYS", (0, 0))
+    set_proposal = proposals.message_access.set_proposal
+    attempts = []
+
+    async def refused_once(proposal_id, **changes):
+        attempts.append(changes["proposal_status"])
+        if len(attempts) == 1:
+            raise OSError("test-only")
+        return await set_proposal(proposal_id, **changes)
+
+    monkeypatch.setattr(proposals.message_access, "set_proposal", refused_once)
+    provider.saved.side_effect = refusal(403)
+    card = await proposals.create_proposal("chat", send_card(store))
+    with pytest.raises(proposals.DraftSaveError) as failure:
+        await proposals.save_draft(card.id)
+    # A certain failure still reopens the card, although the first write of that did not go through.
+    assert failure.value.code == "draft_save_failed" and attempts == ["pending", "pending"]
+    assert fake_store.rows[card.id].proposal_status == "pending"
+    provider.saved.assert_awaited_once()
 
 
 async def test_missing_original_or_account_fails_before_the_provider(store, fake_store, provider):

@@ -157,10 +157,25 @@ async def test_a_card_recovered_after_a_cancelled_stream_says_how_it_was_confirm
             await proposals.confirm_by_standing_approval(card.message)
         else:
             await proposals.confirm(card.message.id, selected_ids=[])
-    assert card.message.proposal_status == "running"
+    # The stopped confirmation ends its own card: with a write record the outcome is unknown.
+    assert card.message.proposal_status == "unknown"
+    assert proposals.proposal_view(card.message).result.failed[0].code == "calendar_write_unknown"
     recovered = await proposals.recheck_calendar_card(card.message.id)
     assert recovered.proposal_status == "done"
     assert proposals.proposal_view(recovered).standing_approval is standing
+
+
+async def test_a_confirmation_stopped_before_its_write_record_fails_the_card(card, monkeypatch):
+    # Nothing was dispatched: the card says so instead of staying claimed.
+    from db.accessors import calendar_write
+    async def stopped(request, *, write_id): raise asyncio.CancelledError
+    async def record(_): return None
+    monkeypatch.setattr(writes, "execute", stopped)
+    monkeypatch.setattr(calendar_write, "get", record)
+    with pytest.raises(asyncio.CancelledError):
+        await proposals.confirm(card.message.id, selected_ids=[])
+    assert card.message.proposal_status == "failed"
+    assert proposals.proposal_view(card.message).result.failed[0].code == "calendar_unavailable"
 
 
 async def test_standing_approval_runs_one_write_and_records_it(card, approved_calendar):
