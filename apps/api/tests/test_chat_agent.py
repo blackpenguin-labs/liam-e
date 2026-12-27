@@ -273,7 +273,7 @@ async def test_cards_and_suggestions_arrive_after_text_then_done(store, monkeypa
 async def test_suggestions_drop_questions_and_repeats(store, monkeypatch):
     # A suggestion comes back as the user's next message, so only distinct actions are kept (#342).
     from api.mail import newsletters
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(method='mailto', link='mailto:news@example.test')]))
+    monkeypatch.setattr(newsletters, 'has_usable_route', AsyncMock(return_value=True))
     steps = [{'text': 'Antwort entwerfen', 'tool': 'create_draft'}, {'text': 'Soll ich antworten?', 'tool': 'create_draft'},
              {'text': '„Was steht drin?“', 'tool': 'get_message'}, {'text': 'Antwort entwerfen', 'tool': 'create_draft'},
              {'text': 'Rechnung bezahlen', 'tool': 'pay_invoice'}, {'text': 'Mails zeigen', 'tool': 'show_mails'},
@@ -1774,8 +1774,7 @@ def test_action_words_need_a_tool_that_performs_them():
 async def test_follow_up_steps_respect_action_kinds_and_scope(store, monkeypatch):
     from api.mail import newsletters
     from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
-    senders = AsyncMock(return_value=[NS(method='one_click', link='https://example.test/u')])
-    monkeypatch.setattr(newsletters, 'find_newsletters', senders)
+    monkeypatch.setattr(newsletters, 'has_usable_route', AsyncMock(return_value=True))
     ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
     tools_for_context(ctx, available_actions={'archive', 'trash', 'mark_read'})
     steps = [{'text': 'Als Spam markieren', 'tool': 'propose_action'}, {'text': 'Archivieren', 'tool': 'propose_action'},
@@ -1828,7 +1827,10 @@ async def test_briefing_steps_need_the_scope_the_briefing_reads(store):
 async def test_unsubscribe_steps_need_a_sender_with_a_usable_route(store, monkeypatch, senders):
     from api.mail import newsletters
     from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=senders))
+    rows = [NS(account_id='a', list_unsubscribe='<mailto:u@example.test>', list_unsubscribe_post='', older_headers=()) for _ in senders]
+    monkeypatch.setattr(newsletters, '_sender_rows', AsyncMock(return_value=(rows, {})))
+    monkeypatch.setattr(newsletters, '_resolve_route',
+                        AsyncMock(side_effect=[(s.method, s.link, None, None) for s in senders]))
     ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
     tools_for_context(ctx)
     steps = [{'text': 'Newsletter abbestellen', 'tool': 'find_newsletters'}, {'text': 'Mehr zeigen', 'tool': 'search_messages'}]
@@ -2006,3 +2008,20 @@ async def test_chat_rule_update_shows_the_saved_version_and_keeps_unedited_field
     assert (command.previous.id, command.previous.version, command.previous.sender_domain) == (rule.id, 4, ['example.org'])
     assert command.values() == command.previous.values() | {'sender_domain': ['example.net', 'example.test']}
     assert command.newsletter and command.except_subject_contains == ['Invoice']
+
+
+async def test_a_narrowed_newsletter_lookup_keeps_the_turns_list(store, monkeypatch):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+    view = newsletters.NewsletterView(account_id='a', address='n@example.test', outcome=None, still_sending=False,
+                                      message_id=None, can_retry=True)
+    sender = newsletters.NewsletterSender('a|n@example.test', 'a', 'n@example.test', 'N', 1, 0, None, 'none', None)
+    updated = view.model_copy(update={'can_retry': False})
+    monkeypatch.setattr(newsletters, 'newsletter_report', AsyncMock(side_effect=[([(sender, view)], 0, 0), ([], 0, 0), ([(sender, updated)], 0, 0)]))
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(ctx)
+    await execute_tool('find_newsletters', {}, ctx)
+    await execute_tool('find_newsletters', {'sender': 'nobody'}, ctx)
+    assert ctx.newsletter_views == [view]
+    await execute_tool('find_newsletters', {'sender': 'n@'}, ctx)
+    assert ctx.newsletter_views == [updated]
