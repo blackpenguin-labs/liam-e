@@ -12,7 +12,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, reread_http
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, reread_http, storable
 
 
 async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int) -> SyncChanges:
@@ -186,14 +186,14 @@ def parse_message(message: dict[str, Any], *, max_body_chars: int) -> dict[str, 
     html, html_status = html_body(texts['text/html'])
     labels = message.get('labelIds') or []
     sender = headers.get('from', '')
-    return {**common(sender, headers), 'folder': 'INBOX', 'provider_uid': message['id'],
+    return storable({**common(sender, headers), 'folder': 'INBOX', 'provider_uid': message['id'],
             'thread_id': message.get('threadId', ''), 'subject': headers.get('subject', ''),
             'sender': sender, 'recipients_json': addresses(headers.get('to', '')),
             'cc_json': addresses(headers.get('cc', '')), 'reply_to_json': addresses(headers.get('reply-to', '')),
             'snippet': ' '.join((message.get('snippet') or body).split())[:500],
             'body_text': body, 'body_html': None if oversized_html else html, 'html_status': 'pending' if missing_html else 'too_large' if oversized_html else html_status, 'html_version': None if missing_html else HTML_VERSION, 'internal_date': datetime.fromtimestamp(int(message['internalDate']) / 1000, tz=UTC) if message.get('internalDate') else None,
             'has_attachments': bool(files), 'attachments_json': json.dumps(files),
-            'is_read': 'UNREAD' not in labels, 'is_flagged': 'STARRED' in labels, 'labels_json': json.dumps(labels)}
+            'is_read': 'UNREAD' not in labels, 'is_flagged': 'STARRED' in labels, 'labels_json': json.dumps(labels)})
 
 
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:

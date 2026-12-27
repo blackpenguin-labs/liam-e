@@ -15,7 +15,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http, storable
 
 logger = logging.getLogger(__name__)
 
@@ -286,13 +286,13 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
     received = message.get('receivedDateTime')
     # A delta cursor from before replyTo joined $select keeps its old projection; its headers still carry Reply-To.
     reply_to = recipients('replyTo') if 'replyTo' in message else addresses(headers.get('reply-to', ''))
-    return {**common(sender, headers), 'folder': folder, 'provider_uid': message['id'],
+    return storable({**common(sender, headers), 'folder': folder, 'provider_uid': message['id'],
             'thread_id': message.get('conversationId', ''), 'subject': message.get('subject') or '',
             'sender': sender, 'recipients_json': recipients('toRecipients'), 'cc_json': recipients('ccRecipients'), 'reply_to_json': reply_to,
             'snippet': ' '.join(text.split())[:500], 'body_text': text, 'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_VERSION if 'body' in message else None,
             'internal_date': datetime.fromisoformat(received) if received else None,
             'has_attachments': bool(message.get('hasAttachments')), 'attachments_json': json.dumps(attachments(message.get('attachments') or [])),
-            'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'}
+            'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'})
 
 
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
