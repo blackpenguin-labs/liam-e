@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from datetime import timedelta
 
 from db.accessors import chat_message
 from db.models._common import utcnow
@@ -17,13 +18,24 @@ from api.routines.worker import routine_loop
 logger = logging.getLogger(__name__)
 
 
+async def _recovery_loop(stop: asyncio.Event) -> None:
+    """End cards whose confirming process is gone: no sign of life for the stale window."""
+    while not stop.is_set():
+        try:
+            await chat_message.end_interrupted_proposals(
+                alive_before=utcnow() - timedelta(seconds=chat_message.STALE_AFTER_SECONDS))
+        except Exception as error:  # a failed recovery must never keep the app running badly
+            logger.warning("proposal_recovery_failed %s", type(error).__name__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=60)
+        except TimeoutError:
+            pass
+
+
 async def startup(app: FastAPI) -> None:
     register_worker()
-    try:
-        # Only claims from an earlier process: nothing of this one has started yet.
-        await chat_message.end_interrupted_proposals(claimed_before=utcnow())
-    except Exception as error:  # a failed recovery must never keep the app from starting
-        logger.warning("proposal_recovery_failed %s", type(error).__name__)
+    recovery_stop = asyncio.Event()
+    app.state.proposal_recovery = (recovery_stop, asyncio.create_task(_recovery_loop(recovery_stop)))
     if mail_env.mail_worker_enabled:
         stop = asyncio.Event()
         app.state.mail_worker = (stop, asyncio.create_task(worker_loop(stop)))

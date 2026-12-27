@@ -3,6 +3,7 @@
 Proposals are confirmed via ``POST /api/v1/chat/proposals/{proposal_id}/confirm``.
 """
 
+import asyncio
 from collections.abc import Collection
 from datetime import datetime
 import json
@@ -83,6 +84,8 @@ async def claim_proposal(message_id: str, *, required_accounts: Collection[str] 
                     if outcome == "unsupported":
                         raise ProviderActionUnsupported
         await session.commit()
+        if message is not None:
+            _start_beat(message.id)
         return message
 
 
@@ -153,29 +156,56 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             select(ChatContext.id).where(
                 ChatContext.id == ChatMessage.context_id, ChatContext.revoked.is_(False)
             ).exists(),
-        ).values(proposal_status="running", claimed_at=utcnow(), claim_kind=claim_kind, **marker).returning(ChatMessage)
+        ).values(proposal_status="running", claim_alive_at=utcnow(), claim_kind=claim_kind, **marker).returning(ChatMessage)
     )
     return result.scalar_one_or_none()
 
 
 # These kinds settle through their own recheck or progress record (#458, #439 stay out of scope).
 _OWN_RECOVERY_KINDS = frozenset({"calendar", "google_task", "unsubscribe"})
+# The process confirming a card renews its sign of life this often; recovery waits much longer.
+HEARTBEAT_SECONDS = 30
+STALE_AFTER_SECONDS = 300
+_beats: set[asyncio.Task] = set()
 
 
-async def end_interrupted_proposals(*, claimed_before: datetime) -> int:
-    """Mark cards claimed before ``claimed_before`` and still ``running`` as failed; return how many.
+async def _beat(message_id: str) -> None:
+    """Renew the sign of life of a running card until it leaves ``running``."""
+    while True:
+        await asyncio.sleep(HEARTBEAT_SECONDS)
+        try:
+            async with get_session_maker().begin() as session:
+                result = await session.execute(update(ChatMessage).where(
+                    ChatMessage.id == message_id, ChatMessage.proposal_status == "running",
+                ).values(claim_alive_at=utcnow()))
+                if result.rowcount == 0:
+                    return
+        except Exception:  # a database hiccup must not end the sign of life; the next beat retries
+            continue
 
-    Call it once at start-up with the process start time: a claim older than that was made by a
-    process that is gone, so a live confirmation (however long it runs) is never touched. The
-    failure code is ``interrupted``; ``send_unconfirmed`` for a send claim and
-    ``draft_save_unconfirmed`` for a Save Draft claim, because the provider may hold the result.
-    Search cards (stored ``search`` field) and the kinds in ``_OWN_RECOVERY_KINDS`` are left.
+
+def _start_beat(message_id: str) -> None:
+    task = asyncio.get_running_loop().create_task(_beat(message_id))
+    _beats.add(task)
+    task.add_done_callback(_beats.discard)
+
+
+async def end_interrupted_proposals(*, alive_before: datetime) -> int:
+    """Mark ``running`` cards without a sign of life since ``alive_before`` as failed; return how many.
+
+    The process confirming a card renews ``claim_alive_at`` every ``HEARTBEAT_SECONDS``. A card
+    whose last sign is older than ``STALE_AFTER_SECONDS`` belongs to a process that is gone; a
+    live confirmation, in this or in another API process, keeps its sign fresh however long it
+    runs, and a row another session still holds locked is skipped. The failure code is
+    ``interrupted``; ``send_unconfirmed`` for a send claim and ``draft_save_unconfirmed`` for a
+    Save Draft claim, because the provider may hold the result. Search cards (stored ``search``
+    field) and the kinds in ``_OWN_RECOVERY_KINDS`` are left.
     """
     ended = 0
     async with get_session_maker().begin() as session:
         rows = (await session.execute(select(ChatMessage).where(
             ChatMessage.role == "proposal", ChatMessage.proposal_status == "running",
-            func.coalesce(ChatMessage.claimed_at, ChatMessage.created_at) < claimed_before,
+            func.coalesce(ChatMessage.claim_alive_at, ChatMessage.created_at) < alive_before,
         ).with_for_update(skip_locked=True))).scalars().all()
         for row in rows:
             try:
