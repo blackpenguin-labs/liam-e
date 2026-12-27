@@ -38,6 +38,46 @@ Routine runs (#304) do not go through `mail_job`. They have their own queue (`ro
 their own loop beside this worker, so a model call that takes minutes never holds up a sync
 ([routines.md](routines.md#the-lane)).
 
+One mail never costs the page it came with. Every provider parser returns its row through
+`sync_types.storable`, which removes the characters no Postgres text value takes (U+0000 and
+half a surrogate pair), caps subject and sender at 2,000 characters and stores a sender address
+above 320 characters as none. `upsert_message` writes each row inside a savepoint. A row the
+database still refuses (SQLSTATE class 22 or 54000; the driver reports a value it cannot encode
+as 22000) raises `UnstorableMessage`: the live poll and the history import leave that mail out,
+log the reason code and nothing of the mail, store the rest of the page and move the cursor on.
+A stored row whose refresh is refused keeps its old values, and the read and star state the same
+poll reports beside the row is not applied to it either; leaving the inbox still is. Every other
+database error still fails the page.
+
+A page changes a stored row before it writes that row's mail: a mail back in the inbox moves its
+row there from the archive or the trash, changes its labels and merges its copies
+(`reconcile_label_folders`, `reconcile_native_trash`, `restore_imap_flagged`). So the live poll
+applies a page inside a savepoint (`mail_message.savepoint`). When a mail is refused, the
+savepoint takes the whole page back and `sync._apply_changes` applies it again without doing
+anything for that mail: its stored row stays in its folder, with its labels and copies as they
+were. The second pass refuses nothing, because every refused mail is known by then.
+
+The provider's own ids (message id, thread id) are never cleaned: they are compared with the
+provider's answers and sent back to it, so a changed id would name another mail or none. A mail
+whose thread id the index cannot hold is refused with its row as above. Only IMAP has no thread
+id of its own: the `Message-ID` header stands in, and one the index cannot hold is left out, so
+that mail is stored without a thread link.
+
+The skip covers the write of a row and nothing before it. A message or thread id that no request
+or query can carry is not handled: a provider request built from a listed id, and the queries
+that bind the ids of a whole page before any row is written, fail as they did before, and the
+poll or history page is retried from the same place.
+
+Subject and From are stored cleaned and capped, so for such a mail the stored header differs
+from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail
+by these two headers before a label change on an incoming-only connector mailbox, compares them
+as they are: it refuses the change for a mail whose stored headers were cleaned or capped.
+
+The ids a mail states in its own headers (`rfc_message_id`, `references`) are compared as whole
+values: a copy in another folder is recognised by its Message-ID and a reply names it. Removing
+characters could make two different values equal, so `storable` stores one the index cannot hold
+as none instead of cleaning it.
+
 When the text version (`body_text` in `sync_types.py`) changes, `BODY_VERSION` is incremented.
 Each subsequent sync rereads up to 25 INBOX mails with an older version from the provider
 (without marking them read) and overwrites text and snippet in the same row; its summary is

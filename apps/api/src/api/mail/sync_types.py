@@ -83,9 +83,56 @@ def addresses(value: str) -> str:
     return json.dumps([address for _, address in getaddresses([value]) if address])
 
 
+# What no Postgres text value takes: U+0000, and a surrogate, which is half a character and has no
+# UTF-8 form. The JSON columns never hold either: ``json.dumps`` writes both as escapes.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+# Subject and From are part of every search vector, and a vector has a size limit.
+MAX_HEADER_CHARS = 2_000
+# An address has at most 64 characters before the "@" and 255 after it (RFC 5321). The column has a
+# B-tree index, whose entries are bounded, so anything longer is no address and is stored as none.
+MAX_ADDRESS_CHARS = 320
+# The provider's own ids. They are compared with the provider's answers and sent back to it (a
+# Studio connector reads a mail again by its thread, a reply names its thread), so they are never
+# cleaned: a changed id would name another mail or none.
+_IDENTITY = frozenset({"folder", "provider_uid", "imap_uidvalidity", "thread_id"})
+# The ids a mail states in its own headers: its Message-ID and the Message-IDs it refers to. A
+# stored mail is recognised by them (a copy in another folder, a moved mail) and a reply names
+# them, always by comparing whole values. Without the characters the database refuses, two
+# different values could become the same one, so a value the index cannot hold is stored as none.
+_STATED_IDS = ("rfc_message_id", "references")
+
+
+def unstorable(value: object) -> bool:
+    """Whether the value is no text, or holds a character no Postgres text value takes."""
+    return not isinstance(value, str) or bool(_UNSTORABLE.search(value))
+
+
+def storable(row: dict[str, Any]) -> dict[str, Any]:
+    """The parsed mail as the index can hold it. Every provider parser returns its row through this:
+    mail is untrusted input, and the database refuses a row it cannot hold.
+
+    The provider's ids stay as they came; the sync does nothing about one the database cannot
+    take. The ids the mail states itself are stored as they came or not at all (``_STATED_IDS``).
+    A row the database refuses all the same is left out by the write
+    (``mail_message.upsert_message``)."""
+    for key in _STATED_IDS:
+        if key in row and unstorable(row[key]):
+            row[key] = ""
+    for key, value in row.items():
+        if isinstance(value, str) and key not in _IDENTITY:
+            row[key] = _UNSTORABLE.sub("", value)
+    for key in ("subject", "sender"):
+        if key in row:
+            row[key] = row[key][:MAX_HEADER_CHARS]
+    if len(row.get("sender_address", "")) > MAX_ADDRESS_CHARS:
+        row["sender_address"] = ""
+    return row
+
+
 def common(sender: str, headers: dict[str, str]) -> dict[str, Any]:
     return {
-        'sender_address': sender_address(sender),
+        # Read from the header as it is stored: the header parser gives up on half a surrogate pair.
+        'sender_address': sender_address(_UNSTORABLE.sub("", sender)),
         'rfc_message_id': headers.get('message-id', ''),
         'references': headers.get('references', ''),
         'list_unsubscribe': headers.get('list-unsubscribe', ''),

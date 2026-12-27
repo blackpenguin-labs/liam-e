@@ -17,7 +17,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, storable, unstorable
 
 
 def _open_inbox(connection, email_address: str, password: str) -> None:
@@ -339,7 +339,11 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     to_addresses = mailbox_addresses("to")
     cc_addresses = mailbox_addresses("cc")
     reply_to_addresses = mailbox_addresses("reply-to")
-    return {**sender_fields, "thread_id": hdr.get("message-id", ""),
+    # IMAP has no thread id: the Message-ID header stands in for one. It is what the mail claims,
+    # not an id of the server, so one the index cannot hold is left out and the mail is stored
+    # without it. It is never cleaned: a changed value would link the mail to another thread.
+    thread_id = hdr.get("message-id", "")
+    return storable({**sender_fields, "thread_id": "" if unstorable(thread_id) else thread_id,
             "subject": header("subject"), "sender": sender,
             "recipients_json": json.dumps(to_addresses) if to_addresses is not None else addresses(header("to")),
             "cc_json": json.dumps(cc_addresses) if cc_addresses is not None else addresses(header("cc")),
@@ -347,7 +351,7 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
             'internal_date': date, 'has_attachments': bool(files),
             'attachments_json': json.dumps(files), 'is_read': False,
-            'is_flagged': False, 'labels_json': '[]'}
+            'is_flagged': False, 'labels_json': '[]'})
 
 
 def _imap_date(date: datetime) -> str:
