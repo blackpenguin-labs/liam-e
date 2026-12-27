@@ -262,11 +262,13 @@ proves the mail is the same:
   itself, and the email package replaces every byte a part's charset cannot decode by
   U+FFFD, so two mails with different bytes read the same afterwards. A mail carries the
   proof only when every body part also decodes with errors refused and
-  without a defect the package reports for it (invalid Base64, which it reads past). A part
-  in an unknown charset is decoded as a guess, and a part that cannot be read at all is
-  missing from the text: both leave the proof off. The text an earlier extraction would
-  have stored is not carried for such a mail either (`earlier_texts`). A text that holds
-  U+FFFD because the sender wrote that character keeps the proof.
+  passes the exact transfer encoding and charset checks (`_exact_text`). These reject
+  malformed quoted-printable soft breaks and encodings such as uuencode that can silently
+  drop content. A part in an unknown charset is decoded as a guess, and a part that cannot
+  be read at all is missing from the text. Both leave the proof off.
+  The text an earlier extraction would have stored is not carried for such a mail either
+  (`earlier_texts`). A text that holds U+FFFD because the sender wrote that character keeps
+  the proof.
 - The mail has a structure that is not known to keep everything
   ([below](#structures-known-to-keep-everything)): an invitation with its calendar part, a
   mail with an attached mail or a signature, a mail whose MIME structure has a defect, a
@@ -301,8 +303,8 @@ IMAP (`sync_imap._lossless`), all of these:
   needs an explicit `attachment` disposition. A file name suffices for other leaf types.
   A mail without a `Content-Type` is `text/plain`.
 - HTML comparison requires one HTML part stored whole, plus at most one plain part kept
-  exactly in the searchable text. Both must pass the transfer encoding and charset checks
-  (`_exact_text`). Joining HTML parts would lose their boundaries.
+  exactly in the searchable text. Joining HTML parts would lose their boundaries. Trimming
+  whitespace from a plain alternative leaves identical mails without a match too.
 - The parser reports no defect for any part. The email package reads past a structure it
   cannot follow and reports a defect for the part it belongs to: a multipart without its
   opening boundary, without a boundary parameter or without its closing boundary, a part
@@ -312,7 +314,7 @@ IMAP (`sync_imap._lossless`), all of these:
   wording of one header field is not counted: common harmless forms have one, an encoded
   file name inside quotes for example. What such a header changes shows in the other rules:
   the type of the part, the boundary, the charset.
-- Every text part decodes without loss (`_part_text`, above).
+- Every body part decodes without loss (`_part_text`, above), including for `earlier_texts`.
 
 That leaves the proof off for a part of any other type that is no attachment: the
 `text/calendar` part of an invitation, alone or beside a text part, another `text/*` type,

@@ -315,9 +315,8 @@ def _part_text(part) -> tuple[str, bool]:
 
     The email package replaces every byte the part's charset cannot decode by U+FFFD, so two
     parts with different bytes read the same afterwards. Decoding kept everything only when the
-    same part also decodes with errors refused and the package reports no defect for it (invalid
-    Base64, for example, which it reads past). A part in an unknown charset is decoded as a
-    guess, which proves nothing either.
+    same part also decodes with errors refused and passes the exact transfer encoding and charset
+    checks. A part in an unknown charset is decoded as a guess, which proves nothing either.
     """
     try:
         content = part.get_content()
@@ -328,7 +327,7 @@ def _part_text(part) -> tuple[str, bool]:
     if not isinstance(content, str):
         return "", False
     try:
-        kept = part.get_content(errors="strict") == content and not part.defects
+        kept = part.get_content(errors="strict") == content and _exact_text(part, content)
     except Exception:
         kept = False
     return content, kept
@@ -388,7 +387,6 @@ def _lossless(msg, *, allow_html: bool = False) -> bool:
 def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     msg = email.message_from_bytes(raw, policy=policy.default)
     texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
-    body_parts = []
     files = []
     kept = _lossless(msg, allow_html=True)
     for part in msg.walk():
@@ -400,7 +398,6 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             elif part.get_content_type() in texts:
                 text, whole_part = _part_text(part)
                 texts[part.get_content_type()].append(text)
-                body_parts.append((part, text))
                 kept = kept and whole_part
         except Exception:
             # The part that failed may have been text, which is then missing below.
@@ -412,9 +409,7 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     if kept and texts["text/html"]:
         # Joining HTML parts loses their boundaries. An alternative must retain its plain
         # part exactly too, since the text extractor can trim it or replace it with HTML.
-        kept = (html_status == "available" and len(texts["text/html"]) == 1
-                and texts["text/plain"] in ([], [whole])
-                and all(_exact_text(part, text) for part, text in body_parts))
+        kept = html_status == "available" and len(texts["text/html"]) == 1 and texts["text/plain"] in ([], [whole])
 
     def header(key: str) -> str:
         try:

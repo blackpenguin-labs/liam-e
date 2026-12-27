@@ -910,6 +910,12 @@ LOSSY_IMAP_MAILS = {
     "undecodable-byte": (UTF8, b"Pay \xff00 now", b"Pay \xfe00 now"),
     "no-charset": (b"Content-Type: text/plain\r\n", b"Pay \xe900 now", b"Pay \xe800 now"),
     "quoted-printable": (QUOTED, b"Pay =FF00 now", b"Pay =FE00 now"),
+    # A bare CR after "=" makes the decoder discard the rest of the line.
+    "quoted-printable-bare-cr": (QUOTED, b"Pay =\rfirst\r\n100 now", b"Pay =\rsecond\r\n100 now"),
+    # The decoder reads only the lines between begin and end.
+    "uuencode-preamble": (UTF8 + b"Content-Transfer-Encoding: x-uuencode\r\n",
+                          b'First\r\nbegin 644 body.txt\r\n+4&%Y(#$P,"!N;W< \r\nend\r\n',
+                          b'Second\r\nbegin 644 body.txt\r\n+4&%Y(#$P,"!N;W< \r\nend\r\n'),
     "html": (b"Content-Type: text/html; charset=utf-8\r\n", b"<p>Pay \xff00 now</p>", b"<p>Pay \xfe00 now</p>"),
     "unknown-charset": (b"Content-Type: text/plain; charset=x-unknown\r\n", b"Pay \xff00 now", b"Pay \xfe00 now"),
     "base64-characters": (BASE64, b"UGF5IDEwMCBub3c=", b"UGF5!IDEwMCBub3c="),
@@ -919,6 +925,7 @@ WHOLE_IMAP_MAILS = {
     "utf-8": (UTF8, "Pay 100 \u20ac now".encode()),
     "latin-1": (b"Content-Type: text/plain; charset=iso-8859-1\r\n", b"Pay \xe900 now"),
     "quoted-printable": (QUOTED, b"Pay =E2=82=AC100 now"),
+    "quoted-printable-soft-break": (QUOTED, b"Pay =\r\n100 now"),
     "base64": (BASE64, b"UGF5IDEwMCBub3c="),
     # The replacement character itself, sent as the bytes that encode it, is text like any other.
     "U+FFFD-as-sent": (UTF8, "Pay \ufffd00 now".encode()),
@@ -1086,6 +1093,7 @@ def test_imap_html_alternative_requires_exact_retention_of_the_plain_part():
     assert _same_mail(_stored(one), one, 1)
     assert not _same_mail(_stored(one), other, 1)
     assert not _same_mail(_stored(one), trimmed, 1)
+    assert not _same_mail(_stored(trimmed), trimmed, 1)
 
 
 @pytest.mark.parametrize(("header", "html"), [
