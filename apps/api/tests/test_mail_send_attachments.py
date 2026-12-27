@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from datetime import datetime, timezone
 from email import message_from_bytes
 from unittest.mock import AsyncMock, Mock
@@ -605,6 +606,9 @@ class FakeAttachmentIMAP:
         if any("RFC822.SIZE" in str(arg) for arg in args):
             return "OK", [f"42 (UID 42 RFC822.SIZE {self.declared_size})".encode()]
         payload = self.raw if self.truncate_to is None else self.raw[: self.truncate_to]
+        window = re.search(r"<0\.(\d+)>", " ".join(str(arg) for arg in args))
+        if window:
+            payload = payload[: int(window.group(1))]
         return "OK", [(f"42 (UID 42 BODY[] {{{len(payload)}}}".encode(), payload), b")"]
 
     def logout(self):
@@ -667,6 +671,29 @@ async def test_fetch_original_from_imap_never_returns_a_partial_file(monkeypatch
     message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
     with pytest.raises(attachments.AttachmentUnavailableError):
         await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="Abrechnung_2025.pdf")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_imap_refuses_an_understated_size(monkeypatch):
+    """RFC822.SIZE below the real length must not let a cut message pass the equality check."""
+    raw = _imap_raw()
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(raw, declared_size=len(raw) - 10))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="Abrechnung_2025.pdf")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_imap_checks_the_card_size_and_type(monkeypatch):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_raw()))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    account = MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org")
+    ok = await attachments.fetch_original(account, message, index=1, name="Foto.png", size=len(PNG), content_type="image/png")
+    assert ok.data == PNG
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(account, message, index=1, name="Foto.png", size=len(PNG) + 1, content_type="image/png")
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(account, message, index=1, name="Foto.png", size=len(PNG), content_type="application/pdf")
 
 
 @pytest.mark.anyio
@@ -768,7 +795,7 @@ def original_message(fake_store):
 
 @pytest.mark.anyio
 async def test_confirmed_forward_sends_only_selected_originals(store, fake_store, original_message, monkeypatch):
-    fetch = AsyncMock(side_effect=lambda account, message, *, index, name, draft_id: resolved(name=name, data=PDF if index == 0 else PNG,
+    fetch = AsyncMock(side_effect=lambda account, message, *, index, name, draft_id, **_: resolved(name=name, data=PDF if index == 0 else PNG,
                                                                                     content_type="application/pdf" if index == 0 else "image/png"))
     monkeypatch.setattr(proposals.attachments_module, "fetch_original", fetch)
     sent = AsyncMock(return_value={"status": "sent"})
@@ -847,7 +874,7 @@ async def test_legacy_card_never_substitutes_a_surviving_duplicate(store, origin
 
 @pytest.mark.anyio
 async def test_forward_fetch_failure_fails_before_dispatch(store, fake_store, original_message, monkeypatch):
-    async def gone(account, message, *, index, name, draft_id):
+    async def gone(account, message, *, index, name, draft_id, **_):
         raise attachments.AttachmentUnavailableError()
     monkeypatch.setattr(proposals.attachments_module, "fetch_original", gone)
     sent = AsyncMock(return_value={"status": "sent"})
