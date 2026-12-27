@@ -23,6 +23,35 @@ import type { TaskFormDraft } from '../tasks/TaskForm'
 
 type Clock = { now: () => number; setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimeout: (id: ReturnType<typeof setTimeout>) => void }
 const systemClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id) }
+// A card still running after this long shows that its outcome is unknown; its stored status stays.
+const RUNNING_UNKNOWN_MS = 15 * 60_000
+/**
+ * Whether a card, of any kind, still runs `RUNNING_UNKNOWN_MS` after its confirmation began.
+ * The time counts from the claim and from nothing later: progress of a search does not start it
+ * again. A row from before claim times were stored counts from its creation, and a time that
+ * cannot be read shows no hint. `confirming` is when this tab sent a confirmation that has not
+ * answered yet: until the card shows its claim, also while it still reads as before the click,
+ * the time counts from there. A timer shows the hint on an open page the moment the time is up.
+ * That page may have stopped asking long ago, so the timer also asks for the card once more,
+ * without waiting for the answer: a card that settled meanwhile then shows its result instead.
+ */
+function useRunningLong(client: QueryClient, message: ChatMessageOut, clock: Clock, confirming?: number) {
+  const since = message.proposal_status === 'running' ? Date.parse(message.claimed_at ?? message.created_at) : confirming ?? NaN
+  // The start a timer ran out for: a timer that fires a little early still shows the hint.
+  const [reached, setReached] = useState<number>()
+  const conversation = message.conversation_id
+  useEffect(() => {
+    if (Number.isNaN(since)) return
+    const remaining = since + RUNNING_UNKNOWN_MS - clock.now()
+    if (remaining <= 0) return
+    const timer = clock.setTimeout(() => {
+      setReached(since)
+      void client.invalidateQueries({ queryKey: ['history', conversation] })
+    }, remaining)
+    return () => clock.clearTimeout(timer)
+  }, [client, clock, conversation, since])
+  return !Number.isNaN(since) && (reached === since || clock.now() - since >= RUNNING_UNKNOWN_MS)
+}
 // A live card can be replaced by its history row; preserve edits and the undo deadline.
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
@@ -108,6 +137,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
     case 'send_failed': return texts.proposalErrors.send_failed
+    case 'interrupted': return texts.proposalErrors.interrupted
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
     case 'draft_save_failed': return texts.proposalErrors.draft_save_failed
     case 'draft_save_unconfirmed': return texts.proposalErrors.draft_save_unconfirmed
@@ -303,10 +333,16 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     {error && <Notice tone="danger">{error}</Notice>}</>
 }
 
+// When the card was last claimed. A row without a time was not claimed since claim times are stored.
+const claimTime = (row: ChatMessageOut) => (row.claimed_at ? Date.parse(row.claimed_at) : NaN)
 // An upload can finish after history has already replaced or claimed the card.
 function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
   if (row.id !== result.id) return false
   if (result.proposal_status === 'pending') return row.proposal_status === 'pending'
+  // The card was claimed again after the answer this tab holds, in another tab or by a request whose
+  // answer was lost: the history row wins, whatever it reads, also with the same `done` count.
+  const claimed = claimTime(row), answered = claimTime(result)
+  if (claimed > answered || (!Number.isNaN(claimed) && Number.isNaN(answered))) return false
   // A later click in another tab can have completed another manual step on this same card.
   if (result.proposal?.kind === 'unsubscribe' && (row.proposal?.result?.done ?? 0) > (result.proposal.result?.done ?? 0)) return false
   // 'unknown': the provider may have acted; keep it over a pending or in-flight row, like 'running'.
@@ -336,6 +372,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const restart = useRestartConversation(current.conversation_id)
   const proposal = current.proposal
   const approval = useStandingApproval(current, !oldGrant)
+  // When this tab sent a request that claims the card (a confirmation or a draft save), until it answers.
+  const [confirming, setConfirming] = useState<number>()
+  const runningLong = useRunningLong(client, current, clock, confirming)
   // Confirmed by a standing approval, without a click on this card.
   const unasked = Boolean(proposal?.standing_approval) && current.proposal_status !== 'pending' && current.proposal_status !== 'cancelled'
   if (unasked && fresh && (current.proposal_status === 'done' || current.proposal_status === 'partial')) cardState(client, current.id).deadline ??= clock.now() + STANDING_UNDO_MS
@@ -393,9 +432,13 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     }
     setStatusCheck('failed')
   }
-  const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false) => {
+  // `claims`: the request claims the card (a confirmation or a draft save), so the 15 minutes count
+  // from this click until it answers. Without an answer of the server the card may be claimed
+  // there all the same: its stored status is read again and, while it runs, shown as running.
+  const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false, claims = confirm) => {
     if (pending.current || statusCheck) return
     pending.current = true; setBusy(true); setError(undefined)
+    if (claims) setConfirming(clock.now())
     // „Ab jetzt immer erlauben“ counts as ticked on screen at this click, not as read once the answer is back.
     if (confirm) approval.beforeConfirm()
     try {
@@ -432,7 +475,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       }
     } catch (failure) {
       const refusal = errorCode(failure instanceof Error ? failure.cause : failure)
-      if (confirm && refusal === undefined) {
+      if (claims && refusal === undefined) {
         await checkStoredStatus()
         return
       }
@@ -456,7 +499,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
         void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       }
-      pending.current = false; setBusy(false)
+      pending.current = false; setBusy(false); setConfirming(undefined)
     }
   }
   // Layout effects: the replaced card's cleanup and the new card's setup run in one commit, before the microtask.
@@ -473,8 +516,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const saved = cardState(client, current.id)
     if (current.proposal_status !== 'pending' && (saved.focus || saved.handoff)) { saved.focus = false; saved.handoff = false; outcome.current?.focus() }
   })
+  // Still running after RUNNING_UNKNOWN_MS: the stored status stays, the card of every kind says that the outcome is unknown.
+  const unknownOutcome = proposal && runningLong && <Notice tone="info">{texts.proposal.runningLong}</Notice>
   return <>
     {renderCard()}
+    {/* This tab's own request has not answered: the card still reads as before the click, and the hint stands below it. */}
+    {current.proposal_status !== 'running' && unknownOutcome}
     {statusCheck === 'loading' && <Notice tone="info">{texts.proposal.checkingStatus}</Notice>}
     {statusCheck === 'failed' && <Notice tone="info" action={{ label: texts.proposal.retryStatusCheck, onClick: () => { void checkStoredStatus() } }}>{texts.proposal.statusCheckFailed}</Notice>}
   </>
@@ -485,9 +532,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       <Notice tone="info" action={busy ? undefined : { label: texts.controls.cancel, onClick: () => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) } }}>{skillRevoked ? texts.skills.cancelOnly : proposal.kind === 'calendar' ? texts.calendarSettings.cancelOnly : texts.chatAccounts.cancelOnly}</Notice>
       {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
     </>
-    if (!KNOWN_KINDS.has(proposal.kind)) return <Notice tone="info">{texts.proposal.unsupported}</Notice>
+    const longRunning = current.proposal_status === 'running' && unknownOutcome
+    if (!KNOWN_KINDS.has(proposal.kind)) return <><Notice tone="info">{texts.proposal.unsupported}</Notice>{longRunning}</>
     const unaskedNote = unasked && <StandingApprovalNote carriedOut={current.proposal_status === 'done' || current.proposal_status === 'partial'} />
-    if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={approval.beforeConfirm} onConfirmed={approval.afterConfirm} />{unaskedNote}{approval.outcome}</>
+    if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={() => { setConfirming(clock.now()); approval.beforeConfirm() }} onConfirmed={approval.afterConfirm} onAnswered={() => setConfirming(undefined)} />{longRunning}{unaskedNote}{approval.outcome}</>
     const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}{unaskedNote}{approval.outcome}</div>
     if (proposal.kind === 'google_task') {
       const path = { proposal_id: current.id }
@@ -495,14 +543,16 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         confirm={() => { void apply(() => unwrap(chatProposalConfirm({ path, body: { selected_ids: [] }, throwOnError: true })), true) }}
         cancel={() => { void apply(() => unwrap(chatProposalCancel({ path, throwOnError: true }))) }}
         check={() => { void apply(() => unwrap(chatProposalCheck({ path, throwOnError: true }))) }}
-      />{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}</>
+      />{longRunning}{error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}</>
       return current.proposal_status === 'pending' ? card : settled(card)
     }
     if (current.proposal_status === 'running') {
       const progress = proposal.result?.search_progress
-      return settled(<p className="le-hint" role={searchCard ? 'status' : undefined}>
+      // A search keeps the count it reached; any other card has nothing to show but the hint.
+      if (longRunning && !progress) return settled(longRunning)
+      return settled(<><p className="le-hint" role={searchCard ? 'status' : undefined}>
         {progress ? texts.proposal.search.progress(progress.processed ?? 0, progress.total) : texts.proposal.running}
-      </p>)
+      </p>{longRunning}</>)
     }
     if (current.proposal_status === 'cancelled') return settled(<p className="le-hint">{texts.proposal.cancelled}</p>)
     if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {
@@ -674,7 +724,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     }
     // "Save as draft" stores the card's draft in the account's drafts folder and never sends; a refusal keeps the card open.
     const saveDraft = proposal.kind === 'send' && proposal.draft?.draft_save_supported === true && !saved.noDraftSaving
-      ? (body: string, attachment_ids: string[]) => { void apply(() => unwrap(chatProposalSaveDraft({ path: { proposal_id: current.id }, body: { body, attachment_ids }, throwOnError: true }))) }
+      ? (body: string, attachment_ids: string[]) => { void apply(() => unwrap(chatProposalSaveDraft({ path: { proposal_id: current.id }, body: { body, attachment_ids }, throwOnError: true })), false, true) }
       : undefined
     return <><ConfirmCard key={current.id} option={approval.option} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmTone={deleteKind ? 'danger' : 'primary'} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids, acknowledge: deleteKind ? proposal.kind : undefined }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
   }

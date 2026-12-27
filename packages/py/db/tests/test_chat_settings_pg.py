@@ -722,7 +722,9 @@ def test_manual_unsubscribe_rechecks_grant_and_claims_each_attempt_once(pg_db, m
             proposals.confirm(card_id, selected_ids=[], manual_attempt_id=attempt_id) for _ in range(2)
         ), return_exceptions=True)
         assert sum(isinstance(row, proposals.ProposalStateError) for row in completed) == 1
-        archive.assert_awaited_once_with(*key)
+        archive.assert_awaited_once()
+        # The third argument takes each undo ID as its archive is made.
+        assert archive.await_args.args[:2] == key and callable(archive.await_args.args[2])
         receipt = (await attempts.history([account.id]))[key]
         assert receipt.outcome == 'done' and receipt.completed_at is not None
         failed = await attempts.begin(*key, 'mailto')

@@ -169,8 +169,10 @@ missing event or source. Validation errors are 422 `calendar_time_invalid` witho
 In chat, `propose_calendar_change` creates a card of kind `calendar` for one create, update or
 delete. It checks the turn's calendar scope, writability and live editability, and binds the live
 revision. Confirmation uses the existing confirm endpoint with the card ID as `write_id`; the
-context, scope, source and connection are checked again first. An unknown card, or a card left
-running by an interrupted confirm, is resolved with `POST /chat/proposals/{proposal_id}/check`
+context, scope, source and connection are checked again first. A confirm that is stopped by an
+error or a cancelled request ends its own card: `unknown` when its write record exists, `failed`
+with `calendar_unavailable` when it does not. An unknown card, or a card left running by a
+confirm whose process died, is resolved with `POST /chat/proposals/{proposal_id}/check`
 (`chat_proposal_check`). A card whose write was never claimed fails, because nothing was sent: for
 a running card the check first takes the card's write ID as a final `not_applied` record, so a
 confirm that is still alive finds it taken at its own claim and sends nothing. Removing a calendar

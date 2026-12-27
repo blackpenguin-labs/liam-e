@@ -1780,6 +1780,18 @@
       },
       "ChatMessageOut": {
         "properties": {
+          "claimed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
           "content": {
             "title": "Content",
             "type": "string"

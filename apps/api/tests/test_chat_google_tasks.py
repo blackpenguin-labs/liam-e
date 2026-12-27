@@ -236,11 +236,38 @@ async def test_a_card_recovered_after_a_cancelled_stream_says_how_it_was_confirm
         outcome = await execute_tool("propose_google_task", propose_args, turn)
         await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
     card, = [row for row in store.rows if row.role == "proposal"]
-    assert card.proposal_status == "running" and provider.methods == ["GET", "PATCH"]
+    # The stopped confirmation ends its own card as unknown; its receipt is there for the check.
+    assert card.proposal_status == "unknown" and provider.methods == ["GET", "PATCH"]
+    assert json.loads(card.proposal_json)["result"]["google_task"]["status"] == "unknown"
     monkeypatch.setattr(google_write, "execute", execute)
     recovered = client.post(f"/api/v1/chat/proposals/{card.id}/check").json()
     assert recovered["proposal_status"] == "done"
     assert recovered["proposal"]["standing_approval"] is standing
+
+
+async def test_a_stopped_confirmation_never_ends_a_card_another_request_runs(turn, provider, monkeypatch):
+    """Negative case: the claim of this request was rolled back and another request claimed the card."""
+    from datetime import UTC, datetime
+
+    path = await propose(turn)
+    card_id = path.rsplit("/", 1)[1]
+
+    async def rolled_back(body, *, claim_card):
+        await claim_card(provider.session)
+        row = await chat_message.get_message(card_id)
+        # The other request's claim carries its own time; its confirmation is still under way.
+        row.claimed_at = datetime(2026, 12, 1, tzinfo=UTC)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(google_write, "execute", rolled_back)
+    with pytest.raises(asyncio.CancelledError):
+        await proposals.confirm(card_id, selected_ids=[])
+    row = await chat_message.get_message(card_id)
+    assert row.proposal_status == "running" and json.loads(row.proposal_json).get("result") is None
+    # A second click on the running card is refused and leaves it alone, too.
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(card_id, selected_ids=[])
+    assert row.proposal_status == "running" and not provider.methods
 
 
 async def _propose_approved(ctx, action="complete", **fields):
