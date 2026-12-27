@@ -18218,6 +18218,7 @@
             "required": false,
             "schema": {
               "default": "",
+              "maxLength": 500,
               "title": "Q",
               "type": "string"
             }

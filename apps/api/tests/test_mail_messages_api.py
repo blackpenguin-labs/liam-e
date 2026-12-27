@@ -51,6 +51,22 @@ def test_messages_list_maps_filters_to_accessor(client, access):
     access.page.assert_awaited_once_with(folder="ARCHIVE", account_ids=["a1", "a2"], unread_only=True, important_only=True, with_attachments=True, query="Rechnung", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
 
 
+def test_messages_list_accepts_500_search_characters(client, access):
+    query = "ä" * 500
+    response = client.get("/api/v1/mail/messages", params={"q": query})
+    assert response.status_code == 200
+    assert access.page.await_args.kwargs["query"] == query
+
+
+def test_messages_list_rejects_long_search_without_echoing_it(client, access):
+    query = "synthetic search ".ljust(501, "x")
+    response = client.get("/api/v1/mail/messages", params={"q": query})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "mail_message_list_invalid"
+    assert "synthetic search" not in response.text
+    access.page.assert_not_awaited()
+
+
 def test_messages_list_accepts_named_provider_folder(client, access):
     response = client.get("/api/v1/mail/messages", params=[("folder", "PROVIDER:child"), ("account_id", "a1")])
     assert response.status_code == 200

@@ -453,9 +453,9 @@ _WEB_OPERATORS = "!&|()<"
 _SKIPPED = r' \t\n\r\f\v' + _WEB_OPERATORS
 _CERTAIN_EXCLUSION_RUN = re.compile(rf'(?:^|(?<=[{_SKIPPED}]))-(?:[{_SKIPPED}]*-)+')
 _POSSIBLE_EXCLUSION_RUN = re.compile(r'(?:^|(?<=[^\w\-]))-(?:[^\w\-]*-)*')
-# A "-" behind a space character that not every server takes for one: it excludes the next term or
-# belongs to a word, depending on the server.
-_UNCLEAR_EXCLUSION = re.compile(r'[^\S \t\n\r\f\v][\s!&|()<]*-')
+# Consume each skipped run once, including an optional following dash. Whitespace outside
+# _ASCII_SPACE makes the dash ambiguous because servers can disagree about where a word ends.
+_SKIPPED_RUN = re.compile(r'[\s!&|()<]+-?')
 # A quoted phrase or a word. The server ends a word at the characters it skips, too.
 _QUERY_TOKEN = re.compile(r'"([^"]*)"?|([^\s"!&|()<]+)')
 _OR_EDGES = _ASCII_SPACE + '"'
@@ -488,12 +488,13 @@ def _parse_search(query: str) -> list[list[_SearchItem]]:
     it adds nothing: every term the server would exclude is excluded here too, and the wider
     matching never returns mail an exclusion rules out. An alternative with a doubled exclusion
     sign, which the server reads as no exclusion, is left out. A query with an exclusion sign whose
-    meaning depends on the server (``_UNCLEAR_EXCLUSION``) has no alternatives at all. ``or`` only
-    separates alternatives where every server reads it so: between spaces or quotes, with a term
-    on either side.
+    meaning depends on the server has no alternatives at all. ``or`` only separates alternatives
+    where every server reads it so: between spaces or quotes, with a term on either side.
     """
-    if any(_UNCLEAR_EXCLUSION.search(part) for part in _QUOTED.split(query)[::2]):
-        return []
+    for part in _QUOTED.split(query)[::2]:
+        for run in _SKIPPED_RUN.finditer(part):
+            if part[run.end() - 1] == "-" and run[0][:-1].strip(_ASCII_SPACE + _WEB_OPERATORS):
+                return []
     groups: list[list[_SearchItem]] = [[]]
     doubled = [False]
     dashes = 0

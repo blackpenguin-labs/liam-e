@@ -316,7 +316,8 @@ date; there is no relevance ranking.
 - **Query input.** `to_tsquery` receives quoted letter and digit runs. The other paths pass text to
   `websearch_to_tsquery` or `phraseto_tsquery`, or build a `LIKE` pattern from letters and digits.
   The German field checks bind the canonical `tsquery` returned by PostgreSQL. A query with more
-  than `MAX_SEARCH_ITEMS` terms matches by whole words only.
+  than `MAX_SEARCH_ITEMS` terms matches by whole words only. The mail list accepts up to 500
+  characters in `q` and returns 422 for a longer query without repeating it in the response.
 - **Exclusion signs in a row.** `websearch_to_tsquery` keeps at most 32 operators waiting and
   fails beyond that, with an internal error on PostgreSQL 16.4 and "too complex" on later
   releases. Only `-` piles up, so `_server_query` shortens a run of them to one or two (an odd
