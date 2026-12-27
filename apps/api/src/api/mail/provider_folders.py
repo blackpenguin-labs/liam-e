@@ -162,6 +162,11 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
 _FLAG_ATOM = re.compile(rb"\\?[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
 
 
+# The mailbox name of a LIST answer: a quoted string, a literal marker or an atom. Extension data
+# (RFC 5258, e.g. ``("CHILDINFO" ("SUBSCRIBED"))``) may follow it and is not part of the name.
+_LIST_NAME = rb'("(?:[^"\\]|\\.)*"|\{\d+\+?\}|[^\s"]+)'
+
+
 def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None, bool]]:
     """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name, well_formed)``.
 
@@ -187,7 +192,7 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
             # None (no untagged answer) or the blank trailer imaplib appends after a
             # literal: not a LIST entry.
             continue
-        head = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
+        head = re.match(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+' + _LIST_NAME + rb'(?:\s.*)?$', line)
         flags_match = re.match(rb"\(([^)]*)\)", line)
         raw_flags = flags_match[1] if flags_match else None
         flags = raw_flags.decode("ascii", "replace").lower().split() if raw_flags is not None else []
@@ -224,7 +229,7 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
             line, literal = line
         if not isinstance(line, bytes):
             continue
-        match = re.fullmatch(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+(.+)', line)
+        match = re.fullmatch(rb'\(([^)]*)\)\s+("(?:[^"\\]|\\.)*"|NIL)\s+' + _LIST_NAME + rb'(?:\s.*)?', line)
         if not match:
             continue
         flags = match[1].decode("ascii").lower().split()

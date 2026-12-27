@@ -46,6 +46,18 @@ def test_imap_mixed_namespaces_use_the_delimiter_of_each_system_mailbox():
     assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Other", "Other/Plain"]
 
 
+def test_imap_list_extension_data_is_not_part_of_the_mailbox_name():
+    listing = [
+        b'(\\HasChildren) "/" "Mail" ("CHILDINFO" ("SUBSCRIBED"))',
+        b'(\\HasNoChildren \\Sent) "/" "Mail/Sent" ("CHILDINFO" ("SUBSCRIBED"))',
+        b'(\\HasNoChildren) "/" Plain ("CHILDINFO" ("SUBSCRIBED"))',
+    ]
+    assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Plain"]
+    assert [wire for _, wire in imap_mailboxes(listing)] == ["Mail", "Mail/Sent", "Plain"]
+    assert [name for _, _, name, _ in provider_folders.imap_listing_entries(listing)] == [
+        "Mail", "Mail/Sent", "Plain"]
+
+
 async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store, fake_store, monkeypatch):
     server = FilingImapServer()
     server.boxes.update({"Zebra", "Mail", "Mail.Sent"})
