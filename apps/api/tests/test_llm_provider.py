@@ -19,6 +19,7 @@ from db.models.mail_message import MailMessage
 from env.deployment import env as deployment_env
 from env.llm import api_key as REAL_API_KEY, env as llm_env
 from env.mail import Env as MailEnv, env as mail_env
+from env.mail_insight_max_tokens import Env as InsightEnv
 from support.fake_mistral import FakeMistral
 from test_chat_agent import chunk as sdk_tool_chunk, store  # noqa: F401  (fixture)
 
@@ -683,7 +684,7 @@ async def test_studio_insight_and_extraction_send_the_unchanged_sdk_requests(stu
     await ex.extract(case['text'], ex.extraction_model())
     insight_request, extraction_request = fake.requests
     assert set(insight_request) == {'model', 'messages', 'response_format', 'max_tokens'}
-    assert insight_request['max_tokens'] == insights.INSIGHT_MAX_TOKENS
+    assert insight_request['max_tokens'] == 800
     assert insight_request['model'] == mail_env.mail_insight_model
     assert insight_request['response_format'] == {'type': 'json_object'}
     assert extraction_request == {'model': mail_env.mail_chat_model, 'max_tokens': 1800,
@@ -715,8 +716,26 @@ async def test_mail_summary_against_an_openai_compatible_server(server, stored_i
     assert row.model == 'test-model-a'
     (body,) = server.bodies
     assert body['model'] == 'test-model-a' and body['response_format'] == {'type': 'json_object'}
-    assert body['max_tokens'] == insights.INSIGHT_MAX_TOKENS
+    assert body['max_tokens'] == 800
     assert 'stream' not in body and 'tools' not in body
+
+
+async def test_configured_insight_budget_rejects_a_truncated_answer(server, monkeypatch, fresh_json_mode):
+    monkeypatch.setenv('MAIL_INSIGHT_MAX_TOKENS', '400')
+    monkeypatch.setattr(insights, 'insight_env', InsightEnv(_env_file=None))
+    store = AsyncMock()
+    monkeypatch.setattr(insights.mail_insight, 'store_if_missing', store)
+    answer = completion('{"points":[],"deadline":null,"needs_reply":false,"followups":[]}')
+    answer['choices'][0]['finish_reason'] = 'length'
+    server.answers.append(answer)
+
+    with pytest.raises(insights.InsightError) as caught:
+        await insights.compute_insight(mail(), today=date(2026, 2, 1))
+
+    assert isinstance(caught.value.__cause__, ChatProviderResponseError)
+    (body,) = server.bodies
+    assert body['max_tokens'] == 400
+    store.assert_not_awaited()
 
 
 async def test_mail_summary_falls_back_to_its_own_schema(server, stored_insights, monkeypatch, fresh_json_mode):
@@ -972,7 +991,7 @@ async def test_insight_retries_without_a_token_limit_after_a_400(server, stored_
                                                         'needs_reply': False, 'followups': []}))]
     row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
     assert json.loads(row.points_json) == ['Kurz']
-    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None]
+    assert [b.get('max_tokens') for b in server.bodies] == [800] * 2 + [None]
     # The grant is checked before every send of the mail.
     assert live.await_count == 3
 
@@ -986,7 +1005,7 @@ async def test_the_token_limit_fallback_leaves_both_generation_attempts(server, 
         {'points': ['Kurz'], 'deadline': None, 'needs_reply': False, 'followups': []}))]
     row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
     assert json.loads(row.points_json) == ['Kurz']
-    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None, None]
+    assert [b.get('max_tokens') for b in server.bodies] == [800] * 2 + [None, None]
     # The grant is checked before every send of the mail.
     assert live.await_count == 4
 

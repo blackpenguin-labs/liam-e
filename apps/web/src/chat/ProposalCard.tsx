@@ -7,7 +7,7 @@ import { errorCode, unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
 import { foldersQuery } from '../settings/mailQueries'
 import { sortNamed } from '../mail/filingOrder'
-import { accountsQuery, skillsQuery } from '../api/queries'
+import { accountsQuery, providerFoldersQuery, providerLabelsQuery, skillsQuery } from '../api/queries'
 import type { Catalogue } from '../i18n/catalogue'
 import { useI18n } from '../i18n/I18n'
 import { useRestartConversation } from './session'
@@ -372,6 +372,12 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     timer = clock.setTimeout(poll, 3_000)
     return () => clock.clearTimeout(timer)
   }, [client, clock, current.conversation_id, current.id, pullingProgress, searchCard])
+  const refreshCreatedDestination = (result: ChatMessageOut) => {
+    const destination = result.proposal?.provider_destination
+    if (result.proposal_status !== 'done' || result.proposal?.kind !== 'provider_destination' || !destination) return
+    const inventory = destination.kind === 'folder' ? providerFoldersQuery : providerLabelsQuery
+    void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true })
+  }
   const checkStoredStatus = async () => {
     setStatusCheck('loading')
     const queryKey = ['history', current.conversation_id]
@@ -380,6 +386,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       await client.invalidateQueries({ queryKey, exact: true, refetchType: 'all' }, { throwOnError: true })
       const stored = client.getQueryData<ChatMessageOut[]>(queryKey)?.find(row => row.id === current.id)
       if (stored?.proposal_status && client.getQueryState(queryKey)?.dataUpdateCount !== previousReads && shown.current === current.id) {
+        refreshCreatedDestination(stored)
         setUpdated(stored)
         setStatusCheck(undefined)
         return
@@ -416,6 +423,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         for (const key of ['preference-candidates', 'preferences', 'personalization']) void client.invalidateQueries({ queryKey: [key] })
       }
       if (confirm) {
+        refreshCreatedDestination(result)
         if (result.proposal?.result?.failed?.some(item => item.code === 'provider_permission_missing')) void client.invalidateQueries({ queryKey: ['accounts'] })
         if (proposal?.kind === 'task') void client.invalidateQueries({ queryKey: ['tasks'] })
         if (proposal?.kind === 'routine') void client.invalidateQueries({ queryKey: ['routines'] })

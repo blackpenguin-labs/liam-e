@@ -5,6 +5,7 @@ Credentials are stored encrypted (``api.mail.crypto``) and never returned by any
 
 import imaplib
 import logging
+from collections import OrderedDict
 from urllib.parse import urlencode
 from datetime import datetime
 from typing import Any, Literal
@@ -19,7 +20,7 @@ from db.accessors import mail_message as message_access
 from db.accessors import mail_job as job_access
 from db.accessors import mail_sync_state as sync_state_access
 from db.models.mail_account import MailAccount, gmail_studio
-from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
+from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit, stored_provider_destination_name
 from env.mail import env as mail_env
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
@@ -37,6 +38,9 @@ from api.mail.service import AccountConflictError, check_imap_login, token_gate,
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+# Outlook keys carry no display name. Keep the last names seen by this process for
+# indexed folders only. Live discovery still runs on every request.
+_outlook_folder_names: OrderedDict[str, dict[str, str]] = OrderedDict()
 # The connect body carries an app password; its 422 names the problem without repeating any input.
 _QuietConnectRoute = quiet_validation_route(
     "account_request_invalid",
@@ -134,10 +138,22 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
     listed = {folder.key for folder in named}
     # The byte limit guards new moves and discovery, not reading: merge in the stored keys the
     # live list no longer offers, so a folder that already holds indexed mail stays selectable.
-    stored = [key for key in await message_access.stored_provider_folders(account_id) if key not in listed]
+    stored = await message_access.stored_provider_folders(account_id)
+    if account.provider == providers.MICROSOFT:
+        previous = _outlook_folder_names.pop(account_id, {})
+        live = {folder.key: stored_provider_destination_name(folder.name) for folder in folders if folder.special is None}
+        names = {key: name for key in stored if (name := live.get(key) or previous.get(key))}
+        _outlook_folder_names[account_id] = names.copy()
+        if len(_outlook_folder_names) > 32:
+            _outlook_folder_names.popitem(last=False)
+        missing = set(stored) - names.keys()
+        if missing:
+            names.update(await action_access.provider_move_names(account_id, missing))
+    else:
+        names = {key: provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):]) for key in stored}
     return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in named] + [
-        NamedProviderFolderOut(key=key, name=provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):]))
-        for key in stored
+        NamedProviderFolderOut(key=key, name=names.get(key, key[len(PROVIDER_FOLDER):]))
+        for key in stored if key not in listed
     ]
 
 
@@ -531,6 +547,7 @@ async def delete_account(account_id: str) -> None:
     deleted = await account_access.delete_account(account_id)
     if not deleted:
         raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.")
+    _outlook_folder_names.pop(account_id, None)
     await insight_access.delete_for_account(account_id)
     await message_access.delete_for_account(account_id)
     await action_access.delete_for_account(account_id)

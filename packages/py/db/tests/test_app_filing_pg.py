@@ -556,3 +556,61 @@ def test_rename_flushes_inside_the_guard_so_a_duplicate_name_raises_at_the_call(
         assert renamed.name == "Archiv"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('kind,other_kind', [('folder', 'label'), ('label', 'folder')])
+def test_create_and_assign_reuses_only_same_kind_and_files_all_messages(pg_db, kind, other_kind):
+    async def run():
+        from db.accessors import mail_filing, mail_message
+
+        first = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='one')
+        second = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='two')
+        other = await mail_filing.create_destination('Projects', other_kind)
+        await mail_filing.assign([first.id], **({'folder_id': other.id} if other_kind == 'folder' else {'add_labels': [other.id]}))
+
+        target = await mail_filing.create_and_assign(
+            [first.id, second.id], 'Projects', kind, account_ids=['account-a'], reuse_existing=True)
+        assert target.id != other.id and target.kind == kind
+        assert {(row.id, row.name, row.kind) for row in await mail_filing.list_destinations()} == {
+            (other.id, 'Projects', other_kind), (target.id, 'Projects', kind)}
+        first_filing = await mail_filing.for_message(first.id)
+        second_filing = await mail_filing.for_message(second.id)
+        if kind == 'folder':
+            assert first_filing.folder_id == second_filing.folder_id == target.id
+            assert first_filing.label_ids == [other.id] and second_filing.label_ids == []
+        else:
+            assert first_filing.folder_id == other.id and second_filing.folder_id is None
+            assert first_filing.label_ids == second_filing.label_ids == [target.id]
+
+        reused = await mail_filing.create_and_assign(
+            [first.id, second.id], 'pROJECTS', kind, account_ids=['account-a'], reuse_existing=True)
+        assert reused.id == target.id and reused.name == 'Projects'
+        assert len(await mail_filing.list_destinations()) == 2
+        assert await mail_filing.for_message(first.id) == first_filing
+        assert await mail_filing.for_message(second.id) == second_filing
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('kind', ['folder', 'label'])
+@pytest.mark.parametrize('invalid', ['foreign', 'missing'])
+def test_create_and_assign_rolls_back_when_any_message_is_unavailable(pg_db, kind, invalid):
+    async def run():
+        from db.accessors import mail_filing, mail_message
+
+        first = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='one')
+        foreign = await mail_message.upsert_message(account_id='account-b', folder='INBOX', provider_uid='two')
+        existing = await mail_filing.create_destination('Existing', kind)
+        await mail_filing.assign([first.id], **({'folder_id': existing.id} if kind == 'folder' else {'add_labels': [existing.id]}))
+        before = await mail_filing.for_message(first.id)
+        unavailable = foreign.id if invalid == 'foreign' else 'missing-message'
+
+        with pytest.raises(LookupError):
+            await mail_filing.create_and_assign(
+                [first.id, unavailable], 'New destination', kind, account_ids=['account-a'], reuse_existing=True)
+        assert [(row.id, row.name, row.kind) for row in await mail_filing.list_destinations()] == [
+            (existing.id, 'Existing', kind)]
+        assert await mail_filing.for_message(first.id) == before
+        assert await mail_filing.for_message(foreign.id) == mail_filing.Filing(None, [])
+
+    asyncio.run(run())

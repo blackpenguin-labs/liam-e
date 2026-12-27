@@ -378,6 +378,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "imap_generation_reset", imap_generation_reset)
         monkeypatch.setattr(mail_message, "commit_trash_move", self.commit_trash_move)
         monkeypatch.setattr(mail_sync_state, "sync_transaction", self.sync_transaction)
+        monkeypatch.setattr(mail_message, "savepoint", self.savepoint)
         monkeypatch.setattr(mail_message, "resolve_aliases", self.resolve_aliases)
         monkeypatch.setattr(mail_message, "has_messages_from_accounts", self.has_messages_from_accounts)
         async def no_snapshot(message_id):
@@ -427,6 +428,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "count_unread", self.count_unread)
         monkeypatch.setattr(mail_message, "count_for_account", self.count_for_account)
         monkeypatch.setattr(mail_message, "stored_provider_folders", self.stored_provider_folders)
+        monkeypatch.setattr(mail_action, "provider_move_names", self.provider_move_names)
         async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
             return []
         monkeypatch.setattr(mail_message, "newsletter_senders", newsletter_senders)
@@ -470,6 +472,20 @@ class FakeStore:
     @asynccontextmanager
     async def sync_transaction(self, account_id, previous, *, verified, connector=True):
         yield None, self.states[account_id]
+
+    @asynccontextmanager
+    async def savepoint(self, session):
+        """As the accessor: when the block raises, the stored mails are as they were before it."""
+        before = [(key, row, row.model_dump()) for key, row in self.messages.items()]
+        try:
+            yield
+        except BaseException:
+            self.messages.clear()
+            for key, row, values in before:
+                for name, value in values.items():
+                    setattr(row, name, value)
+                self.messages[key] = row
+            raise
 
     async def commit_trash_move(self, message, updates, *, action=None, undo_id=None):
         updates = updates.copy()
@@ -564,6 +580,16 @@ class FakeStore:
 
     async def count_for_account(self, account_id):
         return sum(row.account_id == account_id for row in self.messages.values())
+
+    async def provider_move_names(self, account_id, keys):
+        names = {}
+        for action in sorted(self.actions.values(), key=lambda row: (row.created_at, row.id)):
+            if action.account_id == account_id and action.kind == "move":
+                previous = json.loads(action.previous_json)
+                key, name = previous.get("moved_to"), previous.get("moved_to_name")
+                if key in keys and name:
+                    names[key] = name
+        return names
 
     async def stored_provider_folders(self, account_id, session=None):
         return sorted({row.folder for row in self.messages.values()

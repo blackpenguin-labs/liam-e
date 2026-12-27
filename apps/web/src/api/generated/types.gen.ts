@@ -287,6 +287,10 @@ export type AgentAccessOut = {
      */
     revision: number;
     /**
+     * Selfhosted
+     */
+    selfhosted: boolean;
+    /**
      * Verifier Configured
      */
     verifier_configured: boolean;

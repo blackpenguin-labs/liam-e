@@ -132,7 +132,7 @@ def indexed_mail(monkeypatch):
     async def states_for(scope):
         return [s for s in sync_states if s.account_id in scope]
 
-    async def page(*, folder, account_ids, query, before, limit):
+    async def page(*, folder, account_ids, query, before, limit, chat_only):
         found = sorted(
             (
                 r
@@ -148,10 +148,10 @@ def indexed_mail(monkeypatch):
             found = [r for r in found if (r.internal_date, r.id) < before]
         return found[:limit]
 
-    async def get_scoped(message_id, scope, *, folder):
+    async def get_scoped(message_id, scope, *, folder, verified_only):
         return next((r for r in rows if r.id == message_id and r.account_id in scope and r.folder == folder), None)
 
-    async def counts(scope):
+    async def counts(scope, *, verified_only):
         return {
             account_id: (
                 sum(r.account_id == account_id and r.folder == "INBOX" for r in rows),
@@ -627,10 +627,10 @@ def test_timeout_cancellation_fresh_instance_and_log_privacy(indexed_mail, monke
     async def fast_states(scope):
         return []
 
-    async def fast_page(*, folder, account_ids, query, before, limit):
+    async def fast_page(*, folder, account_ids, query, before, limit, chat_only):
         return [rows[0]]
 
-    async def fast_get(message_id, scope, *, folder):
+    async def fast_get(message_id, scope, *, folder, verified_only):
         return rows[0] if message_id == rows[0].id else None
 
     monkeypatch.setattr(mail_account, "list_for_ids", fast_accounts)

@@ -39,8 +39,8 @@ if [ "$_uv_sh_executed" = 1 ]; then
     add | remove)
       # `uv add` / `uv remove` persist every index named on the command line or in the environment
       # into the pyproject they edit. With UV_DEFAULT_INDEX exported they wrote a nameless
-      # `[[tool.uv.index]] ... default = true` into the member, which tests/test_lock_provenance.py
-      # rejects. The root pyproject already pins `pypi` as the default index, so drop the override.
+      # `[[tool.uv.index]] ... default = true` into the member, changing the intended index
+      # configuration. The root pyproject already pins `pypi` as the default index, so drop the override.
       unset UV_DEFAULT_INDEX UV_INDEX_URL
       ;;
   esac

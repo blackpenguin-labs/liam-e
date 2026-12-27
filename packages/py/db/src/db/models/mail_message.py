@@ -19,7 +19,8 @@ that finds a term inside a longer word.
 The body-only vectors let queries verify a positional match on the body using stored positions.
 ``search_json_values`` keeps the sanitized list entries for the same check on each string.
 
-A generated expression that raises fails the write of its row, which stops a sync and an upgrade.
+A generated expression that raises fails the write of its row: a sync then leaves that mail out
+(``db.accessors.mail_message.upsert_message``), and an upgrade stops.
 So these expressions never hand a stored value to a conversion that can refuse it
 (``_json_strings``). They must stay immutable. Autogenerate does not compare the expression of an
 existing generated column, so a changed expression needs a new column.

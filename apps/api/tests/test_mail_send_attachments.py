@@ -372,6 +372,41 @@ async def test_fetch_original_from_gmail(monkeypatch):
     assert (found.name, found.content_type, found.data) == ("Foto.png", "image/png", PNG)
 
 
+def _gmail_parts(ids):
+    return [{"partId": str(index + 1), "mimeType": "text/plain", "filename": "same.txt", "body": {"size": len(data), "attachmentId": ids[index]}}
+            for index, data in enumerate((b"one", b"two"))]
+
+
+async def _fetch_second_after_rotation(monkeypatch, *, live_parts):
+    stored = sync_gmail.parse_message({"id": "provider-id", "payload": {"parts": _gmail_parts(["old-1", "old-2"])}}, max_body_chars=100)
+    message = original(attachments_json=stored["attachments_json"])
+    entries = attachments.draft_attachments_of_original(message)
+    assert "old-2" not in entries[1]["id"] and entries[0]["id"] != entries[1]["id"]
+    contents = {"new-1": b"one", "new-2": b"two"}
+
+    def handle(request):
+        key = request.url.path.split("/")[-1]
+        if key in contents:
+            return httpx.Response(200, json={"data": base64.urlsafe_b64encode(contents[key]).decode().rstrip("=")})
+        return httpx.Response(200, json={"payload": {"parts": live_parts}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    return await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), message, index=1, name="same.txt", draft_id=entries[1]["id"])
+
+
+async def test_gmail_forward_survives_a_rotated_attachment_id(monkeypatch):
+    found = await _fetch_second_after_rotation(monkeypatch, live_parts=_gmail_parts(["new-1", "new-2"]))
+    assert found.data == b"two"
+
+
+async def test_gmail_forward_fails_when_the_part_is_gone(monkeypatch):
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _fetch_second_after_rotation(monkeypatch, live_parts=_gmail_parts(["new-1", "new-2"])[:1])
+
+
 @pytest.mark.parametrize("data", [base64.urlsafe_b64encode(PNG).decode().rstrip("="), None, "", "!!!!", "YQ"])
 async def test_inline_gmail_file_uses_the_same_content_checks(monkeypatch, data):
     part = {"filename": "Foto.png", "partId": "2", "mimeType": "image/png", "body": {"size": len(PNG), "data": data}}

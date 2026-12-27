@@ -1307,6 +1307,29 @@ test('app destination card disables the action when the destination is gone from
   expect((screen.getByRole('button', { name: 'Abbrechen' }) as HTMLButtonElement).disabled).toBe(false)
 })
 
+test.each([
+  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'done' },
+  { kind: 'label', inventory: 'provider-labels', button: 'Label anlegen', status: 'done' },
+  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'failed' },
+] as const)('creation of a $kind with status $status refreshes only the relevant inventory on success', async ({ kind, inventory, button, status }) => {
+  const initial = message()
+  initial.proposal = { kind: 'provider_destination', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Projects', kind } }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
+  spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
+    ...initial, proposal_status: status, proposal: { ...initial.proposal, result: { done: status === 'done' ? 1 : 0 } },
+  } } as never)
+  const client = setup(initial)
+  const key = [inventory, 'a']
+  const sibling = [inventory, 'b']
+  const otherInventory = [kind === 'folder' ? 'provider-labels' : 'provider-folders', 'a']
+  for (const queryKey of [key, sibling, otherInventory]) client.setQueryData(queryKey, [])
+  fireEvent.click(await screen.findByRole('button', { name: button }))
+  await waitFor(() => expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])?.[0]?.proposal_status).toBe(status))
+  expect(client.getQueryState(key)?.isInvalidated).toBe(status === 'done')
+  expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
+  expect(client.getQueryState(otherInventory)?.isInvalidated).toBe(false)
+})
+
 test('provider destination rename card names account, current and new name', async () => {
   const initial = message()
   initial.proposal = { kind: 'provider_destination_rename', reason: 'Umbenennen', items: [], provider_destination: { account_id: 'a', name: 'Bestehend', kind: 'label', id: 'Label_1', action: 'rename', new_name: 'Neu' } }

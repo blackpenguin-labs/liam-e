@@ -286,7 +286,13 @@ function createSyntheticApiHandler() {
       return json(200, [{ id: IDS.pref1, key: "answer_length", scope: "*", value: "Kurz", status: "active", source: "manual", revision_id: "00000000-0000-4000-8000-000000000611", version: 1, confirmed_at: now }]);
     }
     if (p === "/api/v1/preferences/candidates") return json(200, []);
-    if (p === "/api/v1/skills") return json(200, []);
+    if (p === "/api/v1/skills") return json(200, [{
+      id: "skill-test", slug: "test_skill", origin: "custom", status: "active",
+      name: "Testskill", description: "Synthetic skill", version: 1, revision_id: "skill-rev-test",
+      instructions: "Synthetic instructions", content_hash: "synthetic", updated_at: now,
+      workflow_steps: [{ id: "step", title: "Test step", description: "Synthetic step", tool_names: [] }],
+      allowed_tools: [],
+    }]);
     if (p === "/api/v1/audio/capabilities") return json(200, { stt: { status: "disabled", formats: [] }, tts: { status: "disabled", formats: [] } });
     if (p === "/api/v1/calendar/sources") {
       return json(200, [{
@@ -457,9 +463,9 @@ async function run() {
   const proxy = http.createServer((req, res) => {
     if (req.url === "/api" || req.url.startsWith("/api/")) return apiHandler(req, res);
 
-    if (version === "v2" && req.url === "/service-worker.js") {
-      v2WorkerRequests++;
-      const body = v1SwText + "\n/* matrix-v2 */\nself.addEventListener(\"message\", e => { if (e.data === \"matrix-version\" && e.ports[0]) e.ports[0].postMessage(\"v2\"); });\n";
+    if (req.url === "/service-worker.js") {
+      if (version === "v2") v2WorkerRequests++;
+      const body = v1SwText + `\n/* matrix-${version} */\nself.addEventListener("message", e => { if (e.data === "matrix-version" && e.ports[0]) e.ports[0].postMessage("${version}"); });\n`;
       res.writeHead(200, {
         "Content-Type": "text/javascript; charset=utf-8",
         "Cache-Control": "no-cache",
@@ -556,6 +562,27 @@ async function run() {
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
     await page.goto(`${origin}/`, { waitUntil: "networkidle" });
+
+    // A real layout at the narrowest phone width catches selectors that no longer match the chips.
+    await page.setViewportSize({ width: 320, height: 844 });
+    const composer = page.locator(".le-composer textarea");
+    await composer.fill("/test_skill");
+    await page.getByRole("option", { name: /Testskill/ }).click();
+    const actions = page.locator(".le-composer-active-actions");
+    const short = actions.locator(".le-steps-short");
+    const full = actions.locator(".le-steps-full");
+    await short.waitFor({ state: "visible" });
+    assert.equal(await short.innerText(), "1");
+    assert.equal(await full.isVisible(), false, "full steps label is hidden at 320 px");
+    const chips = actions.locator("button.le-chip");
+    assert.equal(await chips.count(), 2);
+    const first = await chips.nth(0).boundingBox();
+    const second = await chips.nth(1).boundingBox();
+    assert.ok(first && second && Math.abs(first.y - second.y) < 1 && first.x + first.width <= second.x + 1,
+      "duration and steps chips share a row at 320 px");
+    await page.reload({ waitUntil: "networkidle" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    pass("Composer skill chips fit on one row at 320 px");
 
     const cdp = await context.newCDPSession(page);
     const cdpManifest = await cdp.send("Page.getAppManifest");
@@ -814,7 +841,6 @@ async function run() {
     // installing, and only until then: a candidate that turns redundant before the controller changes
     // (a failed install) fails the check instead of being retried away (#236). Every wait stays
     // bounded. On a timeout the message reports each tab's registration workers.
-    const v2RequestsBeforeWait = v2WorkerRequests;
     const controllerChange = (tab, retryUpdate) => tab.evaluate(async ({ ms, retry }) => {
       const started = performance.now();
       let done = false;
@@ -853,34 +879,36 @@ async function run() {
       const changed = outcome === true;
       const candidateRedundant = outcome === "redundant";
       const updateFailure = typeof outcome === "string" && outcome.startsWith("update-rejected") ? outcome : null;
-      const describe = async worker => {
-        if (!worker) return null;
-        // Ask the worker itself: only the v2 script answers, so a v1 worker reports "v1" after the
-        // short timeout. Fetching the script URL would return whatever the proxy serves now.
-        const script = await new Promise(resolve => {
-          const channel = new MessageChannel();
-          channel.port1.onmessage = e => resolve(e.data);
-          setTimeout(() => resolve("v1"), 500);
-          try { worker.postMessage("matrix-version", [channel.port2]); } catch { resolve("unknown"); }
-        });
-        return `${worker.state}/${script}`;
-      };
-      const reg = await navigator.serviceWorker.getRegistration();
-      const workers = reg
-        ? { installing: await describe(reg.installing), waiting: await describe(reg.waiting), active: await describe(reg.active) }
-        : null;
-      return { changed, candidateRedundant, updateFailure, waited: Math.round(performance.now() - started), workers };
+      return { changed, candidateRedundant, updateFailure, waited: Math.round(performance.now() - started) };
     }, { ms: SW_CONTROLLER_WAIT_MS, retry: retryUpdate });
     const [tab1Change, tab2Change] = await Promise.all([controllerChange(page, true), controllerChange(secondTab, false)]);
-    const changeDetail = (tab, name) =>
-      (tab.updateFailure
-        ? `${name}: a retried update() check rejected before any controllerchange (${tab.updateFailure}) `
-        : tab.candidateRedundant
-        ? `${name}: the v2 candidate worker became redundant before any controllerchange (failed install) `
-        : `${name} received no controllerchange within ${tab.waited} ms after the browser requested the v2 worker `) +
-      `(registration workers ${JSON.stringify(tab.workers)}, v2 worker requests before the wait ${v2RequestsBeforeWait})`;
-    assert.equal(tab1Change.changed, true, changeDetail(tab1Change, "tab 1"));
-    assert.equal(tab2Change.changed, true, changeDetail(tab2Change, "tab 2"));
+    const v2RequestsAtWaitEnd = v2WorkerRequests;
+    if (!tab1Change.changed || !tab2Change.changed) {
+      // Diagnostics must not prevent the original failure from being reported.
+      const describeWorkers = tab => tab.evaluate(async () => {
+        const describe = worker => {
+          if (!worker) return Promise.resolve(null);
+          return new Promise(resolve => {
+            const channel = new MessageChannel();
+            const finish = version => { clearTimeout(timer); channel.port1.close(); resolve(`${worker.state}/${version}`); };
+            const timer = setTimeout(() => finish("unknown"), 500);
+            channel.port1.onmessage = e => finish(e.data === "v1" || e.data === "v2" ? e.data : "unknown");
+            try { worker.postMessage("matrix-version", [channel.port2]); } catch { finish("unknown"); }
+          });
+        };
+        const diagnostics = (async () => {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (!reg) return null;
+          const [installing, waiting, active] = await Promise.all([describe(reg.installing), describe(reg.waiting), describe(reg.active)]);
+          return { installing, waiting, active };
+        })();
+        return Promise.race([diagnostics, new Promise(resolve => setTimeout(() => resolve("unknown"), 1000))]);
+      }).catch(() => "unknown");
+      const [workers1, workers2] = await Promise.all([describeWorkers(page), describeWorkers(secondTab)]);
+      const changeDetail = (tab, name, workers) =>
+        `${name}: ${tab.changed ? "controller changed" : tab.updateFailure || (tab.candidateRedundant ? "candidate became redundant" : `no controllerchange within ${tab.waited} ms`)} (registration workers ${JSON.stringify(workers)})`;
+      assert.fail(`${changeDetail(tab1Change, "tab 1", workers1)}; ${changeDetail(tab2Change, "tab 2", workers2)}; v2 worker requests at end of wait: ${v2RequestsAtWaitEnd}`);
+    }
     syncHold.release();
     const syncResult = await Promise.race([inFlightSync, sleep(SYNC_RESPONSE_WAIT_MS, null, { ref: false })]);
     assert.deepEqual(syncResult, { ok: true, status: 200 }, `the in-flight sync request did not complete with 200 within ${SYNC_RESPONSE_WAIT_MS} ms after its release`);
