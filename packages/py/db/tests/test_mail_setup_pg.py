@@ -12,7 +12,7 @@ from api.routers.api.v1.settings import setup
 from db.accessors import chat_settings, mail_filing, mail_message, mail_rule, mail_rule_run
 from db.engine import get_session_maker
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MailMessage
+from db.models.mail_message import PROVIDER_FOLDER, MailMessage
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
 
@@ -73,6 +73,33 @@ def test_setup_aggregates_only_granted_verified_index_rows_and_deduplicates_afte
             assert {row.id for row in await mail_filing.list_destinations()} == {folder["id"], label["id"]}
             assert [row.id for row in await mail_rule.list_rules()] == [rule["id"]]
             assert await mail_rule_run.list_for_rule(rule["id"]) == []
+
+    asyncio.run(run())
+
+
+def test_setup_counts_and_suggestions_use_only_received_folders(pg_db):
+    async def run():
+        async with get_session_maker().begin() as session:
+            session.add_all([
+                MailMessage(account_id="granted", provider_uid="1", folder=folder,
+                            sender_address="news@letters.example", labels_json='["Travel"]',
+                            list_unsubscribe="<https://letters.example/stop>")
+                for folder in ("INBOX", "ARCHIVE", f"{PROVIDER_FOLDER}Projects")
+            ])
+            session.add_all([
+                MailMessage(account_id="granted", provider_uid=str(uid), folder=folder,
+                            sender_address=f"mail@{folder.lower()}.example", labels_json=f'["{folder} mail"]',
+                            list_unsubscribe="<https://letters.example/stop>")
+                for folder in ("SENT", "SPAM", "TRASH", "DRAFTS", "IMAP_DELETED") for uid in range(2)
+            ])
+
+        assert await mail_message.setup_mail_stats(["granted"]) == mail_message.SetupMailStats(
+            senders=[("news@letters.example", 3)],
+            domains=[("letters.example", 3)],
+            provider_labels=[("Travel", 3)],
+            newsletters=3,
+        )
+        assert await mail_message.setup_counts(["granted"]) == {"granted": 3}
 
     asyncio.run(run())
 

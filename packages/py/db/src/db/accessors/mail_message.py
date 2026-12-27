@@ -309,7 +309,11 @@ class SetupMailStats:
 
 
 def _setup_scope(account_ids: list[str]):
-    return (MailMessage.account_id.in_(account_ids), MailMessage.unverified_connector.is_(False))
+    return (
+        MailMessage.account_id.in_(account_ids),
+        MailMessage.unverified_connector.is_(False),
+        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE")), MailMessage.folder.startswith(PROVIDER_FOLDER)),
+    )
 
 
 async def setup_counts(account_ids: list[str]) -> dict[str, int]:
