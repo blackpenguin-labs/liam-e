@@ -5572,6 +5572,38 @@
         "title": "MailRuleRun",
         "type": "object"
       },
+      "MailSetup": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/SetupAccount"
+            },
+            "title": "Accounts",
+            "type": "array"
+          },
+          "destinations": {
+            "items": {
+              "$ref": "#/components/schemas/SetupDestination"
+            },
+            "title": "Destinations",
+            "type": "array"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/SetupRule"
+            },
+            "title": "Rules",
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts",
+          "destinations",
+          "rules"
+        ],
+        "title": "MailSetup",
+        "type": "object"
+      },
       "MailSummaryOut": {
         "properties": {
           "accounts": {
@@ -11259,6 +11291,138 @@
           "personalization"
         ],
         "title": "SettingsUpdate",
+        "type": "object"
+      },
+      "SetupAccount": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "count"
+        ],
+        "title": "SetupAccount",
+        "type": "object"
+      },
+      "SetupDestination": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "sender_address",
+              "sender_domain",
+              "newsletter",
+              "provider_label"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "reason",
+          "count"
+        ],
+        "title": "SetupDestination",
+        "type": "object"
+      },
+      "SetupRule": {
+        "properties": {
+          "condition": {
+            "enum": [
+              "sender_address",
+              "sender_domain",
+              "newsletter"
+            ],
+            "title": "Condition",
+            "type": "string"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/SetupTarget"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "condition",
+          "value",
+          "count",
+          "target"
+        ],
+        "title": "SetupRule",
+        "type": "object"
+      },
+      "SetupTarget": {
+        "properties": {
+          "existing_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Existing Id"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "existing_id"
+        ],
+        "title": "SetupTarget",
         "type": "object"
       },
       "SkillCreateIn": {
@@ -20625,10 +20789,63 @@
         "summary": "Update Mcp Settings"
       }
     },
+    "/api/v1/settings/setup": {
+      "get": {
+        "description": "List chat-granted accounts and optionally analyse their indexed mail.",
+        "operationId": "mail_setup_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "analyse",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Analyse",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailSetup"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup"
+      }
+    },
     "/api/v1/settings/ui": {
       "get": {
-        "description": "The confirmed settings, initializing the canonical defaults on first read.",
+        "description": "The confirmed settings, optionally initializing the canonical defaults on first read.",
         "operationId": "settings_ui_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "initialize",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Initialize",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

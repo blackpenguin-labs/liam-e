@@ -35,6 +35,7 @@ import { Route as Routine } from '../routes/_app/settings/routines/$routineId'
 import { Route as Routines } from '../routes/_app/settings/routines/index'
 import { Route as NewRoutine } from '../routes/_app/settings/routines/new'
 import { Route as Skills } from '../routes/_app/settings/skills/index'
+import { Route as Setup } from '../routes/_app/settings/setup/index'
 import { Route as Tasks } from '../routes/_app/settings/tasks/index'
 import { designTable } from '../test/designTable'
 
@@ -44,6 +45,7 @@ const views: { area: string; path: string; file: string; route: FileRoute; url?:
   { area: 'language', path: '/settings/language', file: 'language/index.tsx', route: Language },
   { area: 'controls', path: '/settings/controls', file: 'controls/index.tsx', route: Controls },
   { area: 'notifications', path: '/settings/notifications', file: 'notifications/index.tsx', route: Notifications },
+  { area: 'setup', path: '/settings/setup', file: 'setup/index.tsx', route: Setup },
   { area: 'folders', path: '/settings/folders', file: 'folders/index.tsx', route: Folders },
   { area: 'rules', path: '/settings/rules', file: 'rules/route.tsx', route: Rules },
   { area: 'rules', path: '/settings/rules/new', file: 'rules/route.tsx', route: Rules },
@@ -83,6 +85,7 @@ const responses: Record<string, unknown> = {
   },
   '/audio/voices': { verified: true, voices: [], defaults: { de: '', en: '' } },
   '/settings/chat': { account_ids: [], version: 1 },
+  '/settings/setup': { accounts: [], destinations: [], rules: [] },
   '/settings/chat/tasks': { version: 1, task_source: 'all', task_source_account_id: null, google_tasks_enabled: false },
   '/settings/chat/model': { app_default_model: 'test-only', default_model: null, effective_default_model: 'test-only', status: 'app_default', version: 1 },
   '/settings/mcp': { account_ids: [], version: 1 },

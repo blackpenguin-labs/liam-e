@@ -48,6 +48,7 @@ import { Route as AppSettingsRoutinesNewRouteImport } from './routes/_app/settin
 import { Route as AppSettingsRulesIndexRouteImport } from './routes/_app/settings/rules/index'
 import { Route as AppSettingsRulesRuleIdRouteImport } from './routes/_app/settings/rules/$ruleId'
 import { Route as AppSettingsRulesNewRouteImport } from './routes/_app/settings/rules/new'
+import { Route as AppSettingsSetupIndexRouteImport } from './routes/_app/settings/setup/index'
 import { Route as AppSettingsSkillsIndexRouteImport } from './routes/_app/settings/skills/index'
 import { Route as AppSettingsTasksIndexRouteImport } from './routes/_app/settings/tasks/index'
 
@@ -255,6 +256,11 @@ const AppSettingsRulesNewRoute = AppSettingsRulesNewRouteImport.update({
   path: '/new',
   getParentRoute: () => AppSettingsRulesRouteRoute,
 } as any)
+const AppSettingsSetupIndexRoute = AppSettingsSetupIndexRouteImport.update({
+  id: '/setup/',
+  path: '/setup/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 const AppSettingsSkillsIndexRoute = AppSettingsSkillsIndexRouteImport.update({
   id: '/skills/',
   path: '/skills/',
@@ -305,6 +311,7 @@ export interface FileRoutesByFullPath {
   '/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/settings/routines/': typeof AppSettingsRoutinesIndexRoute
   '/settings/rules/': typeof AppSettingsRulesIndexRoute
+  '/settings/setup/': typeof AppSettingsSetupIndexRoute
   '/settings/skills/': typeof AppSettingsSkillsIndexRoute
   '/settings/tasks/': typeof AppSettingsTasksIndexRoute
 }
@@ -343,6 +350,7 @@ export interface FileRoutesByTo {
   '/settings/prompts': typeof AppSettingsPromptsIndexRoute
   '/settings/routines': typeof AppSettingsRoutinesIndexRoute
   '/settings/rules': typeof AppSettingsRulesIndexRoute
+  '/settings/setup': typeof AppSettingsSetupIndexRoute
   '/settings/skills': typeof AppSettingsSkillsIndexRoute
   '/settings/tasks': typeof AppSettingsTasksIndexRoute
 }
@@ -387,6 +395,7 @@ export interface FileRoutesById {
   '/_app/settings/prompts/': typeof AppSettingsPromptsIndexRoute
   '/_app/settings/routines/': typeof AppSettingsRoutinesIndexRoute
   '/_app/settings/rules/': typeof AppSettingsRulesIndexRoute
+  '/_app/settings/setup/': typeof AppSettingsSetupIndexRoute
   '/_app/settings/skills/': typeof AppSettingsSkillsIndexRoute
   '/_app/settings/tasks/': typeof AppSettingsTasksIndexRoute
 }
@@ -431,6 +440,7 @@ export interface FileRouteTypes {
     | '/settings/prompts/'
     | '/settings/routines/'
     | '/settings/rules/'
+    | '/settings/setup/'
     | '/settings/skills/'
     | '/settings/tasks/'
   fileRoutesByTo: FileRoutesByTo
@@ -469,6 +479,7 @@ export interface FileRouteTypes {
     | '/settings/prompts'
     | '/settings/routines'
     | '/settings/rules'
+    | '/settings/setup'
     | '/settings/skills'
     | '/settings/tasks'
   id:
@@ -512,6 +523,7 @@ export interface FileRouteTypes {
     | '/_app/settings/prompts/'
     | '/_app/settings/routines/'
     | '/_app/settings/rules/'
+    | '/_app/settings/setup/'
     | '/_app/settings/skills/'
     | '/_app/settings/tasks/'
   fileRoutesById: FileRoutesById
@@ -796,6 +808,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsRulesNewRouteImport
       parentRoute: typeof AppSettingsRulesRouteRoute
     }
+    '/_app/settings/setup/': {
+      id: '/_app/settings/setup/'
+      path: '/setup'
+      fullPath: '/settings/setup/'
+      preLoaderRoute: typeof AppSettingsSetupIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/settings/skills/': {
       id: '/_app/settings/skills/'
       path: '/skills'
@@ -879,6 +898,7 @@ interface AppSettingsRouteChildren {
   AppSettingsPreferencesIndexRoute: typeof AppSettingsPreferencesIndexRoute
   AppSettingsPromptsIndexRoute: typeof AppSettingsPromptsIndexRoute
   AppSettingsRoutinesIndexRoute: typeof AppSettingsRoutinesIndexRoute
+  AppSettingsSetupIndexRoute: typeof AppSettingsSetupIndexRoute
   AppSettingsSkillsIndexRoute: typeof AppSettingsSkillsIndexRoute
   AppSettingsTasksIndexRoute: typeof AppSettingsTasksIndexRoute
 }
@@ -906,6 +926,7 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsPreferencesIndexRoute: AppSettingsPreferencesIndexRoute,
   AppSettingsPromptsIndexRoute: AppSettingsPromptsIndexRoute,
   AppSettingsRoutinesIndexRoute: AppSettingsRoutinesIndexRoute,
+  AppSettingsSetupIndexRoute: AppSettingsSetupIndexRoute,
   AppSettingsSkillsIndexRoute: AppSettingsSkillsIndexRoute,
   AppSettingsTasksIndexRoute: AppSettingsTasksIndexRoute,
 }

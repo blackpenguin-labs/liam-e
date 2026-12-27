@@ -3075,6 +3075,24 @@ export type MailRuleRun = {
 };
 
 /**
+ * MailSetup
+ */
+export type MailSetup = {
+    /**
+     * Accounts
+     */
+    accounts: Array<SetupAccount>;
+    /**
+     * Destinations
+     */
+    destinations: Array<SetupDestination>;
+    /**
+     * Rules
+     */
+    rules: Array<SetupRule>;
+};
+
+/**
  * MailSummaryOut
  */
 export type MailSummaryOut = {
@@ -6058,6 +6076,87 @@ export type SettingsOut = {
  */
 export type SettingsUpdate = {
     personalization: PersonalizationUpdate;
+};
+
+/**
+ * SetupAccount
+ */
+export type SetupAccount = {
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * SetupDestination
+ */
+export type SetupDestination = {
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Reason
+     */
+    reason: 'sender_address' | 'sender_domain' | 'newsletter' | 'provider_label';
+};
+
+/**
+ * SetupRule
+ */
+export type SetupRule = {
+    /**
+     * Condition
+     */
+    condition: 'sender_address' | 'sender_domain' | 'newsletter';
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Name
+     */
+    name: string;
+    target: SetupTarget;
+    /**
+     * Value
+     */
+    value: string;
+};
+
+/**
+ * SetupTarget
+ */
+export type SetupTarget = {
+    /**
+     * Existing Id
+     */
+    existing_id: string | null;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
 };
 
 /**
@@ -12042,10 +12141,45 @@ export type McpSettingsUpdateResponses = {
 
 export type McpSettingsUpdateResponse = McpSettingsUpdateResponses[keyof McpSettingsUpdateResponses];
 
+export type MailSetupGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Analyse
+         */
+        analyse?: boolean;
+    };
+    url: '/api/v1/settings/setup';
+};
+
+export type MailSetupGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupGetError = MailSetupGetErrors[keyof MailSetupGetErrors];
+
+export type MailSetupGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: MailSetup;
+};
+
+export type MailSetupGetResponse = MailSetupGetResponses[keyof MailSetupGetResponses];
+
 export type SettingsUiGetData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Initialize
+         */
+        initialize?: boolean;
+    };
     url: '/api/v1/settings/ui';
 };
 

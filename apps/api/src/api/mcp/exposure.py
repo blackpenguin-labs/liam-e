@@ -121,6 +121,7 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "mail_account_provider_labels_list",  # Provider label names are private as well.
         "mail_filing_quick_actions",  # Installation usage history is browser-only.
         "mail_rules_list",
+        "mail_setup_get",  # Aggregate suggestions from the owner's chat-granted mail.
         "mail_rule_runs_list",
         "audio_capabilities_get",  # Owner-only application capability.
         "audio_settings_get",  # Owner audio switches and device-check results are browser-only.

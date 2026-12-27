@@ -85,9 +85,9 @@ class UiSettingsUpdate(BaseModel):
 
 
 @router.get('', operation_id='settings_ui_get')
-async def get_ui_settings() -> UiSettingsOut:
-    """The confirmed settings, initializing the canonical defaults on first read."""
-    row = await ui_settings.get_or_create()
+async def get_ui_settings(initialize: bool = True) -> UiSettingsOut:
+    """The confirmed settings, optionally initializing the canonical defaults on first read."""
+    row = await ui_settings.get_or_create() if initialize else await ui_settings.read()
     return UiSettingsOut.model_validate(row, from_attributes=True)
 
 

@@ -66,6 +66,13 @@ async def get_or_create() -> UiSettings:
         return row
 
 
+async def read() -> UiSettings:
+    """Return saved settings or defaults without initializing the row."""
+    async with get_session_maker()() as session:
+        row = await session.scalar(select(UiSettings).where(UiSettings.owner_scope == OWNER_SCOPE))
+    return row or UiSettings(swipe_left=DEFAULT_SWIPE_LEFT, swipe_right=DEFAULT_SWIPE_RIGHT)
+
+
 async def _locked(session) -> UiSettings:
     """The configuration row under the write lock, initializing it if it is missing."""
     row = (

@@ -133,6 +133,18 @@ test('a confirmed settings read reports the browser language for background jobs
   await waitFor(() => expect(confirm.mock.calls[0]?.[0]?.body).toEqual({ locale: 'de' }))
 })
 
+test('read-only startup applies a saved language without writing a browser hint', async () => {
+  const read = spyOn(sdk, 'settingsUiGet').mockResolvedValue({ data: { ...browserDefaults, locale: 'en' } } as never)
+  const confirm = spyOn(sdk, 'settingsUiBrowserLocaleConfirm').mockResolvedValue({ data: { confirmed: true } } as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(<QueryClientProvider client={client}>
+    <AppLocale initial={{ page: 'de', browser: 'de' }} readOnly><LocaleProbe /></AppLocale>
+  </QueryClientProvider>)
+  expect(await screen.findByText('en/de')).toBeTruthy()
+  expect(read.mock.calls[0]?.[0]?.query).toEqual({ initialize: false })
+  expect(confirm).not.toHaveBeenCalled()
+})
+
 test('a speech-speed conflict against another device language change never marks the untouched language as edited', async () => {
   let stored: UiSettingsOut = { ...browserDefaults }
   spyOn(sdk, 'settingsUiGet').mockImplementation((async () => ({ data: stored })) as never)

@@ -1114,7 +1114,7 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   accents and comparing digit runs numerically; fixed commands stay first. Rule rows sort by name and display the stored execution
   priority, which is independent of their visual order.
 - „Einstellungen“ (`settings`) is accessible in sidebar, toolbar and mobile drawer. The areas sit in
-  four groups: **Allgemein** (Sprache, Wischgesten, Benachrichtigungen), **Konten und Daten** (Konten, Ordner und Labels,
+  four groups: **Allgemein** (Sprache, Wischgesten, Benachrichtigungen), **Konten und Daten** (Konten, Einrichtung, Ordner und Labels,
   Mailregeln, Kalender, Aufgaben), **Assistent** (Modell, Audio, Vorlagen,
   Skills, Präferenzen) and **Zugriff und Datenschutz** (Chat with its mail accounts and approvals, Zugriff von außen with the
   mail accounts for MCP). `settingsGroups` (`settings/sections.ts`) holds them. Add an area only once it works: there
@@ -1148,6 +1148,12 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   switch „Zugriff von außen“, the audio switches, the approvals under „Chat“, „Benachrichtigungen“) never show it. Existing endpoint revision and
   version checks remain authoritative; leaving a dirty settings view opens a confirmation dialog
   („Ungespeicherte Änderungen verwerfen?“ / “Discard unsaved changes?”) and sets `beforeunload`.
+- „Einrichtung“ (`/settings/setup`, approved in #500) shows the mail counts of chat-granted
+  accounts. Opening it skips the shell's startup sync and reads the saved language without a
+  settings write. „Mails auswerten“ reads the existing index for filing suggestions. Each suggestion
+  shows a count, an editable name and an initially clear checkbox. Selecting a rule also selects
+  its proposed destination when needed. „Auswahl anlegen“ reports the result at each entry.
+  Rules start with new mail, and the rule editor is where the owner can apply them to existing mail.
 - „Benachrichtigungen“ (`/settings/notifications`, approved in #468) is about the device the page
   is open on. While off it shows „Auf diesem Gerät ausgeschaltet.“ and the primary button „Auf
   diesem Gerät einschalten“. It is a button, not a switch: the browser asks for permission only as
@@ -1255,6 +1261,7 @@ Binding. `settingsGroups` matches this table in every entry, order, label and de
 | general | Allgemein | General | controls | `/settings/controls` | Wischgesten | Swipe gestures | Was ein Wisch im Posteingang bewirkt | What a swipe does in the inbox |
 | general | Allgemein | General | notifications | `/settings/notifications` | Benachrichtigungen | Notifications | Auf diesem Gerät Bescheid bekommen | Get notified on this device |
 | data | Konten und Daten | Accounts and data | accounts | `/accounts` | Konten | Accounts | Mailkonten verbinden und abrufen | Connect and fetch mail accounts |
+| data | Konten und Daten | Accounts and data | setup | `/settings/setup` | Einrichtung | Setup | Ordner, Labels und Regeln aus deinen Mails ableiten | Suggest folders, labels and rules from your email |
 | data | Konten und Daten | Accounts and data | folders | `/settings/folders` | Ordner und Labels | Folders and labels | Mails in liam-e ordnen | Organize mail in liam-e |
 | data | Konten und Daten | Accounts and data | rules | `/settings/rules` | Mailregeln | Mail rules | Neue Mails automatisch einordnen | File new mail automatically |
 | data | Konten und Daten | Accounts and data | calendar | `/settings/calendar` | Kalender | Calendar | Standardkalender, Google Kalender und Abos | Default calendar, Google Calendar and subscriptions |
@@ -1279,6 +1286,8 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | controls | `/settings/controls` | Wischgesten | Swipe gestures |
 | notifications | `/settings/notifications` | Auf diesem Gerät | On this device |
 | notifications | `/settings/notifications` | Worüber du Bescheid bekommst | What you get notified about |
+| setup | `/settings/setup` | Mailkonten für die Auswertung | Mail accounts to analyse |
+| setup | `/settings/setup` | Vorschläge für deine Ablage | Filing suggestions |
 | folders | `/settings/folders` | Ordner und Labels | Folders and labels |
 | rules | `/settings/rules` | Mailregeln | Mail rules |
 | rules | `/settings/rules/new` | Neue Regel | New rule |
