@@ -213,7 +213,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 # that request belong to the next delta, even after a worker restart.
                 if provider is sync_gmail and not state.backfill_cursor and backfill.env.mail_backfill_days:
                     state.backfill_cursor = backfill.Progress.resume(
-                        "", account, datetime.now(UTC), previous.last_sync_at,
+                        "", account, datetime.now(UTC), gmail_poll_started=previous.last_sync_at,
                     ).encode()
             state.status, state.last_error = "ok", ""
             # The published sync proves the sign-in works: it ends the sign-in episode in this commit.

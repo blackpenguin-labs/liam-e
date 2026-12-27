@@ -1527,6 +1527,7 @@ export const en = {
       selected: (name, span) => `Time span for “${name}”, ${span}`,
       defaultSpan: days => plural(days, { one: 'Default (# day)', other: 'Default (# days)' }),
       spans: { '30d': '30 days', '90d': '90 days', '1y': '1 year', '5y': '5 years', all: 'Everything' },
+      awaitingVerification: 'Your account needs to be verified before you can import older email.',
       off: 'Importing older email is turned off for all accounts.',
       failed: 'Couldn’t save your change. Try again.',
     },

@@ -1510,6 +1510,7 @@ export const de = {
       selected: (name: string, span: string) => `Zeitraum für „${name}“, ${span}`,
       defaultSpan: (days: number) => plural(days, { one: 'Standard (# Tag)', other: 'Standard (# Tage)' }),
       spans: { '30d': '30 Tage', '90d': '90 Tage', '1y': '1 Jahr', '5y': '5 Jahre', all: 'Alles' },
+      awaitingVerification: 'Das Konto muss bestätigt sein, bevor du ältere Mails abrufen kannst.',
       off: 'Der Abruf älterer Mails ist für alle Konten ausgeschaltet.',
       failed: 'Die Änderung konnte nicht gespeichert werden. Versuch es noch mal.',
     },

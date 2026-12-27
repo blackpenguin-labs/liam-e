@@ -11,10 +11,12 @@ from uuid import uuid4
 import httpx
 import pytest
 from db.models.mail_account import MailAccount
+from db.models.mail_message import MailMessage
 from db.models.mail_sync_state import MailSyncState
 
 from api.mail import backfill, connector_mailbox, connectors, providers, service, sync, sync_gmail, sync_graph, sync_imap
 from api.mail.sync_types import HistoryPage, HistoryRequest
+from api.notifications import triggers
 from support.fake_imap import FakeIMAP
 
 pytestmark = pytest.mark.anyio
@@ -2154,6 +2156,128 @@ async def test_account_span_replaces_the_default_and_resets_only_a_different_win
     assert list(follow_up.pages) == ["SENT", "ARCHIVE"]
 
 
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypatch, fake_store, legacy_checkpoint):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    now = STAMP
+    owner = account("google")
+    owner.created_at = now - timedelta(days=1)
+    owner.backfill_span = "30d"
+    fake_store.accounts[owner.id] = owner
+    fake_store.notification_settings.important_mail_since = now - timedelta(days=90)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    monkeypatch.setattr(sync, "datetime", Clock)
+    original_save = fake_store.save_state
+
+    async def claim_poll(**kwargs):
+        previous = fake_store.states.get(owner.id)
+        claimed = await original_save(**kwargs, last_sync_at=now)
+        if previous:
+            claimed.backfill_cursor = previous.backfill_cursor
+        return claimed.model_copy()
+
+    async def known_uids(account_id, folder, *, candidates=None, **kwargs):
+        known = await fake_store.known_uids(account_id, folder, **kwargs)
+        return {uid: local_id for uid, local_id in known.items() if candidates is None or uid in candidates}
+
+    async def upsert(*, account_id, body_version, session, created=None, **row):
+        uid = row["provider_uid"]
+        if uid not in fake_store.messages:
+            fake_store.messages[uid] = MailMessage(id=uid, account_id=account_id, body_version=body_version, **row)
+            if created is not None:
+                created.add(uid)
+        return fake_store.messages[uid]
+
+    async def insert_history(session, account_id, rows, *, body_version, **kwargs):
+        for row in rows:
+            message = await upsert(account_id=account_id, body_version=body_version, session=session, **row)
+            message.backfilled = True
+        return []
+
+    rules = AsyncMock()
+    monkeypatch.setattr(sync.sync_state_access, "save_state", claim_poll)
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill",
+                        AsyncMock(side_effect=lambda *_: fake_store.states[owner.id]))
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda _, state: Transaction(state))
+    monkeypatch.setattr(sync.message_access, "known_uids", known_uids)
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+    monkeypatch.setattr(sync.message_access, "trash_conflicts", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.message_access, "delete_folder", AsyncMock())
+    monkeypatch.setattr(sync.message_access, "reconcile_label_folders", AsyncMock(return_value=(set(), {})))
+    monkeypatch.setattr(backfill.mail_message, "insert_history", insert_history)
+    monkeypatch.setattr(sync, "refresh_html_bodies", AsyncMock())
+    monkeypatch.setattr(sync.mail_job, "queue_mail_rules", rules)
+
+    later_round = STAMP + timedelta(seconds=backfill._round_seconds())
+    dates = {"old": STAMP - timedelta(days=45), "arrival": later_round - timedelta(seconds=1)}
+
+    def respond(request):
+        nonlocal now
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        if endpoint == "profile":
+            return httpx.Response(200, json={"historyId": "1"})
+        if endpoint == "history":
+            if request.url.params["startHistoryId"] == "1":
+                # The poll captured its history before this arrival and returns after it.
+                now = later_round
+                return httpx.Response(200, json={"historyId": "2"})
+            assert request.url.params["startHistoryId"] == "2"
+            return httpx.Response(200, json={"historyId": "3", "history": [
+                {"id": "3", "messagesAdded": [{"message": {"id": "arrival"}}]},
+            ]})
+        if endpoint == "messages":
+            query = request.url.params["q"].split()
+            if "in:inbox" not in query or len(query) == 1:
+                return httpx.Response(200, json={})
+            bounds = dict(part.split(":", 1) for part in query if part.startswith(("after:", "before:")))
+            since, until = int(bounds["after"]), int(bounds["before"])
+            return httpx.Response(200, json={"messages": [
+                {"id": uid} for uid, date in dates.items()
+                if since < date.timestamp() < until and date <= now
+            ]})
+        return httpx.Response(200, json={"id": endpoint, "labelIds": ["INBOX", "UNREAD", "STARRED"],
+                                         "internalDate": int(dates[endpoint].timestamp() * 1000)})
+
+    http(monkeypatch, respond)
+    assert (await sync._sync_account(owner)).status == "ok"
+    for _ in range(3):
+        await backfill.run_page(owner)
+        now += backfill.PAGE_DELAY
+    assert not fake_store.messages
+    now = dates["arrival"] - timedelta(seconds=1)
+    assert (await sync._sync_account(owner)).status == "ok"
+    await backfill.run_page(owner)
+    state = fake_store.states[owner.id]
+    saved = json.loads(state.backfill_cursor)
+    assert "INBOX" not in saved["pages"] and saved["started"] == int(later_round.timestamp())
+    if legacy_checkpoint:
+        saved.pop("gmail_inbox_until", None)
+        state.backfill_cursor = json.dumps(saved)
+
+    now += backfill.PAGE_DELAY
+    owner.backfill_span = "90d"
+    rules.reset_mock()
+    await backfill.run_page(owner)
+    assert fake_store.messages["old"].backfilled
+    assert fake_store.messages["old"].important_candidate_at is None
+    rules.assert_not_awaited()
+    assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 0
+
+    result = await sync._sync_account(owner)
+    assert result.status == "ok"
+    assert result.new_message_ids == ["arrival"]
+    rules.assert_awaited_once_with(None, owner.id, ["arrival"])
+    assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 1
+    assert fake_store.messages["arrival"].important_notified_at == now
+    assert fake_store.messages["old"].important_notified_at is None
+    assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 0
+
+
 async def test_all_history_omits_provider_lower_bounds(monkeypatch):
     request = replace(PAGE, since=None)
     assert "after:" not in request.gmail_query() and "before:" in request.gmail_query()
@@ -2197,7 +2321,8 @@ async def test_account_patch_preserves_rename_and_rejects_invalid_or_unavailable
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 0)
     assert client.get(base).json()[0]["backfill"]["default_days"] == 0
     owner.provider, owner.auth_type = "gmail", connectors.CONNECTOR
-    assert client.get(base).json()[0]["backfill"] is None
+    waiting = client.get(base).json()[0]
+    assert waiting["backfill"] is None and waiting["chat_eligibility"] == "awaiting_verification"
     assert client.patch(url, json=choice).status_code == 409
     fake_store.states[owner.id] = MailSyncState(account_id=owner.id, connector_verified=True)
     assert client.patch(url, json=choice).status_code == 409

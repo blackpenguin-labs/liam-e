@@ -97,7 +97,7 @@ class Progress:
     # is when that pass began, in Unix seconds like every time below.
     checks: dict[str, str] = field(default_factory=dict)
     checked: int = 0
-    # The own [since, until) of a listing that outlived its round because its page keeps failing.
+    # A listing's own [since, until) if it differs from the round's window.
     windows: dict[str, list[int | None]] = field(default_factory=dict)
     # Per step (a folder, or SWEEP or CHECK plus a folder): failures in a row, and the earliest retry.
     failures: dict[str, int] = field(default_factory=dict)
@@ -124,6 +124,8 @@ class Progress:
     # too: every round begins with fresh pages, and a worker that reaches the account only as
     # often as a round has pages would otherwise never get to a sweep or a check.
     page_ran: bool = False
+    # Gmail's delta owns inbox arrivals from the start of the initial poll onward.
+    gmail_inbox_until: int | None = None
 
     @classmethod
     def load(cls, saved: str) -> "Progress | None":
@@ -133,16 +135,27 @@ class Progress:
         return cls(**{key: value for key, value in json.loads(saved).items() if key in known})
 
     @classmethod
-    def resume(cls, saved: str, account: MailAccount, now: datetime, last_poll: datetime | None = None) -> "Progress":
+    def resume(cls, saved: str, account: MailAccount, now: datetime, last_sync_at: datetime | None = None,
+               *, gmail_poll_started: datetime | None = None) -> "Progress":
         days = effective_days(account)
         previous = cls.load(saved)
         stamp = int(now.timestamp())
-        upper = int(min(now, last_poll).timestamp()) if last_poll else stamp
+        poll_boundary = gmail_poll_started or last_sync_at
+        upper = int(min(now, poll_boundary).timestamp()) if poll_boundary else stamp
+        inbox_until = upper
+        gmail_inbox_until = None
+        if account.provider == providers.GOOGLE:
+            gmail_inbox_until = previous.gmail_inbox_until if previous else None
+            if gmail_inbox_until is None:
+                # The first listing without a checkpoint can use the last sync time.
+                # A restart after a span change needs a bound from before later polls.
+                gmail_inbox_until = int(min(now, gmail_poll_started or account.created_at).timestamp())
+            if previous:
+                previous.gmail_inbox_until = gmail_inbox_until
         if previous and previous.days != days:
-            # A different span invalidates page tokens, but Gmail arrivals during
-            # the first live poll still belong to its delta, even after re-enabling.
-            if account.provider == providers.GOOGLE:
+            if gmail_inbox_until is not None:
                 upper = min(upper, previous.until)
+                inbox_until = min(upper, gmail_inbox_until)
             previous = None
         since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
         graph = account.provider == providers.MICROSOFT
@@ -160,10 +173,10 @@ class Progress:
                 return previous
         if days == 0:
             # Keep only the Gmail poll boundary, with no pending history pages.
-            return cls(0, None, upper, {})
+            return cls(0, None, upper, {}, gmail_inbox_until=gmail_inbox_until)
         folders = ["SENT", "ARCHIVE"]
         # Graph delta and the bound connector's initial scan already page through INBOX.
-        gmail_inbox = account.provider == providers.GOOGLE and (since is None or since < upper)
+        gmail_inbox = gmail_inbox_until is not None and (since is None or since < inbox_until)
         if not previous and (account.provider == providers.IMAP or gmail_inbox):
             folders.insert(0, "INBOX")
         else:
@@ -173,7 +186,10 @@ class Progress:
             since = max(since, previous.until - 1) if since is not None else previous.until - 1
         # The first round lists the whole span itself.
         current = cls(days, since, upper, dict.fromkeys(folders, ""),
-                      dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp, swept=stamp)
+                      dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp, swept=stamp,
+                      gmail_inbox_until=gmail_inbox_until)
+        if not previous and gmail_inbox and inbox_until != upper:
+            current.windows["INBOX"] = [since, inbox_until]
         if previous:
             current.carry(previous)
             current.begin_due(span, stamp, graph=graph)
