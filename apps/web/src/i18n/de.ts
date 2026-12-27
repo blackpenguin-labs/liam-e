@@ -1332,6 +1332,7 @@ export const de = {
     send_failed: 'Die Mail wurde nicht gesendet. Der Anbieter hat sie nicht angenommen. Versuch es gleich noch mal.',
     interrupted: 'Die Aktion wurde unterbrochen. Prüf, ob sie angekommen ist, bevor du sie erneut anstößt.',
     send_unconfirmed: 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.',
+    send_or_draft_unconfirmed: 'Der Lauf wurde unterbrochen, bevor der Anbieter geantwortet hat. Schau unter Gesendet und im Entwurfsordner nach, bevor du die Mail erneut sendest oder speicherst.',
     draft_save_failed: 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.',
     draft_save_unconfirmed: 'Der Anbieter hat das Speichern nicht bestätigt. Schau im Entwurfsordner nach, bevor du den Entwurf erneut speicherst.',
     draft_save_unsupported: 'Für dieses Konto lassen sich hier keine Entwürfe speichern.',

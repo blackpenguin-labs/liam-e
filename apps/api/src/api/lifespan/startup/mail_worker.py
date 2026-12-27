@@ -2,10 +2,8 @@
 
 import asyncio
 import logging
-from datetime import timedelta
 
 from db.accessors import chat_message
-from db.models._common import utcnow
 from env.mail import env as mail_env
 from env.mail_backfill_days import env as backfill_env
 from fastapi import FastAPI
@@ -19,11 +17,10 @@ logger = logging.getLogger(__name__)
 
 
 async def _recovery_loop(stop: asyncio.Event) -> None:
-    """End cards whose confirming process is gone: no sign of life for the stale window."""
+    """End cards whose confirming process is gone: nobody holds its process lock any more."""
     while not stop.is_set():
         try:
-            await chat_message.end_interrupted_proposals(
-                alive_before=utcnow() - timedelta(seconds=chat_message.STALE_AFTER_SECONDS))
+            await chat_message.end_interrupted_proposals()
         except Exception as error:  # a failed recovery must never keep the app running badly
             logger.warning("proposal_recovery_failed %s", type(error).__name__)
         try:

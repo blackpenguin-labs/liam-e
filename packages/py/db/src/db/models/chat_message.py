@@ -34,8 +34,8 @@ class ChatMessage(SQLModel, table=True):
     proposal_status: str = ""  # pending, running, done, partial, failed, unknown or cancelled
     stopped: bool = False
     extras_json: str = ""  # mails, suggestions and model
-    # Last sign of life of the process confirming a ``running`` card: set by the claim, renewed while it runs.
-    claim_alive_at: datetime | None = Field(default=None, sa_column=utc_datetime_column(nullable=True))
+    # The API process confirming a ``running`` card; its advisory lock tells whether it is still alive.
+    claim_owner: str | None = None
     # What the claim was for when it is not the card's main action (``draft_save``).
     claim_kind: str | None = None
     created_at: datetime = Field(

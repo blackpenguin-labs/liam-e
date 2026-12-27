@@ -110,6 +110,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'interrupted': return texts.proposalErrors.interrupted
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
+    case 'send_or_draft_unconfirmed': return texts.proposalErrors.send_or_draft_unconfirmed
     case 'draft_save_failed': return texts.proposalErrors.draft_save_failed
     case 'draft_save_unconfirmed': return texts.proposalErrors.draft_save_unconfirmed
     case 'draft_save_unsupported': return texts.proposalErrors.draft_save_unsupported

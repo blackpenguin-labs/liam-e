@@ -2,6 +2,7 @@
 
 import asyncio
 
+from db.accessors import chat_message
 from fastapi import FastAPI
 
 
@@ -14,3 +15,4 @@ async def shutdown(app: FastAPI) -> None:
             await asyncio.wait_for(task, timeout=10)
         except TimeoutError:
             pass
+    await chat_message.release_process_lock()
