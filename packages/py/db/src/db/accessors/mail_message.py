@@ -937,6 +937,19 @@ async def writing():
         yield session
 
 
+@asynccontextmanager
+async def savepoint(session: AsyncSession):
+    """Everything the block writes is taken back when it raises; the caller's transaction goes on.
+
+    The sync applies a page inside one. A page moves stored rows before it writes its mails, so a
+    page with a mail the database refuses is taken back and applied again without that mail.
+    """
+    # What is pending so far is not the block's: a failure there must not be taken for one of its own.
+    await session.flush()
+    async with session.begin_nested():
+        yield
+
+
 async def known_uids(account_id: str, folder: str, *, verified_only: bool = False, session: AsyncSession | None = None,
                      candidates: Collection[str] | None = None) -> dict[str, str]:
     query = select(MailMessage.provider_uid, MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.folder == folder)

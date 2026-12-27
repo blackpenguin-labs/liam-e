@@ -138,10 +138,16 @@ def storable(row: dict[str, Any]) -> dict[str, Any]:
             row[key] = _UNSTORABLE.sub("", value)
     for key in ("subject", "sender"):
         if key in row:
-            row[key] = row[key][:MAX_HEADER_CHARS]
+            row[key] = stored_header(row[key])
     if len(row.get("sender_address", "")) > MAX_ADDRESS_CHARS:
         row["sender_address"] = ""
     return row
+
+
+def stored_header(value: str) -> str:
+    """A subject or From header as the index holds it. Whoever compares a stored header with the
+    one the provider returns now compares both after this, or a cleaned mail never matches itself."""
+    return _UNSTORABLE.sub("", value)[:MAX_HEADER_CHARS]
 
 
 def common(sender: str, headers: dict[str, str]) -> dict[str, Any]:

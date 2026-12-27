@@ -1169,6 +1169,45 @@ async def test_a_stored_mail_whose_refresh_is_refused_keeps_its_read_and_star_st
 
 
 @pytest.mark.anyio
+async def test_a_stored_mail_whose_refresh_is_refused_stays_in_the_folder_it_was_in(monkeypatch, fake_store, caplog):
+    """A mail back in the inbox moves its stored row there before the mail itself is written."""
+    rows = [{"folder": "INBOX", "provider_uid": uid, "body_text": "text"} for uid in ("5", "6")]
+    archived = [stored(f"m{uid}", uid, version=sync_types.BODY_VERSION, body="text") for uid in ("5", "6")]
+    for row in archived:
+        row.folder = "ARCHIVE"
+    refresh_store(monkeypatch, fake_store, archived, AsyncMock(return_value={}), upserts=rows)
+    fake_store.accounts["a"] = account("google", "oauth2")
+    monkeypatch.setattr(sync_gmail, "fetch_changes", sync_imap.fetch_changes)
+    monkeypatch.setattr(sync_gmail, "fetch_bodies", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.backfill.env, "mail_backfill_days", 0)
+    moves = []
+
+    async def reconcile(session, account_id, inbox, archived, *, verified, restored, trashed):
+        """As the accessor: a stored row whose id is in the inbox again moves back there."""
+        moves.append(set(inbox))
+        for row in fake_store.messages.values():
+            if row.provider_uid in inbox and row.folder == "ARCHIVE":
+                row.folder = "INBOX"
+        return set(), {}
+
+    async def upsert(*, provider_uid, **fields):
+        if provider_uid == "5":
+            raise sync.message_access.UnstorableMessage("22021")
+        return fake_store.messages[f"m{provider_uid}"]
+
+    monkeypatch.setattr(sync.message_access, "reconcile_label_folders", reconcile)
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+
+    result = await sync.sync_account("a")
+
+    assert (result.status, result.synced) == ("ok", 1) and fake_store.states["a"].cursor == "7:9"
+    # The page is taken back together with the refused mail's move and applied again without that mail.
+    assert moves == [{"5", "6"}, {"6"}]
+    assert (fake_store.messages["m5"].folder, fake_store.messages["m6"].folder) == ("ARCHIVE", "INBOX")
+    assert caplog.text.count("Mail skipped: the index cannot hold it (22021)") == 1
+
+
+@pytest.mark.anyio
 async def test_any_other_database_failure_still_fails_the_page(monkeypatch, fake_store):
     row = {"folder": "INBOX", "provider_uid": "5", "body_text": "text"}
     refresh_store(monkeypatch, fake_store, [], AsyncMock(return_value={}), upserts=[row])

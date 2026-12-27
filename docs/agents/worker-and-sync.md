@@ -49,6 +49,14 @@ A stored row whose refresh is refused keeps its old values, and the read and sta
 poll reports beside the row is not applied to it either; leaving the inbox still is. Every other
 database error still fails the page.
 
+A page changes a stored row before it writes that row's mail: a mail back in the inbox moves its
+row there from the archive or the trash, changes its labels and merges its copies
+(`reconcile_label_folders`, `reconcile_native_trash`, `restore_imap_flagged`). So the live poll
+applies a page inside a savepoint (`mail_message.savepoint`). When a mail is refused, the
+savepoint takes the whole page back and `sync._apply_changes` applies it again without doing
+anything for that mail: its stored row stays in its folder, with its labels and copies as they
+were. The second pass refuses nothing, because every refused mail is known by then.
+
 The provider's own ids (message id, thread id) are never cleaned: they are compared with the
 provider's answers and sent back to it, so a changed id would name another mail or none. A mail
 whose thread id the index cannot hold is refused with its row as above. A message id is also
@@ -67,6 +75,20 @@ import) and the Studio connector (by thread id) therefore leave it out before th
 again with the reason `id`: `SyncChanges.unstorable_ids` and `HistoryPage.unstorable_ids` count
 them. The rest of the listing is read and the cursor or continuation moves on; such a connector
 thread is not kept for a retry.
+
+The Studio connector asks for a listed thread in three more places, and none of them asks for
+such an id. The retry queue (`retry_threads`) drops one that an earlier poll queued. The
+14-day listings behind the archive recovery and the read state (`_search`) leave such threads
+out, so none is queued for a read. The mailbox anchor (`connector_mailbox._anchor`) takes the
+next sent thread, looking at up to five; a mailbox without a usable one is `MailboxUnproven`
+until it sends a mail. A later poll resumes a scan from the date of the last thread it read. A
+page of nothing but such threads reads none, so it does not count toward the ten pages of a
+poll: the scan follows the listing to the next thread it can read or to its end, and a listing
+that repeats such a page ends the poll with an error.
+
+Subject and From are stored cleaned and capped, so a stored header no longer equals the one the
+provider returns for the same mail. `connector_mailbox.bound_inbox_message`, which proves a mail
+by these two headers before a label change, compares both sides after `sync_types.stored_header`.
 
 The ids a mail states in its own headers (`rfc_message_id`, `references`) are compared as whole
 values: a copy in another folder is recognised by its Message-ID and a reply names it. Removing

@@ -124,6 +124,38 @@ def test_a_stored_mail_keeps_its_values_when_its_refresh_is_refused(pg_db, monke
     asyncio.run(run())
 
 
+def test_a_stored_mail_stays_in_its_folder_when_its_refresh_is_refused(pg_db, monkeypatch):
+    """A label provider's mail back in the inbox moves its stored row there, and changes that
+    row's labels, before the mail itself is written."""
+    labelled = dict(labels_json='["INBOX", "STARRED"]', is_read=True, is_flagged=True)
+    pages = [SyncChanges(full_rebuild=True, cursor="1", upserts=[row("kept"), row("other")]),
+             SyncChanges(cursor="2", moved_out=["kept", "other"]),
+             SyncChanges(cursor="3", upserts=[row("kept", subject=f"hidden{NUL}subject", **labelled),
+                                               row("other", subject="Changed", **labelled)])]
+    monkeypatch.setattr(sync_gmail, "fetch_changes", AsyncMock(side_effect=pages))
+
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        for _ in range(2):
+            assert (await sync.sync_account(account.id)).status == "ok"
+        archived = await mail_message.known_uids(account.id, "ARCHIVE")
+        assert archived.keys() == {"kept", "other"}
+        before = await mail_message.get_message(archived["kept"])
+        result = await sync.sync_account(account.id)
+        assert (result.status, result.synced) == ("ok", 1)
+        assert (await mail_sync_state.get_state(account.id)).cursor == "3"
+        # The ordinary mail is back in the inbox under its row. The refused one is where and as it was.
+        assert await mail_message.known_uids(account.id, "INBOX") == {"other": archived["other"]}
+        assert await mail_message.known_uids(account.id, "ARCHIVE") == {"kept": archived["kept"]}
+        kept, other = [await mail_message.get_message(archived[uid]) for uid in ("kept", "other")]
+        assert stored_values(kept) == ORDINARY
+        assert (kept.labels_json, kept.is_read, kept.is_flagged) == (before.labels_json, False, False)
+        assert (other.subject, other.is_read, other.is_flagged) == ("Changed", True, True)
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
 def parsed_rows():
     """The same unstorable mail through each provider parser. Raw IMAP bytes cannot carry half a
     surrogate pair, so that mail holds U+0000 in its place."""

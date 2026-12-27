@@ -378,6 +378,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "imap_generation_reset", imap_generation_reset)
         monkeypatch.setattr(mail_message, "commit_trash_move", self.commit_trash_move)
         monkeypatch.setattr(mail_sync_state, "sync_transaction", self.sync_transaction)
+        monkeypatch.setattr(mail_message, "savepoint", self.savepoint)
         monkeypatch.setattr(mail_message, "resolve_aliases", self.resolve_aliases)
         monkeypatch.setattr(mail_message, "has_messages_from_accounts", self.has_messages_from_accounts)
         async def no_snapshot(message_id):
@@ -470,6 +471,20 @@ class FakeStore:
     @asynccontextmanager
     async def sync_transaction(self, account_id, previous, *, verified, connector=True):
         yield None, self.states[account_id]
+
+    @asynccontextmanager
+    async def savepoint(self, session):
+        """As the accessor: when the block raises, the stored mails are as they were before it."""
+        before = [(key, row, row.model_dump()) for key, row in self.messages.items()]
+        try:
+            yield
+        except BaseException:
+            self.messages.clear()
+            for key, row, values in before:
+                for name, value in values.items():
+                    setattr(row, name, value)
+                self.messages[key] = row
+            raise
 
     async def commit_trash_move(self, message, updates, *, action=None, undo_id=None):
         updates = updates.copy()
