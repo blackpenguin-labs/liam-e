@@ -1113,14 +1113,16 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        rows, more = await newsletters.newsletter_report(scope, arguments.get('sender'))
+        rows, more, unchecked = await newsletters.newsletter_report(scope, arguments.get('sender'))
         views = [view for _, view in rows]
         if arguments.get('sender'):
-            # A narrowed follow-up adds to the turn's list instead of replacing it.
-            shown = {(view.account_id, view.address) for view in ctx.newsletter_views}
-            views = ctx.newsletter_views + [v for v in views if (v.account_id, v.address) not in shown]
+            # A narrowed follow-up leads the turn's list with its fresh entries instead of
+            # replacing it, within the same limit.
+            fresh = {(view.account_id, view.address) for view in views}
+            views += [v for v in ctx.newsletter_views if (v.account_id, v.address) not in fresh]
+            del views[newsletters.CHAT_LIST_LIMIT:]
         ctx.newsletter_views = views
-        return result({'more_senders': more, 'untrusted_senders': [
+        return result({'more_senders': more, 'unchecked_senders': unchecked, 'untrusted_senders': [
             dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
                  last_read_at=s.last_read_at, method=s.method, **view.model_dump())
             for s, view in rows
