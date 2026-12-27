@@ -296,17 +296,25 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   Tasks card as `unknown`. Google Tasks commits its claim together with the receipt, so its card
   is ended only while it still runs under this confirmation's own `claimed_at`: a claim that was
   rolled back leaves the card pending, and a card another request runs is not touched. A filing
-  search commits each batch together with the card's count; stopped at that commit, it reads the
-  stored card first, so the final card keeps a batch that went through
-  (`_keep_stored_progress`). The final write is tried once and never again: a write that reports
-  a failure may have gone through all the same, and the card it settled or reopened (a refused
-  draft save, an unsubscribe card with a manual step) may be claimed again by then. A failed one
-  is logged as `proposal_end_failed` with the card ID, the kind and the error class; a card it
-  leaves `running` is left to the hint below. A refused draft save looks before that one write
-  whether a newer card holds the conversation's open slot, and then ends as cancelled instead of
-  reopening; a reopening the database refuses all the same is such a failed write and is not
-  followed by a second one. A claim that commits while its acknowledgement is lost also leaves a
-  `running` card that no code ends; the same hint covers it (ending such cards: #565).
+  search commits each batch together with the card's count. However a batch breaks off (an error
+  or a stop, at that commit or right after it), the search reads the stored card before it writes
+  to it again, so the card keeps a batch that went through and does not list it as failed
+  (`_keep_stored_progress`); while the card cannot be read, the batch's mails count as
+  `interrupted`. An undo ID is recorded the moment its provider action has succeeded, so an
+  error or a stop at a later mail keeps it. A search runs each mail to its end like a card's own
+  mails, also when the search itself is stopped. The archiving after an unsubscribe or a manual
+  step hands each ID to the card as it is made (`archived` in `newsletters.archive_sender`), a
+  stop of the manual step waits for its archiving, and an unsubscribe whose archiving broke off
+  after it had moved a mail reads `partial`, never `failed`. The final write is tried once and
+  never again: a write that reports a failure may have gone through all the same, and the card it
+  settled or reopened (a refused draft save, an unsubscribe card with a manual step) may be
+  claimed again by then. A failed one is logged as `proposal_end_failed` with the card ID, the
+  kind and the error class; a card it leaves `running` is left to the hint below. A refused draft
+  save looks before that one write whether a newer card holds the conversation's open slot, and
+  then ends as cancelled instead of reopening; a reopening the database refuses all the same is
+  such a failed write and is not followed by a second one. A claim that commits while its
+  acknowledgement is lost also leaves a `running` card that no code ends; the same hint covers it
+  (ending such cards: #565).
   Confirmations that claim and change in one transaction (task, filing, rule, preference, skill,
   routine) need none of this: a rollback leaves the card pending.
 - **Still running after 15 minutes.** A claim stores `claimed_at`. The web app shows a card of any

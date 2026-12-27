@@ -2,7 +2,8 @@
 
 Covers what the paths share (``proposals._Ending``): an error, a cancellation, a second
 cancellation while the result is stored, a final write the database refuses, a cancellation
-that arrives while the claim commits, and a search stopped around the commit of a batch.
+that arrives while the claim commits, a search whose batch is stopped or fails around its
+commit, and the undo IDs of what a search or an unsubscribe had archived before it was stopped.
 Calendar and Google Tasks cards sit with their own suites
 (``test_calendar_proposals.py``, ``test_chat_google_tasks.py``), the draft save with
 ``test_mail_drafts.py``.
@@ -386,27 +387,58 @@ async def test_a_search_stopped_right_after_a_batch_was_stored_keeps_that_batch(
     assert [(problem.id, problem.code) for problem in result.failed] == [("mail-2", "interrupted")]
 
 
-@pytest.mark.parametrize(("stopped", "kept"), [("at the commit", 2), ("after the commit", 2), ("before the commit", 0)])
-async def test_a_filing_search_stopped_around_a_batch_commit_keeps_exactly_what_was_committed(store, fake_store, search_index, monkeypatch, stopped, kept):  # noqa: F811
-    """A filing batch commits its mails together with the card's count.
+async def test_a_search_stopped_after_its_first_archive_keeps_the_undo_ids_of_what_was_archived(store, fake_store, search_index, monkeypatch):  # noqa: F811
+    row = await search_card(store, fake_store)
+    searching, archived, answer = [], asyncio.Event(), asyncio.Event()
 
-    The search itself is stopped, as at shutdown, around the commit of its first batch. A batch
-    that was committed stays in the final card, also when the commit's answer never arrived. A
-    batch that was not committed does not appear in it.
+    async def lookup(filters, *, ids=None, session=None):
+        searching.append(asyncio.current_task())
+        return await search_index(filters, ids=ids)
+
+    async def act(message_id, kind):
+        if message_id == "mail-1":
+            # The provider has archived the mail; its answer with the undo ID is still on its way.
+            archived.set()
+            await answer.wait()
+        return SimpleNamespace(id=f"undo-{message_id}")
+
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_ids", lookup)
+    monkeypatch.setattr(proposals.actions, "apply_action", act)
+    running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
+    await archived.wait()
+    # The first mail is archived and recorded. The search itself is stopped, as at shutdown,
+    # while the second is under way: that mail is finished first, the third never started.
+    searching[0].cancel()
+    await asyncio.sleep(0)
+    assert row.proposal_status == "running"
+    answer.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    result = proposals.proposal_view(row).result
+    assert row.proposal_status == "partial" and (result.done, result.undo_action_ids) == (2, ["undo-mail-0", "undo-mail-1"])
+    assert [(problem.id, problem.code) for problem in result.failed] == [("mail-2", "interrupted")]
+
+
+async def filing_search(account, fake_store, monkeypatch, where, breaks):
+    """A pending card that files the five mails a search finds into a new label, two per batch.
+
+    A filing batch commits its mails together with the card's count. The first batch calls
+    ``breaks`` at ``where``: before its commit, at it (the transaction is stored, and the break
+    takes the place of its answer) or right after it.
     """
     from db.accessors import mail_filing
     from db.models.mail_folder import MailFolder
 
     ids = [f"receipt-{index}" for index in range(5)]
     for id in ids:
-        fake_store.messages[id] = MailMessage(id=id, provider_uid=id, account_id=store.id, subject="Receipt")
+        fake_store.messages[id] = MailMessage(id=id, provider_uid=id, account_id=account.id, subject="Receipt")
     filed = AsyncMock(return_value=MailFolder(name="Receipts", kind="label"))
     filed_later = AsyncMock()
     monkeypatch.setattr(mail_filing, "create_and_assign", filed)
     monkeypatch.setattr(mail_filing, "assign", filed_later)
     monkeypatch.setattr(mail_filing.user_preference, "lock", AsyncMock())
     monkeypatch.setattr(proposals.context_access, "is_live", AsyncMock(return_value=True))
-    turn = TurnContext("chat", store.id, date.today(), account_ids=[store.id], context_id="live")
+    turn = TurnContext("chat", account.id, date.today(), account_ids=[account.id], context_id="live")
     outcome = await execute_tool("propose_filing", {
         "search": {"query": "receipt"}, "new_destination": {"name": "Receipts", "kind": "label"}, "reason": "File receipts",
     }, turn)
@@ -414,28 +446,26 @@ async def test_a_filing_search_stopped_around_a_batch_commit_keeps_exactly_what_
     assert row is not None and row.proposal_status == "pending", outcome.content
 
     set_proposal = proposals.message_access.set_proposal
-    uncommitted = []
-
-    async def stop():
-        asyncio.current_task().cancel()
-        await asyncio.sleep(0)
+    uncommitted, commits = [], []
 
     async def write_in_session(session, proposal_id, **fields):
         uncommitted.append((proposal_id, fields))
 
     async def commit():
-        if stopped == "before the commit":
-            await stop()
+        commits.append(where)
+        if len(commits) == 1 and where == "before the commit":
+            await breaks()
         for proposal_id, fields in uncommitted:
             await set_proposal(proposal_id, **fields)
         uncommitted.clear()
-        if stopped == "at the commit":
-            # The transaction is stored, and the stop takes the place of its answer.
-            await stop()
+        if len(commits) == 1 and where == "at the commit":
+            await breaks()
 
     async def close(*error):
-        if stopped == "after the commit" and not any(error):
-            await stop()
+        # What was not committed is rolled back.
+        uncommitted.clear()
+        if len(commits) == 1 and where == "after the commit" and not any(error):
+            await breaks()
 
     manager = MagicMock()
     manager.__aenter__.return_value = MagicMock(commit=commit)
@@ -443,20 +473,80 @@ async def test_a_filing_search_stopped_around_a_batch_commit_keeps_exactly_what_
     monkeypatch.setattr(proposals, "get_session_maker", lambda: lambda: manager)
     monkeypatch.setattr(proposals.message_access, "set_proposal_in_session", write_in_session)
     monkeypatch.setattr(proposals, "SEARCH_BATCH_SIZE", 2)
+    return SimpleNamespace(row=row, ids=ids, filed=filed, filed_later=filed_later)
+
+
+@pytest.mark.parametrize(("where", "kept"), [("at the commit", 2), ("after the commit", 2), ("before the commit", 0)])
+async def test_a_filing_search_stopped_around_a_batch_commit_keeps_exactly_what_was_committed(store, fake_store, search_index, monkeypatch, where, kept):  # noqa: F811
+    """The search itself is stopped, as at shutdown, around the commit of its first batch.
+
+    A batch that was committed stays in the final card, also when the commit's answer never
+    arrived. A batch that was not committed does not appear in it.
+    """
+    async def stop():
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+
+    search = await filing_search(store, fake_store, monkeypatch, where, stop)
+    row, ids = search.row, search.ids
     with pytest.raises(asyncio.CancelledError):
         await asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
     result = proposals.proposal_view(row).result
     # The search got no further than its first batch, and the card counts that batch exactly
     # when its commit went through.
-    filed.assert_awaited_once()
-    filed_later.assert_not_awaited()
-    assert filed.await_args.args[0] == ids[:2]
+    search.filed.assert_awaited_once()
+    search.filed_later.assert_not_awaited()
+    assert search.filed.await_args.args[0] == ids[:2]
     assert row.proposal_status == ("partial" if kept else "failed")
     assert (result.done, result.search_progress.processed, result.search_progress.total) == (kept, kept, 5)
     # The mails the search did not finish are unknown or not done, each listed once.
     assert [(problem.id, problem.code) for problem in result.failed] == [(id, "interrupted") for id in ids[kept:]]
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+
+
+@pytest.mark.parametrize(("where", "card", "kept", "code"), [
+    ("at the commit", "read", True, None), ("after the commit", "read", True, None),
+    ("before the commit", "read", False, "action_failed"), ("after the commit", "unread", False, "interrupted"),
+])
+async def test_a_filing_search_whose_batch_fails_around_its_commit_keeps_exactly_what_was_committed(
+        store, fake_store, search_index, monkeypatch, caplog, where, card, kept, code):  # noqa: F811
+    """An ordinary error, not a stop, breaks the first batch off around its commit, and the search goes on.
+
+    A batch that was committed stays in the card and is not listed as failed, also when the
+    error took the place of the commit's answer or came right after it. A batch that was not
+    committed is listed as failed. While the card cannot be read, whether the batch went
+    through is unknown, and its mails are listed as interrupted.
+    """
+    get_message = proposals.message_access.get_message
+    unreadable = []
+
+    async def fail():
+        if card == "unread":
+            # The database is away for a moment: the read of the card that follows fails as well.
+            unreadable.append(True)
+        raise OSError("test-only")
+
+    async def read(message_id):
+        if unreadable:
+            unreadable.clear()
+            raise OSError("test-only")
+        return await get_message(message_id)
+
+    search = await filing_search(store, fake_store, monkeypatch, where, fail)
+    row, ids = search.row, search.ids
+    monkeypatch.setattr(proposals.message_access, "get_message", read)
+    with caplog.at_level(logging.WARNING, logger=proposals.logger.name):
+        await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+    result = proposals.proposal_view(row).result
+    # The error did not end the search: every batch was filed once, the later ones included.
+    filings = search.filed.await_args_list + search.filed_later.await_args_list
+    assert [call.args[0] for call in filings] == [ids[:2], ids[2:4], ids[4:]]
+    assert (result.search_progress.processed, result.search_progress.total) == (5, 5)
+    # The first batch counts exactly when its commit is known to have gone through.
+    assert (row.proposal_status, result.done) == (("done", 5) if kept else ("partial", 3))
+    assert [(problem.id, problem.code) for problem in result.failed] == ([] if kept else [(id, code) for id in ids[:2]])
+    assert "proposal_search_batch_failed OSError" in caplog.text and "test-only" not in caplog.text
 
 
 async def test_stored_search_progress_is_taken_over_only_from_a_readable_card_that_still_runs(store, monkeypatch, caplog):  # noqa: F811
@@ -467,20 +557,21 @@ async def test_stored_search_progress_is_taken_over_only_from_a_readable_card_th
     row = await proposals.create_proposal("chat", card(2))
     held = card(0)
     # The card is not running under this search: what it stores is not this search's progress.
-    await proposals._keep_stored_progress(row.id, held)
+    assert await proposals._keep_stored_progress(row.id, held) is False
     assert held.result.search_progress.processed == 0
     row.proposal_status = "running"
     with monkeypatch.context() as unreadable, caplog.at_level(logging.WARNING, logger=proposals.logger.name):
         unreadable.setattr(proposals.message_access, "get_message", AsyncMock(side_effect=OSError("test-only")))
-        await proposals._keep_stored_progress(row.id, held)
-    # Unread, nothing is taken over and no error takes the place of the stop that led here.
+        # Unread, the answer is neither yes nor no.
+        assert await proposals._keep_stored_progress(row.id, held) is None
+    # Nothing is taken over, and no error takes the place of the error or stop that led here.
     assert held.result.search_progress.processed == 0
     assert "proposal_search_progress_unread OSError" in caplog.text and "test-only" not in caplog.text
-    await proposals._keep_stored_progress(row.id, held)
+    assert await proposals._keep_stored_progress(row.id, held) is True
     assert (held.result.done, held.result.search_progress.processed) == (2, 2)
     # Progress that is not ahead of what the search holds changes nothing.
     ahead = card(4)
-    await proposals._keep_stored_progress(row.id, ahead)
+    assert await proposals._keep_stored_progress(row.id, ahead) is False
     assert ahead.result.search_progress.processed == 4
 
 
@@ -516,8 +607,9 @@ async def test_a_card_says_when_it_was_last_claimed_whatever_its_status(status):
     assert to_message_out(row).claimed_at is None
 
 
-async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_stays_running_and_is_logged(store, monkeypatch, caplog):  # noqa: F811
-    sender_id = f"{store.id}|weekly@example.org"
+async def manual_step_card(account, monkeypatch):
+    """An unsubscribe card that settled with one manual step, and a claim that takes that step."""
+    sender_id = f"{account.id}|weekly@example.org"
     link = "https://newsletter.example.org/leave"
     card = proposals.Proposal(kind="unsubscribe", reason="Example", items=[
         proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="link", target=link)],
@@ -529,8 +621,29 @@ async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_stays_runn
         message.proposal_status = "running"
         return True
 
-    archived = AsyncMock(return_value=["undo"])
     monkeypatch.setattr(proposals.message_access, "claim_manual_unsubscribe", claim_link)
+    return row
+
+
+def sender_archive(monkeypatch):
+    """The archiving of a sender's two mails: the first is archived at once, the second waits to be let go."""
+    tasks, reached, release = [], asyncio.Event(), asyncio.Event()
+
+    async def act(message_id, kind):
+        tasks.append(asyncio.current_task())
+        if message_id == "mail-1":
+            reached.set()
+            await release.wait()
+        return SimpleNamespace(id=f"undo-{message_id}")
+
+    monkeypatch.setattr(proposals.newsletters.mail_message, "message_ids_from_sender", AsyncMock(return_value=["mail-0", "mail-1"]))
+    monkeypatch.setattr(proposals.newsletters.actions, "apply_action", act)
+    return SimpleNamespace(tasks=tasks, reached=reached, release=release)
+
+
+async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_stays_running_and_is_logged(store, monkeypatch, caplog):  # noqa: F811
+    row = await manual_step_card(store, monkeypatch)
+    archived = AsyncMock(return_value=["undo"])
     monkeypatch.setattr(proposals.newsletters, "archive_sender", archived)
     writes = refused_writes(monkeypatch, 1)
     with caplog.at_level(logging.ERROR, logger=proposals.logger.name), pytest.raises(OSError):
@@ -538,3 +651,52 @@ async def test_a_manual_unsubscribe_step_whose_final_write_is_refused_stays_runn
     assert writes.attempts == 1 and row.proposal_status == "running"
     archived.assert_awaited_once()
     assert f"proposal_end_failed proposal={row.id} kind=unsubscribe error=OSError" in caplog.text
+
+
+@pytest.mark.parametrize(("stopped", "kept"), [("step", ["undo-mail-0", "undo-mail-1"]), ("archiving", ["undo-mail-0"])])
+async def test_a_manual_unsubscribe_step_stopped_after_its_first_archive_keeps_the_undo_ids(store, monkeypatch, stopped, kept):  # noqa: F811
+    """The step, or the archiving itself, is stopped, as at shutdown, while the second mail is archived."""
+    row = await manual_step_card(store, monkeypatch)
+    archive = sender_archive(monkeypatch)
+    stepping, complete = [], proposals._complete_link
+
+    async def step(*args):
+        stepping.append(asyncio.current_task())
+        return await complete(*args)
+
+    monkeypatch.setattr(proposals, "_complete_link", step)
+    running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], manual_attempt_id="attempt"))
+    await archive.reached.wait()
+    (stepping if stopped == "step" else archive.tasks)[0].cancel()
+    await asyncio.sleep(0)
+    archive.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    result = proposals.proposal_view(row).result
+    # The step is done either way. A stop of the step waits for the archiving; a stop of the
+    # archiving ends it, and the mail it had archived by then keeps its undo ID.
+    assert row.proposal_status == "done" and (result.done, result.manual) == (1, [])
+    assert result.undo_action_ids == kept
+
+
+async def test_an_unsubscribe_whose_archiving_is_stopped_keeps_the_undo_ids_it_made(store, fake_store, monkeypatch):  # noqa: F811
+    address, target = "weekly@example.org", "mailto:leave@example.org"
+    sender_id = f"{store.id}|{address}"
+    sender = proposals.newsletters.NewsletterSender(sender_id, store.id, address, "Weekly", 2, 0, None, "mailto", target)
+    monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=sender))
+    monkeypatch.setattr(proposals.newsletters.send, "send_message", AsyncMock())
+    archive = sender_archive(monkeypatch)
+    item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
+    row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Example", items=[item]))
+    running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[sender_id]))
+    await archive.reached.wait()
+    # The request is sent and the first mail archived. The sender's run is stopped, as at
+    # shutdown, while the second mail is archived.
+    archive.tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    result = proposals.proposal_view(row).result
+    # Whether the sender is finished is unknown. Mail was moved, though: the card keeps that
+    # mail's undo ID and does not read as failed.
+    assert row.proposal_status == "partial" and (result.done, result.undo_action_ids) == (0, ["undo-mail-0"])
+    assert [(problem.id, problem.code) for problem in result.failed] == [(sender_id, "interrupted")]

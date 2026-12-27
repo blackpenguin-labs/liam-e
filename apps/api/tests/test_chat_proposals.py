@@ -636,11 +636,20 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
         item.method = "link"
         item.target = "https://newsletter.example.org/leave"
     monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=SimpleNamespace(account_id=store.id, method="link", link="https://newsletter.example.org/leave")))
-    monkeypatch.setattr(proposals.newsletters, "unsubscribe", AsyncMock(side_effect=[
-        SimpleNamespace(status="done", archived_action_ids=["undo-1"]),
-        SimpleNamespace(status="manual", link="https://newsletter.example.org/leave", archived_action_ids=[]),
+    outcomes = iter([
+        SimpleNamespace(status="done"),
+        SimpleNamespace(status="manual", link="https://newsletter.example.org/leave"),
         SimpleNamespace(status="failed", error_code="unsubscribe_failed"),
-    ]))
+    ])
+
+    async def unsubscribe(sender, account, archived):
+        outcome = next(outcomes)
+        if outcome.status == "done":
+            # The archiving after a delivered request hands each undo ID over as it is made.
+            archived("undo-1")
+        return outcome
+
+    monkeypatch.setattr(proposals.newsletters, "unsubscribe", unsubscribe)
     row = await proposals.create_proposal("chat", proposal)
     await proposals.confirm(row.id, selected_ids=["0", "1", "2"])
     result = proposals.proposal_view(row).result

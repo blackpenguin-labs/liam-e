@@ -7,7 +7,7 @@ import logging
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Callable, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpx
@@ -315,7 +315,12 @@ async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> Newsletter
     return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1], verify_one_click=True) if s.address == parts[1]), None)
 
 
-async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> UnsubscribeOutcome:
+async def unsubscribe(sender: NewsletterSender, account: MailAccount,
+                      archived: Callable[[str], None] | None = None) -> UnsubscribeOutcome:
+    """Send the unsubscribe request and archive the sender's mail once it went through.
+
+    ``archived`` is passed on to :func:`archive_sender`.
+    """
     outcome = UnsubscribeOutcome(sender.sender_id, 'failed')
     if is_seed_account(account.id) or is_seed_account(sender.account_id):
         outcome.error_code = 'unsubscribe_blocked'
@@ -368,11 +373,17 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
         outcome.status = 'manual'
         outcome.link = sender.link if sender.method == 'link' else None
     if outcome.status == 'done':
-        outcome.archived_action_ids = await archive_sender(sender.account_id, sender.address)
+        outcome.archived_action_ids = await archive_sender(sender.account_id, sender.address, archived)
     return outcome
 
 
-async def archive_sender(account_id: str, address: str) -> list[str]:
+async def archive_sender(account_id: str, address: str, archived: Callable[[str], None] | None = None) -> list[str]:
+    """Archive the sender's inbox mail one by one and return the undo IDs.
+
+    ``archived`` receives each undo ID as soon as its archive has succeeded. The returned list
+    exists only when the whole run does: a caller that must keep the IDs of a run that breaks
+    off later (an error or a cancellation at a later mail) takes them from ``archived``.
+    """
     # Archiving is best effort. A failure here does not undo a delivered unsubscribe request.
     try:
         messages = await mail_message.message_ids_from_sender(account_id, address)
@@ -384,6 +395,8 @@ async def archive_sender(account_id: str, address: str) -> list[str]:
         try:
             action = await actions.apply_action(message_id, 'archive')
             ids.append(action.id)
+            if archived is not None:
+                archived(action.id)
         except Exception as error:
             logger.warning('%s', type(error).__name__)
     return ids

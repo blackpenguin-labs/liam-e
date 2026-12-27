@@ -771,7 +771,9 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult) -> None:
                     or not newsletters.route_usable(sender.method, sender.link)):
                 outcome.error_code = "item_changed"
             else:
-                outcome = await newsletters.unsubscribe(sender, account)
+                # Each archived mail's undo ID goes to the card at once: an archiving that breaks
+                # off at a later mail keeps the IDs of the mails it had moved.
+                outcome = await newsletters.unsubscribe(sender, account, result.undo_action_ids.append)
     finally:
         await attempts.finish(attempt_id, outcome.status)
     if outcome.status == "failed":
@@ -779,7 +781,6 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult) -> None:
     elif outcome.status == "manual":
         result.manual.append(ManualStep(id=item.id, link=outcome.link, attempt_id=attempt_id))
     else:
-        result.undo_action_ids.extend(outcome.archived_action_ids)
         result.done += 1
 
 
@@ -807,8 +808,11 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
             proposal_status="partial" if result.failed else "done", expected_statuses=("running",))
 
     # The claim has taken the step: the card ends with it done, whatever becomes of the archiving.
+    # Each archived mail's undo ID goes to the card at once, so an archiving that breaks off at a
+    # later mail keeps the IDs of the mails it had moved. A stop of this step waits for the
+    # archiving: no mail is left moved without its undo ID.
     async with _Ending(message.id, proposal.kind, settle) as ending:
-        result.undo_action_ids.extend(await newsletters.archive_sender(account_id, address))
+        await _uninterrupted(newsletters.archive_sender(account_id, address, result.undo_action_ids.append))
     if ending.stored is None:
         raise ProposalStateError
     return ending.stored
@@ -1567,13 +1571,15 @@ async def _file_search_batch(proposal_id: str, proposal: Proposal, command: Fili
     return command
 
 
-async def _keep_stored_progress(proposal_id: str, proposal: Proposal) -> None:
+async def _keep_stored_progress(proposal_id: str, proposal: Proposal) -> bool | None:
     """Take over the search progress the card has stored when it is ahead of ``proposal``.
 
     A filing batch commits its mails and the card's count in one transaction
     (:func:`_file_search_batch`), so the stored card says whether a batch went through whose
-    commit was not heard. A card that cannot be read changes nothing: the batch then counts as
-    not finished, like every mail the search did not reach.
+    commit was not heard. Returns whether it did: ``True`` when the card was ahead and its
+    result was taken over, ``False`` when the card was read and holds no more than ``proposal``.
+    A card that cannot be read changes nothing and returns ``None``: whether the batch went
+    through is then unknown.
     """
     result = proposal.result
     assert result is not None and result.search_progress is not None
@@ -1581,12 +1587,14 @@ async def _keep_stored_progress(proposal_id: str, proposal: Proposal) -> None:
         row = await message_access.get_message(proposal_id)
         view = proposal_view(row) if row is not None and row.proposal_status == "running" else None
     except Exception as error:
-        # The stop that led here goes on as it is, whatever becomes of this read.
+        # The error or stop that led here goes on as it is, whatever becomes of this read.
         logger.warning("proposal_search_progress_unread %s", type(error).__name__)
-        return
+        return None
     stored = view.result if view is not None else None
     if stored is not None and stored.search_progress is not None and stored.search_progress.processed > result.search_progress.processed:
         proposal.result = stored
+        return True
+    return False
 
 
 async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
@@ -1644,6 +1652,12 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
         command = proposal.filing
         label_lists: dict[str, dict[str, str]] = {}
         folder_lists: dict[str, list[ProviderFolder]] = {}
+
+        async def apply(id: str, result: ProposalResult, mail_targets: set[str]) -> None:
+            item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
+            await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
+            settled.add(id)
+
         for batch in batched(ids, SEARCH_BATCH_SIZE):
             result = proposal.result
             assert result is not None and result.search_progress is not None
@@ -1652,14 +1666,20 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
                 try:
                     command = await _file_search_batch(proposal_id, proposal, command, filters, batch)
                     continue
-                except asyncio.CancelledError:
-                    # Stopped at the batch's commit or right after it: the batch may be stored
-                    # although its answer never arrived here. The final card must keep it.
-                    await _uninterrupted(_keep_stored_progress(proposal_id, proposal))
-                    raise
-                except Exception as error:
+                except (Exception, asyncio.CancelledError) as error:
+                    # The batch commits its mails together with the card's count. However it broke
+                    # off (an error or a stop, at that commit or right after it), it may be stored
+                    # although its answer never arrived here. So the stored card is read before
+                    # anything is written to it again, and a batch it holds stays in the result.
+                    committed = await _uninterrupted(_keep_stored_progress(proposal_id, proposal))
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
                     logger.warning("proposal_search_batch_failed %s", type(error).__name__)
-                    code = "folder_not_found" if isinstance(error, ValueError) else "action_failed"
+                    if committed:
+                        # The batch went through; a destination it created is found again by name.
+                        continue
+                    # An unreadable card leaves open whether the batch went through.
+                    code = "folder_not_found" if isinstance(error, ValueError) else "action_failed" if committed is False else "interrupted"
                     result.failed.extend(ItemProblem(id=id, code=code) for id in batch)
             else:
                 try:
@@ -1672,9 +1692,9 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
                     settled.update(set(batch).difference(matches))
                     mail_targets: set[str] = set()
                     for id in matches:
-                        item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
-                        await _apply(item, proposal, result, mail_targets, label_lists, folder_lists)
-                        settled.add(id)
+                        # As with a card's own mails, a stop ends the run between two mails, never
+                        # inside one: a mail the provider has changed is recorded with its undo ID.
+                        await _uninterrupted(apply(id, result, mail_targets))
             progress.processed += len(batch)
             try:
                 await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
@@ -1797,7 +1817,9 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     recorded: set[str] = set()
 
     def outcome() -> str:
-        return "done" if not result.failed else "partial" if result.done or result.manual else "failed"
+        # Undo IDs without a finished item: the archiving after an unsubscribe broke off part-way.
+        # Mail was moved, so the card does not read as failed.
+        return "done" if not result.failed else "partial" if result.done or result.manual or result.undo_action_ids else "failed"
 
     async def settle() -> ChatMessage | None:
         stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
@@ -1910,6 +1932,11 @@ class _Ending:
     through all the same, and the card it settled or reopened may be claimed again by then, so a
     second write could change the card of another request. A failed write is logged; a card it
     leaves ``running`` gets the web app's hint after 15 minutes that the outcome is unknown.
+
+    The write can only store what the path holds, so a path keeps that current while it works:
+    it records each undo ID as soon as its provider action has succeeded, not after the whole
+    run, and a path that commits progress to the card on the way (a filing search) reads the
+    card back when a commit broke off without an answer, before it writes to the card again.
     """
 
     def __init__(self, proposal_id: str, kind: str, write: Callable[[], Awaitable[ChatMessage | None]],
