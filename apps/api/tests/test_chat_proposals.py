@@ -7,6 +7,7 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpcore
 import httpx
 import pytest
 from db.models.chat_message import ChatMessage
@@ -1029,6 +1030,55 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
     assert attempt.outcome == "done" and result.done == 1 and not result.manual and result.undo_action_ids == ["undo"]
     assert len(fake_store.attempts) == 1
     archive.assert_awaited_once_with("inbox", "archive")
+
+
+@pytest.mark.parametrize("error,code,receipt", [
+    (httpcore.ConnectError, "unsubscribe_unreachable", "failed"),
+    (httpcore.ConnectTimeout, "unsubscribe_unreachable", "failed"),
+    (httpcore.ReadTimeout, "interrupted", "pending"),
+    (httpcore.RemoteProtocolError, "interrupted", "pending"),
+])
+async def test_one_click_unsubscribe_records_pinned_transport_failure(
+        store, fake_store, monkeypatch, error, code, receipt):
+    newsletters = proposals.newsletters
+    address = "weekly@example.org"
+    sender_id = f"{store.id}|{address}"
+    target = "https://example.org/leave"
+    message = MailMessage(id="carrying-mail", account_id=store.id, provider_uid="newsletter")
+    fake_store.messages[message.id] = message
+    sender = newsletters.NewsletterSender(
+        sender_id, store.id, address, "Weekly", 1, 0, None, "one_click", target, message_id=message.id,
+    )
+    monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
+    proof = newsletters.dkimcheck.OneClickProof(target, "List-Unsubscribe=One-Click")
+    monkeypatch.setattr(newsletters, "_verified_one_click", AsyncMock(return_value=(proof, None)))
+    monkeypatch.setattr(newsletters.netguard, "resolve_public", AsyncMock(return_value=["8.8.8.8"]))
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters, "archive_sender", archive)
+
+    stream = AsyncMock(spec=httpcore.AsyncNetworkStream)
+    stream.start_tls.return_value = stream
+    stream.get_extra_info.return_value = None
+    stream.read.side_effect = error()
+    dial = AsyncMock(return_value=stream, side_effect=error() if receipt == "failed" else None)
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", dial)
+
+    item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="",
+                                  method="one_click", target=target, message_id=message.id)
+    card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
+    await proposals.confirm(card.id, selected_ids=[sender_id])
+    assert card.proposal_status == "failed"
+    assert proposals.proposal_view(card).result.failed[0].code == code
+    attempt, = fake_store.attempts.values()
+    assert attempt.outcome == receipt
+    if receipt == "pending":
+        stream.write.assert_awaited()
+    else:
+        stream.write.assert_not_awaited()
+    archive.assert_not_awaited()
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(card.id, selected_ids=[sender_id])
+    dial.assert_awaited_once()
 
 
 @pytest.mark.parametrize("failure", ["route", "message", "unconfirmed", "receipt", "lost_receipt_reply", "unwritable_receipt"])

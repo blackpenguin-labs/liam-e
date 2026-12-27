@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Callable, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+import httpcore
 import httpx
 from db.accessors import mail_account, mail_message, mail_unsubscribe_attempt as attempts
 from db.models.mail_account import MailAccount
@@ -505,7 +506,7 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
                 outcome.error_code = 'unsubscribe_rejected'
         except netguard.BlockedAddressError:
             outcome.error_code = 'unsubscribe_blocked'
-        except (httpx.HTTPError, OSError):
+        except (httpcore.ConnectError, httpcore.ConnectTimeout, httpx.ConnectError, httpx.ConnectTimeout):
             outcome.error_code = 'unsubscribe_unreachable'
     elif sender.method == 'mailto':
         target = parse_mailto(sender.link)

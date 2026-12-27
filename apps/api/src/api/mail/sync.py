@@ -115,7 +115,6 @@ async def _sync_account(account: MailAccount) -> SyncResult:
         deferred_label_uids: set[str] = set()
         proof = previous.write_evidence() if is_connector else None
         verified = is_connector and not connector_mailbox.inbox_only(account)
-        poll_started = datetime.now(UTC)
         if verified:
             verified_cursor = previous.connector_cursor if previous and previous.connector_verified else ""
             generation = previous.connector_generation if previous else 0
@@ -214,7 +213,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 # restart. A rebuild takes its new historyId before listing the inbox.
                 if provider is sync_gmail and not state.backfill_cursor:
                     state.backfill_cursor = backfill.Progress.resume(
-                        "", account, datetime.now(UTC), gmail_poll_started=poll_started,
+                        "", account, datetime.now(UTC), gmail_poll_started=previous.last_sync_at,
                     ).encode()
             state.status, state.last_error = "ok", ""
             # The published sync proves the sign-in works: it ends the sign-in episode in this commit.

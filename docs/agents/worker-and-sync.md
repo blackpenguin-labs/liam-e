@@ -154,9 +154,11 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   initializes or rebuilds the history checkpoint bounds the scan at its start, so the next
   delta handles arrivals during the poll.
   Even with history import off, the live poll saves that boundary without queuing pages.
-  Later rounds keep the poll boundary for an inbox scan after a span change. A legacy checkpoint
-  can reuse its open inbox window. Without either boundary, an already-synced account uses its
-  creation time for the inbox and the last sync time for sent and archived mail.
+  Later rounds keep the poll boundary for an inbox scan after a span change. An older sync
+  state with no import checkpoint starts its scan at the configured span and ends at the
+  last sync time. A legacy import checkpoint can reuse its open inbox window on a span change.
+  A legacy checkpoint with neither a saved boundary nor an open inbox window falls back to
+  account creation for the inbox.
   A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
   Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next

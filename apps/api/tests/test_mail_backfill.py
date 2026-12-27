@@ -2183,7 +2183,7 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
 
     async def claim_poll(**kwargs):
         previous = fake_store.states.get(owner.id)
-        claimed = await original_save(**kwargs, last_sync_at=previous.last_sync_at if previous else None)
+        claimed = await original_save(**kwargs, last_sync_at=now)
         if previous:
             claimed.backfill_cursor = previous.backfill_cursor
         return claimed.model_copy()
@@ -2303,15 +2303,13 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 0
 
 
-def test_gmail_first_scan_without_poll_start_leaves_arrivals_during_the_poll_for_delta():
+def test_gmail_legacy_sync_without_import_checkpoint_lists_up_to_last_sync():
     owner = account("google")
     owner.created_at = STAMP - timedelta(days=1)
-    arrived = STAMP + timedelta(seconds=10)
-    finished = STAMP + timedelta(seconds=20)
-    progress = backfill.Progress.resume("", owner, finished, last_sync_at=finished)
+    progress = backfill.Progress.resume("", owner, STAMP + timedelta(seconds=20), last_sync_at=STAMP)
     request = replace(PAGE, folder="INBOX", since=progress.window("INBOX")[0], until=progress.window("INBOX")[1])
-    assert request.contains(owner.created_at - timedelta(seconds=1))
-    assert not request.contains(arrived)
+    assert request.contains(STAMP - timedelta(hours=1))
+    assert not request.contains(STAMP)
 
 
 def test_widening_a_legacy_gmail_first_scan_reuses_its_open_inbox_window():
