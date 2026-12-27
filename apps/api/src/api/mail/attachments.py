@@ -357,7 +357,14 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
             raise AttachmentUnavailableError()
         if isinstance(item.get("size"), int) and len(data) != item["size"]:
             raise AttachmentUnavailableError()
-        return ResolvedAttachment(name=name, content_type=str(item.get("contentType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=str(attachment_id))
+        # The bytes come from the detail response, so its MIME type is the one that counts; a
+        # listing that says something else means the provider serves conflicting metadata.
+        listed_type = str(item.get("contentType") or "").split(";")[0].strip().lower()
+        detail_type = str(detail.get("contentType") or "").split(";")[0].strip().lower()
+        if listed_type and detail_type and listed_type != detail_type:
+            raise AttachmentUnavailableError()
+        content_type = str(detail.get("contentType") or item.get("contentType") or DEFAULT_CONTENT_TYPE)
+        return ResolvedAttachment(name=name, content_type=content_type, data=data, attachment_id=str(attachment_id))
 
 
 _RFC822_SIZE = re.compile(rb"RFC822\.SIZE (\d+)")

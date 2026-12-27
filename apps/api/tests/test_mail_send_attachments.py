@@ -582,6 +582,25 @@ async def test_fetch_original_from_graph_with_short_content_fails(monkeypatch):
         await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
 
 
+@pytest.mark.anyio
+async def test_fetch_original_from_graph_with_conflicting_detail_type_fails(monkeypatch):
+    """The listing says PDF and the card agrees, but the detail that holds the bytes says PNG."""
+    def handle(request):
+        if request.url.path == "/me/messages/provider-id/attachments":
+            return httpx.Response(200, json=GRAPH_LIST)
+        if request.url.path == "/me/messages/provider-id/attachments/at-1":
+            return httpx.Response(200, json={"id": "at-1", "name": "Abrechnung_2025.pdf", "contentType": "image/png",
+                                             "contentBytes": base64.b64encode(PDF).decode()})
+        return httpx.Response(404)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), original(), index=0,
+                                         name="Abrechnung_2025.pdf", size=len(PDF), content_type="application/pdf")
+
+
 class FakeAttachmentIMAP:
     def __init__(self, raw: bytes, *, declared_size: int | None = None, truncate_to: int | None = None):
         self.raw = raw
