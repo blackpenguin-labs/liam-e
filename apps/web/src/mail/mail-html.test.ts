@@ -136,3 +136,44 @@ test('links remain legible on a preserved mid-dark background', () => {
   const doc = prepareMailDocument(html, false, 'Unavailable', true).document
   expect(doc).toContain('color: rgb(232, 239, 236)')
 })
+
+test('presentational attributes survive as styles so buttons stay visible', () => {
+  const raw = '<table bgcolor="#0b6e4f" cellpadding="0" align="center"><tr><td valign="top"><a href="https://example.test" style="color:#ffffff">Track</a></td></tr></table><center><font color="#333333">Text</font></center>'
+  const doc = buildMailDocument(raw, false, 'Unavailable')
+  expect(doc).toContain('background-color:#0b6e4f')
+  expect(doc).toContain('align="center"')
+  expect(doc).toContain('valign="top"')
+  expect(doc).toContain('cellpadding="0"')
+  expect(doc).toContain('<center>')
+  expect(doc).toContain('color:#333333')
+})
+
+test('bgcolor is adapted in dark appearance like an inline background', () => {
+  const doc = prepareMailDocument('<table bgcolor="f2f2f2"><tr><td>Text</td></tr></table>', false, 'Unavailable', true).document
+  expect(doc).not.toContain('bgcolor')
+  expect(doc).toContain('background-color: rgb(34, 45, 43)')
+})
+
+test('hidden preheader text stays hidden', () => {
+  const doc = buildMailDocument('<div style="display:none!important;max-height:0;overflow:hidden">Preview</div>', false, 'Unavailable')
+  expect(doc).toContain('display:none!important')
+  expect(doc).toContain('max-height:0')
+  expect(doc).toContain('overflow:hidden')
+})
+
+test('quoted font families are kept but remote references and positioning are not', () => {
+  const doc = buildMailDocument(`<p style="font-family:'Helvetica Neue',sans-serif;position:fixed;background:url(https://evil.test/a)">Text</p>`, false, 'Unavailable')
+  expect(doc).toContain("font-family:'Helvetica Neue',sans-serif")
+  expect(doc).not.toContain('position')
+  expect(doc).not.toContain('evil.test')
+})
+
+test('fixed layout widths become maximum widths and small widths stay', () => {
+  const raw = '<table width="600" style="min-width:600px"><tr><td width="120">A</td><td style="width:640px">B</td></tr></table><img width="600" height="300" src="https://example.test/x">'
+  const doc = buildMailDocument(raw, false, 'Unavailable')
+  expect(doc).not.toContain('width="600" style')
+  expect(doc).not.toContain('min-width')
+  expect(doc).toContain('width:100%;max-width:600px')
+  expect(doc).toContain('width="120"')
+  expect(doc).toContain('width:100%;max-width:640px')
+})
