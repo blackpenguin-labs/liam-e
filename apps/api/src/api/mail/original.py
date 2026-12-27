@@ -103,16 +103,17 @@ async def fetch_raw(account, message, *, max_bytes: int = MAX_SOURCE_BYTES, exac
         if account.provider == providers.GOOGLE:
             async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
                 path = f"/messages/{uid}"
-                if not exact:
-                    response = await client.get(path, params={"format": "minimal", "fields": "sizeEstimate"})
+                response = await client.get(path, params={"format": "minimal", "fields": "sizeEstimate"})
+                response.raise_for_status()
+                if response.json()["sizeEstimate"] > (max_bytes if exact else 1_048_576):
+                    if exact:
+                        # Too large to verify: report it truncated without downloading the original.
+                        return b"", True
+                    response = await client.get(path, params={"format": "metadata"})
                     response.raise_for_status()
-                    if response.json()["sizeEstimate"] > 1_048_576:
-                        response = await client.get(path, params={"format": "metadata"})
-                        response.raise_for_status()
-                        entries = response.json().get("payload", {}).get("headers", [])
-                        raw = b"\r\n".join((entry["name"] + ": " + entry["value"]).encode("utf-8") for entry in entries)[:max_bytes]
-                        truncated = True
-                        return raw, truncated
+                    entries = response.json().get("payload", {}).get("headers", [])
+                    raw = b"\r\n".join((entry["name"] + ": " + entry["value"]).encode("utf-8") for entry in entries)[:max_bytes]
+                    return raw, True
                 response = await client.get(path, params={"format": "raw", "fields": "raw"})
                 response.raise_for_status()
                 encoded = response.json()["raw"]

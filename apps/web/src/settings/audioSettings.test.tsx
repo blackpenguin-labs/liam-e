@@ -71,7 +71,7 @@ function setup({ initial = off(), respond, locale = 'de' }: {
     if (req.method === 'POST' && url.pathname.endsWith('/disable') && body) {
       // Like the server: every turn-off advances the revision, so a pending turn-on goes stale.
       current = { ...current, [body.feature]: { ...current[body.feature], enabled: false }, revision: current.revision + 1 }
-      return Response.json(current)
+      return Response.json({ feature: body.feature, revision: current.revision })
     }
     if (req.method === 'POST' && url.pathname.endsWith('/enable') && body) {
       if (body.expected_revision !== current.revision) return refused(409, 'audio_settings_conflict')

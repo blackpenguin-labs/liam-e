@@ -337,6 +337,11 @@ def test_action_release_and_latest_open(pg_db):
         assert await a.mark_undone(second.id, datetime.now(UTC))
         assert await a.mark_undone(first.id, datetime.now(UTC))
         assert await a.latest_open("m") is None
+        read = await a.record(message_id="m", account_id="a", kind="mark_read", previous_json="{}")
+        assert (await a.latest_open("m")).id == read.id
+        assert await a.latest_open("m", excluding=frozenset({"mark_read"})) is None
+        await a.release(second.id)
+        assert (await a.latest_open("m", excluding=frozenset({"mark_read"}))).id == second.id
         await a.release("missing")
     asyncio.run(run())
 

@@ -5,13 +5,11 @@ Updates serialize on the installation grant lock shared with account deletion so
 account removes its ID from the MCP grant in the same transaction.
 """
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.accessors import user_preference
+from db.accessors import chat_settings, user_preference
 from db.accessors.prompt_template import StaleVersion
 from db.engine import get_session_maker
-from db.models.mail_account import MailAccount
 from db.models.mcp_settings import McpSettings
 from db.models.prompt_template import OWNER_SCOPE
 
@@ -19,7 +17,7 @@ MAX_GRANT_ACCOUNTS = 100
 
 
 class AccountNotAvailable(ValueError):
-    """At least one requested account is missing, inactive, or exceeds the grant limit."""
+    """At least one requested account is missing, not chat-eligible, or exceeds the grant limit."""
 
 
 async def in_session(session: AsyncSession) -> McpSettings:
@@ -32,15 +30,8 @@ async def get() -> McpSettings:
 
 
 async def active_ids(session: AsyncSession, account_ids: list[str]) -> list[str]:
-    if not account_ids:
-        return []
-    rows = await session.execute(
-        select(MailAccount.id).where(
-            MailAccount.id.in_(account_ids),
-            MailAccount.is_active.is_(True),
-        )
-    )
-    return sorted(rows.scalars().all())
+    """The accounts the chat could read too: active and, for a connector, with a verified mailbox."""
+    return await chat_settings.active_ids(session, account_ids)
 
 
 async def effective_account_ids() -> frozenset[str]:

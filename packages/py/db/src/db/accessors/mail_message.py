@@ -224,20 +224,25 @@ async def has_messages_from_accounts(message_ids: Collection[str], account_ids: 
         return await session.scalar(stmt) is not None
 
 
-async def get_scoped_message(message_id: str, account_ids: list[str], *, folder: str) -> MailMessage | None:
+async def get_scoped_message(message_id: str, account_ids: list[str], *, folder: str,
+                              verified_only: bool = False) -> MailMessage | None:
     """Read a single indexed row of one folder without probing outside the authorized scope."""
     stmt = select(MailMessage).where(
         matches_ids([message_id]), MailMessage.account_id.in_(account_ids), MailMessage.folder == folder
     )
+    if verified_only:
+        stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:
         return (await session.execute(stmt)).scalar_one_or_none()
 
 
-async def inbox_counts(account_ids: list[str]) -> dict[str, tuple[int, int]]:
+async def inbox_counts(account_ids: list[str], *, verified_only: bool = False) -> dict[str, tuple[int, int]]:
     """Count stored inbox rows and unread rows, restricted in the query itself."""
     stmt = (select(MailMessage.account_id, func.count(), func.count().filter(MailMessage.is_read.is_(False)))
             .where(MailMessage.folder == "INBOX", MailMessage.account_id.in_(account_ids))
             .group_by(MailMessage.account_id))
+    if verified_only:
+        stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:
         return {account_id: (total, unread) for account_id, total, unread in (await session.execute(stmt)).all()}
 
@@ -856,7 +861,7 @@ async def newest_inbox_from_sender(account_id: str, sender_address: str, *, chat
         MailMessage.account_id == account_id,
         MailMessage.sender_address == sender_address.lower(),
         MailMessage.folder == "INBOX",
-    ).order_by(date_key.desc(), MailMessage.id.desc())
+    ).order_by(date_key.desc(), MailMessage.id.desc()).limit(1)
     if chat_only:
         stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:

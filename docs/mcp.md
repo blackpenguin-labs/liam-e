@@ -70,7 +70,9 @@ All five conditions must hold before an MCP client can read indexed mail:
    `/api/mcp` request — including `initialize` and `tools/list` — answers `403 agent_access_disabled`
    with `Cache-Control: no-store` before any verifier runs.
 5. **MCP account grant ("Mailkonten für MCP" on `/settings/access`).** Empty by default and stored in `mcp_settings`
-   independently of chat mail grants. Select only the active mail accounts an MCP client may read.
+   independently of chat mail grants. Select only the mail accounts an MCP client may read; like
+   in chat, an account qualifies when it is active and, for a Studio connector, its mailbox is verified. The read
+   tools also leave out mail marked `unverified_connector`, and reading one by ID answers like a missing mail.
    Deleting an account removes it from the MCP grant in the same transaction.
 
 Rollout rule: verify the endpoint against a dedicated test deployment with synthetic seed data first

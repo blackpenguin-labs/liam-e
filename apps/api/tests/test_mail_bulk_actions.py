@@ -65,7 +65,11 @@ def test_alias_and_current_id_dispatch_one_action_and_one_undo(client, bulk_stor
     assert list(store.actions) == [rows[0]["action_id"]]
     backend.apply.assert_awaited_once()
     assert client.post("/api/v1/mail/actions/undo", json={"action_ids": list(store.actions)}).json()["restored"] == list(store.actions)
-    backend.revert.assert_awaited_once()
+    if kind == "mark_read":
+        assert [call.args[1] for call in backend.apply.await_args_list] == ["mark_read", "mark_unread"]
+        backend.revert.assert_not_awaited()
+    else:
+        backend.revert.assert_awaited_once()
 
 
 def test_provider_failure_does_not_stop_other_items(client, bulk_store):

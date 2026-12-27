@@ -277,13 +277,23 @@ def attachment_key(provider_id: Any) -> str | None:
     return "original-id-" + hashlib.sha256(provider_id.encode()).hexdigest()
 
 
-def gmail_attachment_key(part: dict[str, Any]) -> str | None:
-    # Inline files have a stable MIME part ID but no separate attachment resource.
+def gmail_legacy_attachment_key(part: dict[str, Any]) -> str | None:
+    """The key older cards carry: Gmail's ``attachmentId``, which Gmail does not promise to keep stable."""
     attachment_id = (part.get("body") or {}).get("attachmentId")
     if isinstance(attachment_id, str) and attachment_id:
         return attachment_key("attachment:" + attachment_id)
+    return None
+
+
+def gmail_attachment_key(part: dict[str, Any]) -> str | None:
+    """Key a Gmail file by its MIME ``partId``, which is fixed by the message structure.
+
+    Only a part without a ``partId`` falls back to the ``attachmentId``.
+    """
     part_id = part.get("partId")
-    return attachment_key("part:" + part_id) if isinstance(part_id, str) and part_id else None
+    if isinstance(part_id, str) and part_id:
+        return attachment_key("part:" + part_id)
+    return gmail_legacy_attachment_key(part)
 
 
 def attachments(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

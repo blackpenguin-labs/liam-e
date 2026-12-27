@@ -141,9 +141,21 @@ def test_get_reports_off_by_default_without_creating_a_row(client, store, monkey
     assert response.status_code == 200
     assert response.json() == {
         "enabled": False, "revision": 1, "changed_at": None, "verifier_configured": False, "owner_bound": False,
+        "selfhosted": False,
     }
     assert response.headers["cache-control"] == "no-store"
     assert store.row is None
+
+
+def test_get_reports_the_selfhosted_profile(client, store, monkeypatch):
+    # The self-hosted caller gate needs the trusted proxy (covered in its own tests); this
+    # checks only what the route reports, so the profile is read at the route.
+    import api.routers.api.v1.settings.agent_access.route as route_module
+
+    monkeypatch.setattr(route_module, "selfhosted", lambda: True)
+    response = client.get(PATH, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["selfhosted"] is True
 
 
 def test_get_reports_binding_and_verifier_presence_but_no_values(client, store):

@@ -40,21 +40,26 @@ def indexed(monkeypatch):
         calls.append("states")
         return [state] if ids[0] in scope else []
 
-    async def page(*, folder, account_ids, query, before, limit):
+    def verified(flag):
+        # The real accessors drop unverified connector rows when the service asks for it.
+        return [r for r in rows if not (flag and r.unverified_connector)]
+
+    async def page(*, folder, account_ids, query, before, limit, chat_only):
         calls.append("page")
-        found = sorted((r for r in rows if r.account_id in account_ids and r.folder == folder and query.lower() in r.subject.lower()),
+        found = sorted((r for r in verified(chat_only) if r.account_id in account_ids and r.folder == folder and query.lower() in r.subject.lower()),
                        key=lambda r: (r.internal_date, r.id), reverse=True)
         if before:
             found = [r for r in found if (r.internal_date, r.id) < before]
         return found[:limit]
 
-    async def get(id, scope, *, folder):
+    async def get(id, scope, *, folder, verified_only):
         calls.append("get")
-        return next((r for r in rows if r.id == id and r.account_id in scope and r.folder == folder), None)
+        return next((r for r in verified(verified_only) if r.id == id and r.account_id in scope and r.folder == folder), None)
 
-    async def counts(scope):
+    async def counts(scope, *, verified_only):
         calls.append("counts")
-        return {id: (sum(r.account_id == id for r in rows), sum(r.account_id == id and not r.is_read for r in rows)) for id in scope}
+        live = verified(verified_only)
+        return {id: (sum(r.account_id == id for r in live), sum(r.account_id == id and not r.is_read for r in live)) for id in scope}
 
     def forbidden(*args, **kwargs):
         pytest.fail("Provider, model or write operation was called")
@@ -188,6 +193,21 @@ def test_four_reads_scope_pagination_and_missing_state(authorized):
     missing = client.get(BASE + "/messages/" + str(uuid4()))
     assert archived.status_code == missing.status_code == 404 and archived.json() == missing.json()
     assert set(calls) == {"accounts", "states", "page", "get", "counts"}
+
+
+def test_unverified_connector_mail_is_left_out_like_in_chat(authorized):
+    client, ids, rows, calls = authorized
+    hidden = rows[0]
+    hidden.unverified_connector = True
+    listed = client.get(BASE + "/messages", params={"query": "Example"}).json()["untrusted_messages"]
+    assert hidden.id not in {m["id"] for m in listed}
+    # A verified row of the same account and another account stays visible.
+    assert {m["id"] for m in listed} == {rows[1].id, rows[2].id}
+    missing = client.get(BASE + "/messages/" + str(uuid4()))
+    unverified = client.get(BASE + "/messages/" + hidden.id)
+    assert unverified.status_code == missing.status_code == 404 and unverified.json() == missing.json()
+    assert client.get(BASE + "/messages/" + rows[1].id).status_code == 200
+    assert client.get(BASE + "/summary").json()["total"] == 2
 
 
 def test_response_byte_limit_and_explicit_truncation(authorized):

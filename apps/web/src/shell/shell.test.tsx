@@ -31,6 +31,25 @@ test('mobile header names the selected app folder', async () => {
   setup('/mail?app_folder=folder')
   expect(await screen.findByText('Ordner: Projects')).toBeTruthy()
 })
+test('a long provider folder name uses an ellipsis in the phone header', async () => {
+  width = 320
+  const name = 'A'.repeat(120)
+  const client = new QueryClient()
+  spyOn(sdk, 'mailSyncAll').mockResolvedValue({ error: {} } as never)
+  spyOn(sdk, 'mailSummary').mockResolvedValue({ data: { ...summary, accounts: [{ id: 'a', state: 'ok' }] } } as never)
+  spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({
+    data: [{ key: 'PROVIDER:example', name }], response: { ok: true },
+  } as never)
+  setup('/mail?account=%5B%22a%22%5D&provider_folder=PROVIDER%3Aexample', client)
+  const title = await screen.findByText(name)
+  expect(title.classList.contains('le-crumb--center')).toBe(true)
+  expect(title.closest('header')?.contains(screen.getByRole('button', { name: 'Menü öffnen' }))).toBe(true)
+  const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
+  const rule = css.match(/\.le-crumb--center \{([^}]+)\}/u)?.[1]
+  for (const style of ['display: block', 'flex-basis: 0', 'overflow: hidden', 'white-space: nowrap', 'text-overflow: ellipsis']) {
+    expect(rule).toContain(style)
+  }
+})
 test('desktop navigation shows summary and conversations and syncs once across mounts', async () => {
   width = 1200
   const sync = spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {} })) as never)
@@ -247,5 +266,5 @@ test.each(['/', '/chat/one'])('the mobile header on %s puts the model immediatel
   expect(title?.nextElementSibling?.contains(model)).toBe(true)
   expect(model.closest('.le-mobile-model')?.nextElementSibling?.contains(screen.getByRole('button', { name: 'Neue Unterhaltung' }))).toBe(true)
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
-  expect(css).toMatch(/\.le-crumb--center \{[^}]*justify-content: center/u)
+  expect(css).toMatch(/\.le-crumb--center \{[^}]*text-align: center/u)
 })

@@ -48,6 +48,55 @@ function setup(initial: ChatMessageOut, clock?: { now: () => number; setTimeout:
 }
 afterEach(() => { cleanup(); mock.restore() })
 
+test('a lost confirmation response locks the card until history reports the result', async () => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
+  let finishHistory!: (rows: ChatMessageOut[]) => void
+  const loadHistory = mock(() => new Promise<ChatMessageOut[]>(resolve => { finishHistory = resolve }))
+  setup(message(), undefined, loadHistory)
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: '2 abbestellen und archivieren' })
+  const cancel = screen.getByRole<HTMLButtonElement>('button', { name: 'Abbrechen' })
+
+  fireEvent.click(button)
+  expect(await screen.findByText('Ich prüfe, was mit dem Vorschlag passiert ist …')).toBeTruthy()
+  expect(loadHistory).toHaveBeenCalledTimes(1)
+  expect(button.disabled).toBe(true)
+  expect(cancel.disabled).toBe(true)
+  fireEvent.click(button)
+  expect(confirm).toHaveBeenCalledTimes(1)
+
+  await act(async () => { finishHistory([message('done', { done: 2 })]) })
+  expect(await screen.findByText('2 Abmeldungen angefragt.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '2 abbestellen und archivieren' })).toBeNull()
+})
+
+test('an unavailable history keeps the card locked until a status retry finds it pending', async () => {
+  spyOn(sdk, 'chatProposalConfirm').mockRejectedValue('Bad Gateway')
+  const loadHistory = mock(async () => [message()]).mockRejectedValueOnce(new TypeError('Network error'))
+  setup(message(), undefined, loadHistory)
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: '2 abbestellen und archivieren' })
+
+  fireEvent.click(button)
+  const retry = await screen.findByRole('button', { name: 'Stand erneut prüfen' })
+  expect(button.disabled).toBe(true)
+
+  fireEvent.click(retry)
+  await waitFor(() => expect(button.disabled).toBe(false))
+  expect(loadHistory).toHaveBeenCalledTimes(2)
+})
+
+test('a coded confirmation refusal keeps its message and leaves the card usable', async () => {
+  spyOn(sdk, 'chatProposalConfirm').mockRejectedValue({ detail: { code: 'proposal_context_revoked' } })
+  const loadHistory = mock(async () => [message()])
+  setup(message(), undefined, loadHistory)
+  const button = await screen.findByRole<HTMLButtonElement>('button', { name: '2 abbestellen und archivieren' })
+
+  fireEvent.click(button)
+  expect(await screen.findByText('Dieser Vorschlag stammt aus einem widerrufenen Kontext. Starte eine neue Unterhaltung.')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Neue Unterhaltung' })).toBeTruthy()
+  expect(button.disabled).toBe(false)
+  expect(loadHistory).not.toHaveBeenCalled()
+})
+
 test('a search card shows the preview, polls for progress and reports a partial result', async () => {
   const initial: ChatMessageOut = {
     ...message(), proposal: {
@@ -1242,6 +1291,29 @@ test('app destination card disables the action when the destination is gone from
   expect(await screen.findByText(/ist nicht mehr vorhanden/)).toBeTruthy()
   expect((screen.getByRole('button', { name: 'Löschen' }) as HTMLButtonElement).disabled).toBe(true)
   expect((screen.getByRole('button', { name: 'Abbrechen' }) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test.each([
+  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'done' },
+  { kind: 'label', inventory: 'provider-labels', button: 'Label anlegen', status: 'done' },
+  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'failed' },
+] as const)('creation of a $kind with status $status refreshes only the relevant inventory on success', async ({ kind, inventory, button, status }) => {
+  const initial = message()
+  initial.proposal = { kind: 'provider_destination', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Projects', kind } }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
+  spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
+    ...initial, proposal_status: status, proposal: { ...initial.proposal, result: { done: status === 'done' ? 1 : 0 } },
+  } } as never)
+  const client = setup(initial)
+  const key = [inventory, 'a']
+  const sibling = [inventory, 'b']
+  const otherInventory = [kind === 'folder' ? 'provider-labels' : 'provider-folders', 'a']
+  for (const queryKey of [key, sibling, otherInventory]) client.setQueryData(queryKey, [])
+  fireEvent.click(await screen.findByRole('button', { name: button }))
+  await waitFor(() => expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])?.[0]?.proposal_status).toBe(status))
+  expect(client.getQueryState(key)?.isInvalidated).toBe(status === 'done')
+  expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
+  expect(client.getQueryState(otherInventory)?.isInvalidated).toBe(false)
 })
 
 test('provider destination rename card names account, current and new name', async () => {

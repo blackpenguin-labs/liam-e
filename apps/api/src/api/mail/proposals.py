@@ -609,8 +609,8 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
         fail("attachment_unavailable")
     except write_result.PermissionMissing as error:
         fail(error.code)
-    except write_result.WriteUnconfirmed as error:
-        logger.warning("%s", error.code)
+    except (send.SendUnconfirmed, write_result.WriteUnconfirmed):
+        logger.warning("send_unconfirmed")
         fail("send_unconfirmed")
     except send.SeedAccountError:
         fail("send_failed")

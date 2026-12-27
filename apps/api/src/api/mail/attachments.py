@@ -33,7 +33,7 @@ from db.models.mail_message import MailMessage
 from env.mail import env as mail_env
 
 from api.mail import connectors, providers, service, transport
-from api.mail.sync_types import attachment_key, gmail_attachment_key
+from api.mail.sync_types import attachment_key, gmail_attachment_key, gmail_legacy_attachment_key
 
 logger = logging.getLogger(__name__)
 
@@ -289,8 +289,9 @@ def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, g
     matches = []
     for item in items:
         if key is not None:
-            live_key = gmail_attachment_key(item) if gmail else attachment_key(item.get("id"))
-            if live_key != key:
+            # Cards stored before part keys carry the attachmentId key; it still matches while Gmail keeps the ID.
+            live_keys = {gmail_attachment_key(item), gmail_legacy_attachment_key(item)} if gmail else {attachment_key(item.get("id"))}
+            if key not in live_keys:
                 continue
         if _same_name(item.get("filename" if gmail else "name"), name):
             matches.append(item)

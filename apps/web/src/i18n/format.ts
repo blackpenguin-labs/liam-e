@@ -11,9 +11,9 @@ export function formatDayShort(d: Date, timeZone?: string, locale: Locale = REFE
   return new Intl.DateTimeFormat(intlLocale[locale], { timeZone, weekday: 'short', day: 'numeric', month: 'numeric' }).format(d)
 }
 
-export function formatDeadline(value: string, now = new Date(), locale: Locale = REFERENCE_LOCALE): string {
+export function formatDeadline(value: string, now = new Date(), locale: Locale = REFERENCE_LOCALE, showYear = false): string {
   const [year, month, day] = value.split('-').map(Number) as [number, number, number]
-  return new Intl.DateTimeFormat(intlLocale[locale], { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'numeric', year: year === now.getFullYear() ? undefined : 'numeric' }).format(new Date(Date.UTC(year, month - 1, day)))
+  return new Intl.DateTimeFormat(intlLocale[locale], { timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'numeric', year: showYear || year !== now.getFullYear() ? 'numeric' : undefined }).format(new Date(Date.UTC(year, month - 1, day)))
 }
 
 function calendarDay(d: Date, timeZone?: string, locale: Locale = REFERENCE_LOCALE): number {

@@ -22,6 +22,7 @@ from api.mail.provider_folders import ProviderFolder
 
 ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
 FLAG_ACTIONS = frozenset({"flag", "unflag"})
+READ_ACTIONS = frozenset({"mark_read", "mark_unread"})
 FOLDER_ACTION_SOURCES = {
     "archive": ("INBOX",),
     "trash": ("INBOX", "ARCHIVE"),
@@ -211,8 +212,11 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
             or message.folder == folder.key):
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
+    previous = {"folder": message.folder, "moved_to": folder.key}
+    if account.provider == providers.MICROSOFT:
+        previous["moved_to_name"] = stored_provider_destination_name(folder.name)
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
-                        previous_json=json.dumps({"folder": message.folder, "moved_to": folder.key}))
+                        previous_json=json.dumps(previous))
     await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
     return action
 
@@ -494,7 +498,8 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
     if _aware(action.created_at) < _aware(now) - timedelta(hours=24):
         result.expired.append(action.id)
         return
-    latest = await action_access.latest_open(action.message_id)
+    folder_action = action.kind in FOLDER_ACTION_DESTINATIONS or action.kind == "move"
+    latest = await action_access.latest_open(action.message_id, excluding=READ_ACTIONS if folder_action else frozenset())
     if latest is None or latest.id != action.id:
         result.skipped.append(action.id)
         return
@@ -509,6 +514,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
+        previous.pop("moved_to_name", None)
         if action.kind in FLAG_ACTIONS:
             # The inverse is a flag action on the message where it is now; folder and read state stay.
             status = previous.get("flag_status")
@@ -530,9 +536,16 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
             updates, _ = await action_backends.LabelBackend(account).change_user_labels(
                 message, add=set(inverse["add"]), remove=set(inverse["remove"]))
         else:
+            if folder_action:
+                previous.pop("is_read", None)
             backend = action_backends.backend_for(account)
             if gmail_studio(account) and isinstance(backend, action_backends.LabelBackend):
                 updates = await backend.revert(message, previous, kind=action.kind)
+            elif action.kind in READ_ACTIONS:
+                # The folder action may already have been undone, changing the provider ID.
+                previous = {"is_read": previous["is_read"]}
+                updates = await backend.apply(message, "mark_read" if previous["is_read"] else "mark_unread")
+                updates.pop("provider_uid", None)
             else:
                 updates = await backend.revert(message, previous)
     except (connectors.LabelChangeUnconfirmed, write_result.PermissionMissing, connector_throttle.RateLimited) as error:
