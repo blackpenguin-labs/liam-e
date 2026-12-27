@@ -678,6 +678,7 @@ def test_codes_and_phrases_match_throughout_stored_bodies(pg_db):
             "split": filler + "AB andere 98765 andere XY Rechnungen andere und Belege",
             # The stored vector clamps every position from 16383 onward to 16383.
             "at-limit": "wort " * 16_381 + "Schlussformel " + filler + "hinten",
+            "code-at-limit": "wort " * 16_380 + "AB 98765 " + filler + "Xylophon",
         }
         ids = {name: (await m.upsert_message(account_id=account.id, folder="INBOX", provider_uid=name,
                                             body_text=body, internal_date=NOW)).id for name, body in bodies.items()}
@@ -689,7 +690,7 @@ def test_codes_and_phrases_match_throughout_stored_bodies(pg_db):
         expected = {ids["early"], ids["late"]}
         for query in ("AB-98765-XY", "AB-98765-X", '"Schlussformel hinten"', '"Rechnung und Beleg"'):
             assert await found(query) == expected, query
-        assert await found('wort -"Rechnung und Beleg"') == {ids["split"], ids["at-limit"]}
+        assert await found('wort -"Rechnung und Beleg"') == {ids["split"], ids["at-limit"], ids["code-at-limit"]}
         filters = m.ProposalSearchFilters(account_ids=[account.id], folder="INBOX", query='"Rechnung und Beleg"',
                                           sender_address=None, include_retired=False)
         assert set(await m.proposal_search_ids(filters)) == expected
@@ -698,6 +699,51 @@ def test_codes_and_phrases_match_throughout_stored_bodies(pg_db):
         assert await found('"Schlussformel hinten"') == {ids["early"]}
         await m.set_body(ids["late"], body_version=2, body_text="wort " * 16_381 + terms)
         assert await found("AB-98765-XY") == expected
+
+    _run(scenario)
+
+
+def test_codes_and_phrases_find_occurrences_after_the_per_lexeme_position_cap(pg_db):
+    async def scenario():
+        from db.accessors import mail_message as m
+
+        filler = "Rechnungen " * 255 + "Xylophon " * 255
+        bodies = {
+            "adjacent": filler + " Rechnungen und Belege AB 98765 Xylophon",
+            "split": filler + " Rechnungen und andere Belege AB 98765 andere Xylophon",
+        }
+        ids = {name: (await m.upsert_message(account_id="repeated", folder="INBOX", provider_uid=name,
+                                            body_text=body, internal_date=NOW)).id for name, body in bodies.items()}
+        for query in ('"Rechnungen und Belege"', '"Rechnung und Beleg"', "AB-98765-XY"):
+            assert [row.id for row in await m.list_page(query=query)] == [ids["adjacent"]], query
+        assert [row.id for row in await m.list_page(query='Xylophon -"Rechnung und Beleg"')] == [ids["split"]]
+
+    _run(scenario)
+
+
+def test_long_bodies_with_uncapped_search_terms_use_the_stored_positions(pg_db, monkeypatch):
+    async def scenario():
+        from db.accessors import mail_message as m
+        from sqlalchemy import func
+
+        # A long body with few positions and no cap on a term used in either query.
+        filler = " ".join(f"wort{index:05}" for index in range(2_000))
+        assert len(filler.encode()) > 16_384
+        bodies = {
+            "adjacent": filler + " Schlussformel hinten AB 98765 Xylophon",
+            "split": filler + " wiederholt" * 260 + " Schlussformel ganz hinten AB 98765 andere Xylophon",
+        }
+        ids = {name: (await m.upsert_message(account_id="uncapped", folder="INBOX", provider_uid=name,
+                                            body_text=body, internal_date=NOW)).id for name, body in bodies.items()}
+
+        def unexpected_parse(words, distances, value, *, config):
+            # A row-dependent error proves the fallback was skipped at execution time.
+            size = func.octet_length(value)
+            return 1 / (size - size) == 1
+
+        monkeypatch.setattr(m, "_body_phrase_from_tokens", unexpected_parse)
+        for query in ('"Schlussformel hinten"', "AB-98765-XY"):
+            assert [row.id for row in await m.list_page(query=query)] == [ids["adjacent"]], query
 
     _run(scenario)
 

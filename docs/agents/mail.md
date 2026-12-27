@@ -350,9 +350,10 @@ date; there is no relevance ranking.
 - **Cost.** A selective term or address is answered from the GIN indexes. A term that occurs in
   most mail, which includes most terms of one or two characters, is checked row by row within the
   account and folder scope. For a phrase or code, the indexes look for its lexemes and the query
-  checks their positions within one value. Bodies that can reach PostgreSQL's position limit of
-  16,383 are checked in parser order across the full stored text, including for excluded phrases.
-  Shorter bodies use their stored vectors. The query checks the body and scalar headers before
+  checks their positions within one value. The body uses its stored vector. If the vector places
+  a query word at position 16,383, or a missed match could involve a word with all 255 positions
+  filled, the query checks parser positions across the full stored text. This also applies to
+  excluded phrases. The query checks the body and scalar headers before
   checking entries in the stored, sanitized list of recipients, Cc and attachment names. An exact
   email address found as a whole lexeme can skip the positional check.
 
