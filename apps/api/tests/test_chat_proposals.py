@@ -635,21 +635,19 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
         item.kind = "sender"
         item.method = "link"
         item.target = "https://newsletter.example.org/leave"
-    monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=SimpleNamespace(account_id=store.id, method="link", link="https://newsletter.example.org/leave")))
+    monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=SimpleNamespace(
+        account_id=store.id, address="news@example.org", method="link", link="https://newsletter.example.org/leave")))
     outcomes = iter([
         SimpleNamespace(status="done"),
         SimpleNamespace(status="manual", link="https://newsletter.example.org/leave"),
         SimpleNamespace(status="failed", error_code="unsubscribe_failed"),
     ])
 
-    async def unsubscribe(sender, account, archived):
-        outcome = next(outcomes)
-        if outcome.status == "done":
-            # The archiving after a delivered request hands each undo ID over as it is made.
-            archived("undo-1")
-        return outcome
+    async def archive_sender(account_id, address, archived):
+        archived("undo-1")
 
-    monkeypatch.setattr(proposals.newsletters, "unsubscribe", unsubscribe)
+    monkeypatch.setattr(proposals.newsletters, "unsubscribe", AsyncMock(side_effect=outcomes))
+    monkeypatch.setattr(proposals.newsletters, "archive_sender", archive_sender)
     row = await proposals.create_proposal("chat", proposal)
     await proposals.confirm(row.id, selected_ids=["0", "1", "2"])
     result = proposals.proposal_view(row).result

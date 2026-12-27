@@ -1377,6 +1377,43 @@ test.each([
   expect(confirm).not.toHaveBeenCalled()
 })
 
+test('a refused draft save reopens the card under the claim seen after its lost response', async () => {
+  const save = spyOn(sdk, 'chatProposalSaveDraft').mockRejectedValue(new TypeError('Network error'))
+  const initial = sendMessage([])
+  const clock = steppedClock(CLAIMED)
+  let stored = runningCard({ proposal: initial.proposal })
+  setup(initial, clock, async () => [stored])
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Als Entwurf speichern' }))
+  expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  stored = { ...stored, proposal_status: 'pending' }
+  await clock.advance(3_000)
+  expect((await screen.findByRole<HTMLButtonElement>('button', { name: 'Als Entwurf speichern' })).disabled).toBe(false)
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Senden' }).disabled).toBe(false)
+  await clock.advance(15 * MINUTE)
+  expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
+  expect(save).toHaveBeenCalledTimes(1)
+})
+
+test('a search keeps showing newer checkpoints after its lost confirmation response', async () => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
+  const initial = searchCard()
+  const clock = steppedClock(CLAIMED)
+  const at = (processed: number) => runningCard({ proposal: {
+    ...initial.proposal!, result: { done: processed, search_progress: { processed, total: 272, skipped: 0 } },
+  } })
+  let stored = at(50)
+  setup(initial, clock, async () => [stored])
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Auf alle Treffer anwenden' }))
+  expect(await screen.findByText(de.proposal.search.progress(50, 272))).toBeTruthy()
+  stored = at(100)
+  await clock.advance(3_000)
+  expect(await screen.findByText(de.proposal.search.progress(100, 272))).toBeTruthy()
+  expect(confirm).toHaveBeenCalledTimes(1)
+})
+
 test('after a draft save without an answer a card the server never claimed is open again, with its edits', async () => {
   spyOn(sdk, 'chatProposalSaveDraft').mockRejectedValue(new TypeError('Network error'))
   const initial = sendMessage([])

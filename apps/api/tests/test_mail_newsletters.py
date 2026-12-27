@@ -240,15 +240,11 @@ def test_mailto_sends_through_the_account(monkeypatch):
     send.assert_awaited_once_with(account, to=['news@beispiel-shop.test'], subject='Stop', body='Please')
 
 
-def test_done_archives_all_inbox_mails_of_sender(monkeypatch):
-    pem, dns = _key_and_dns()
-    _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
-    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', AsyncMock(return_value=204))
+def test_archive_sender_archives_all_inbox_mails_of_sender(monkeypatch):
     monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=['1', '2']))
     archive = AsyncMock(side_effect=[SimpleNamespace(id='x'), SimpleNamespace(id='y')])
     monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
-    outcome = run(newsletters.unsubscribe(sender('one_click', ONE_CLICK_URL), SimpleNamespace(id='a')))
-    assert outcome.archived_action_ids == ['x', 'y']
+    assert run(newsletters.archive_sender('a', SENDER_ADDRESS)) == ['x', 'y']
     assert archive.await_count == 2
 
 
@@ -578,14 +574,10 @@ def test_unsubscribe_posts_one_click_after_valid_dkim_without_redirects(monkeypa
     _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
     post = AsyncMock(return_value=204)
     monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
-    monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=['1']))
-    archive = AsyncMock(return_value=SimpleNamespace(id='x'))
-    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
     outcome = run(newsletters.unsubscribe(sender('one_click', ONE_CLICK_URL), SimpleNamespace(id='a')))
     assert outcome.status == 'done'
     # Only the verified URL is posted, with the signed directive, and redirects are not followed.
     post.assert_awaited_once_with(ONE_CLICK_URL, data=ONE_CLICK_POST, max_redirects=0)
-    archive.assert_awaited_once_with('1', 'archive')
 
 
 def test_unsubscribe_rejects_when_the_reread_original_offers_a_different_url(monkeypatch):

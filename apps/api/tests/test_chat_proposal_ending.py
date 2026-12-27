@@ -16,13 +16,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from db.accessors import mail_action, mail_message
 from db.models.chat_message import ChatMessage
+from db.models.mail_action import MailAction
 from db.models.mail_message import MailMessage
 
-from api.mail import proposals
+from api.mail import action_backends, connectors, proposals
 from api.mail.agent_tools import TurnContext, execute_tool
 from api.mail.chat_schemas import to_message_out
 from api.mail.connector_mailbox import encode
+from api.mail.provider_folders import ProviderFolder
 from test_chat_proposals import draft, mail_proposal, search_index, store  # noqa: F401
 
 pytestmark = pytest.mark.anyio
@@ -221,7 +224,7 @@ async def test_a_final_write_stored_without_an_answer_is_not_repeated_over_a_new
     row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Example", items=[
         proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="link", target=link)]))
 
-    async def manual(item, result):
+    async def manual(item, result, recorded):
         result.manual.append(proposals.ManualStep(id=item.id, link=link, attempt_id="attempt"))
 
     set_proposal = proposals.message_access.set_proposal
@@ -292,10 +295,10 @@ async def test_a_search_that_breaks_off_keeps_what_was_done_and_counts_the_rest_
     row = await search_card(store, fake_store)
     apply = proposals._apply
 
-    async def broken_second(item, *rest):
+    async def broken_second(item, *rest, **kwargs):
         if item.id == "mail-1":
             raise AssertionError("test-only")
-        await apply(item, *rest)
+        await apply(item, *rest, **kwargs)
 
     async def act(message_id, kind):
         return SimpleNamespace(id=f"undo-{message_id}")
@@ -476,48 +479,51 @@ async def filing_search(account, fake_store, monkeypatch, where, breaks):
     return SimpleNamespace(row=row, ids=ids, filed=filed, filed_later=filed_later)
 
 
-@pytest.mark.parametrize(("where", "kept"), [("at the commit", 2), ("after the commit", 2), ("before the commit", 0)])
-async def test_a_filing_search_stopped_around_a_batch_commit_keeps_exactly_what_was_committed(store, fake_store, search_index, monkeypatch, where, kept):  # noqa: F811
+@pytest.mark.parametrize(("where", "kept", "unreadable"), [
+    ("at the commit", 2, False), ("after the commit", 2, False), ("before the commit", 0, False),
+    ("at the commit", 2, True),
+])
+async def test_a_filing_search_stopped_around_a_batch_commit_keeps_exactly_what_was_committed(
+        store, fake_store, search_index, monkeypatch, where, kept, unreadable):  # noqa: F811
     """The search itself is stopped, as at shutdown, around the commit of its first batch.
 
     A batch that was committed stays in the final card, also when the commit's answer never
     arrived. A batch that was not committed does not appear in it.
     """
     async def stop():
+        if unreadable:
+            during_stop.setattr(proposals.message_access, "get_message", AsyncMock(side_effect=OSError("test-only")))
         asyncio.current_task().cancel()
         await asyncio.sleep(0)
 
     search = await filing_search(store, fake_store, monkeypatch, where, stop)
     row, ids = search.row, search.ids
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
+    with monkeypatch.context() as during_stop:
+        # Restore the lookup for the repeated confirmation below.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
     result = proposals.proposal_view(row).result
     # The search got no further than its first batch, and the card counts that batch exactly
     # when its commit went through.
     search.filed.assert_awaited_once()
     search.filed_later.assert_not_awaited()
     assert search.filed.await_args.args[0] == ids[:2]
-    assert row.proposal_status == ("partial" if kept else "failed")
+    assert row.proposal_status == ("running" if unreadable else "partial" if kept else "failed")
     assert (result.done, result.search_progress.processed, result.search_progress.total) == (kept, kept, 5)
     # The mails the search did not finish are unknown or not done, each listed once.
-    assert [(problem.id, problem.code) for problem in result.failed] == [(id, "interrupted") for id in ids[kept:]]
+    assert [(problem.id, problem.code) for problem in result.failed] == (
+        [] if unreadable else [(id, "interrupted") for id in ids[kept:]])
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
 
 
-@pytest.mark.parametrize(("where", "card", "kept", "code"), [
-    ("at the commit", "read", True, None), ("after the commit", "read", True, None),
-    ("before the commit", "read", False, "action_failed"), ("after the commit", "unread", False, "interrupted"),
+@pytest.mark.parametrize(("where", "card", "kept"), [
+    ("at the commit", "read", 2), ("after the commit", "read", 2), ("before the commit", "read", 0),
+    ("at the commit", "unread", 2), ("before the commit", "unread", 0),
 ])
 async def test_a_filing_search_whose_batch_fails_around_its_commit_keeps_exactly_what_was_committed(
-        store, fake_store, search_index, monkeypatch, caplog, where, card, kept, code):  # noqa: F811
-    """An ordinary error, not a stop, breaks the first batch off around its commit, and the search goes on.
-
-    A batch that was committed stays in the card and is not listed as failed, also when the
-    error took the place of the commit's answer or came right after it. A batch that was not
-    committed is listed as failed. While the card cannot be read, whether the batch went
-    through is unknown, and its mails are listed as interrupted.
-    """
+        store, fake_store, search_index, monkeypatch, caplog, where, card, kept):  # noqa: F811
+    """Continue from confirmed progress. Leave an unreadable checkpoint in place."""
     get_message = proposals.message_access.get_message
     unreadable = []
 
@@ -539,13 +545,21 @@ async def test_a_filing_search_whose_batch_fails_around_its_commit_keeps_exactly
     with caplog.at_level(logging.WARNING, logger=proposals.logger.name):
         await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
     result = proposals.proposal_view(row).result
-    # The error did not end the search: every batch was filed once, the later ones included.
     filings = search.filed.await_args_list + search.filed_later.await_args_list
-    assert [call.args[0] for call in filings] == [ids[:2], ids[2:4], ids[4:]]
-    assert (result.search_progress.processed, result.search_progress.total) == (5, 5)
-    # The first batch counts exactly when its commit is known to have gone through.
-    assert (row.proposal_status, result.done) == (("done", 5) if kept else ("partial", 3))
-    assert [(problem.id, problem.code) for problem in result.failed] == ([] if kept else [(id, code) for id in ids[:2]])
+    assert result.search_progress.total == 5
+    if card == "unread":
+        assert [call.args[0] for call in filings] == [ids[:2]]
+        assert (row.proposal_status, result.done, result.search_progress.processed) == ("running", kept, kept)
+        assert result.failed == []
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+        assert search.filed.await_count == 1
+        search.filed_later.assert_not_awaited()
+    else:
+        assert [call.args[0] for call in filings] == [ids[:2], ids[2:4], ids[4:]]
+        assert result.search_progress.processed == 5
+        assert (row.proposal_status, result.done) == (("done", 5) if kept else ("partial", 3))
+        assert [(problem.id, problem.code) for problem in result.failed] == ([] if kept else [(id, "action_failed") for id in ids[:2]])
     assert "proposal_search_batch_failed OSError" in caplog.text and "test-only" not in caplog.text
 
 
@@ -579,10 +593,10 @@ async def test_a_mail_that_breaks_off_unrecorded_counts_as_interrupted_with_the_
     archive(monkeypatch)
     apply = proposals._apply
 
-    async def broken_second(item, *rest):
+    async def broken_second(item, *rest, **kwargs):
         if item.id == "1":
             raise AssertionError("test-only")
-        await apply(item, *rest)
+        await apply(item, *rest, **kwargs)
 
     monkeypatch.setattr(proposals, "_apply", broken_second)
     row = await proposals.create_proposal("chat", mail_proposal())
@@ -605,6 +619,70 @@ async def test_a_card_says_when_it_was_last_claimed_whatever_its_status(status):
     # A card that was never claimed has no time.
     row.claimed_at = None
     assert to_message_out(row).claimed_at is None
+
+
+@pytest.mark.parametrize("kind,provider,auth_type", [
+    ("archive", "google", "oauth2"),
+    ("archive", "gmail", connectors.CONNECTOR),
+    ("move", "microsoft", "oauth2"),
+    ("label", "google", "oauth2"),
+])
+@pytest.mark.parametrize("receipt", ["committed", "missing", "unreadable"])
+async def test_proposal_reads_back_its_own_undo_id_after_a_write_error(
+        store, fake_store, monkeypatch, kind, provider, auth_type, receipt):  # noqa: F811
+    store.provider, store.auth_type = provider, auth_type
+    mail = MailMessage(id="mail", provider_uid="original", account_id=store.id, folder="INBOX")
+    fake_store.messages[mail.id] = mail
+    old_action = MailAction(message_id=mail.id, account_id=store.id, kind=kind, previous_json="{}")
+    fake_store.actions[old_action.id] = old_action
+    monkeypatch.setattr(proposals.action_capabilities, "require_action", AsyncMock())
+
+    item = proposals.ProposalItem(id=mail.id, kind="mail", title="Example", subtitle="", source_folder="INBOX")
+    destinations = {}
+    if kind == "move":
+        folder = ProviderFolder(id="receipts", name="Receipts")
+        destinations["provider_folders"] = {store.id: folder}
+        dispatch = AsyncMock(return_value={"provider_uid": "moved"})
+        backend = SimpleNamespace(list_folders=AsyncMock(return_value=[folder]), move=dispatch)
+        monkeypatch.setattr(action_backends, "folder_backend", lambda account: backend)
+    elif kind == "label":
+        labels = {"receipts": "Receipts"}
+        destinations["provider_changes"] = {store.id: proposals.ProviderLabelChange(add=labels)}
+        dispatch = AsyncMock(return_value=({"folder": "INBOX"}, {"remove": ["receipts"]}))
+        backend = SimpleNamespace(list_user_labels=AsyncMock(return_value=labels), change_user_labels=dispatch)
+        monkeypatch.setattr(action_backends, "LabelBackend", lambda account: backend)
+    else:
+        dispatch = AsyncMock(return_value={"folder": "ARCHIVE"})
+        monkeypatch.setattr(action_backends, "backend_for", lambda account: SimpleNamespace(apply=dispatch))
+
+    attempted_ids = []
+    accessor, name = (mail_action, "save") if kind == "archive" and auth_type == "oauth2" else (mail_message, "commit_trash_move")
+    write = getattr(accessor, name)
+
+    async def lose_receipt(*args, **kwargs):
+        attempted_ids.append((kwargs["action"] if "action" in kwargs else args[0]).id)
+        if receipt != "missing":
+            await write(*args, **kwargs)
+        raise OSError("test-only")
+
+    monkeypatch.setattr(accessor, name, lose_receipt)
+    if receipt == "unreadable":
+        monkeypatch.setattr(mail_action, "get_many", AsyncMock(side_effect=OSError("test-only")))
+    row = await proposals.create_proposal("chat", proposals.Proposal(kind=kind, reason="Example", items=[item], **destinations))
+    await proposals.confirm(row.id, selected_ids=[mail.id])
+    undo_id, = attempted_ids
+    assert undo_id != old_action.id
+    result = proposals.proposal_view(row).result
+    assert (undo_id in fake_store.actions) == (receipt != "missing")
+    if receipt == "committed":
+        assert (row.proposal_status, result.done, result.undo_action_ids) == ("done", 1, [undo_id])
+        assert result.failed == []
+    else:
+        assert (row.proposal_status, result.done, result.undo_action_ids) == ("failed", 0, [])
+        assert [(problem.id, problem.code) for problem in result.failed] == [(mail.id, "interrupted")]
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(row.id, selected_ids=[mail.id])
+    dispatch.assert_awaited_once()
 
 
 async def manual_step_card(account, monkeypatch):
@@ -684,19 +762,24 @@ async def test_an_unsubscribe_whose_archiving_is_stopped_keeps_the_undo_ids_it_m
     sender_id = f"{store.id}|{address}"
     sender = proposals.newsletters.NewsletterSender(sender_id, store.id, address, "Weekly", 2, 0, None, "mailto", target)
     monkeypatch.setattr(proposals.newsletters, "sender_by_id", AsyncMock(return_value=sender))
-    monkeypatch.setattr(proposals.newsletters.send, "send_message", AsyncMock())
+    send = AsyncMock()
+    monkeypatch.setattr(proposals.newsletters.send, "send_message", send)
     archive = sender_archive(monkeypatch)
     item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
     row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Example", items=[item]))
     running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[sender_id]))
     await archive.reached.wait()
+    attempt, = fake_store.attempts.values()
+    outcome_before_stop = attempt.outcome
     # The request is sent and the first mail archived. The sender's run is stopped, as at
     # shutdown, while the second mail is archived.
     archive.tasks[0].cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
     result = proposals.proposal_view(row).result
-    # Whether the sender is finished is unknown. Mail was moved, though: the card keeps that
-    # mail's undo ID and does not read as failed.
-    assert row.proposal_status == "partial" and (result.done, result.undo_action_ids) == (0, ["undo-mail-0"])
-    assert [(problem.id, problem.code) for problem in result.failed] == [(sender_id, "interrupted")]
+    assert outcome_before_stop == attempt.outcome == "done"
+    assert row.proposal_status == "done" and (result.done, result.undo_action_ids) == (1, ["undo-mail-0"])
+    assert result.failed == []
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(row.id, selected_ids=[sender_id])
+    send.assert_awaited_once()

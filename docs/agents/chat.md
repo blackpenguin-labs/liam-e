@@ -299,15 +299,15 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   search commits each batch together with the card's count. However a batch breaks off (an error
   or a stop, at that commit or right after it), the search reads the stored card before it writes
   to it again, so the card keeps a batch that went through and does not list it as failed
-  (`_keep_stored_progress`); while the card cannot be read, the batch's mails count as
-  `interrupted`. An undo ID is recorded the moment its provider action has succeeded, so an
-  error or a stop at a later mail keeps it. A search runs each mail to its end like a card's own
-  mails, also when the search itself is stopped. The archiving after an unsubscribe or a manual
-  step hands each ID to the card as it is made (`archived` in `newsletters.archive_sender`), a
-  stop of the manual step waits for its archiving, and an unsubscribe whose archiving broke off
-  after it had moved a mail reads `partial`, never `failed`. The final write is tried once and
-  never again: a write that reports a failure may have gone through all the same, and the card it
-  settled or reopened (a refused draft save, an unsubscribe card with a manual step) may be
+  (`_keep_stored_progress`). If the read fails, the search stops and leaves the stored checkpoint
+  running. After a lost undo commit response, a mail action looks up its new undo row by ID. The
+  card receives a confirmed ID or records `interrupted` for that mail. A search runs each mail
+  to its end like a card's own mails, also when the search itself is stopped. Archiving after an
+  unsubscribe or a manual step hands each ID to the card as it is made (`archived` in
+  `newsletters.archive_sender`). A stop of the manual step waits for its archiving. A delivered
+  unsubscribe counts as done even if its archiving stops. The final write is tried once because
+  a write that reports a failure may have gone through all the same. A card it settled or reopened
+  (a refused draft save, an unsubscribe card with a manual step) may be
   claimed again by then. A failed one is logged as `proposal_end_failed` with the card ID, the
   kind and the error class; a card it leaves `running` is left to the hint below. A refused draft
   save looks before that one write whether a newer card holds the conversation's open slot, and
@@ -335,7 +335,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   `claimed_at` of its last claim, whatever its status. An answer a tab still holds gives way to
   a history row with a newer `claimed_at` (`canApplyResult`): an unsubscribe card that settled
   with a manual step and was claimed again elsewhere shows as running and gets the hint, also
-  when its count of finished senders is the same.
+  when its count of finished senders is the same. A cached running card also yields to a draft
+  save that reopens under the same claim or a search checkpoint that advances within it.
 - **Approvable kinds.** With undo: the mail actions (`archive`, `trash`, `mark_read`,
   `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`). Without undo: `filing`,
   `task`, `google_task` and `calendar`. `proposals.APPROVABLE_KINDS` is the one list; the settings

@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Awaitable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -35,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 class ActionFailedError(RuntimeError):
     """The provider could not complete an action."""
+
+
+class ActionUndoUnconfirmedError(RuntimeError):
+    """The provider acted, but its undo record could not be confirmed."""
 
 
 class ActionPartialError(ActionFailedError):
@@ -213,6 +218,25 @@ def _unaddressable(message: MailMessage, account: MailAccount) -> bool:
     return message.provider_uid.startswith(message_access.SEEN_IN_ARCHIVE) and not by_message_id
 
 
+async def _commit_action(action: MailAction, write: Awaitable[None]) -> MailAction:
+    """After a write error, recover this operation's undo row by its preassigned ID."""
+    action_id = action.id
+    kind = action.kind
+    try:
+        await write
+    except Exception as error:
+        try:
+            stored = await action_access.get_many([action_id])
+        except Exception as read_error:
+            logger.warning("mail_action_receipt_unread kind=%s error=%s", kind, type(read_error).__name__)
+        else:
+            if stored:
+                return stored[0]
+        logger.warning("mail_action_receipt_unconfirmed kind=%s error=%s", kind, type(error).__name__)
+        raise ActionUndoUnconfirmedError() from None
+    return action
+
+
 async def apply_provider_move(message: MailMessage, account: MailAccount, folder: ProviderFolder) -> MailAction:
     """Keep the original row and bind Undo to the confirmed destination."""
     from api.mail.action_backends import folder_backend
@@ -231,8 +255,7 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
         previous["moved_to_name"] = stored_provider_destination_name(folder.name)
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
                         previous_json=json.dumps(previous))
-    await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
-    return action
+    return await _commit_action(action, message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action))
 
 
 async def apply_provider_labels(
@@ -249,8 +272,7 @@ async def apply_provider_labels(
         message, add=add, remove=remove | ({"INBOX"} if kind == "move" else set()), move=kind == "move")
     action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind,
                         previous_json=json.dumps({"label_inverse": inverse}))
-    await message_access.commit_trash_move(message, updates, action=action)
-    return action
+    return await _commit_action(action, message_access.commit_trash_move(message, updates, action=action))
 
 
 async def resolve_rule_destination(rule, account) -> ProviderFolder | str:
@@ -426,8 +448,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         observed.pop("is_read" if kind in FLAG_ACTIONS else "is_flagged", None)
         previous.update(observed)
         action = MailAction(message_id=message.id, account_id=account.id, kind=kind, previous_json=json.dumps(previous))
-        await message_access.commit_trash_move(message, changes | updates, action=action)
-        return action
+        return await _commit_action(action, message_access.commit_trash_move(message, changes | updates, action=action))
     if kind in FLAG_ACTIONS:
         # The index may be older than the provider; Undo must restore what the provider had.
         try:
@@ -461,11 +482,8 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         await message_access.publish_flag(message, changes | updates)
     else:
         await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
-    try:
-        return await action_access.record(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
-    except Exception as error:
-        _log_action_failure(account, kind, type(error).__name__)
-        raise
+    action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
+    return await _commit_action(action, action_access.save(action))
 
 
 def _aware(value: datetime) -> datetime:

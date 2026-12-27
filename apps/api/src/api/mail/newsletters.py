@@ -7,7 +7,7 @@ import json
 import logging
 import time
 import unicodedata
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Callable, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -71,7 +71,6 @@ class UnsubscribeOutcome:
     sender_id: str
     status: Literal['done', 'manual', 'failed']
     link: str | None = None
-    archived_action_ids: list[str] = field(default_factory=list)
     error_code: str | None = None
 
 
@@ -466,12 +465,8 @@ async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> Newsletter
     return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1], verify_one_click=True) if s.address == parts[1]), None)
 
 
-async def unsubscribe(sender: NewsletterSender, account: MailAccount,
-                      archived: Callable[[str], None] | None = None) -> UnsubscribeOutcome:
-    """Send the unsubscribe request and archive the sender's mail once it went through.
-
-    ``archived`` is passed on to :func:`archive_sender`.
-    """
+async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> UnsubscribeOutcome:
+    """Deliver the unsubscribe request so the caller can record it before archiving."""
     outcome = UnsubscribeOutcome(sender.sender_id, 'failed')
     if is_seed_account(account.id) or is_seed_account(sender.account_id):
         outcome.error_code = 'unsubscribe_blocked'
@@ -523,8 +518,6 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount,
     else:
         outcome.status = 'manual'
         outcome.link = sender.link if sender.method == 'link' else None
-    if outcome.status == 'done':
-        outcome.archived_action_ids = await archive_sender(sender.account_id, sender.address, archived)
     return outcome
 
 
