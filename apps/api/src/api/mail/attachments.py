@@ -393,9 +393,11 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         size = _rfc822_size(sized)
         if size is None or size > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
-        data = _ok(connection.uid("FETCH", uid, "(BODY.PEEK[])"))
+        # The partial fetch bounds the download itself: the server never sends more than the
+        # verified size, even if the message grew after the size query.
+        data = _ok(connection.uid("FETCH", uid, f"(BODY.PEEK[]<0.{size}>)"))
         raw = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
-        if raw is None or len(raw) < size:
+        if raw is None or len(raw) != size:
             raise AttachmentUnavailableError()
     finally:
         try:
@@ -414,6 +416,26 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
     return ResolvedAttachment(name=name, content_type=parts[index].get_content_type() or DEFAULT_CONTENT_TYPE, data=payload)
 
 
+def _matches_indexed(fetched: ResolvedAttachment, indexed: dict[str, Any] | None) -> ResolvedAttachment:
+    """Cross-check the fetched file against the indexed entry the card was built from.
+
+    A differing byte size or MIME type means the provider serves another file than the one the
+    owner saw; the send then fails before dispatch. Entries without a recorded value pass.
+    """
+    if indexed is None:
+        return fetched
+    try:
+        size = int(indexed.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size > 0 and len(fetched.data) != size:
+        raise AttachmentUnavailableError()
+    declared = str(indexed.get("content_type") or "").split(";")[0].strip().lower()
+    if declared and declared != fetched.content_type.split(";")[0].strip().lower():
+        raise AttachmentUnavailableError()
+    return fetched
+
+
 async def fetch_original(account: MailAccount, message: MailMessage, *, index: int, name: str, draft_id: str | None = None) -> ResolvedAttachment:
     """Fetch one original attachment of ``message`` from its provider, bounded in size.
 
@@ -423,8 +445,10 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
     if account.auth_type == connectors.CONNECTOR:
         raise AttachmentsUnsupportedError()
     key = draft_id
+    indexed: dict[str, Any] | None = None
     if account.provider in {providers.GOOGLE, providers.MICROSOFT} and draft_id in (None, f"original-{index}"):
         entries = _attachment_entries(message)
+        indexed = entries[index] if 0 <= index < len(entries) else None
         if not 0 <= index < len(entries) or not _same_name(entries[index].get("name"), name):
             raise AttachmentUnavailableError()
         key = entries[index].get("id") if draft_id is None else None
@@ -433,10 +457,10 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
     credentials = await service.load_credentials(account)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        return await _fetch_gmail(message, key, name, token)
+        return _matches_indexed(await _fetch_gmail(message, key, name, token), indexed)
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
-        return await _fetch_graph(message, key, name, token)
+        return _matches_indexed(await _fetch_graph(message, key, name, token), indexed)
     if account.provider == providers.IMAP:
         host = credentials["imap_host"]
         await transport.check_mail_host(host)

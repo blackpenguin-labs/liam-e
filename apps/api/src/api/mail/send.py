@@ -137,7 +137,12 @@ async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Se
         payload["threadId"] = reply_to.thread_id
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         response = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
-        return {"status": "sent", "via": "gmail", "id": response.json().get("id")}
+        # The message is already accepted here: an unreadable answer must not turn it into a failure.
+        try:
+            sent_id = response.json().get("id")
+        except (ValueError, AttributeError):
+            sent_id = None
+        return {"status": "sent", "via": "gmail", "id": sent_id}
 
 
 def _graph_payload(*, to: list[str], cc: Sequence[str], subject: str, body: str) -> dict[str, Any]:

@@ -973,6 +973,26 @@ async def test_provider_label_proposal_rejects_unknown_labels_and_checks_bound_n
     write.assert_not_awaited()
 
 
+async def test_confirm_mailto_unknown_send_outcome_is_interrupted_not_failed(store, fake_store, monkeypatch):
+    from api.mail import newsletters
+
+    address = "weekly@example.org"
+    target = "mailto:leave@example.org"
+    sender_id = f"{store.id}|{address}"
+    sender = newsletters.NewsletterSender(sender_id, store.id, address, "Weekly", 1, 0, None, "mailto", target)
+    monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
+    monkeypatch.setattr(newsletters.send, "send_message", AsyncMock(side_effect=newsletters.send.SendUnconfirmed()))
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters.actions, "apply_action", archive)
+    item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
+    card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
+    await proposals.confirm(card.id, selected_ids=[sender_id])
+    attempt, = fake_store.attempts.values()
+    result = proposals.proposal_view(card).result
+    assert result.failed[0].code == "interrupted" and attempt.outcome != "failed"
+    archive.assert_not_awaited()
+
+
 @pytest.mark.parametrize("method,failed", [("link", False), ("mailto", False), ("mailto", True)])
 async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake_store, monkeypatch, caplog, method, failed):
     from api.mail import newsletters

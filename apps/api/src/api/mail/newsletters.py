@@ -518,6 +518,10 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
             outcome.status = 'done'
         except write_result.PermissionMissing as error:
             outcome.error_code = error.code
+        except (send.SendUnconfirmed, write_result.WriteUnconfirmed):
+            # The provider may have accepted the send: an unknown outcome is not a failure. The
+            # caller keeps the receipt pending and reports it as interrupted.
+            raise
         except Exception as error:
             logger.warning('%s', type(error).__name__)
             outcome.error_code = 'unsubscribe_send_failed'
