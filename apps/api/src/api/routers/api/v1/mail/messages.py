@@ -18,7 +18,7 @@ from db.models.mail_insight import MailInsight
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
-from api.errors import refuse
+from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
 from api.mail import actions, connector_throttle, connector_write_results as write_result, insights, newsletters, original
@@ -87,7 +87,6 @@ def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight
     )
 
 
-@router.get("", operation_id="mail_messages_list", summary="List indexed messages by folder")
 async def list_messages(
     request: Request,
     cursor: str = "",
@@ -96,7 +95,7 @@ async def list_messages(
     unread: bool = False,
     important: bool = False,
     attachments: bool = False,
-    q: str = "",
+    q: Annotated[str, Query(max_length=500)] = "",
     folder: str = "INBOX",
     app_folder_id: str | None = None,
     app_label_id: str | None = None,
@@ -129,6 +128,13 @@ async def list_messages(
         items=[list_item(message, colors, insights.get(message.id), filings.get(message.id)) for message in messages],
         next_cursor=encode_cursor(messages[-1]) if len(messages) == limit else None,
     )
+
+
+router.add_api_route(
+    "", list_messages, methods=["GET"], operation_id="mail_messages_list",
+    summary="List indexed messages by folder",
+    route_class_override=quiet_validation_route("mail_message_list_invalid", "Prüfe die Such- und Filterangaben."),
+)
 
 
 @router.post("/actions", operation_id="mail_messages_bulk_action", summary="Apply an undoable action to messages")
