@@ -59,6 +59,7 @@ class TurnContext:
     # The mail action kinds propose_action offers in this turn, for follow-up steps.
     step_action_kinds: frozenset[str] | None = field(default=None, init=False)
     newsletter_views: list[newsletters.NewsletterView] = field(default_factory=list, init=False)
+    newsletter_names: dict[tuple[str, str], str] = field(default_factory=dict, init=False)
     folder_lists: dict[str, list[provider_folders.ProviderFolder]] = field(default_factory=dict, init=False)
 
     @property
@@ -1113,15 +1114,31 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        rows, more, unchecked = await newsletters.newsletter_report(scope, arguments.get('sender'))
+        query = arguments.get('sender')
+        rows, more, unchecked = await newsletters.newsletter_report(scope, query)
         views = [view for _, view in rows]
-        if arguments.get('sender'):
+        names = {(view.account_id, view.address): sender.display_name for sender, view in rows}
+        if isinstance(query, str) and query.strip():
             # A narrowed follow-up leads the turn's list with its fresh entries instead of
-            # replacing it, within the same limit.
-            fresh = {(view.account_id, view.address) for view in views}
-            views += [v for v in ctx.newsletter_views if (v.account_id, v.address) not in fresh]
+            # replacing it, within the same limit. Shown entries that match the query but
+            # are no longer returned when every matching candidate was checked are dropped.
+            fresh = set(names)
+            complete = not more and not unchecked
+            for v in ctx.newsletter_views:
+                key = (v.account_id, v.address)
+                if key in fresh:
+                    continue
+                display_name = ctx.newsletter_names.get(key, '')
+                if complete and newsletters.matches_sender_query(v.address, display_name, query):
+                    continue
+                views.append(v)
+                if key in ctx.newsletter_names:
+                    names[key] = display_name
             del views[newsletters.CHAT_LIST_LIMIT:]
         ctx.newsletter_views = views
+        ctx.newsletter_names = {
+            key: names[key] for view in views if (key := (view.account_id, view.address)) in names
+        }
         return result({'more_senders': more, 'unchecked_senders': unchecked, 'untrusted_senders': [
             dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
                  last_read_at=s.last_read_at, method=s.method, **view.model_dump())

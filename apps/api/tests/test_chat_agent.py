@@ -2025,3 +2025,53 @@ async def test_a_narrowed_newsletter_lookup_keeps_the_turns_list(store, monkeypa
     assert ctx.newsletter_views == [view]
     await execute_tool('find_newsletters', {'sender': 'n@'}, ctx)
     assert ctx.newsletter_views == [updated]
+
+
+async def test_a_narrowed_newsletter_lookup_drops_a_vanished_sender_and_keeps_unmatched(store, monkeypatch):
+    from db.accessors.mail_message import NewsletterRow
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+
+    account = store.account.id
+    vanished = NewsletterRow(account, 'news@example.test', 'Daily News <news@example.test>', 2, 1, None, '<mailto:leave@example.test>', '', '[]')
+    other = NewsletterRow(account, 'shop@example.test', 'Acme Store <shop@example.test>', 3, 0, None, '<mailto:stop@example.test>', '', '[]')
+    monkeypatch.setattr(newsletters.attempts, 'history', AsyncMock(return_value={}))
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(side_effect=[
+        [vanished, other],
+        # The vanished sender's only unsubscribe route left the index between searches.
+        [other],
+        # Now the second sender's route also leaves the index; narrowed by display name.
+        [],
+    ]))
+    ctx = TurnContext('c', None, date(2026, 2, 1), [account])
+    tools_for_context(ctx)
+
+    await execute_tool('find_newsletters', {}, ctx)
+    assert [v.address for v in ctx.newsletter_views] == ['news@example.test', 'shop@example.test']
+    other_view = ctx.newsletter_views[1]
+
+    await execute_tool('find_newsletters', {'sender': 'news@'}, ctx)
+    assert ctx.newsletter_views == [other_view]
+
+    await execute_tool('find_newsletters', {'sender': 'acme'}, ctx)
+    assert ctx.newsletter_views == []
+
+
+@pytest.mark.parametrize('more,unchecked', [(1, 0), (0, 1)])
+async def test_an_incomplete_narrowed_newsletter_lookup_keeps_unreturned_shown_senders(store, monkeypatch, more, unchecked):
+    from api.mail import newsletters
+    from api.mail.agent_tools import TurnContext, execute_tool, tools_for_context
+
+    view = newsletters.NewsletterView(account_id='a', address='n@example.test', outcome=None, still_sending=False,
+                                      message_id=None, can_retry=True)
+    sender = newsletters.NewsletterSender('a|n@example.test', 'a', 'n@example.test', 'Daily News', 1, 0, None, 'none', None)
+    monkeypatch.setattr(newsletters, 'newsletter_report', AsyncMock(side_effect=[
+        ([(sender, view)], 0, 0),
+        ([], more, unchecked),
+    ]))
+    ctx = TurnContext('c', None, date(2026, 2, 1), ['a'])
+    tools_for_context(ctx)
+
+    await execute_tool('find_newsletters', {}, ctx)
+    await execute_tool('find_newsletters', {'sender': 'daily'}, ctx)
+    assert ctx.newsletter_views == [view]
