@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 import httpx
 from db.accessors import chat_settings
+from db.accessors import mail_action as action_access
 from db.accessors import mail_account as account_access
 from db.accessors import mail_credential as credential_access
 from db.accessors import mail_message as message_access

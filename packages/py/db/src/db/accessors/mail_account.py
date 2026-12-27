@@ -108,7 +108,7 @@ async def delete_account(account_id: str) -> bool:
     from db.models.mail_unsubscribe_attempt import MailUnsubscribeAttempt
     async with get_session_maker()() as session:
         await user_preference.lock(session)
-        account = await session.get(MailAccount, account_id, with_for_update=True)
+        account = await session.get(MailAccount, account_id)
         if account is None:
             return False
         await chat_settings.remove_account(session, account_id)
@@ -130,6 +130,7 @@ async def delete_account(account_id: str) -> bool:
         )
         await session.execute(delete(MailRuleRun).where(MailRuleRun.rule_id.in_(rule_ids)))
         await session.execute(delete(MailRule).where(MailRule.account_id == account_id))
+        await session.refresh(account, with_for_update=True)
         await session.execute(delete(MailUnsubscribeAttempt).where(MailUnsubscribeAttempt.account_id == account_id))
         await session.execute(delete(MailRuleRun).where(MailRuleRun.account_id == account_id))
         # Everything below belongs to the account too. It goes in this one transaction, so a failure
