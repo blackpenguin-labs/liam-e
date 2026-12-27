@@ -83,13 +83,18 @@ Proposal and confirmation both exclude system folders, even when the card allows
 Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
 attributes and common German and English names after decoding the wire name, including on the
 last `LIST` before the write. A folder that contains a system folder is excluded too, because
-renaming or deleting it also changes the folders below it. On IMAP that needs every `LIST` line:
+renaming or deleting it also changes the folders below it. On Graph the walk for that asks for
+hidden folders as well (`includeHiddenFolders=true`), because a well-known folder can be hidden.
+A hidden folder, and any folder below one, only protects its ancestors and is never offered
+itself: a folder can be renamed or deleted only when Graph answers `isHidden: false` for it and
+for every folder above it. On IMAP that needs every `LIST` line:
 when one cannot be parsed with certainty (a literal outside the name position, anything other than
 extension data after the name, merged flags, a name that is empty or not ASCII, a hierarchy
 delimiter that is not exactly one ASCII character, such as `""` or `"//"`), the listing
 offers nothing to rename or delete, and a confirmed card fails without a provider change.
 `NIL` stays a valid delimiter: that mailbox lies in a flat namespace and has no parent.
-These restrictions leave reading, moving and duplicate checks unchanged.
+The delimiter rule belongs to rename and delete alone; the trash lookup for permanent deletion
+does not apply it. These restrictions leave reading, moving and duplicate checks unchanged.
 Rename and delete carry their own card kinds, `provider_destination_rename` and
 `provider_destination_delete`, so a client that only knows the create kind `provider_destination`
 cannot render a destructive card as a creation; a rename carries the new name in `new_name` and
@@ -221,12 +226,13 @@ explicitly (`LIST ... RETURN (SPECIAL-USE)` with the SPECIAL-USE capability, `XL
 servers, sent as a raw command line because imaplib's command table omits `XLIST`; a rejected or
 failed role discovery refuses) and resolves the trash mailbox as a positive rule: only the
 mailbox the server marks `\Trash` is used — a `\Trash` entry that is not selectable, has a NIL
-delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed,
+delimiter or cannot be parsed refuses, and any LIST line whose attribute list is malformed or
 whose name is not established (a literal outside the name position, anything other than
-extension data after the name) or whose delimiter is neither `NIL` nor exactly one character
-refuses the whole listing (two flags merged into one atom, as in
+extension data after the name) refuses the whole listing (two flags merged into one atom, as in
 `\Trash\HasNoChildren`, would otherwise hide the `\Trash` designation and send the deletion to
-another mailbox; the blank trailers imaplib appends after a literal are not entries) — and when
+another mailbox; the blank trailers imaplib appends after a literal are not entries; a quoted
+hierarchy delimiter that is not one character, such as `""` or `"//"`, refuses nothing, because
+the trash is resolved by role or name and not by its place in the hierarchy) — and when
 the server marks none, the known trash name is used only on a plain LIST server and only if that
 mailbox carries nothing but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`,
 `\Unmarked`, `\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no

@@ -63,6 +63,10 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
     bound on save, so no folder is hidden because of its name. ``all_keys`` lifts the key
     limit for callers that need the complete live inventory (e.g. the duplicate check when
     creating a destination), not for the choices offered for moving or viewing.
+
+    ``mutable_only`` answers the folders that may be renamed or deleted: no well-known folder,
+    no folder that contains one, and no hidden folder or folder below one. Hidden folders are
+    walked for this, because a well-known folder can be hidden, but they are never answered.
     """
     from api.mail.sync_graph import _safe_delta_url
 
@@ -85,18 +89,20 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
         ids = await asyncio.gather(*(special_id(alias) for alias in aliases))
         by_alias = dict(zip(aliases, ids, strict=True))
         special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
-        pending = deque([("/me/mailFolders", "", None)])
+        pending = deque([("/me/mailFolders", "", None, False)])
         folders = {}
         parents: dict[str, str | None] = {}
+        hidden = set()
         pages = set()
         seen_ids = set()
         while pending:
-            url, prefix, parent = pending.popleft()
+            url, prefix, parent, below_hidden = pending.popleft()
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
             if mutable_only:
                 # Graph leaves hidden folders out by default, yet a well-known folder can be
                 # hidden: without it the walk never reaches the system folder's ancestors.
-                params["includeHiddenFolders"] = "true"
+                # isHidden tells the folders listed only for that from the ones a user sees.
+                params |= {"includeHiddenFolders": "true", "$select": params["$select"] + ",isHidden"}
             while url:
                 if url in pages or len(pages) >= 500:
                     raise ValueError("Invalid Graph folder traversal")
@@ -111,6 +117,11 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                     seen_ids.add(uid)
                     path = prefix + item["displayName"]
                     parents[uid] = parent
+                    # Only an explicit false establishes a folder the default listing shows. What
+                    # lies below a hidden folder is reached through it alone and counts as hidden.
+                    is_hidden = mutable_only and (below_hidden or item.get("isHidden") is not False)
+                    if is_hidden:
+                        hidden.add(uid)
                     folder = ProviderFolder(id=uid, name=path, special=special.get(uid))
                     if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
@@ -119,7 +130,7 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                         # when it stores it.
                         folders[uid] = folder
                     if item.get("childFolderCount"):
-                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid))
+                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid, is_hidden))
                 url = page.get("@odata.nextLink")
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
@@ -133,7 +144,9 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                 while parent is not None and parent not in protected:
                     protected.add(parent)
                     parent = parents.get(parent)
-            return [folder for uid, folder in folders.items() if uid not in protected]
+            # Hidden folders were walked only to find those ancestors. They are never offered:
+            # the default listing does not show them either.
+            return [folder for uid, folder in folders.items() if uid not in protected and uid not in hidden]
         return list(folders.values())
 
 
@@ -191,6 +204,20 @@ def _list_delimiter(raw: bytes) -> tuple[str | None, bool]:
     return raw[-2:-1].decode("ascii"), True
 
 
+def _hierarchy_established(listing: list) -> bool:
+    """Whether every LIST line that parses carries a valid hierarchy delimiter.
+
+    Only a rename or delete of a mailbox asks this, because it also changes the mailboxes
+    below. Resolving a mailbox by its role or name does not depend on the hierarchy.
+    """
+    for line in listing:
+        if isinstance(line, tuple):
+            line = line[0]
+        if isinstance(line, bytes) and (head := _LIST_LINE.fullmatch(line)) and not _list_delimiter(head[2])[1]:
+            return False
+    return True
+
+
 def _list_name(head: re.Match[bytes], literal: bytes | None) -> tuple[bytes, bool]:
     """The raw mailbox name of a matched LIST line, and whether the line establishes it.
 
@@ -212,24 +239,24 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     """Parse every LIST answer line without dropping entries: ``(flags, delimiter, name, well_formed)``.
 
     Unlike :func:`imap_mailboxes` this also keeps non-selectable mailboxes, NIL delimiters
-    and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and for a
-    delimiter that is not valid, and ``name`` is ``None`` when the name is empty or not
-    ASCII. A caller that must not miss a special-use designation (a destructive command)
-    needs the complete picture: a dropped ``\\Trash`` entry would hide which mailbox the
-    server actually marks as trash.
+    and lines that do not parse as a LIST answer; ``delimiter`` is ``None`` for NIL and
+    ``name`` is ``None`` when the name is empty or not ASCII. A caller that must not miss a
+    special-use designation (a destructive command) needs the complete picture: a dropped
+    ``\\Trash`` entry would hide which mailbox the server actually marks as trash.
 
     ``well_formed`` is false when the line does not parse as a LIST answer at all or its
     attribute list carries a token that is not a single flag atom — for example
     ``(\\Trash\\HasNoChildren)``, where two flags are merged into one invalid atom and the
     ``\\Trash`` designation would be missed. It is also false when the line does not
     establish its name (:func:`_list_name`): a literal that is not in the name position, or
-    anything other than extension data after the name. And it is false when the hierarchy
-    delimiter is neither NIL nor exactly one character (:func:`_list_delimiter`): an empty or
-    longer delimiter leaves open which mailbox lies below which. A destructive caller refuses
-    such a listing instead of falling back to another mailbox. Blank fragments that imaplib
-    appends after a literal, and ``None`` when no untagged answer arrived, are not entries and
-    are skipped; what follows a literal on the same answer is kept as an entry that is not
-    well formed.
+    anything other than extension data after the name. A destructive caller refuses such a
+    listing instead of falling back to another mailbox. Any quoted delimiter is reported as
+    it stands and leaves the line well formed: which mailbox a role or name designates does
+    not depend on the hierarchy, and only a mailbox rename or delete judges the delimiter
+    (:func:`imap_mailboxes` with ``mutable_only``). Blank fragments that imaplib appends
+    after a literal, and ``None`` when no untagged answer arrived, are not entries and are
+    skipped; what follows a literal on the same answer is kept as an entry that is not well
+    formed.
     """
     entries = []
     for line in listing:
@@ -249,13 +276,19 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
         if not head:
             entries.append((flags, None, None, False))
             continue
-        delimiter, delimiter_established = _list_delimiter(head[2])
+        raw_delimiter = head[2]
+        if raw_delimiter == b"NIL":
+            delimiter = None
+        elif raw_delimiter.startswith(b'"') and raw_delimiter.endswith(b'"'):
+            delimiter = re.sub(rb"\\(.)", rb"\1", raw_delimiter[1:-1]).decode("ascii", "replace")
+        else:
+            delimiter = None
         raw, established = _list_name(head, literal)
         try:
             name = raw.decode("ascii") if raw and not any(c < 32 or c >= 127 for c in raw) else None
         except UnicodeDecodeError:
             name = None
-        entries.append((flags, delimiter, name, well_formed and delimiter_established and established))
+        entries.append((flags, delimiter, name, well_formed and established))
     return entries
 
 
@@ -266,12 +299,14 @@ def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[l
     delete: no system mailbox and no mailbox that contains one. Every line counts for that. A
     line that is not well formed (:func:`imap_listing_entries`), or whose name is empty or not
     printable ASCII, may be a system mailbox below any parent; so may one whose hierarchy
-    delimiter is not valid, because "below" is judged by that delimiter. Such a listing
-    establishes nothing, so no mailbox is answered and nothing is guessed. NIL is a valid
-    delimiter: the mailbox lies in a flat namespace and has no parent.
+    delimiter is not valid (:func:`_list_delimiter`), because "below" is judged by that
+    delimiter. Such a listing establishes nothing, so no mailbox is answered and nothing is
+    guessed. NIL is a valid delimiter: the mailbox lies in a flat namespace and has no parent.
+    The delimiter is judged here and nowhere else: without ``mutable_only`` an unusual one
+    changes nothing.
     """
-    if mutable_only and any(not well_formed or name is None
-                            for _, _, name, well_formed in imap_listing_entries(listing)):
+    if mutable_only and (not _hierarchy_established(listing) or any(
+            not well_formed or name is None for _, _, name, well_formed in imap_listing_entries(listing))):
         return []
     parsed = []
     system: list[tuple[str, str | None]] = []

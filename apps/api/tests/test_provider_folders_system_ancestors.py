@@ -101,17 +101,17 @@ def test_imap_listing_that_does_not_establish_safety_offers_nothing(uncertain):
     assert {"Mail", "Plain"} <= {wire for _, wire in imap_mailboxes(listing)}
 
 
-def test_imap_delimiter_is_one_character_or_nil():
-    listing = [
-        b'(\\HasNoChildren) "/" "Slash"', b'(\\HasNoChildren) "." "Dot"', b'(\\HasNoChildren) "\\\\" "Backslash"',
-        b'(\\HasNoChildren) NIL "Flat"',
-        b'(\\HasNoChildren) "" "Empty"', b'(\\HasNoChildren) "//" "Double"', b'(\\HasNoChildren) "\\/" "Escaped"',
-        b'(\\HasNoChildren) "\xe9" "Latin"',
-    ]
-    assert [(delimiter, name, well_formed)
-            for _, delimiter, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
-        ("/", "Slash", True), (".", "Dot", True), ("\\", "Backslash", True), (None, "Flat", True),
-        (None, "Empty", False), (None, "Double", False), (None, "Escaped", False), (None, "Latin", False)]
+def test_imap_delimiter_is_one_character_or_nil_for_rename_and_delete_only():
+    for valid in (b'"/"', b'"."', b'"\\\\"', b"NIL"):
+        listing = [b"(\\HasNoChildren) " + valid + b' "Plain"']
+        assert [wire for _, wire in imap_mailboxes(listing, mutable_only=True)] == ["Plain"]
+    for invalid in (b'""', b'"//"', b'"\\/"', b'"\xe9"'):
+        listing = [b"(\\HasNoChildren) " + invalid + b' "Plain"']
+        assert imap_mailboxes(listing, mutable_only=True) == []
+        # Reading, moving and the trash lookup do not judge the hierarchy: the line stays well formed.
+        assert [wire for _, wire in imap_mailboxes(listing)] == ["Plain"]
+        assert [(name, well_formed) for _, _, name, well_formed in provider_folders.imap_listing_entries(listing)] == [
+            ("Plain", True)]
 
 
 def test_imap_nil_delimiter_stays_valid_for_a_flat_namespace():
@@ -276,39 +276,95 @@ async def test_imap_literal_names_from_a_real_connection_are_read_and_protect_th
     assert [folder.name for folder in folders] == ["Plain"]
 
 
-async def test_graph_hidden_well_known_folder_still_protects_its_ancestors(monkeypatch):
-    tree = {
-        "/me/mailFolders": [{"id": "top", "displayName": "Top", "childFolderCount": 1},
-                            {"id": "other", "displayName": "Other", "childFolderCount": 0}],
-        "/me/mailFolders/top/childFolders": [{"id": "sent", "displayName": "Sent", "childFolderCount": 0}],
-    }
+# Top holds the hidden well-known sent folder and, next to it, a hidden ordinary folder.
+HIDDEN_TREE = {
+    "/me/mailFolders": [
+        {"id": "top", "displayName": "Top", "childFolderCount": 2, "isHidden": False},
+        {"id": "other", "displayName": "Other", "childFolderCount": 0, "isHidden": False},
+        {"id": "cache", "displayName": "Cache", "childFolderCount": 1, "isHidden": True},
+        # No isHidden in the answer: that does not establish a folder the user sees.
+        {"id": "unstated", "displayName": "Unstated", "childFolderCount": 0},
+    ],
+    "/me/mailFolders/top/childFolders": [
+        {"id": "sent", "displayName": "Sent", "childFolderCount": 0, "isHidden": True},
+        {"id": "intern", "displayName": "Intern", "childFolderCount": 0, "isHidden": True},
+    ],
+    # Not hidden itself, but reached only through a hidden folder.
+    "/me/mailFolders/cache/childFolders": [
+        {"id": "below", "displayName": "Below", "childFolderCount": 0, "isHidden": False},
+    ],
+}
+
+
+@pytest.fixture
+def graph_hidden_http(monkeypatch):
+    """A fake Graph that lists hidden folders only when asked for them and answers only selected properties."""
+    calls = GraphFake()
     aliases = {"inbox": "inbox", "sentitems": "sent"}
 
     def handle(request):
-        path = request.url.path.split("/v1.0", 1)[-1]
-        if path in tree:
-            hidden = request.url.params.get("includeHiddenFolders") == "true"
-            # The hidden well-known folder is only listed when hidden folders are asked for.
+        calls.append((request.method, request.url.path, None))
+        path = "/me/" + request.url.path.split("/me/")[-1]
+        if request.method != "GET":
+            return httpx.Response(204)
+        if path in HIDDEN_TREE:
+            with_hidden = request.url.params.get("includeHiddenFolders") == "true"
+            select = request.url.params["$select"].split(",")
             return httpx.Response(200, json={"value": [
-                item for item in tree[path] if hidden or item["id"] != "sent"]})
+                {key: value for key, value in item.items() if key in select}
+                for item in HIDDEN_TREE[path] if with_hidden or not item.get("isHidden")]})
         alias = path.rsplit("/", 1)[-1]
-        if alias in aliases:
-            return httpx.Response(200, json={"id": aliases[alias]})
-        return httpx.Response(404)
+        return httpx.Response(200, json={"id": aliases[alias]}) if alias in aliases else httpx.Response(404)
 
     client = httpx.AsyncClient
-    monkeypatch.setattr(provider_folders.httpx, "AsyncClient",
-                        lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
-    monkeypatch.setattr(provider_folders.providers, "GRAPH_API", "https://graph.example/v1.0")
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    return calls
+
+
+async def test_graph_hidden_folders_protect_their_ancestors_and_are_never_offered(graph_hidden_http):
+    # Top contains the hidden sent folder. Intern, Cache and Cache/Below are hidden ordinary
+    # folders: they are listed to find such ancestors, never to be renamed or deleted.
     assert [folder.name for folder in await graph_folders({}, mutable_only=True)] == ["Other"]
+    # Reading and moving never ask for hidden folders.
+    assert [folder.name for folder in await graph_folders({})] == ["Top", "Other", "Unstated"]
+
+
+@pytest.mark.parametrize("target,name", [
+    ("intern", "Top/Intern"), ("cache", "Cache"), ("below", "Cache/Below"), ("unstated", "Unstated"), ("top", "Top")])
+@pytest.mark.parametrize("kind,extra", [("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})])
+async def test_graph_confirm_of_a_hidden_folder_or_the_parent_of_a_hidden_system_folder_sends_nothing(
+        store, fake_store, graph_hidden_http, target, name, kind, extra):
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind=f"provider_destination_{kind}", reason="", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name=name, kind="folder", id=target, action=kind, **extra)))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert confirmed.proposal_status == "failed"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert graph_hidden_http and all(call[0] == "GET" for call in graph_hidden_http)
+
+
+async def test_graph_confirm_of_a_visible_folder_next_to_hidden_ones_still_reaches_the_provider(
+        store, fake_store, graph_hidden_http):
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="provider_destination_delete", reason="", items=[],
+        provider_destination=provider_destinations.ProviderDestination(
+            account_id=row.id, name="Other", kind="folder", id="other", action="delete", deletes_mail=True)))
+    confirmed = await proposals.confirm(card.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    changes = [call for call in graph_hidden_http if call[0] != "GET"]
+    assert len(changes) == 1 and changes[0][0] == "DELETE" and changes[0][1].endswith("/me/mailFolders/other")
 
 
 @pytest.fixture
 def graph_nested_http(monkeypatch):
     calls = GraphFake()
     tree = {
-        "": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "totalItemCount": 5}],
-        "top": [{"id": "sent", "displayName": "Sent", "childFolderCount": 0, "totalItemCount": 0}],
+        "": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "totalItemCount": 5, "isHidden": False}],
+        "top": [{"id": "sent", "displayName": "Sent", "childFolderCount": 0, "totalItemCount": 0, "isHidden": False}],
     }
     aliases = {"inbox": "inbox", "sentitems": "sent"}
 
@@ -348,10 +404,12 @@ async def test_graph_confirm_of_an_ancestor_of_a_well_known_folder_sends_nothing
 
 async def test_graph_ancestor_of_a_well_known_folder_is_not_mutable(monkeypatch):
     tree = {
-        "/me/mailFolders": [{"id": "top", "displayName": "Top", "childFolderCount": 1},
-                            {"id": "other", "displayName": "Other", "childFolderCount": 0}],
-        "/me/mailFolders/top/childFolders": [{"id": "mid", "displayName": "Mid", "childFolderCount": 1}],
-        "/me/mailFolders/mid/childFolders": [{"id": "sent", "displayName": "Sent", "childFolderCount": 0}],
+        "/me/mailFolders": [{"id": "top", "displayName": "Top", "childFolderCount": 1, "isHidden": False},
+                            {"id": "other", "displayName": "Other", "childFolderCount": 0, "isHidden": False}],
+        "/me/mailFolders/top/childFolders": [
+            {"id": "mid", "displayName": "Mid", "childFolderCount": 1, "isHidden": False}],
+        "/me/mailFolders/mid/childFolders": [
+            {"id": "sent", "displayName": "Sent", "childFolderCount": 0, "isHidden": False}],
     }
     aliases = {"inbox": "inbox", "sentitems": "sent"}
 
