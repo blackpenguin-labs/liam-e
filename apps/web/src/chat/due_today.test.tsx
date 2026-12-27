@@ -295,3 +295,13 @@ test('chat_settings_changed on Due today reloads grants and succeeds on retry', 
   expect(requests[0]!.expected_mail_scope_version).toBe(7)
   expect(requests[1]!.expected_mail_scope_version).toBe(9)
 })
+
+test('the unreachable calendars notice leads to the calendar settings', async () => {
+  const { router } = setup({
+    calendars: [{ id: 'cal-d', name: 'Vereinskalender', provider: 'google', capabilities: ['read'], is_active: true, chat_access: 'disconnected', stale: true, incomplete: true }],
+  })
+
+  const notice = (await screen.findByText(de.calendarSettings.unreachable('Vereinskalender'))).closest('.le-notice') as HTMLElement
+  fireEvent.click(within(notice).getByRole('button', { name: de.calendar.manage }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/settings/calendar'))
+})
