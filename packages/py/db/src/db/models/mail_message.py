@@ -3,11 +3,16 @@
 ``provider_uid`` is the provider's own id (Gmail message id, IMAP UID per folder, Graph id), unique
 per (account, folder). Named folders use PROVIDER: followed by the Graph folder ID or IMAP wire name.
 Confirmed IMAP trash and named moves store the destination as UIDVALIDITY:UID. ``body_text`` is capped at ``MAIL_SYNC_MAX_BODY_CHARS`` during sync so one
-huge mail cannot dominate the index. ``recipients_json``/``cc_json``/``reply_to_json``/``labels_json``
+huge mail cannot dominate the index; ``body_complete`` records that a stored text was not cut. ``recipients_json``/``cc_json``/``reply_to_json``/``labels_json``
 are JSON arrays of strings.
 ``IMAP_DELETED`` holds a reversibly flagged INBOX delivery under UIDVALIDITY:UID until
 an IMAP poll observes its flag cleared or the delivery expunged.
 ``IMAP_RETIRED`` is a local archive reference without a known physical provider folder.
+An archive row without the mail's own ID in the archive can hold ``archive:`` plus the provider ID
+of the copy the history scan saw there (``db.accessors.mail_message.SEEN_IN_ARCHIVE``). That is a
+reference for noticing the copy's deletion, never an ID for a provider action. An IMAP row in the
+``ARCHIVE`` folder that forgot such a copy holds ``unbound-`` plus its own ID
+(``db.accessors.mail_message.UNBOUND_IN_ARCHIVE``), which names no mail either.
 
 The search indexes use ``search_tsv`` (subject, sender and body in the German configuration: what a query
 has always matched as whole words, and what ``-term`` excludes) and three more generated columns.
@@ -218,6 +223,16 @@ class MailMessage(SQLModel, table=True):
     connector_alias_ids: list[str] = Field(default_factory=list, sa_column=Column(
         ARRAY(String), nullable=False, server_default=text("'{}'")))
     body_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    # True only when the sync that stored body_text knows it is the whole text of that extraction
+    # and lost nothing of it: not one it cut at MAIL_SYNC_MAX_BODY_CHARS, removed a character from
+    # to store it (api.mail.sync_types.storable) or replaced a byte of while decoding it
+    # (api.mail.sync_imap._part_text), and only of a mail whose structure is on the list of those
+    # known to keep everything (_lossless in api.mail.sync_imap and api.mail.sync_graph; an
+    # invitation with its calendar part is not). False also means unknown: every row from before
+    # this column, and every provider whose rows are never compared. Only this proof lets two rows
+    # count as one mail (db.accessors.mail_message._same_mail); the limit can change, so the
+    # length of a text proves nothing.
+    body_complete: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     # Never select historical imports for automatic summaries, even in later jobs.
     backfilled: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
     internal_date: datetime | None = Field(

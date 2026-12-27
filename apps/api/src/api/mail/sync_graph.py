@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -15,7 +16,7 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, reread_http, storable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable
 
 logger = logging.getLogger(__name__)
 
@@ -272,11 +273,36 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
         )
 
 
+# What Graph returns for a mail whose text is everything it says outside its attachments: a
+# plain message (an answer names its type only when it is another one, or names this one) with
+# a body of one of the two kinds the extraction reads.
+_PLAIN_MESSAGE = "#microsoft.graph.message"
+_BODY_KINDS = frozenset({"text", "html"})
+
+
+def _lossless(message: dict[str, Any]) -> bool:
+    """Whether the answer is of a shape whose text is known to hold all the mail says.
+
+    Only a plain message with a text or an HTML body is known. Every other shape leaves the
+    proof off (``body_complete``), whether or not a loss is known for it: a meeting request,
+    response or cancellation (``eventMessage`` and its kinds) keeps its time and place in
+    fields of its own and not in the body, so two invitations that differ only there read the
+    same, and so may a type or a body kind this code does not know. An answer without body
+    content proves nothing either.
+    """
+    body = message.get('body')
+    if not isinstance(body, dict) or message.get('@odata.type', _PLAIN_MESSAGE) != _PLAIN_MESSAGE:
+        return False
+    kind = body.get('contentType')
+    return isinstance(body.get('content'), str) and isinstance(kind, str) and kind.lower() in _BODY_KINDS
+
+
 def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) -> dict[str, Any]:
     body = message.get('body') or {}
     content = body.get('content') or ''
     html = body.get('contentType', '').lower() == 'html'
-    text = body_text([] if html else [content], [content] if html else [])[:max_body_chars]
+    whole = body_text([] if html else [content], [content] if html else [])
+    text = whole[:max_body_chars]
     html_content, html_status = html_body([content] if html else [])
     sender = (message.get('from') or {}).get('emailAddress', {}).get('address', '')
     headers = {h['name'].lower(): h['value'] for h in message.get('internetMessageHeaders') or []}
@@ -289,15 +315,128 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
     return storable({**common(sender, headers), 'folder': folder, 'provider_uid': message['id'],
             'thread_id': message.get('conversationId', ''), 'subject': message.get('subject') or '',
             'sender': sender, 'recipients_json': recipients('toRecipients'), 'cc_json': recipients('ccRecipients'), 'reply_to_json': reply_to,
-            'snippet': ' '.join(text.split())[:500], 'body_text': text, 'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_VERSION if 'body' in message else None,
+            'snippet': ' '.join(text.split())[:500], 'body_text': text,
+            # Whole only for an answer of a known shape (`_lossless`) whose text the limit did not cut.
+            'body_complete': _lossless(message) and len(whole) <= max_body_chars,
+            'body_html': html_content, 'html_status': html_status if 'body' in message else 'pending', 'html_version': HTML_VERSION if 'body' in message else None,
             'internal_date': datetime.fromisoformat(received) if received else None,
             'has_attachments': bool(message.get('hasAttachments')), 'attachments_json': json.dumps(attachments(message.get('attachments') or [])),
             'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'})
 
 
+_HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive"}
+
+
+def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, str]:
+    """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
+
+    Version 0 kept a text body as it was and replaced every tag of an HTML body by a space. A
+    text the limit would cut is left out, and so is the text of an answer whose shape is not
+    known to hold all the mail says (`_lossless`): a text that is not whole is compared with
+    nothing (`mail_message._same_mail`).
+    """
+    if not _lossless(message):
+        return {}
+    body = message['body']
+    text = body['content']
+    if body['contentType'].lower() == 'html':
+        text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip()
+    return {0: text} if len(text) <= max_body_chars else {}
+
+
+async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
+    """Which of these loaded archive or sent mails Graph no longer has in that folder.
+
+    One ``$select=id`` read per mail, four at a time. Graph renumbers a mail that moves, so a
+    ``404`` in the folder means deleted or moved away. A mail whose question fails for a reason
+    of its own, such as an id Graph cannot read (``400``), has no answer: it proves nothing,
+    keeps its row and is counted in a log line (`one_mail`). A failure that concerns the whole
+    account fails the whole check, which is then retried.
+    """
+    token = await service.valid_access_token(account, await service.load_credentials(account))
+    gone: set[str] = set()
+    unanswered: list[str] = []
+    limit = asyncio.Semaphore(_INBOX_CHECK_CONCURRENCY)
+    async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API, headers={"Authorization": f"Bearer {token}"}) as client:
+        async def check(uid: str) -> None:
+            with one_mail(unanswered):
+                async with limit:
+                    response = await client.get(f"/me/mailFolders/{_HISTORY_FOLDERS[folder]}/messages/{quote(uid, safe='')}",
+                                                params={"$select": "id"}, follow_redirects=False)
+                if response.status_code == 404:
+                    gone.add(uid)
+                    return
+                response.raise_for_status()
+                if response.json().get("id") != uid:
+                    raise ValueError("Unexpected Graph message")
+
+        # Let every request finish before the client closes, then report the first failure.
+        for result in await asyncio.gather(*(check(uid) for uid in uids), return_exceptions=True):
+            if isinstance(result, BaseException):
+                raise result
+    if unanswered:
+        logger.warning("Graph history: stored mail without an answer keeps its row (%s)", ", ".join(sorted(unanswered)))
+    return gone
+
+
+_HISTORY_CONTENT = {"$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
+                    "$expand": "attachments($select=id,name,size,contentType)"}
+# A Graph message ID is Base64 text, in the URL-safe alphabet or the plain one, with "=" padding,
+# and about 150 characters long. A listed value of any other form names no mail: no query could
+# bind it or no request could ask for it, and either failure would cost the whole page.
+_MESSAGE_ID = re.compile(r"[A-Za-z0-9+/_=-]{1,1024}")
+
+
+def _listed(items: list[Any]) -> list[dict[str, Any]]:
+    """The entries of a history listing that carry a Graph message ID (`_MESSAGE_ID`).
+
+    Every other entry is left out here, before its ID is bound in a query, put into a URL or
+    stored: it only skips itself, and the page goes on with the mail after it.
+    """
+    listed = [item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)
+              and _MESSAGE_ID.fullmatch(item["id"])]
+    if len(listed) < len(items):
+        logger.warning("Graph history: listed entries skipped, no valid message ID (%d)", len(items) - len(listed))
+    return listed
+
+
+async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: MailAccount, folder: str,
+                  items: list[dict[str, Any]], skipped: list[str]) -> list[dict[str, Any]]:
+    """Of a sweep's listed IDs, the mail the index does not hold yet, read in full from ``folder``.
+
+    ``items`` come from `_listed`, so every ID can be bound and asked for. The index holds a mail
+    under its own ID or as the copy an archive row remembers. A mail that left the folder since
+    the listing (``404``) is skipped; a later sweep meets it where it is. A mail Graph refuses
+    to read for a reason of its own, such as an ID of the right form that names no mail
+    (``400``), is left out with a reason in ``skipped``, and the next one is read (`one_mail`).
+    """
+    uids = [item["id"] for item in items if not item.get("isDraft") and "@removed" not in item]
+    held = await message_access.held_uids(account.id, uids)
+    found = []
+    for uid in uids:
+        if uid in held:
+            continue
+        with one_mail(skipped):
+            response = await client.get(f"/me/mailFolders/{folder}/messages/{quote(uid, safe='')}", params=_HISTORY_CONTENT,
+                                        headers=headers, follow_redirects=False)
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            item = response.json()
+            if item.get("id") != uid:
+                raise ValueError("Unexpected Graph message")
+            found.append(item)
+    return found
+
+
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
-    """The inbox already has a paged delta. Read the other two well-known folders by date."""
-    folder = {"SENT": "sentitems", "ARCHIVE": "archive"}[request.folder]
+    """The inbox already has a paged delta. Read the other two well-known folders by date.
+
+    A move into a folder leaves a mail's date as it was, so a listing of the time since the
+    last round never meets it. A sweep (``request.sweep``) lists the whole span again, IDs and
+    dates only, and reads the content of the mail the index does not hold yet.
+    """
+    folder = _HISTORY_FOLDERS[request.folder]
     url = f"/me/mailFolders/{folder}/messages"
     date_field = "sentDateTime" if request.folder == "SENT" else "receivedDateTime"
 
@@ -308,16 +447,16 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     params = {
         "$top": str(request.limit), "$orderby": f"{date_field} desc",
         "$filter": f"{lower}{date_field} lt {stamp(request.until)}",
-        "$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
-        "$expand": "attachments($select=id,name,size,contentType)",
+        **({"$select": f"id,isDraft,{date_field}"} if request.sweep else _HISTORY_CONTENT),
     }
     if request.cursor and not _safe_delta_url(request.cursor):
         raise ValueError("Invalid Graph history link")
     token = await service.valid_access_token(account, await service.load_credentials(account))
+    headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         with request.listing():
             response = await client.get(request.cursor or url, params=None if request.cursor else params,
-                                        headers={"Authorization": f"Bearer {token}"}, follow_redirects=False)
+                                        headers=headers, follow_redirects=False)
             if response.status_code == 404 and not request.cursor:
                 return HistoryPage()  # A mailbox can have no archive.
             response.raise_for_status()
@@ -327,12 +466,21 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         page = HistoryPage(cursor=listing.get("@odata.nextLink", ""))
         if page.cursor and not _safe_delta_url(page.cursor):
             raise ValueError("Invalid Graph history link")
-        for item in listing["value"]:
-            if item.get("isDraft") or "@removed" in item:
-                continue
-            if request.folder == "SENT" and item.get("sentDateTime"):
-                item["receivedDateTime"] = item["sentDateTime"]
-            row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
-            if request.contains(row["internal_date"]):
-                page.rows.append(row)
+        items = _listed(listing["value"])
+        if request.sweep:
+            items = await _unheld(client, headers, account, folder, items, page.skipped)
+        for item in items:
+            # A mail that cannot be parsed, for example for the ID of one of its attachments,
+            # only leaves itself out.
+            with one_mail(page.skipped):
+                if item.get("isDraft") or "@removed" in item:
+                    continue
+                if request.folder == "SENT" and item.get("sentDateTime"):
+                    item["receivedDateTime"] = item["sentDateTime"]
+                row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
+                if request.contains(row["internal_date"]):
+                    if request.folder == "ARCHIVE":
+                        # Only an archive copy is compared with a stored row.
+                        row[message_access.EARLIER_TEXTS] = earlier_texts(item, max_body_chars=request.max_body_chars)
+                    page.rows.append(row)
         return page

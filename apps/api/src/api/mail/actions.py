@@ -199,6 +199,20 @@ def move_source(folder: str) -> bool:
     return folder in {"INBOX", "ARCHIVE", "TRASH"} or folder.startswith(PROVIDER_FOLDER)
 
 
+def _unaddressable(message: MailMessage, account: MailAccount) -> bool:
+    """Rows no provider action can address. An archive row that only remembers where the history
+    scan saw its copy is one of them: that reference was matched by content and is no provider ID.
+
+    One such row stays addressable: an IMAP row in the archive folder, left there by an archive
+    action without COPYUID. It never held an ID of the archive mailbox, and every action finds
+    its mail by Message-ID as before (`action_backends._message_uid`), never by the reference.
+    """
+    if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
+        return True
+    by_message_id = account.provider == providers.IMAP and message.folder == "ARCHIVE"
+    return message.provider_uid.startswith(message_access.SEEN_IN_ARCHIVE) and not by_message_id
+
+
 async def apply_provider_move(message: MailMessage, account: MailAccount, folder: ProviderFolder) -> MailAction:
     """Keep the original row and bind Undo to the confirmed destination."""
     from api.mail.action_backends import folder_backend
@@ -209,7 +223,7 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
         raise refuse(422, "folder_key_too_long", "Dieser Ordnername ist zu lang zum Speichern.")
     await action_capabilities.require_action(account, "move")
     if (message.account_id != account.id or message.unverified_connector or not move_source(message.folder)
-            or message.folder == folder.key):
+            or _unaddressable(message, account) or message.folder == folder.key):
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
     previous = {"folder": message.folder, "moved_to": folder.key}
@@ -227,7 +241,7 @@ async def apply_provider_labels(
     from api.mail.action_backends import LabelBackend
 
     account = await account_access.get_account(message.account_id)
-    if account is None or message.unverified_connector or message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
+    if account is None or message.unverified_connector or _unaddressable(message, account):
         raise ActionUnsupportedError()
     # A move alone no longer implies that this account can write Gmail labels.
     await action_capabilities.require_action(account, "label")
@@ -368,7 +382,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
 
     message_id = message.id
     await action_capabilities.require_action(account, kind)
-    if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
+    if _unaddressable(message, account):
         raise ActionUnsupportedError()
     retry_partial_trash = (kind == "trash" and gmail_studio(account) and message.folder == "TRASH"
                            and {"INBOX", "TRASH"} <= set(json.loads(message.labels_json)))

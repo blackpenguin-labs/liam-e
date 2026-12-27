@@ -579,3 +579,16 @@ def test_storable_drops_a_stated_id_only_when_the_index_cannot_hold_it():
     assert sync_types.storable({"subject": "Subject"}) == {"subject": "Subject"}
     # A value that is no text is no id either.
     assert sync_types.storable({"rfc_message_id": None})["rfc_message_id"] == ""
+
+
+def test_a_text_storable_removed_a_character_from_is_no_longer_proven_whole():
+    whole = {"subject": "Subject", "body_text": "Body", "body_html": "<p>Body</p>", "body_complete": True}
+    assert sync_types.storable(dict(whole)) == whole
+    # Without the character, the text reads like the whole text of another mail.
+    for char in (NUL, HALF):
+        assert sync_types.storable({**whole, "body_text": f"Bo{char}dy"}) == {**whole, "body_complete": False}
+    # The proof speaks for the text alone.
+    assert sync_types.storable({**whole, "subject": f"Sub{NUL}ject", "body_html": f"<p>Bo{HALF}dy</p>"}) == whole
+    # A row without the proof gains none, and a parser that states none gets no such key.
+    assert sync_types.storable({**whole, "body_complete": False})["body_complete"] is False
+    assert sync_types.storable({"body_text": f"Bo{NUL}dy"}) == {"body_text": "Body"}

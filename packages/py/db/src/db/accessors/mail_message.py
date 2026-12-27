@@ -115,6 +115,7 @@ async def upsert_message(
     attachments_json: str = "[]",
     is_flagged: bool | None = False,
     body_version: int = 0,
+    body_complete: bool = False,
     drop_insight: bool = False,
     unverified_connector: bool = False,
     session: AsyncSession | None = None,
@@ -124,7 +125,8 @@ async def upsert_message(
     """Insert the message, or refresh it when (account, folder, uid) already exists. `drop_insight`
     removes its insight in the same transaction (the summarized text changed). `created` collects
     the ID when the row was inserted: a refreshed row is mail the index already held, in whatever
-    folder it was before.
+    folder it was before. `body_complete` is stored with the text it describes: pass true only
+    when `body_text` is known to be the whole text of the extraction, not a cut one.
 
     The row is written inside a savepoint. When the database refuses its values, only the
     savepoint is rolled back and ``UnstorableMessage`` is raised: nothing of this mail is stored
@@ -172,6 +174,7 @@ async def upsert_message(
                 message.snippet = snippet
                 message.body_text = body_text
                 message.body_version = body_version
+                message.body_complete = body_complete
                 if html_version is None:
                     message.body_html, message.html_status, message.html_version = None, "pending", 0
                 elif html_version is not _HTML_UNSET:
@@ -1074,7 +1077,8 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
     rows = (await session.scalars(select(MailMessage).where(
         MailMessage.account_id == account_id, MailMessage.provider_uid.in_(inbox | archived),
         or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
-            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox))),
+            # A loaded sent mail follows its message to the inbox or to the trash.
+            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed))),
     ).order_by(MailMessage.id).with_for_update())).all()
     by_uid: dict[str, dict[str, MailMessage]] = {}
     for row in rows:
@@ -1217,9 +1221,11 @@ async def apply_imap_hidden(session: AsyncSession, account_id: str, validity: st
         generation, _, uid = qualified.partition(":")
         # An expunge observed in this generation still identifies the delivery of a pending move.
         key = imap_archive_uid(validity, uid) if generation == validity and uid else f"retired:{local_id}"
-        await session.execute(update(MailMessage).where(MailMessage.id == local_id, MailMessage.account_id == account_id,
+        result = await session.execute(update(MailMessage).where(MailMessage.id == local_id, MailMessage.account_id == account_id,
             MailMessage.folder == "IMAP_DELETED", MailMessage.provider_uid == qualified
         ).values(folder=IMAP_RETIRED, provider_uid=key))
+        if result.rowcount:
+            await absorb_loaded_copies(session, local_id)
 
 
 async def restore_imap_flagged(session: AsyncSession, account_id: str, uid: str, local_id: str, validity: str) -> bool:
@@ -1426,14 +1432,19 @@ async def _drop_insight(session, message_id: str) -> bool:
     return bool(removed.rowcount)
 
 
-async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, drop_insight: bool = False) -> None:
+async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, body_complete: bool = False, drop_insight: bool = False) -> None:
     """Store a re-read body; without text only the version moves on (the provider no longer has the mail).
-    `drop_insight` removes its insight in the same transaction."""
+    `drop_insight` removes its insight in the same transaction.
+
+    `body_complete` belongs to the text passed with it. Without text the row keeps the text of
+    the extraction before, which is not the whole text of the version it now carries: the row
+    then holds no proof (`_same_mail`)."""
     async with _writer(session) as session:
         row = await get_message(message_id, session)
         if row is None:
             return
         row.body_version = body_version
+        row.body_complete = body_complete and body_text is not None
         if body_text is not None:
             row.body_text = body_text
         if snippet is not None:
@@ -1627,43 +1638,227 @@ async def important_candidate_accounts() -> list[str]:
         return sorted((await session.execute(stmt)).scalars().all())
 
 
-async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int) -> list[str]:
+# UIDVALIDITY:UID, the ID of a mail in an IMAP mailbox other than the inbox.
+_PHYSICAL_IMAP_UID = "^[0-9]+:[0-9]+$"
+
+
+# A history row carries, under this key, its text as each earlier extraction would have stored
+# it, by version (see ``api.mail.sync_types.BODY_VERSION``). It is no column of the row.
+EARLIER_TEXTS = "earlier_texts"
+# An archive row whose own ID in the archive is unknown remembers the copy the history scan saw
+# there as this prefix plus that copy's provider ID. The reference only lets the check of loaded
+# mail notice that the copy is gone. No provider accepts it as an ID, so it authorizes no action.
+SEEN_IN_ARCHIVE = "archive:"
+# An IMAP row in the archive folder that forgot the copy it remembered, because the archive
+# mailbox has a new UIDVALIDITY, holds this prefix plus its own row ID. Like the inbox UID an
+# archive action without COPYUID left there, it names no mail: actions find the mail by its
+# Message-ID, and the next scan can recognize its copy again.
+UNBOUND_IN_ARCHIVE = "unbound-"
+
+
+def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
+    """Whether a mail the scan met (``other``) is the mail a stored row stands for: an archive copy
+    and an archive row without a provider ID, or a mail and the row an earlier generation of its
+    IMAP mailbox left behind.
+
+    Both must agree in Message-ID (also when both have none), sender address and subject, their
+    texts must be proven whole and equal, and they must share a Message-ID or a date. The
+    Message-ID and the date never decide alone: a sender sets both.
+
+    Texts are compared within one extraction version, because another extraction can turn the
+    same mail into any other text. ``version`` produced ``other``'s text. For a stored text of an
+    earlier version, ``other`` carries its text as that version would have stored it
+    (``EARLIER_TEXTS``); without one nothing proves the mail is the same, and an empty earlier
+    text proves nothing either, since an earlier extraction could drop a whole body.
+
+    Only equal texts agree, and only texts proven whole. Sync cuts a text at
+    ``MAIL_SYNC_MAX_BODY_CHARS``, and two mails can differ behind a cut. The proof is
+    ``body_complete``, which the sync stores with the text: the stored row must carry it, and so
+    must ``other`` for its own text (``EARLIER_TEXTS`` holds whole texts only). The length of a
+    text proves nothing, because the limit can change: a text cut at an earlier, smaller limit
+    is shorter than the current one and can equal the whole text of another mail. A text the
+    parser had to remove a character from to store it has no proof either
+    (``sync_types.storable``): without that character it can equal the whole text of another
+    mail. The same holds for an IMAP text whose decoding replaced a byte or left a part out
+    (``sync_imap._part_text``), and for the text of every mail whose structure is not on the
+    list of those known to keep everything (``_lossless`` in ``sync_imap`` and ``sync_graph``):
+    an invitation with its calendar part, for example. A row without the proof, such as every row
+    from before it was stored, is the same mail as nothing. A text that only starts the other
+    one is no agreement either, however long it is. On any doubt both mails keep their row.
+    """
+    message_id = (other.get("rfc_message_id") or "").strip()
+    if (stored.rfc_message_id or "").strip() != message_id:
+        return False
+    if stored.sender_address != (other.get("sender_address") or "").lower() or stored.subject != (other.get("subject") or ""):
+        return False
+    if not stored.body_complete:
+        return False
+    if stored.body_version == version:
+        if other.get("body_complete") is not True:
+            return False
+        text = other.get("body_text") or ""
+    else:
+        text = (other.get(EARLIER_TEXTS) or {}).get(stored.body_version)
+        if not text or not stored.body_text:
+            return False
+    if (stored.body_text or "") != text:
+        return False
+    dates = [date if date is None or date.tzinfo else date.replace(tzinfo=UTC)
+             for date in (stored.internal_date, other.get("internal_date"))]
+    return bool(message_id) or (dates[0] is not None and dates[0] == dates[1])
+
+
+# What no Postgres text value takes, stored or as a query parameter: U+0000, which the server
+# refuses, and a surrogate, which the driver cannot encode.
+_NO_TEXT_VALUE = re.compile("[\x00\ud800-\udfff]")
+
+
+def _bindable(*values: object) -> bool:
+    """Whether a query can carry these values of a mail the sync read.
+
+    A lookup binds values of every row of a page at once, before any row is written. One value
+    the database refuses would fail it for the whole page, where the mail it belongs to should
+    only be left out (`upsert_message`). No stored row holds such a value, so a lookup that
+    leaves it out misses nothing.
+    """
+    return all(isinstance(value, str) and not _NO_TEXT_VALUE.search(value) for value in values)
+
+
+# The longest copy ID, in bytes, that an archive row remembers. `provider_uid` is part of a
+# unique index, whose entries are bounded (see `db.models.mail_message.MAX_FOLDER_KEY_BYTES`).
+_MAX_REMEMBERED_BYTES = 2048
+
+
+def _rememberable(uid: object) -> bool:
+    """Whether an archive row can remember the copy under this provider ID (`SEEN_IN_ARCHIVE`).
+
+    The reference is written to a stored row, outside the savepoint of the copy's own write. A
+    copy whose ID the row could not hold is therefore never taken as that row's mail: it takes
+    the ordinary path, where the database stores or refuses it alone.
+    """
+    return _bindable(uid) and len(uid.encode()) <= _MAX_REMEMBERED_BYTES
+
+
+def _mail_keys(rows: Collection[Mapping]):
+    """Narrow stored rows to those that can be the same mail as one of ``rows``; `_same_mail` decides.
+
+    A value no query can carry is left out (`_bindable`): its mail is no stored one."""
+    ids = {row["rfc_message_id"] for row in rows if (row.get("rfc_message_id") or "").strip()}
+    unnamed = [row for row in rows if not (row.get("rfc_message_id") or "").strip()]
+    senders = {(row.get("sender_address") or "").lower() for row in unnamed}
+    subjects = {row.get("subject") or "" for row in unnamed}
+    return or_(
+        MailMessage.rfc_message_id.in_(list(filter(_bindable, ids))) if ids else false(),
+        and_(func.btrim(MailMessage.rfc_message_id) == "",
+             MailMessage.sender_address.in_(list(filter(_bindable, senders))),
+             MailMessage.subject.in_(list(filter(_bindable, subjects)))) if unnamed else false(),
+    )
+
+
+async def _delete_rows(session: AsyncSession, ids: Collection[str]) -> None:
+    for chunk in batched(sorted(ids), 1_000):
+        for model, column in ((MailInsight, MailInsight.message_id), (MailAction, MailAction.message_id),
+                              (MailFiling, MailFiling.message_id), (MailLabelAssignment, MailLabelAssignment.message_id),
+                              (MailMessage, MailMessage.id)):
+            await session.execute(delete(model).where(column.in_(chunk)))
+
+
+def _unbound(account_id: str, archive: Collection[Mapping], *, imap: bool):
+    """Archive rows that can lack the mail's own ID in the archive and may be the mail of one of
+    the ``archive`` copies (`_same_mail` decides). A row that already remembers a copy stands for
+    that copy alone and is no candidate."""
+    without_id = or_(MailMessage.folder == IMAP_RETIRED, and_(
+        MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
+    )) if imap else and_(MailMessage.folder == "ARCHIVE", MailMessage.backfilled.is_(False))
+    return select(MailMessage).where(
+        MailMessage.account_id == account_id, without_id, _mail_keys(archive),
+        ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
+
+
+def _outlived(account_id: str, rows: Collection[Mapping]):
+    """IMAP: rows the scan loaded under an earlier UIDVALIDITY of the sent or archive mailbox that
+    ``rows`` were read from, which may be the mail of one of them (`_same_mail` decides).
+
+    Their UIDs name no mail any more. Each one stays until the scan stores its mail again: a
+    listing with a lower date bound never meets older mail, and that mail keeps its row.
+    """
+    copies = [row for row in rows if row["folder"] != "INBOX"]
+    mailboxes = sorted({(row["folder"], row["provider_uid"].partition(":")[0]) for row in copies})
+    return select(MailMessage).where(
+        MailMessage.account_id == account_id, MailMessage.backfilled.is_(True),
+        MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
+        or_(false(), *(and_(MailMessage.folder == folder,
+                            ~MailMessage.provider_uid.startswith(f"{generation}:", autoescape=True))
+                       for folder, generation in mailboxes)),
+        _mail_keys(copies),
+    ).order_by(MailMessage.id).with_for_update()
+
+
+async def unproven_archive_uids(account_id: str, rows: Collection[Mapping], *, body_version: int) -> list[str]:
+    """Graph: the provider IDs of the archive rows that are, by content, the mail of an archive copy in ``rows``.
+
+    Such a row was archived under an ID of its own, which works only while the provider still
+    has a mail under it. The caller asks the provider and passes the IDs it no longer has in the
+    archive to `insert_history` as ``dead``.
+    """
+    archive = [row for row in rows if row["folder"] == "ARCHIVE"]
+    if not archive:
+        return []
+    listed = {row["provider_uid"] for row in archive}
+    async with get_session_maker()() as session:
+        stored = (await session.scalars(_unbound(account_id, archive, imap=False))).all()
+    return sorted({row.provider_uid for row in stored if row.provider_uid not in listed
+                   and any(_same_mail(row, copy, body_version) for copy in archive)})
+
+
+async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int,
+                         dead: Collection[str] = ()) -> list[str]:
     """Fill holes only. Live sync and owner actions own changes to existing rows.
 
     The caller holds the account lock. Graph can renumber on a move. IMAP IDs are
-    mailbox-local, with the generation prefixed outside INBOX as for confirmed moves.
+    mailbox-local, with the generation prefixed outside INBOX as for confirmed moves. ``dead``
+    holds the Graph IDs of archive rows that Graph no longer has in the archive
+    (`unproven_archive_uids`).
 
     A row the database refuses is left out and the page goes on. Returns the reason of each
-    such row (``UnstorableMessage.reason``).
+    such row (``UnstorableMessage.reason``). That holds for the lookups below too, which bind
+    values of every row before the first one is written: a row whose folder or provider ID no
+    query can carry takes no part in them (`_bindable`) and is refused by its own write, and
+    `_mail_keys` leaves such a Message-ID, sender address or subject out.
     """
     refused: list[str] = []
     if not rows:
         return refused
-    # An external move can reach the archive before or after the live removal.
-    # Older IMAP archives also still carry their inbox UID. Suppress matching
-    # copies without ever rebinding a stored reference or granting write access
-    # based on a sender-controlled Message-ID.
-    archive_ids = {row["rfc_message_id"] for row in rows
-                   if row["folder"] == "ARCHIVE" and row.get("rfc_message_id", "").strip()}
-    archived = set()
-    if archive_ids and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
-        archived = set((await session.execute(select(
-            MailMessage.rfc_message_id, MailMessage.sender_address, MailMessage.subject, MailMessage.body_text,
-        ).where(
-            MailMessage.account_id == account_id, MailMessage.rfc_message_id.in_(archive_ids),
-            or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED, "IMAP_DELETED")),
-                MailMessage.folder.startswith(PROVIDER_FOLDER)),
-        ))).all())
+    sound = [row for row in rows if _bindable(row["folder"], row["provider_uid"])]
+    # A live removal or an older archive action leaves an archive row without the mail's ID in
+    # the archive mailbox. The copy the scan meets there is that same mail and gets no second
+    # row. The comparison never rebinds a stored reference or grants write access, because a
+    # sender controls the Message-ID: the row only remembers where the scan saw its copy
+    # (`SEEN_IN_ARCHIVE`), and it always does, so the check of loaded mail notices when that
+    # copy is gone. Only such rows suppress a copy. A row in the inbox or in another folder is
+    # a second copy at the provider: the archive copy is stored beside it, and
+    # `absorb_loaded_copies` removes it again once that row moves to the archive.
+    archive = [row for row in sound if row["folder"] == "ARCHIVE"]
+    unbound: list[MailMessage] = []
+    if archive and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
+        unbound = list(await session.scalars(_unbound(account_id, archive, imap=imap)))
+    outlived = list(await session.scalars(_outlived(account_id, sound))) if imap else []
 
+    uids = [row["provider_uid"] for row in sound]
     existing = await session.scalars(select(MailMessage).options(load_only(
         MailMessage.folder, MailMessage.provider_uid, MailMessage.unverified_connector)).where(
-        MailMessage.account_id == account_id, MailMessage.provider_uid.in_([row["provider_uid"] for row in rows])
+        MailMessage.account_id == account_id,
+        MailMessage.provider_uid.in_([*uids, *(SEEN_IN_ARCHIVE + row["provider_uid"] for row in archive)])
     ).with_for_update())
     known = {}
     for message in existing:
-        identity = (message.folder if imap else None, message.provider_uid)
-        known.setdefault(identity, []).append(message)
-    for row in rows:
+        folder, uid = message.folder, message.provider_uid
+        if uid.startswith(SEEN_IN_ARCHIVE):
+            # The archive row that remembers this copy is its row.
+            folder, uid = "ARCHIVE", uid.removeprefix(SEEN_IN_ARCHIVE)
+        known.setdefault((folder if imap else None, uid), []).append(message)
+    for candidate in rows:
+        row = {key: value for key, value in candidate.items() if key != EARLIER_TEXTS}
         identity = (row["folder"] if imap else None, row["provider_uid"])
         if copies := known.get(identity):
             # An earlier scan could classify a Gmail delivery to oneself as sent.
@@ -1672,10 +1867,25 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
                 copies[0].folder = "INBOX"
                 copies[0].labels_json = row["labels_json"]
             continue
-        if row["folder"] == "ARCHIVE" and (
-            row.get("rfc_message_id"), row.get("sender_address", "").lower(), row.get("subject", ""), row.get("body_text", "")
-        ) in archived:
-            continue
+        if row["folder"] == "ARCHIVE" and _rememberable(row["provider_uid"]):
+            # An IMAP candidate holds no ID of the archive mailbox: an old inbox UID, or none.
+            # A Graph archive row may carry an ID that still works, from an owner action. Only
+            # one whose ID Graph no longer has in the archive lost its mail to a new ID; a row
+            # whose ID still names a mail there is that mail, and this copy is another one.
+            stored = next((stored for stored in unbound if not stored.provider_uid.startswith(SEEN_IN_ARCHIVE)
+                           and (imap or stored.provider_uid in dead)
+                           and _same_mail(stored, candidate, body_version)), None)
+            if stored is not None:
+                # The ID it replaces named no mail in the archive, so no action loses a target.
+                if imap and stored.provider_uid.startswith(("inbox:", "retired:")):
+                    # The marker of an observed inbox removal, on a row from before such rows
+                    # moved to IMAP_RETIRED. No action could locate it, and none can now.
+                    stored.folder = IMAP_RETIRED
+                stored.provider_uid = SEEN_IN_ARCHIVE + row["provider_uid"]
+                known[identity] = [stored]
+                continue
+        replaced = next((old for old in outlived if old.folder == row["folder"]
+                         and _same_mail(old, candidate, body_version)), None)
         try:
             message = await upsert_message(session=session, account_id=account_id, body_version=body_version, **row)
         except UnstorableMessage as error:
@@ -1683,4 +1893,143 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
             continue
         message.backfilled = True
         known[identity] = [message]
+        if replaced:
+            # The scan stored this mail again under the mailbox's new UIDVALIDITY. Only now the
+            # row it loaded under the earlier one goes, so one row per mail remains.
+            outlived.remove(replaced)
+            await _delete_rows(session, [replaced.id])
     return refused
+
+
+async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
+    """A row just moved to the archive without the mail's new provider ID (IMAP, Graph).
+
+    The history scan may already hold the archive copy of that mail as a row of its own, loaded
+    while this row was still elsewhere. This row keeps its ID, filing, labels and summary; the
+    loaded copy goes, and its ID stays readable as a read-only source. This row remembers the
+    copy's provider ID (`SEEN_IN_ARCHIVE`), so the check of loaded mail still notices when the
+    provider no longer has that copy. One row stands for one copy: a second identical copy in
+    the archive keeps its own row.
+    """
+    await session.flush()
+    keep = await session.scalar(select(MailMessage).where(MailMessage.id == message_id)
+                                .execution_options(populate_existing=True).with_for_update())
+    if keep is None or keep.folder not in ("ARCHIVE", IMAP_RETIRED) or keep.provider_uid.startswith(SEEN_IN_ARCHIVE):
+        return
+    fields = {"rfc_message_id": keep.rfc_message_id, "sender_address": keep.sender_address, "subject": keep.subject}
+    # A loaded copy carries its own ID in the archive. The history scan also loads IMAP inbox
+    # mail, and such a row can reach the archive folder without one, through an archive action.
+    own_id = (MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID) if keep.folder == IMAP_RETIRED
+              else ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
+    copies = await session.scalars(select(MailMessage).where(
+        MailMessage.account_id == keep.account_id, MailMessage.folder == "ARCHIVE", MailMessage.backfilled.is_(True),
+        MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(MailMessage.id).with_for_update())
+    for copy in copies.all():
+        loaded = {"rfc_message_id": copy.rfc_message_id, "sender_address": copy.sender_address, "subject": copy.subject,
+                  "internal_date": copy.internal_date, "body_text": copy.body_text, "body_complete": copy.body_complete}
+        # Both texts are stored ones: they can be compared only when one extraction produced
+        # both, and they agree only when they are equal and both rows prove their text whole.
+        if _rememberable(copy.provider_uid) and _same_mail(keep, loaded, copy.body_version):
+            reference = SEEN_IN_ARCHIVE + copy.provider_uid
+            await _merge_copy(session, keep, copy, verified=False)
+            await session.flush()
+            keep.provider_uid = reference
+            return
+
+
+async def retire_imap_generation(session: AsyncSession, account_id: str, folder: str, generation: str) -> int:
+    """The archive or sent mailbox has a new UIDVALIDITY: rows of another generation name no mail.
+
+    A row the scan loaded itself stays as it is. The scan lists the mailbox again and replaces
+    such a row when it stores the same mail under the new generation (`insert_history`), so no
+    mail exists twice. A row whose mail that listing does not meet, because the mail is older
+    than its date bound, is kept.
+
+    An archive row from an owner action keeps its ID, filing and history as an archive row
+    without provider ID, and the copy the scan meets is recognized as that mail. An archive row
+    that remembers a copy of another generation (`SEEN_IN_ARCHIVE`) forgets it the same way and
+    remembers the copy the scan meets next. A row that an archive action without COPYUID left in
+    the archive folder forgets the copy too but stays there, since actions find its mail by
+    Message-ID in any generation. Returns how many rows changed.
+    """
+    if not generation.isdigit():
+        raise ValueError("Invalid IMAP mailbox generation")
+    stale = (await session.scalars(select(MailMessage.id).where(
+        MailMessage.account_id == account_id, MailMessage.folder == folder, MailMessage.backfilled.is_(False),
+        MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
+        ~MailMessage.provider_uid.startswith(f"{generation}:", autoescape=True),
+    ).with_for_update())).all()
+    forgotten = []
+    if folder == "ARCHIVE":
+        forgotten = (await session.execute(select(MailMessage.id, MailMessage.folder).where(
+            MailMessage.account_id == account_id, MailMessage.folder.in_(("ARCHIVE", IMAP_RETIRED)),
+            MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True),
+            ~MailMessage.provider_uid.startswith(f"{SEEN_IN_ARCHIVE}{generation}:", autoescape=True),
+        ).with_for_update())).all()
+    retired = [*stale, *(message_id for message_id, stored in forgotten if stored == IMAP_RETIRED)]
+    for chunk in batched(retired, 1_000):
+        await session.execute(update(MailMessage).where(MailMessage.id.in_(chunk)).values(
+            folder=IMAP_RETIRED, provider_uid=literal("retired:") + MailMessage.id,
+        ).execution_options(synchronize_session=False))
+    for chunk in batched([message_id for message_id, stored in forgotten if stored == "ARCHIVE"], 1_000):
+        # No mailbox ID again, as the archive action left it (`UNBOUND_IN_ARCHIVE`).
+        await session.execute(update(MailMessage).where(MailMessage.id.in_(chunk)).values(
+            provider_uid=literal(UNBOUND_IN_ARCHIVE) + MailMessage.id,
+        ).execution_options(synchronize_session=False))
+    return len(stale) + len(forgotten)
+
+
+def _checked(folder: str):
+    """Rows whose mail the provider can be asked about in ``folder``: those the history scan
+    loaded, which carry the mail's own ID there, and archive rows that remember the copy the scan
+    saw (`SEEN_IN_ARCHIVE`). Any other archive row carries an old inbox ID, which proves nothing.
+
+    Whether the scan loaded the remembering row itself makes no difference: it loads IMAP inbox
+    mail too, and such a row remembers its archive copy like any other once it left the inbox.
+    """
+    loaded = and_(MailMessage.folder == folder, MailMessage.backfilled.is_(True))
+    if folder != "ARCHIVE":
+        return loaded
+    return or_(loaded, and_(MailMessage.folder.in_(("ARCHIVE", IMAP_RETIRED)),
+                            MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True)))
+
+
+async def held_uids(account_id: str, uids: Collection[str]) -> set[str]:
+    """Which of these provider IDs the index holds, in any folder: as a row's own ID or as the
+    copy an archive row remembers (`SEEN_IN_ARCHIVE`). For a provider whose IDs are unique
+    across its folders."""
+    if not uids:
+        return set()
+    stmt = select(MailMessage.provider_uid).where(
+        MailMessage.account_id == account_id,
+        MailMessage.provider_uid.in_([*uids, *(SEEN_IN_ARCHIVE + uid for uid in uids)]))
+    async with get_session_maker()() as session:
+        return {uid.removeprefix(SEEN_IN_ARCHIVE) for uid in (await session.scalars(stmt)).all()}
+
+
+async def loaded_rows(account_id: str, folder: str, *, after: str, limit: int) -> list[tuple[str, str, str]]:
+    """The next rows of ``folder`` to check against the provider (`_checked`), as (id, the mail's
+    provider ID in that folder, thread ID), in ID order."""
+    stmt = select(MailMessage.id, MailMessage.provider_uid, MailMessage.thread_id).where(
+        MailMessage.account_id == account_id, _checked(folder),
+        MailMessage.id > after).order_by(MailMessage.id).limit(limit)
+    async with get_session_maker()() as session:
+        return [(message_id, uid.removeprefix(SEEN_IN_ARCHIVE), thread_id)
+                for message_id, uid, thread_id in (await session.execute(stmt)).all()]
+
+
+async def drop_gone(session: AsyncSession, account_id: str, folders: Collection[str], uids: Collection[str]) -> int:
+    """Remove the rows of ``folders`` whose mail the provider no longer has there, by the mail's ID in that folder.
+
+    Only rows the provider can be asked about (`_checked`): for them the absence of that ID is
+    proof. Runs in the caller's transaction, which holds the account lock.
+    """
+    removed = 0
+    checked = or_(*(_checked(folder) for folder in folders)) if folders else false()
+    for chunk in batched(sorted(uids), 1_000):
+        ids = (await session.scalars(select(MailMessage.id).where(
+            MailMessage.account_id == account_id, checked,
+            MailMessage.provider_uid.in_([*chunk, *(SEEN_IN_ARCHIVE + uid for uid in chunk)])).with_for_update())).all()
+        await _delete_rows(session, ids)
+        removed += len(ids)
+    return removed

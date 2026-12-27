@@ -4,6 +4,7 @@ import asyncio
 import email
 import imaplib
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta, timezone
 from email import policy
@@ -17,7 +18,12 @@ from db.models.mail_message import MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, storable, unstorable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
+
+logger = logging.getLogger(__name__)
+
+# How a server words a limit or a quota when it refuses a command for the time being.
+_LIMIT_WORDS = ("OVERQUOTA", "RATE LIMIT", "THROTTL", "TOO MANY", "[LIMIT]")
 
 
 def _open_inbox(connection, email_address: str, password: str) -> None:
@@ -30,7 +36,7 @@ def _open_inbox(connection, email_address: str, password: str) -> None:
         # character of the password, so answer like a rejected login without chaining it.
         raise service.CredentialError("IMAP login rejected") from None
     except imaplib.IMAP4.error as error:
-        if any(reason in str(error).upper() for reason in ("OVERQUOTA", "RATE LIMIT", "THROTTL", "TOO MANY", "[LIMIT]")):
+        if any(reason in str(error).upper() for reason in _LIMIT_WORDS):
             raise RuntimeError("IMAP temporarily refused login") from None
         raise service.CredentialError("IMAP login rejected") from error
     status, _ = connection.select('"INBOX"', readonly=True)
@@ -101,14 +107,33 @@ def _message_part(data) -> tuple[bytes, bytes] | None:
     return None
 
 
-def _flag_window(numeric: list[int], poll: int) -> list[int]:
-    """Always check recent flags and rotate through history without scanning a whole mailbox."""
-    size = 200
-    if len(numeric) <= 2 * size:
-        return numeric
+_FLAG_RECENT = 200
+# Older indexed inbox mail checked per poll, and the polls after which all of it has been checked.
+_FLAG_OLDER = 2_000
+FLAG_ROTATION_POLLS = 6
+
+
+def _flag_windows(numeric: list[int], poll: int) -> list[list[int]]:
+    """The UIDs whose flags and presence this poll checks: the newest ones, and a slice of the older ones.
+
+    An inbox of up to ``_FLAG_RECENT + _FLAG_OLDER`` indexed mails is checked completely on every
+    poll. A larger one is checked in slices that grow with it, so reading, moving or deleting an
+    older mail elsewhere reaches the index within ``FLAG_ROTATION_POLLS`` polls, whatever the size.
+    """
+    if len(numeric) <= 2 * _FLAG_RECENT:
+        return [numeric]
     ordered = sorted(numeric, reverse=True)
-    start = size + (poll % ((len(ordered) - 1) // size)) * size
-    return ordered[:size] + ordered[start:start + size]
+    older = ordered[_FLAG_RECENT:]
+    size = max(_FLAG_OLDER, -(-len(older) // FLAG_ROTATION_POLLS))
+    start = (poll % -(-len(older) // size)) * size
+    return [ordered[:_FLAG_RECENT], older[start:start + size]]
+
+
+def _uid_set(window: list[int]) -> str:
+    # A long list of single UIDs can exceed a server's command length; a range has no such limit.
+    if max(window) - min(window) < 500 or len(window) > 2 * _FLAG_RECENT:
+        return f"{min(window)}:{max(window)}"
+    return ",".join(map(str, window))
 
 
 def _fetch(host: str, port: int, email_address: str, password: str, cursor: str, known: dict[str, str], hidden: dict[str, str], limit: int, max_body_chars: int, poll: int = 0) -> SyncChanges:
@@ -148,10 +173,11 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         numeric = [int(uid) for uid in known.keys() | pending.keys() if uid.isdigit()]
         recheck = []
         if numeric:
-            window = _flag_window(numeric, poll)
-            checked = {str(uid) for uid in window}
-            uid_set = f"{min(window)}:{max(window)}" if max(window) - min(window) < 500 else ",".join(map(str, window))
-            flags_by_uid = _inbox_flags(connection, uid_set)
+            checked: set[str] = set()
+            flags_by_uid: dict[str, list[bytes]] = {}
+            for window in _flag_windows(numeric, poll):
+                checked.update(map(str, window))
+                flags_by_uid.update(_inbox_flags(connection, _uid_set(window)))
             # Absence means expunged only inside the range we actually requested.
             known = {uid: known[uid] for uid in checked & known.keys()}
             current_hidden = {uid: current_hidden[uid] for uid in checked & current_hidden.keys()}
@@ -284,20 +310,76 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
     return await asyncio.to_thread(_fetch_bodies, host, int(credentials.get("imap_port", 993)), account.email_address, password, wanted, max_body_chars)
 
 
-def _part_text(part) -> str:
+def _part_text(part) -> tuple[str, bool]:
+    """A text part's content, and whether decoding kept all of it.
+
+    The email package replaces every byte the part's charset cannot decode by U+FFFD, so two
+    parts with different bytes read the same afterwards. Decoding kept everything only when the
+    same part also decodes with errors refused and the package reports no defect for it (invalid
+    Base64, for example, which it reads past). A part in an unknown charset is decoded as a
+    guess, which proves nothing either.
+    """
     try:
         content = part.get_content()
-        return content if isinstance(content, str) else ""
     except LookupError:
         # An unknown charset must not cost the text; undecodable bytes become replacement characters.
         payload = part.get_payload(decode=True)
-        return payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else ""
+        return (payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else ""), False
+    if not isinstance(content, str):
+        return "", False
+    try:
+        kept = part.get_content(errors="strict") == content and not part.defects
+    except Exception:
+        kept = False
+    return content, kept
+
+
+# The part types whose content the text extraction reads.
+_TEXT_TYPES = frozenset({"text/plain", "text/html"})
+
+
+def _attached(part) -> bool:
+    """Whether the extraction files this part as an attachment: it has a file name or says so."""
+    return bool(part.get_filename()) or part.get_content_disposition() == "attachment"
+
+
+def _lossless(msg) -> bool:
+    """Whether the mail has a structure of which the text extraction is known to lose nothing.
+
+    Only these structures are known: a mail that is a single ``text/plain`` or ``text/html``
+    part, and ``multipart/*`` containers, nested to any depth, whose leaves are each such a
+    text part or an attachment (`_attached`). The parser must also report no defect for any
+    part: it reads past a structure it cannot follow, and a multipart without its opening
+    boundary, for example, has no parts at all.
+
+    Every other structure leaves the proof off, whether or not a loss is known for it, because
+    something the mail says may be missing from the text: a part of another type that is no
+    attachment (the ``text/calendar`` of an invitation, an image without a file name, a
+    signature, a delivery report), an attached mail, whose headers are no part of the text,
+    and a container that is itself marked as an attachment. Two invitations that differ only
+    in their calendar part read the same, for example. What decoding a text part reports comes
+    on top (`_part_text`). A check that fails says nothing, so it leaves the proof off too.
+    """
+    try:
+        for part in msg.walk():
+            if part.defects:
+                return False
+            if part.is_multipart():
+                if part.get_content_maintype() != "multipart" or _attached(part):
+                    return False
+            elif not _attached(part) and part.get_content_type() not in _TEXT_TYPES:
+                return False
+    except Exception:
+        return False
+    return True
 
 
 def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
     msg = email.message_from_bytes(raw, policy=policy.default)
     texts: dict[str, list[str]] = {"text/plain": [], "text/html": []}
     files = []
+    # Whether the text below holds everything the mail says outside its attachments (`body_complete`).
+    kept = _lossless(msg)
     for part in msg.walk():
         try:
             filename = part.get_filename()
@@ -305,10 +387,14 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
                 payload = part.get_payload(decode=True) or b""
                 files.append({"name": filename or "", "size": len(payload), "content_type": part.get_content_type()})
             elif part.get_content_type() in texts:
-                texts[part.get_content_type()].append(_part_text(part))
+                text, whole_part = _part_text(part)
+                texts[part.get_content_type()].append(text)
+                kept = kept and whole_part
         except Exception:
-            pass
-    body = body_text(texts["text/plain"], texts["text/html"])[:max_body_chars]
+            # The part that failed may have been text, which is then missing below.
+            kept = False
+    whole = body_text(texts["text/plain"], texts["text/html"])
+    body = whole[:max_body_chars]
     html, html_status = html_body(texts["text/html"])
     def header(key: str) -> str:
         try:
@@ -348,10 +434,39 @@ def parse_rfc822(raw: bytes, *, max_body_chars: int) -> dict[str, Any]:
             "recipients_json": json.dumps(to_addresses) if to_addresses is not None else addresses(header("to")),
             "cc_json": json.dumps(cc_addresses) if cc_addresses is not None else addresses(header("cc")),
             "reply_to_json": json.dumps(reply_to_addresses) if reply_to_addresses is not None else addresses(header("reply-to")),
-            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
+            # Whole only for a structure known to keep everything (`_lossless`), and when nothing
+            # was lost on the way: not to decoding, not to the limit.
+            'snippet': ' '.join(body.split())[:500], 'body_text': body, 'body_complete': kept and len(whole) <= max_body_chars,
+            'body_html': html, 'html_status': html_status, 'html_version': HTML_VERSION,
             'internal_date': date, 'has_attachments': bool(files),
             'attachments_json': json.dumps(files), 'is_read': False,
             'is_flagged': False, 'labels_json': '[]'})
+
+
+def earlier_texts(raw: bytes, *, max_body_chars: int) -> dict[int, str]:
+    """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
+
+    Version 0 joined the text/plain parts as they were, skipped a part in an unknown charset
+    and ignored HTML. A text the limit would cut is left out, and so is the text of a mail
+    whose structure is not known to keep everything (`_lossless`) and one that lost something
+    to decoding or to a part that could not be read (`_part_text`): a text that is not whole
+    is compared with nothing (`mail_message._same_mail`).
+    """
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    parts = []
+    kept = _lossless(msg)
+    for part in msg.walk():
+        try:
+            if part.get_filename() or part.get_content_disposition() == "attachment":
+                continue
+            if part.get_content_type() == "text/plain":
+                content, whole_part = _part_text(part)
+                parts.append(content)
+                kept = kept and whole_part
+        except Exception:
+            kept = False
+    text = "\n".join(parts)
+    return {0: text} if kept and len(text) <= max_body_chars else {}
 
 
 def _imap_date(date: datetime) -> str:
@@ -404,7 +519,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
     previous, _, first = watermark.partition(":")
     floor = int(first) if previous == validity else 1
     low = max(floor, high - _HISTORY_UID_RANGE + 1)
-    page = HistoryPage(watermark=f"{validity}:{high + 1}")
+    page = HistoryPage(watermark=f"{validity}:{high + 1}", generation="" if request.folder == "INBOX" else validity)
     if high < low:
         return page
     # SINCE compares calendar days without time zones. Check the precise INTERNALDATE
@@ -423,25 +538,57 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
         page.cursor = f"{validity}:{upper}"
     for uid in selected:
         check_cancelled()
-        data = _ok(connection.uid("fetch", str(uid), "(UID FLAGS INTERNALDATE BODY.PEEK[])"))
-        part = _message_part(data)
-        if part is None:
-            continue  # expunged after SEARCH
-        if not re.search(rb"\bUID\s+" + str(uid).encode() + rb"\b", part[0], re.I):
-            raise ValueError("Unexpected IMAP history UID")
-        delivered = _internal_date(data)
-        flags_match = re.search(rb"\bFLAGS\s*\(([^)]*)\)", part[0], re.I)
-        flags = flags_match[1].lower().split() if flags_match else []
-        if delivered is None:
-            raise ValueError("Missing IMAP history delivery time")
-        if b"\\deleted" in flags or (request.since is not None and delivered.timestamp() < request.since):
-            continue
-        row = parse_rfc822(part[1], max_body_chars=request.max_body_chars)
-        row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",
-                   imap_uidvalidity=validity, internal_date=row["internal_date"] or delivered,
-                   is_read=b"\\seen" in flags, is_flagged=b"\\flagged" in flags)
-        page.rows.append(row)
+        # A mail the server refuses to return, or one that cannot be parsed, only leaves itself
+        # out. A lost connection or a command the server rejects as such (BAD) ends the page.
+        with one_mail(page.skipped):
+            data = _history_mail(connection, uid)
+            part = _message_part(data)
+            if part is None:
+                continue  # expunged after SEARCH
+            if not re.search(rb"\bUID\s+" + str(uid).encode() + rb"\b", part[0], re.I):
+                raise ValueError("Unexpected IMAP history UID")
+            delivered = _internal_date(data)
+            flags_match = re.search(rb"\bFLAGS\s*\(([^)]*)\)", part[0], re.I)
+            flags = flags_match[1].lower().split() if flags_match else []
+            if delivered is None:
+                raise ValueError("Missing IMAP history delivery time")
+            if b"\\deleted" in flags or (request.since is not None and delivered.timestamp() < request.since):
+                continue
+            row = parse_rfc822(part[1], max_body_chars=request.max_body_chars)
+            row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",
+                       imap_uidvalidity=validity, internal_date=row["internal_date"] or delivered,
+                       is_read=b"\\seen" in flags, is_flagged=b"\\flagged" in flags)
+            if request.folder != "INBOX":
+                # A mail outside the inbox is compared with stored rows: an archive copy with the row
+                # that lost its ID, and both with rows of an earlier generation of the mailbox.
+                row[message_access.EARLIER_TEXTS] = earlier_texts(part[1], max_body_chars=request.max_body_chars)
+            page.rows.append(row)
     return page
+
+
+def _history_mail(connection, uid: int) -> list:
+    """The answer to the FETCH of one mail of a history page.
+
+    A ``NO`` to this command is that mail's failure, and the page goes on without it
+    (`one_mail`), unless it speaks of the server, the account or the mailbox: it carries a
+    response code (``[UNAVAILABLE]``, ``[SERVERBUG]``, ...) or the wording of a limit, or the
+    server refuses the flags of the same mail as well. Such a ``NO`` ends the page like a lost
+    connection, and the page is read again later.
+    """
+    status, data = connection.uid("fetch", str(uid), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+    if status == "OK":
+        return data
+    said = b" ".join(line for line in data or [] if isinstance(line, bytes)).decode("ascii", "replace").upper()
+    if "[" in said or any(word in said for word in _LIMIT_WORDS):
+        raise imaplib.IMAP4.error("IMAP history fetch refused by the server")
+    # A server that answers nothing for this mailbox any more refuses this read too.
+    if connection.uid("fetch", str(uid), "(UID FLAGS)")[0] != "OK":
+        raise imaplib.IMAP4.error("IMAP history fetch refused by the server")
+    raise FetchRefused
+
+
+class FetchRefused(Exception):
+    """The server answered the FETCH of one mail with a plain ``NO``."""
 
 
 async def fetch_history(account: MailAccount, request: HistoryRequest, inbox_cursor: str, watermark: str) -> HistoryPage:
@@ -476,3 +623,70 @@ async def fetch_history(account: MailAccount, request: HistoryRequest, inbox_cur
         return await asyncio.to_thread(read)
     finally:
         cancelled.set()
+
+
+def _item_uid(item: bytes) -> str:
+    """The UID one item of a FETCH answer names. Raises for an item that names none."""
+    match = re.search(rb"\bUID\s+(\d+)", item, re.I)
+    if match is None:
+        raise ValueError("IMAP FETCH item without a UID")
+    return match[1].decode()
+
+
+def _gone(connection, folder: str, uids: list[str]) -> set[str]:
+    """Which of these loaded UIDs the mailbox no longer holds, from one FLAGS range read.
+
+    Only presence counts. A mail flagged ``\\Deleted`` still exists and can be restored, so
+    only an expunged UID is gone, and the flags themselves are not read: an item that names
+    its UID stands for a mail that exists, also when the server left its FLAGS out. An item
+    that names no UID cannot be placed (`one_mail`), and a UID missing from the answer may be
+    the mail it stands for. Such an answer proves no mail gone: every row of the batch stays,
+    a log line counts those items, and the next check asks again. A refused range read fails
+    the check.
+    """
+    from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
+
+    try:
+        mailbox = _folder(folder, _ok(connection.list('""', '"*"')))
+    except ActionUnsupportedError:
+        return set()  # Without a recognized mailbox nothing is proven.
+    _ok(connection.select(_quoted(mailbox), readonly=True))
+    prefix = _uidvalidity(connection) + ":"
+    # The UID of another generation names no mail here, so nothing is proven for its row. The
+    # scan replaces such a row when it stores the mail again.
+    wanted = sorted(int(uid.removeprefix(prefix)) for uid in uids
+                    if uid.startswith(prefix) and uid.removeprefix(prefix).isdigit())
+    if not wanted:
+        return set()
+    status, data = connection.uid("fetch", f"{wanted[0]}:{wanted[-1]}", "(FLAGS)")
+    if status != "OK":
+        raise RuntimeError("IMAP flags fetch failed")
+    present: set[str] = set()
+    unplaced: list[str] = []
+    for entry in data or []:
+        item = entry[0] if isinstance(entry, tuple) else entry
+        if isinstance(item, bytes):
+            with one_mail(unplaced):
+                present.add(_item_uid(item))
+    if unplaced:
+        logger.warning("IMAP history: FLAGS answer with items that name no UID proves no mail gone (%d)", len(unplaced))
+        return set()
+    return {f"{prefix}{uid}" for uid in wanted if str(uid) not in present}
+
+
+async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
+    """Which of these loaded archive or sent UIDs the mailbox no longer holds (`_gone`)."""
+    credentials = await service.load_credentials(account)
+    host = credentials["imap_host"]
+    await transport.check_mail_host(host)
+    password = await service.imap_password(credentials)
+
+    def read():
+        connection = transport.open_imap(host, int(credentials.get("imap_port", 993)))
+        try:
+            connection.login(account.email_address, password)
+            return _gone(connection, folder, uids)
+        finally:
+            _logout(connection)
+
+    return await asyncio.to_thread(read)

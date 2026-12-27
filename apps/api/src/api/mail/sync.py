@@ -399,6 +399,9 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
     if changes.imap_hidden or changes.imap_retired:
         await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired)
         moved.difference_update(changes.imap_hidden)
+    if changes.deleted:
+        # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
+        await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, changes.deleted)
     if label_folders:
         upserts = [row for row in upserts if row["provider_uid"] not in moved]
         # A refused mail is no evidence for a move: its row stays in the folder it is stored in.
@@ -458,6 +461,7 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
         raise _RefusedMails(found)
     changes.upserts = [row for row in upserts if row["provider_uid"] not in refused]
     known.update(restored_ids)
+    archived: list[str] = []
     for uid in set(changes.read_updates) | set(changes.flag_updates) | moved:
         if uid not in known:
             continue
@@ -478,6 +482,11 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
             if connector:
                 updates["connector_labels"] = True
             await message_access.set_state(known[uid], **updates, session=session)
+            if "folder" in updates:
+                archived.append(known[uid])
+    for message_id in archived:
+        # The history scan may hold this mail's archive copy as a row of its own.
+        await message_access.absorb_loaded_copies(session, message_id)
     if imap_reset and changes.upserts:
         await mail_rule_run.record_imap_rebuild(session, account_id, imap_validity)
     if initial_import_id:
@@ -584,5 +593,6 @@ async def _apply_bodies(stale, found, now, *, session=None):
             # Gone or not this mail: the stored text stays and the row is not asked for again.
             await message_access.set_body(message.id, body_version=BODY_VERSION, drop_insight=outdated, **transaction)
         else:
-            await message_access.set_body(message.id, body_version=BODY_VERSION, body_text=text, snippet=parsed["snippet"], drop_insight=outdated, **transaction)
+            await message_access.set_body(message.id, body_version=BODY_VERSION, body_text=text, snippet=parsed["snippet"],
+                                          body_complete=parsed.get("body_complete", False), drop_insight=outdated, **transaction)
     return dropped
