@@ -9,13 +9,13 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from api.mail import agent_tools, backfill, service
 from db import engine
 from db.accessors import mail_account, mail_message, mail_rule, mail_sync_state, notification_settings
 from db.models.mail_job import MailJob
-from db.models.mail_message import IMAP_RETIRED
+from db.models.mail_message import IMAP_RETIRED, MailMessage
 from db.models.notification import Notification
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
@@ -1020,8 +1020,10 @@ def test_archive_copy_is_found_beside_the_inbox_copy_and_after_that_copy_is_gone
         async with mail_message.writing() as session:
             await mail_message.insert_history(session, account.id, [again], imap=imap, body_version=1)
         assert [m.id for m in await mail_message.list_page(folder="ARCHIVE", query="Contract")] == [moved.id]
-        # The inbox row is deleted for good: the loaded archive copy stays.
-        assert await mail_message.delete_message(deleted.id)
+        # Only the confirmed trash identity can be deleted. Its loaded archive copy stays.
+        assert not await mail_message.delete_message(deleted)
+        trash = await mail_message.set_state(deleted.id, folder="TRASH")
+        assert await mail_message.delete_message(trash)
         found = await mail_message.list_page(folder="ARCHIVE", query="Receipt")
         assert len(found) == 1 and found[0].backfilled
         assert not await mail_message.list_page(folder="INBOX")
@@ -1481,6 +1483,39 @@ def test_page_that_keeps_failing_waits_longer_while_the_account_stays_signed_in(
         assert waits[0] >= 300 and waits[1] >= 600 and waits[2] >= 1200
         # The other folder loaded pages in every wait.
         assert [later[1] > earlier[1] for earlier, later in zip(attempts, attempts[1:])] == [True] * 3
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+def test_permanent_delete_rechecks_locked_trash_identity(pg_db, monkeypatch):
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2",
+                                                    email_address="owner@example.test")
+        trash = await mail_message.upsert_message(account_id=account.id, folder="TRASH", provider_uid="original")
+        fenced = asyncio.Event()
+        original_fence = mail_sync_state.fence_folder_change
+
+        async def observe_fence(session, account_id):
+            result = await original_fence(session, account_id)
+            fenced.set()
+            return result
+
+        monkeypatch.setattr(mail_sync_state, "fence_folder_change", observe_fence)
+        async with engine.get_session_maker().begin() as session:
+            # Change the provider identity while keeping the local ID and trash membership.
+            await session.execute(update(MailMessage).where(MailMessage.id == trash.id)
+                                  .values(provider_uid="replacement"))
+            deletion = asyncio.create_task(mail_message.delete_message(trash))
+            await asyncio.wait_for(fenced.wait(), 5)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(deletion), 0.1)
+
+        assert not await asyncio.wait_for(deletion, 5)
+        current = await mail_message.get_message(trash.id)
+        assert current.folder == "TRASH" and current.provider_uid == "replacement"
+        assert await mail_message.delete_message(current)
+        assert await mail_message.get_message(trash.id) is None
         await engine.dispose_engine()
 
     asyncio.run(run())

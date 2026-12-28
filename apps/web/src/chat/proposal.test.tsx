@@ -83,6 +83,28 @@ test('an unavailable history keeps the card locked until a status retry finds it
   fireEvent.click(retry)
   await waitFor(() => expect(button.disabled).toBe(false))
   expect(loadHistory).toHaveBeenCalledTimes(2)
+  expect(screen.getByText(de.proposal.statusUnchanged)).toBeTruthy()
+})
+
+test.each(['done', 'partial'])('a later history refetch recovers %s after a failed status check', async status => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
+  const settled = message(status, { done: 1, undo_action_ids: ['archive'] })
+  const loadHistory = mock(async () => [settled]).mockRejectedValueOnce(new TypeError('Network error'))
+  const clock = steppedClock(CLAIMED)
+  const client = setup(message(), clock, loadHistory)
+  const invalidate = spyOn(client, 'invalidateQueries')
+  fireEvent.click(await screen.findByRole('button', { name: '2 abbestellen und archivieren' }))
+  const retry = await screen.findByRole('button', { name: de.proposal.retryStatusCheck })
+
+  // Optimistic cache updates cannot settle an unknown outcome.
+  act(() => { client.setQueryData(['history', 'c'], [message()]) })
+  expect(retry.isConnected).toBe(true)
+  await clock.advance(3_000)
+  expect(await screen.findByRole('button', { name: de.proposal.undo })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.proposal.retryStatusCheck })).toBeNull()
+  expect(document.activeElement?.classList.contains('le-proposal-outcome')).toBe(true)
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['messages'] })
+  expect(confirm).toHaveBeenCalledTimes(1)
 })
 
 test('a coded confirmation refusal keeps its message and leaves the card usable', async () => {
@@ -390,7 +412,7 @@ test('running proposal refreshes history at most twenty times and clears its tim
     act(callback)
   }
   expect(invalidate).toHaveBeenCalledTimes(20)
-  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history', 'c'] })
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history', 'c'] }, { cancelRefetch: false })
   expect(timers.size).toBe(0)
   view.unmount()
   const second = render(card(message('running')))
@@ -1672,12 +1694,18 @@ test('app destination card disables the action when the destination is gone from
 })
 
 test.each([
-  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'done' },
-  { kind: 'label', inventory: 'provider-labels', button: 'Label anlegen', status: 'done' },
-  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'failed' },
-] as const)('creation of a $kind with status $status refreshes only the relevant inventory on success', async ({ kind, inventory, button, status }) => {
+  { action: 'create', proposalKind: 'provider_destination', kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'done' },
+  { action: 'create', proposalKind: 'provider_destination', kind: 'label', inventory: 'provider-labels', button: 'Label anlegen', status: 'done' },
+  { action: 'create', proposalKind: 'provider_destination', kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'failed' },
+  { action: 'rename', proposalKind: 'provider_destination_rename', kind: 'folder', inventory: 'provider-folders', button: 'Umbenennen', status: 'done' },
+  { action: 'delete', proposalKind: 'provider_destination_delete', kind: 'folder', inventory: 'provider-folders', button: 'Löschen', status: 'done' },
+  { action: 'delete', proposalKind: 'provider_destination_delete', kind: 'folder', inventory: 'provider-folders', button: 'Löschen', status: 'failed' },
+] as const)('$action of a $kind with status $status refreshes only the relevant inventory on success', async ({ action, proposalKind, kind, inventory, button, status }) => {
   const initial = message()
-  initial.proposal = { kind: 'provider_destination', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Projects', kind } }
+  initial.proposal = {
+    kind: proposalKind, reason: '', items: [],
+    provider_destination: { account_id: 'a', name: 'Projects', kind, action, new_name: action === 'rename' ? 'Archive' : undefined },
+  }
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
     ...initial, proposal_status: status, proposal: { ...initial.proposal, result: { done: status === 'done' ? 1 : 0 } },
@@ -1692,6 +1720,28 @@ test.each([
   expect(client.getQueryState(key)?.isInvalidated).toBe(status === 'done')
   expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
   expect(client.getQueryState(otherInventory)?.isInvalidated).toBe(false)
+})
+
+test('a folder creation that settles in history refreshes its account picker', async () => {
+  const initial = message()
+  initial.proposal = { kind: 'provider_destination', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Projects', kind: 'folder' } }
+  const clock = steppedClock(CLAIMED)
+  let stored = runningCard({ proposal: initial.proposal })
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
+  spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: stored } as never)
+  const client = setup(initial, clock, async () => [stored])
+  const key = ['provider-folders', 'a']
+  client.setQueryData(key, [])
+  client.setQueryData(['provider-folders', 'b'], [])
+  fireEvent.click(await screen.findByRole('button', { name: 'Ordner anlegen' }))
+  await screen.findByText('Wird ausgeführt …')
+  expect(client.getQueryState(key)?.isInvalidated).toBe(false)
+
+  stored = { ...stored, proposal_status: 'done' }
+  await clock.advance(3_000)
+  await screen.findByText(de.proposal.providerDestination.doneFolder('Projects'))
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+  expect(client.getQueryState(['provider-folders', 'b'])?.isInvalidated).toBe(false)
 })
 
 test('provider destination rename card names account, current and new name', async () => {
@@ -1856,18 +1906,27 @@ test('a permanent delete card warns it cannot be undone, confirms in danger tone
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })
 
-test('an empty trash card lists every trash mail and confirms the permanent emptying', async () => {
+test('a trash card confirms only the selected indexed mail', async () => {
   const initial = trashDeleteCard('empty_trash')
-  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 2, undo_action_ids: [] } } } })) as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done', proposal: { ...initial.proposal, result: { done: 1, undo_action_ids: [] } } } })) as never)
   setup(initial)
-  expect(await screen.findByText('Papierkorb mit 2 Mails leeren?')).toBeTruthy()
+  expect(await screen.findByText('2 Mails aus dem Papierkorb endgültig löschen?')).toBeTruthy()
   expect(screen.getByText('Endgültiges Löschen lässt sich nicht rückgängig machen.')).toBeTruthy()
-  const button = screen.getByRole('button', { name: 'Papierkorb endgültig leeren' }) as HTMLButtonElement
+  const button = screen.getByRole('button', { name: 'Auswahl endgültig löschen' }) as HTMLButtonElement
   expect(button.className).toContain('le-btn--danger')
+  fireEvent.click(screen.getByRole('checkbox', { name: /Beta/ }))
   fireEvent.click(button)
-  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a', 'b'], body: undefined, acknowledge: 'empty_trash' }, throwOnError: true }))
-  expect(await screen.findByText('Papierkorb geleert, 2 Mails endgültig gelöscht.')).toBeTruthy()
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: ['a'], body: undefined, acknowledge: 'empty_trash' }, throwOnError: true }))
+  expect(await screen.findByText('1 Mail endgültig gelöscht. Im Papierkorb können noch Mails liegen.')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+})
+
+test('a partial trash card distinguishes confirmed and unconfirmed deletions', async () => {
+  setup(trashDeleteCard('empty_trash', 'partial', {
+    done: 1, failed: [{ id: 'b', code: 'delete_unconfirmed', outcome: 'unconfirmed' }],
+  }))
+  expect(await screen.findByText('1 Mail endgültig gelöscht. Bei 1 Mail ist offen, ob sie gelöscht wurde. Im Papierkorb können noch Mails liegen.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Auswahl endgültig löschen' })).toBeNull()
 })
 
 test('a settled delete card from history shows the result without an undo button', async () => {
@@ -1878,12 +1937,14 @@ test('a settled delete card from history shows the result without an undo button
 
 test('a Gmail trash card reports a refused confirmation when the account loses full access', async () => {
   const initial = trashDeleteCard('empty_trash')
-  const failed = { ...initial, proposal_status: 'failed', proposal: { ...initial.proposal,
-    result: { done: 0, failed: [{ id: 'a', code: 'provider_action_unsupported' }, { id: 'b', code: 'provider_action_unsupported' }] } } }
-  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: failed } as never)
-  setup(initial)
-  fireEvent.click(await screen.findByRole('button', { name: 'Papierkorb endgültig leeren' }))
+  const failed = trashDeleteCard('empty_trash', 'failed', {
+    done: 0, failed: [{ id: 'a', code: 'provider_action_unsupported' }, { id: 'b', code: 'provider_action_unsupported' }],
+  })
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue({ detail: { code: 'provider_action_unsupported' } })
+  setup(initial, undefined, async () => [confirm.mock.calls.length ? failed : initial])
+  fireEvent.click(await screen.findByRole('button', { name: 'Auswahl endgültig löschen' }))
   expect(await screen.findByText('Endgültiges Löschen ist für dieses Konto nicht verfügbar.')).toBeTruthy()
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Auswahl endgültig löschen' })).toBeNull())
   expect(confirm).toHaveBeenCalledTimes(1)
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
 })

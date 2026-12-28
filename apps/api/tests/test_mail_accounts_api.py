@@ -274,7 +274,7 @@ def test_provider_folders_provider_failure_still_lists_stored_folders(client, fa
     monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
     r = client.get(f'{BASE}/{row.id}/provider-folders')
     assert r.status_code == 200
-    assert r.json() == [{'key': 'PROVIDER:kept', 'name': 'kept'}]
+    assert r.json() == [{'key': 'PROVIDER:kept', 'name': ''}]
     assert 'private host name' not in r.text
 
 
@@ -288,36 +288,45 @@ def test_provider_folders_discovery_timeout_still_lists_stored_folders(client, f
     monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
     r = client.get(f'{BASE}/{row.id}/provider-folders')
     assert r.status_code == 200
-    assert r.json() == [{'key': 'PROVIDER:kept', 'name': 'kept'}]
+    assert r.json() == [{'key': 'PROVIDER:kept', 'name': ''}]
 
 
 
-def test_outlook_timeout_keeps_discovered_and_confirmed_move_names(client, fake_store, monkeypatch):
+def test_imap_discovery_failure_decodes_the_indexed_mailbox_name(client, fake_store, monkeypatch):
+    row = MailAccount(provider="imap", auth_type="imap_password", email_address="w@example.test")
+    fake_store.accounts[row.id] = row
+    key = "PROVIDER:Projekte/M&APw-nchen"
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder=key)
+    backend = Mock()
+    backend.list_folders = AsyncMock(side_effect=asyncio.TimeoutError())
+    monkeypatch.setattr(action_backends, "folder_backend", Mock(return_value=backend))
+    response = client.get(f"{BASE}/{row.id}/provider-folders")
+    assert response.status_code == 200
+    assert response.json() == [{"key": key, "name": "Projekte/München"}]
+
+
+def test_outlook_folder_list_uses_live_names_and_keeps_legacy_mail_reachable(client, fake_store, monkeypatch):
     row = provider_account(fake_store)
-    other = provider_account(fake_store)
     fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder="PROVIDER:graph-1")
     fake_store.messages["m2"] = MailMessage(id="m2", account_id=row.id, provider_uid="2", folder="PROVIDER:graph-2")
-    for action in [
-        MailAction(message_id="m2", account_id=row.id, kind="move",
-                   previous_json='{"moved_to":"PROVIDER:graph-2","moved_to_name":"Invoices/May"}'),
-        MailAction(message_id="m3", account_id=other.id, kind="move",
-                   previous_json='{"moved_to":"PROVIDER:graph-2","moved_to_name":"Other account"}'),
-    ]:
-        fake_store.actions[action.id] = action
+    action = MailAction(message_id="m2", account_id=row.id, kind="move",
+                        previous_json='{"moved_to":"PROVIDER:graph-2","moved_to_name":"Old name"}')
+    fake_store.actions[action.id] = action
     backend = Mock()
     backend.list_folders = AsyncMock(side_effect=[
-        [ProviderFolder(id="graph-1", name="Invoices/April"), ProviderFolder(id="empty", name="Empty")],
+        [ProviderFolder(id="graph-1", name="April")],
+        [ProviderFolder(id="graph-1", name="May")],
         httpx.ReadTimeout("test-only"),
     ])
     monkeypatch.setattr(action_backends, "folder_backend", Mock(return_value=backend))
     url = f"{BASE}/{row.id}/provider-folders"
-    assert client.get(url).status_code == 200
-    response = client.get(url)
-    assert response.status_code == 200
-    assert response.json() == [
-        {"key": "PROVIDER:graph-1", "name": "Invoices/April"},
-        {"key": "PROVIDER:graph-2", "name": "Invoices/May"},
-    ]
+    for name in ("April", "May", ""):
+        response = client.get(url)
+        assert response.status_code == 200
+        assert response.json() == [
+            {"key": "PROVIDER:graph-1", "name": name},
+            {"key": "PROVIDER:graph-2", "name": ""},
+        ]
 
 
 def test_provider_folders_discovery_failure_without_stored_folders_is_empty(client, fake_store, monkeypatch):

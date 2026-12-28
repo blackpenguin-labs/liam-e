@@ -195,7 +195,7 @@ class DestinationDelete(BaseModel):
 class ItemProblem(BaseModel):
     id: str
     code: str
-    outcome: Literal["reconciled", "partial"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    outcome: Literal["reconciled", "partial", "unconfirmed"] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ManualStep(BaseModel):
@@ -923,6 +923,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail("action_unsupported")
     except write_result.PermissionMissing as error:
         fail(error.code)
+    except actions.ActionDeleteUnconfirmedError:
+        result.failed.append(ItemProblem(id=item.id, code="delete_unconfirmed", outcome="unconfirmed"))
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
     except actions.ActionUndoUnconfirmedError:
@@ -1281,7 +1283,7 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
             elif destination.action == "rename":
                 await action_capabilities.require_action(account, "rename_destination")
                 assert destination.new_name is not None
-                if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+                if provider_destinations.name_taken(await provider_destinations.rename_names(account, destination), destination.new_name):
                     raise DestinationExistsError(destination.new_name)
                 renamed = await provider_destinations.rename_destination(account, destination)
                 destination.id = renamed.id  # name stays the original, new_name carries the new one
@@ -1865,7 +1867,11 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     recorded: set[str] = set()
 
     def outcome() -> str:
-        return "done" if not result.failed else "partial" if result.done or result.manual else "failed"
+        if not result.failed:
+            return "done"
+        if result.done or result.manual or any(item.outcome == "unconfirmed" for item in result.failed):
+            return "partial"
+        return "failed"
 
     async def settle() -> ChatMessage | None:
         stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)

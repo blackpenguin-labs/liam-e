@@ -1170,6 +1170,12 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   sends excerpts of indexed sent mail. Existing active values are shown in place of new suggestions.
   Suggestions can be edited, start unchecked and are saved with „Auswahl als Präferenzen speichern“.
   The section explains that saving does not enable preference use and links to its settings.
+  „Skills“ and „Routinen“ (approved on 2026-12-27) name the model recipient before „Skills und
+  Routinen vorschlagen“ sends a bounded summary of indexed mail (sender groups, counts, newsletter
+  share, sample subjects) and the app language to propose custom skills and read-only routines. Existing skills and routines with the
+  same name are omitted. Every suggestion shows its full editable instructions (and command,
+  description, tools and steps for skills; schedule and time zone for routines), starts unchecked,
+  and creates only checked entries through `skill_create` and `routine_create`.
 - „Benachrichtigungen“ (`/settings/notifications`, approved in #468) is about the device the page
   is open on. While off it shows „Auf diesem Gerät ausgeschaltet.“ and the primary button „Auf
   diesem Gerät einschalten“. It is a button, not a switch: the browser asks for permission only as
@@ -1305,6 +1311,8 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | setup | `/settings/setup` | Mailkonten für die Auswertung | Mail accounts to analyse |
 | setup | `/settings/setup` | Vorschläge für deine Ablage | Filing suggestions |
 | setup | `/settings/setup` | Präferenzen | Preferences |
+| setup | `/settings/setup` | Skills | Skills |
+| setup | `/settings/setup` | Routinen | Routines |
 | folders | `/settings/folders` | Ordner und Labels | Folders and labels |
 | rules | `/settings/rules` | Mailregeln | Mail rules |
 | rules | `/settings/rules/new` | Neue Regel | New rule |

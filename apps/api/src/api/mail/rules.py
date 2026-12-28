@@ -70,12 +70,16 @@ async def prepare_rule_run(rule_id: str, expected_version: int, message_id: str,
 
     message = await mail_message.get_message(message_id)
     if message is None:
-        raise LookupError("Message not found")
+        raise mail_rule_run.RuleGone("Message not found")
     run, _ = await mail_rule_run.create_once(rule_id, expected_version, message.id, message.account_id)
     return await mail_rule_run.prepare(run.id, matches, snapshot=snapshot)
 
 
-async def dispatch_rule_run(run, *, recover: bool = False):
+class DestinationLookupFailed(Exception):
+    """The live inventory could not be read before dispatch."""
+
+
+async def dispatch_rule_run(run, *, recover: bool = False, final_attempt: bool = False):
     """Dispatch supported provider actions at most once for a prepared run."""
     from fastapi import HTTPException
     from db.accessors import mail_account, mail_rule, mail_rule_run
@@ -83,6 +87,7 @@ async def dispatch_rule_run(run, *, recover: bool = False):
 
     if run.status not in {"local_done", "unknown"}:
         return run
+    lookup_failed = False
     states = json.loads(run.provider_results_json)
     rule = await mail_rule.get(run.rule_id)
     for kind, state in states.items():
@@ -108,16 +113,22 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             # Resolve the stored destination against the live inventory before anything is sent:
             # a missing folder or label is a proven skip, never an uncertain result.
             try:
-                await actions.resolve_rule_destination(rule, account)
-            except Exception:
+                destination = await actions.resolve_rule_destination(rule, account)
+            except actions.ActionUnsupportedError:
                 run, _ = await mail_rule_run.record_action(run.id, kind, expected="pending", result="skipped_unsupported")
+                continue
+            except Exception:
+                lookup_failed = True
+                if final_attempt:
+                    run, _ = await mail_rule_run.record_action(
+                        run.id, kind, expected="pending", result="skipped_inventory")
                 continue
         run, claimed = await mail_rule_run.record_action(run.id, kind, expected="pending", result="dispatching")
         if not claimed:
             continue
         try:
             if kind in ("move", "label"):
-                await actions.apply_rule_destination(run.message_id, rule, account, kind)
+                await actions.apply_rule_destination(run.message_id, destination, account)
             else:
                 await actions.apply_action(run.message_id, kind)
         except actions.ActionUnsupportedError:
@@ -134,6 +145,8 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result="unknown")
         else:
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result="done")
+    if lookup_failed:
+        raise DestinationLookupFailed()
     return run
 
 

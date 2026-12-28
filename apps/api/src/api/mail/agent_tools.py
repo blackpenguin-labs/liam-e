@@ -59,6 +59,7 @@ class TurnContext:
     # The mail action kinds propose_action offers in this turn, for follow-up steps.
     step_action_kinds: frozenset[str] | None = field(default=None, init=False)
     newsletter_views: list[newsletters.NewsletterView] = field(default_factory=list, init=False)
+    newsletter_names: dict[tuple[str, str], str] = field(default_factory=dict, init=False)
     folder_lists: dict[str, list[provider_folders.ProviderFolder]] = field(default_factory=dict, init=False)
 
     @property
@@ -118,6 +119,10 @@ _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re
 _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bfile\b|ablegen|zuordnen', re.IGNORECASE)
 
 
+_DELETE_STEP = re.compile(r'lösch|delete', re.IGNORECASE)
+_DESTINATION_WORDS = re.compile(r'ordner|\bfolders?\b|\blabel', re.IGNORECASE)
+_DESTINATION_DELETE_TOOLS = {'propose_destination_delete', 'propose_provider_destination_delete'}
+
 _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
 
 # A rule proposal needs the owner's own mention of a rule in the current stored user message
@@ -159,6 +164,8 @@ def _step_fits_tool(text: str, tool: str) -> bool:
         # Archive, delete and spam act on the provider through propose_action; propose_filing only
         # moves mail into app folders and labels.
         writers = {'propose_action'} if _PROVIDER_WRITE.search(text) else {'propose_action', 'propose_filing'}
+        if _DELETE_STEP.search(text) and _DESTINATION_WORDS.search(text):
+            writers.update(_DESTINATION_DELETE_TOOLS)
         if tool not in writers:
             return False
     if _WRITE_STEP.search(text):
@@ -961,7 +968,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except ValidationError:
             return result({'error': 'destination_invalid'})
         if destination.action == 'rename':
-            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+            try:
+                existing = await provider_destinations.rename_names(account, destination)
+            except HTTPException as error:
+                return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
+            except Exception:
+                return result({'error': 'provider_destinations_unavailable'})
+            if provider_destinations.name_taken(existing, destination.new_name):
                 return result({'error': 'provider_destination_exists', 'name': destination.new_name})
         else:
             try:
@@ -1114,15 +1127,31 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        rows, more, unchecked = await newsletters.newsletter_report(scope, arguments.get('sender'))
+        query = arguments.get('sender')
+        rows, more, unchecked = await newsletters.newsletter_report(scope, query)
         views = [view for _, view in rows]
-        if arguments.get('sender'):
+        names = {(view.account_id, view.address): sender.display_name for sender, view in rows}
+        if isinstance(query, str) and query.strip():
             # A narrowed follow-up leads the turn's list with its fresh entries instead of
-            # replacing it, within the same limit.
-            fresh = {(view.account_id, view.address) for view in views}
-            views += [v for v in ctx.newsletter_views if (v.account_id, v.address) not in fresh]
+            # replacing it, within the same limit. Shown entries that match the query but
+            # are no longer returned when every matching candidate was checked are dropped.
+            fresh = set(names)
+            complete = not more and not unchecked
+            for v in ctx.newsletter_views:
+                key = (v.account_id, v.address)
+                if key in fresh:
+                    continue
+                display_name = ctx.newsletter_names.get(key, '')
+                if complete and newsletters.matches_sender_query(v.address, display_name, query):
+                    continue
+                views.append(v)
+                if key in ctx.newsletter_names:
+                    names[key] = display_name
             del views[newsletters.CHAT_LIST_LIMIT:]
         ctx.newsletter_views = views
+        ctx.newsletter_names = {
+            key: names[key] for view in views if (key := (view.account_id, view.address)) in names
+        }
         return result({'more_senders': more, 'unchecked_senders': unchecked, 'untrusted_senders': [
             dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
                  last_read_at=s.last_read_at, method=s.method, **view.model_dump())

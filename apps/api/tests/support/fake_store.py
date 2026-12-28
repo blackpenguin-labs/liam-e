@@ -276,7 +276,7 @@ class FakeStore:
                 job.run_after = now
 
         @asynccontextmanager
-        async def writing():
+        async def writing(*, account_id=None):
             yield None
 
         self.queue_insights_failure = None
@@ -393,16 +393,32 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "absorb_loaded_copies", no_loaded_copies)
         monkeypatch.setattr(mail_message, "drop_gone", no_loaded_copies)
 
-        async def delete_message(message_id):
-            """The permanent delete's index removal: row plus its per-message undo and insight rows."""
-            if message_id not in self.messages:
-                return False
+        def remove_message_rows(message_id):
             del self.messages[message_id]
             self.actions = {key: row for key, row in self.actions.items() if row.message_id != message_id}
             self.insights.pop(message_id, None)
+
+        async def delete_message(message):
+            """Remove only the trash identity the provider confirmed."""
+            message_id = message.id
+            current = self.messages.get(message_id)
+            if current is None or (current.account_id, current.folder, current.provider_uid) != (
+                message.account_id, "TRASH", message.provider_uid
+            ):
+                return False
+            remove_message_rows(message_id)
             return True
 
         monkeypatch.setattr(mail_message, "delete_message", delete_message)
+
+        async def delete_folder(account_id, folder, *, provider_deleted):
+            assert provider_deleted
+            ids = [row.id for row in self.messages.values() if row.account_id == account_id and row.folder == folder]
+            for message_id in ids:
+                remove_message_rows(message_id)
+            return len(ids)
+
+        monkeypatch.setattr(mail_message, "delete_folder", delete_folder)
 
         async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None):
             """The indexed PROVIDER: keys follow a renamed mailbox."""
@@ -434,7 +450,6 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "count_unread", self.count_unread)
         monkeypatch.setattr(mail_message, "count_for_account", self.count_for_account)
         monkeypatch.setattr(mail_message, "stored_provider_folders", self.stored_provider_folders)
-        monkeypatch.setattr(mail_action, "provider_move_names", self.provider_move_names)
         async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
             return []
         monkeypatch.setattr(mail_message, "newsletter_senders", newsletter_senders)
@@ -476,7 +491,7 @@ class FakeStore:
         return validity if validity.isdigit() and position.partition(":")[0].isdigit() else None
 
     @asynccontextmanager
-    async def sync_transaction(self, account_id, previous, *, verified, connector=True):
+    async def sync_transaction(self, account_id, previous, *, verified):
         yield None, self.states[account_id]
 
     @asynccontextmanager
@@ -588,16 +603,6 @@ class FakeStore:
 
     async def count_for_account(self, account_id):
         return sum(row.account_id == account_id for row in self.messages.values())
-
-    async def provider_move_names(self, account_id, keys):
-        names = {}
-        for action in sorted(self.actions.values(), key=lambda row: (row.created_at, row.id)):
-            if action.account_id == account_id and action.kind == "move":
-                previous = json.loads(action.previous_json)
-                key, name = previous.get("moved_to"), previous.get("moved_to_name")
-                if key in keys and name:
-                    names[key] = name
-        return names
 
     async def stored_provider_folders(self, account_id, session=None):
         return sorted({row.folder for row in self.messages.values()

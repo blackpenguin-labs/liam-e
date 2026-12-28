@@ -90,10 +90,13 @@ IMAP what lies above a system mailbox follows the hierarchy delimiter of that ma
 mailbox in several rows, a role on any of them makes it a system folder, and an ordinary one is
 offered once. On Graph the walk for rename and delete asks for hidden folders as well
 (`includeHiddenFolders=true`), because a well-known folder can be hidden. A hidden folder, and
-any folder below one, only protects its ancestors and is never offered itself. All of this
-assumes well-formed provider answers; answers that leave a folder's place open (a `LIST` row
-that cannot be read with certainty, a missing Graph `childFolderCount`, a well-known folder the
-walk places elsewhere than its own answer) are not refused yet (#587). These restrictions leave
+any folder below one, only protects its ancestors and is never offered itself. Rename and
+delete require a reliable hierarchy. An ambiguous IMAP `LIST` row, invalid Graph folder count,
+incomplete Graph listing or disagreement between a Graph system folder's alias and its
+location in the walk blocks the change. The walk accepts extra rows from a listing that
+includes hidden folders. If a well-known folder is missing from the walk, its parent chain
+must end outside the walked hierarchy and message root before any change can proceed.
+These restrictions leave
 reading, moving and duplicate checks unchanged. Their shared `LIST` reader (`imap_mailboxes`)
 now reads `NIL` in any case and keeps parenthesized extension data out of a mailbox name, so
 the checks before and after `RENAME` and `DELETE` read the same names. Permanent deletion and
@@ -142,7 +145,11 @@ live list with the stored keys that already hold indexed mail, so a folder whose
 the limit stays selectable in the web (new moves to it remain refused) while discovery keeps
 not offering it. When live discovery fails for an account that supports folders (timeout or
 provider error), the answer still lists the folders that hold indexed mail, so that mail stays
-reachable from the picker; an account without folder support keeps its 409.
+reachable from the picker. An account without folder support keeps its 409. When Outlook's
+live list has no name for an indexed key, the endpoint returns an empty name and the browser
+gives it a numbered fallback. IMAP keys carry the mailbox name, which the app decodes for display.
+Provider moves keep their original undo format. Undo still reads receipts with the old
+`moved_to_name` field.
 The message detail (`mail_message_get`) never returns a raw `PROVIDER:` key to any caller, agent
 callers included: it reduces the folder to a category (`inbox`, `archive`, `sent`, `trash`, `spam`,
 `named`), which is enough for the reader to hide the actions the backend refuses in a named
@@ -151,7 +158,8 @@ state and the heading, which the desktop list's top bar and the phone header sha
 `mobile` the header shows the selected named folder, not „Posteingang“), offers no archive,
 trash or spam for mail in a named folder
 (the backend refuses them there), and reloads the folder list after a confirmed move and on
-the inbox refresh; read status, star and undo of the move stay available.
+the inbox refresh. A completed provider folder creation, rename or deletion refreshes that
+account's list as well. Read status, star and undo of the move stay available.
 Use the exact path in `propose_action` as `destination`, or in `search_messages` as
 `provider_folder` with that account. Search covers indexed mail only. A missing or ambiguous
 path in the current turn's list stops the proposal before a provider request. Confirmation
@@ -207,14 +215,22 @@ message deletable. At confirmation
 `actions.apply_delete` asks the provider (Gmail own-OAuth `DELETE users.messages/{id}`, Graph
 `permanentDelete`, IMAP `\Deleted` plus `UID EXPUNGE`) and only after the provider confirms
 does `mail_message.delete_message` remove the index row with its insight, undo, filing and label
-rows under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
+rows under the same sync fence. The index removal matches both the trash folder and provider UID
+under a row lock, so a concurrent restore that changed the indexed identity is preserved.
+Deletion records no `MailAction`, so no undo toast can appear. An empty-trash card covers up to
+10,000 indexed messages. It reports the confirmed count and may leave mail in the provider trash.
+If the Graph deletion POST loses its response or returns a 5xx, the card reports the deletion as
+unconfirmed and keeps the index row.
 
 Gmail OAuth requests the full mailbox scope (`https://mail.google.com/`). The `delete` capability
 requires that exact scope in the encrypted OAuth grant. Existing accounts can grant it through
 “Sign in again” on the account page. Without the scope, the account keeps its other capabilities,
 the destructive tools offer no card for that account, and a pending card refuses the affected
-items with `provider_action_unsupported`. The backend also checks the scope on the token it will
-use, after any refresh. The Studio connector reports `delete` as unsupported.
+items with `provider_action_unsupported`. If every selected deletion was refused for that reason,
+the confirmation endpoint returns 409 and the result remains in chat history. Capability reads
+cache the Gmail grant verdict for 30 seconds and discard it after a successful sign-in.
+A database error on a cache miss hides only permanent deletion. The backend also checks the scope on
+the token it will use, after any refresh. The Studio connector reports `delete` as unsupported.
 
 IMAP refuses permanent deletion without UIDPLUS — a
 mailbox-wide `EXPUNGE` could also remove another client's deletions — and also refuses a stored
@@ -237,7 +253,14 @@ known trash name is used only on a plain LIST server and only if that mailbox ca
 but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked`,
 `\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
 `\Trash`, the designation may have been removed, and the deletion is refused; any other flag
-refuses too. The move paths keep their own, weaker name fallback.
+refuses too. Attributes need a backslash and a single ASCII space between entries. The move paths
+keep their own, weaker name fallback. If the server refuses the initial `STORE +FLAGS`, deletion
+fails before expunge. If UID EXPUNGE is refused, IMAP removes a deletion flag added by this attempt
+and verifies the previous flag state. When expunge was attempted and its
+result cannot be verified in the session, a new read-only session checks the same mailbox and
+UIDVALIDITY. A positive absence check settles the deletion when expunge did not return a
+definitive refusal. If the result still cannot be established, the card reports it as unconfirmed
+and keeps the index row. It does not retry the expunge.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action
@@ -326,7 +349,8 @@ date; there is no relevance ranking.
 - **Field boundaries.** Each phrase or multi-part term must match in one field, recipient, Cc
   entry or attachment name. The existing indexes supply candidates. The query checks positions
   inside each value before accepting a positional match. The PostgreSQL query determines whether
-  a term has multiple parts. Separate terms can match in different fields.
+  a term has multiple parts. A code such as `Kunde:AB_12345` stays together when passed
+  to the German parser. Separate terms can match in different fields.
 - **Exclusion.** `-term` applies the whole German word or phrase search to subject, sender and
   body. A query such as `Stromrechnung -Jörg` keeps finding a mail that names Jörg only in Cc.
 - **Stop words.** A term the German dictionary drops (`der`, `und`) is ignored beside other terms
@@ -351,8 +375,9 @@ date; there is no relevance ranking.
   number acts on the hits at the moment of confirmation, as the card says.
 - **Cost.** A selective term or address is answered from the GIN indexes. A term that occurs in
   most mail, which includes most terms of one or two characters, is checked row by row within the
-  account and folder scope. For a phrase or code, the indexes look for its lexemes and the query
-  checks their positions within one value. The body uses its stored vector. If the vector places
+  account and folder scope. For a phrase or code, the indexes look for its lexemes. The query
+  tests the phrase on the indexed vectors first and checks individual values on a hit or when a
+  query lexeme has capped positions in those vectors. The body uses its stored vector. If it places
   a query word at position 16,383, or a missed match could involve a word with all 255 positions
   filled, the query checks parser positions across the full stored text. This also applies to
   excluded phrases. The query checks the body and scalar headers before
@@ -373,6 +398,11 @@ date; there is no relevance ranking.
   The generated migration upgraded the populated table in 41.3 s and downgraded it in 1.2 s.
   The table including TOAST grew from 196.6 to 322.4 MiB. Including indexes, it grew from 241.0
   to 366.8 MiB.
+
+  A separate PostgreSQL 16.16 test counted matches for a two-word quoted phrase across 60,000
+  synthetic mails with bodies of about 2,000 characters. Both words occurred in every body,
+  with 60 adjacent matches. The median of five warm counts was 217 ms before #597, 1,273 ms
+  after #597 and 489 ms with the restored positional fast path.
 - **Parsing before the search.** The server prepares the German version of the query and each
   term in a plain `SELECT`. Recovering alternatives from an oversized run can also ask how the
   server tokenizes non-ASCII characters. Read-only callers such as the agent read facade use a

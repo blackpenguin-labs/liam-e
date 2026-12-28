@@ -6,6 +6,7 @@ import type { RuleIn, SetupDestination, SetupRule, SetupTarget } from '../api/ge
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, Checkbox, Notice, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { SetupAutomations } from './SetupAutomations'
 import { SetupPreferences } from './SetupPreferences'
 
 type Failure = 'invalidName' | 'duplicate' | 'rejected' | 'missingTarget' | 'unknown'
@@ -181,5 +182,6 @@ export function MailSetup() {
     </>)}
   </section>
   <SetupPreferences accounts={accounts} />
+  <SetupAutomations accounts={accounts} />
   </>
 }

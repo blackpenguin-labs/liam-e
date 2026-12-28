@@ -205,3 +205,77 @@ test('a gradient is reduced to a colour the dark appearance can adapt', () => {
   expect(dark).toContain('background-color: rgb(34, 45, 43)')
   expect(buildMailDocument(raw, false, 'Unavailable')).toContain('background-color:white')
 })
+
+test('repeated width declarations ignore invalid fallbacks and respect priority', () => {
+  const invalidFallback = buildMailDocument('<table style="width:50%;width:bogus"><tr><td>A</td></tr></table>', false, 'Unavailable')
+  expect(invalidFallback).toContain('style="width:50%"')
+  expect(invalidFallback).not.toContain('bogus')
+
+  const wideThenBogus = buildMailDocument('<table style="width:600px;width:bogus"><tr><td>A</td></tr></table>', false, 'Unavailable')
+  expect(wideThenBogus).toContain('width:100%;max-width:600px')
+  expect(wideThenBogus).not.toContain('bogus')
+
+  const attrWithBogusStyle = buildMailDocument('<table width="600" style="width:bogus"><tr><td>A</td></tr></table>', false, 'Unavailable')
+  expect(attrWithBogusStyle).toContain('width:100%;max-width:600px')
+  expect(attrWithBogusStyle).not.toContain('width="600"')
+
+  const importantPercent = buildMailDocument('<table style="width:50%!important;width:600px"><tr><td>A</td></tr></table>', false, 'Unavailable')
+  expect(importantPercent).toContain('style="width:50%!important"')
+  expect(importantPercent).not.toContain('600px')
+
+  const importantWide = buildMailDocument('<table style="width:600px!important;width:50%"><tr><td>A</td></tr></table>', false, 'Unavailable')
+  expect(importantWide).toContain('width:100%;max-width:600px')
+  expect(importantWide).not.toContain('50%')
+
+  const capsAndMin = buildMailDocument('<table style="width:600px;max-width:320px!important;max-width:800px;min-width:600px!important;min-width:120px"><tr><td>A</td></tr></table>', false, 'Unavailable')
+  expect(capsAndMin).toContain('width:100%')
+  expect(capsAndMin).toContain('max-width:320px!important')
+  expect(capsAndMin).not.toContain('min-width')
+})
+
+test('long references in nowrap cells can wrap while short nowrap labels stay intact', () => {
+  const longUrl = `https://example.test/${'a'.repeat(60)}`
+  const plainCell = buildMailDocument(`<table><tr><td style="white-space:nowrap">${longUrl}</td><td style="white-space:nowrap">Short label</td></tr></table>`, false, 'Unavailable')
+  expect(plainCell).toContain(`<td style="overflow-wrap:anywhere">${longUrl}</td>`)
+  expect(plainCell).toContain('<td style="white-space:nowrap">Short label</td>')
+
+  const linkedCell = buildMailDocument(`<table><tr><td style="white-space:nowrap"><a href="${longUrl}">${longUrl}</a></td><td style="white-space:nowrap"><a href="${longUrl}">Track order</a></td></tr></table>`, false, 'Unavailable')
+  expect(linkedCell).toContain(`<td><a href="${longUrl}"`)
+  expect(linkedCell).toContain(`<td style="white-space:nowrap"><a href="${longUrl}"`)
+
+  const importantNowrap = buildMailDocument(`<table><tr><td style="white-space:nowrap!important">${longUrl}</td></tr></table>`, false, 'Unavailable')
+  expect(importantNowrap).not.toContain('white-space')
+  expect(importantNowrap).toContain('overflow-wrap:anywhere')
+
+  const preCell = buildMailDocument(`<table><tr><td style="white-space:pre">${longUrl}</td></tr></table>`, false, 'Unavailable')
+  expect(preCell).toContain('white-space:pre-wrap')
+  expect(preCell).toContain('overflow-wrap:anywhere')
+})
+
+test('gradients outside the small colour list keep a visible background and bgcolor fallback', () => {
+  const namedGradient = '<table bgcolor="#0b6e4f" style="background:linear-gradient(navy,navy)"><tr><td><a href="https://example.test" style="color:#ffffff">Track</a></td></tr></table>'
+  const lightNamed = buildMailDocument(namedGradient, false, 'Unavailable')
+  expect(lightNamed).not.toContain('gradient')
+  expect(lightNamed).toContain('background-color:navy')
+  expect(lightNamed).toContain('color:#ffffff')
+  const darkNamed = prepareMailDocument(namedGradient, false, 'Unavailable', true).document
+  expect(darkNamed).not.toContain('gradient')
+  expect(darkNamed).toContain('background-color: rgb(34, 45, 43)')
+  expect(darkNamed).toContain('color:#ffffff')
+
+  const transparentGradient = '<table bgcolor="#0b6e4f" style="background:linear-gradient(transparent,transparent)"><tr><td><a href="https://example.test" style="color:#ffffff">Track</a></td></tr></table>'
+  const lightFallback = buildMailDocument(transparentGradient, false, 'Unavailable')
+  expect(lightFallback).not.toContain('gradient')
+  expect(lightFallback).toContain('background-color:#0b6e4f')
+  const darkFallback = prepareMailDocument(transparentGradient, false, 'Unavailable', true).document
+  expect(darkFallback).not.toContain('gradient')
+  expect(darkFallback).toContain('background-color:#0b6e4f')
+  expect(darkFallback).toContain('color:#ffffff')
+
+  const bogusGradient = '<table bgcolor="#0b6e4f" style="background:linear-gradient(bogus,bogus)"><tr><td><a href="https://example.test" style="color:#ffffff">Track</a></td></tr></table>'
+  expect(buildMailDocument(bogusGradient, false, 'Unavailable')).toContain('background-color:#0b6e4f')
+
+  const inlineFallback = buildMailDocument('<div style="background:#0b6e4f;background:linear-gradient(transparent,transparent);color:#ffffff">Track</div>', false, 'Unavailable')
+  expect(inlineFallback).not.toContain('gradient')
+  expect(inlineFallback).toContain('background:#0b6e4f')
+})

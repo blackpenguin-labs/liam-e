@@ -30,21 +30,23 @@ def test_reclaimed_job_fences_old_completion(pg_db):
 
 def test_deferred_job_waits_keeps_its_attempts_and_fences_old_claims(pg_db):
     async def run():
-        from db.accessors import mail_job
+        from db.accessors import mail_account, mail_job
+
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
 
         stale = timedelta(minutes=10)
         now = datetime.now(UTC) + timedelta(seconds=1)
-        job = await mail_job.enqueue("insights", {"account_id": "a1"}, dedupe_key="insights:a1")
+        job = await mail_job.enqueue("insights", {"account_id": account.id}, dedupe_key=f"insights:{account.id}")
         old = await mail_job.claim_next(now, stale_after=stale)
         reclaimed = now + timedelta(minutes=11)
         current = await mail_job.claim_next(reclaimed, stale_after=stale)
         assert (old.attempts, current.attempts) == (1, 2)
         later = reclaimed + timedelta(minutes=5)
-        drain = {"account_id": "a1", "drain": True}
+        drain = {"account_id": account.id, "drain": True}
         assert not await mail_job.defer(job.id, old.attempts, run_after=later, payload=drain)
         assert await mail_job.defer(job.id, current.attempts, run_after=later, payload=drain)
         # The deferred job stays open, so a new request for the account joins it.
-        assert await mail_job.enqueue("insights", {"account_id": "a1"}, dedupe_key="insights:a1") is None
+        assert await mail_job.enqueue("insights", {"account_id": account.id}, dedupe_key=f"insights:{account.id}") is None
         assert await mail_job.claim_next(later - timedelta(seconds=1), stale_after=stale) is None
         resumed = await mail_job.claim_next(later, stale_after=stale)
         # The deferral gave its attempt back; the superseded claim still matches nothing.
@@ -303,10 +305,28 @@ def test_claim_next_reclaims_stale_running_job(pg_db):
     asyncio.run(run())
 
 
+def test_stored_provider_folders_are_distinct_and_account_scoped(pg_db):
+    async def run():
+        from db.accessors import mail_message as m
+        from db.models.mail_message import MAX_FOLDER_KEY_BYTES
+
+        old_key = "PROVIDER:" + "z" * MAX_FOLDER_KEY_BYTES
+        for uid, folder in enumerate(("INBOX", "PROVIDER:one", "PROVIDER:one", old_key)):
+            await m.upsert_message(account_id="a", folder=folder, provider_uid=str(uid))
+        await m.upsert_message(account_id="b", folder="PROVIDER:two", provider_uid="1")
+        assert await m.stored_provider_folders("a") == ["PROVIDER:one", old_key]
+        assert await m.stored_provider_folders("b") == ["PROVIDER:two"]
+        assert await m.stored_provider_folders("missing") == []
+
+    asyncio.run(run())
+
+
 def test_mark_undone_is_single_use(pg_db):
     async def run():
+        from db.accessors import mail_account
         from db.accessors import mail_action as a
-        action = await a.record(message_id="m", account_id="a", kind="read", previous_json="{}")
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        action = await a.record(message_id="m", account_id=account.id, kind="read", previous_json="{}")
         assert await a.mark_undone(action.id, datetime.now(UTC)) is True
         assert await a.mark_undone(action.id, datetime.now(UTC)) is False
     asyncio.run(run())
@@ -314,14 +334,16 @@ def test_mark_undone_is_single_use(pg_db):
 
 def test_action_release_and_latest_open(pg_db):
     async def run():
+        from db.accessors import mail_account
         from db.accessors import mail_action as a
         from db.engine import get_session_maker
         from db.models.mail_action import MailAction
         from sqlalchemy import update
 
-        first = await a.record(message_id="m", account_id="a", kind="archive", previous_json="{}")
-        second = await a.record(message_id="m", account_id="a", kind="restore", previous_json="{}")
-        await a.record(message_id="other", account_id="a", kind="archive", previous_json="{}")
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        first = await a.record(message_id="m", account_id=account.id, kind="archive", previous_json="{}")
+        second = await a.record(message_id="m", account_id=account.id, kind="restore", previous_json="{}")
+        await a.record(message_id="other", account_id=account.id, kind="archive", previous_json="{}")
         assert (await a.latest_open("m")).id == second.id
         assert await a.latest_open("missing") is None
         assert await a.mark_undone(second.id, datetime.now(UTC))
@@ -337,7 +359,7 @@ def test_action_release_and_latest_open(pg_db):
         assert await a.mark_undone(second.id, datetime.now(UTC))
         assert await a.mark_undone(first.id, datetime.now(UTC))
         assert await a.latest_open("m") is None
-        read = await a.record(message_id="m", account_id="a", kind="mark_read", previous_json="{}")
+        read = await a.record(message_id="m", account_id=account.id, kind="mark_read", previous_json="{}")
         assert (await a.latest_open("m")).id == read.id
         assert await a.latest_open("m", excluding=frozenset({"mark_read"})) is None
         await a.release(second.id)

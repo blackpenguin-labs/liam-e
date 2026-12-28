@@ -352,6 +352,27 @@ def test_multipart_terms_stay_within_one_search_value(pg_db):
     _run(scenario)
 
 
+def test_colon_codes_stay_within_one_search_value(pg_db):
+    async def scenario():
+        from db.accessors import mail_message as m
+
+        await m.upsert_message(account_id="codes", folder="INBOX", provider_uid="split",
+                               subject="Kunde AB", sender="12345", body_text="Entwurf")
+        await m.upsert_message(account_id="codes", folder="INBOX", provider_uid="apart",
+                               subject="Kunde AB andere 12345", body_text="Entwurf")
+        hit = await m.upsert_message(account_id="codes", folder="INBOX", provider_uid="match",
+                                     subject="Kunde:AB_123456", body_text="Entwurf")
+        exact = await m.upsert_message(account_id="codes", folder="INBOX", provider_uid="exact",
+                                       subject="Kunde AB 12345", body_text="Entwurf")
+        for query in ("Kunde:AB_12345", "Entwurf Kunde:AB_12345", "Unbekannt or Kunde:AB_12345"):
+            assert {row.id for row in await m.list_page(query=query)} == {hit.id, exact.id}, query
+        assert len(await m.list_page(query="Kunde AB 12345")) == 4
+        alternatives = " or ".join([f"unbekannt{i}" for i in range(m.MAX_SEARCH_ITEMS)] + ["Kunde:AB_12345"])
+        assert [row.id for row in await m.list_page(query=alternatives)] == [exact.id]
+
+    _run(scenario)
+
+
 def test_postgres_can_split_a_term_python_treats_as_one_word(pg_db):
     async def scenario():
         from db.accessors import mail_message as m
@@ -711,11 +732,13 @@ def test_codes_and_phrases_find_occurrences_after_the_per_lexeme_position_cap(pg
         bodies = {
             "adjacent": filler + " Rechnungen und Belege AB 98765 Xylophon",
             "split": filler + " Rechnungen und andere Belege AB 98765 andere Xylophon",
+            "capped-in-header": "Rechnungen und Belege AB 98765 Xylophon",
         }
         ids = {name: (await m.upsert_message(account_id="repeated", folder="INBOX", provider_uid=name,
+                                            subject=filler if name == "capped-in-header" else "",
                                             body_text=body, internal_date=NOW)).id for name, body in bodies.items()}
         for query in ('"Rechnungen und Belege"', '"Rechnung und Beleg"', "AB-98765-XY"):
-            assert [row.id for row in await m.list_page(query=query)] == [ids["adjacent"]], query
+            assert {row.id for row in await m.list_page(query=query)} == {ids["adjacent"], ids["capped-in-header"]}, query
         assert [row.id for row in await m.list_page(query='Xylophon -"Rechnung und Beleg"')] == [ids["split"]]
 
     _run(scenario)

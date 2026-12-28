@@ -2579,7 +2579,7 @@ export type ItemProblem = {
     /**
      * Outcome
      */
-    outcome?: 'reconciled' | 'partial' | null;
+    outcome?: 'reconciled' | 'partial' | 'unconfirmed' | null;
 };
 
 /**
@@ -3517,6 +3517,8 @@ export type NamedProviderFolderOut = {
     key: string;
     /**
      * Name
+     *
+     * Empty when the display name of an indexed folder is unavailable.
      */
     name: string;
 };
@@ -6183,6 +6185,32 @@ export type SetupDestination = {
 };
 
 /**
+ * SetupRoutineSuggestion
+ */
+export type SetupRoutineSuggestion = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
  * SetupRule
  */
 export type SetupRule = {
@@ -6203,6 +6231,68 @@ export type SetupRule = {
      * Value
      */
     value: string;
+};
+
+/**
+ * SetupSkillSuggestion
+ */
+export type SetupSkillSuggestion = {
+    /**
+     * Allowed Tools
+     */
+    allowed_tools: Array<string>;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Slug
+     */
+    slug: string;
+    /**
+     * Workflow Steps
+     */
+    workflow_steps: Array<SkillWorkflowStep>;
+};
+
+/**
+ * SetupSuggestions
+ */
+export type SetupSuggestions = {
+    /**
+     * Routines
+     */
+    routines: Array<SetupRoutineSuggestion>;
+    /**
+     * Skills
+     */
+    skills: Array<SetupSkillSuggestion>;
+};
+
+/**
+ * SetupSuggestionsIn
+ */
+export type SetupSuggestionsIn = {
+    /**
+     * Locale
+     */
+    locale?: 'de' | 'en' | null;
+    /**
+     * Recipient
+     */
+    recipient: string;
+    /**
+     * Timezone
+     */
+    timezone?: string;
 };
 
 /**
@@ -9178,6 +9268,10 @@ export type ChatProposalConfirmData = {
 };
 
 export type ChatProposalConfirmErrors = {
+    /**
+     * Proposal is no longer pending, its context was revoked, or no selected deletion is supported
+     */
+    409: unknown;
     /**
      * Validation Error
      */
@@ -12259,6 +12353,31 @@ export type MailSetupPreferencesResponses = {
 };
 
 export type MailSetupPreferencesResponse = MailSetupPreferencesResponses[keyof MailSetupPreferencesResponses];
+
+export type MailSetupSkillsRoutinesData = {
+    body: SetupSuggestionsIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/setup/skills-routines';
+};
+
+export type MailSetupSkillsRoutinesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupSkillsRoutinesError = MailSetupSkillsRoutinesErrors[keyof MailSetupSkillsRoutinesErrors];
+
+export type MailSetupSkillsRoutinesResponses = {
+    /**
+     * Successful Response
+     */
+    200: SetupSuggestions;
+};
+
+export type MailSetupSkillsRoutinesResponse = MailSetupSkillsRoutinesResponses[keyof MailSetupSkillsRoutinesResponses];
 
 export type SettingsUiGetData = {
     body?: never;

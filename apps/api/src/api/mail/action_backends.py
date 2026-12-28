@@ -15,7 +15,7 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, f
 
 from api.mail import action_capabilities, connectors, providers, service, transport
 from api.mail.actions import (
-    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
+    FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionDeleteUnconfirmedError, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
 from api.mail.provider_folders import GRAPH_FOLDERS, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_wire_name
@@ -333,6 +333,10 @@ def folder_backend(account: MailAccount) -> "GraphBackend | ImapBackend":
     return backend
 
 
+async def _graph_sibling_names(headers: dict[str, str], folder_id: str) -> list[str]:
+    return [folder.name for folder in await graph_folders(headers, all_keys=True, siblings_of=folder_id)]
+
+
 class GraphBackend:
     def __init__(self, account: MailAccount):
         self.account = account
@@ -372,6 +376,9 @@ class GraphBackend:
                 raise RuntimeError("Graph folder creation unconfirmed")
             return ProviderFolder(id=folder_id, name=display)
 
+    async def sibling_names(self, folder_id: str) -> list[str]:
+        return await _graph_sibling_names(await _headers(self.account), folder_id)
+
     async def rename_folder(self, folder_id: str, name: str) -> ProviderFolder:
         """``PATCH /me/mailFolders/{id}``; a taken display name is reported, never duplicated.
 
@@ -382,7 +389,7 @@ class GraphBackend:
             response = await client.patch(f"/me/mailFolders/{quote(folder_id, safe='')}", json={"displayName": name})
             if response.status_code in (400, 409):
                 # As with creation, the live list decides case-insensitively whether the name is taken.
-                if any(folder.name.casefold() == name.casefold() for folder in await graph_folders(headers)):
+                if any(sibling.casefold() == name.casefold() for sibling in await _graph_sibling_names(headers, folder_id)):
                     raise DestinationExistsError(name)
             if response.status_code == 404:
                 raise LookupError("Graph folder not found")
@@ -495,7 +502,12 @@ class GraphBackend:
                 trash_id = response.json().get("id")
                 if not isinstance(parent, str) or not parent or not isinstance(trash_id, str) or parent != trash_id:
                     raise ActionUnsupportedError()
-            response = await client.post(f"/me/messages/{uid}/permanentDelete")
+            try:
+                response = await client.post(f"/me/messages/{uid}/permanentDelete")
+            except httpx.TransportError:
+                raise ActionDeleteUnconfirmedError() from None
+            if response.status_code >= 500:
+                raise ActionDeleteUnconfirmedError()
             if response.status_code == 404:
                 raise LookupError("Graph message not found")
             response.raise_for_status()
@@ -721,6 +733,19 @@ def _uidvalidity(connection) -> str:
     return values[0].decode()
 
 
+class _ImapDeleteRefused(RuntimeError):
+    """A command was refused and no flag change from this attempt remains."""
+
+
+def _imap_uid_present(connection, uid: str, *criteria: str) -> bool:
+    data = _ok(connection.uid("SEARCH", None, "UID", uid, *criteria))
+    if data == [uid.encode()]:
+        return True
+    if data == [b""]:
+        return False
+    raise RuntimeError("IMAP UID search unconfirmed")
+
+
 def _confirm_flagged(connection, uid: str, flagged: bool) -> None:
     # STORE answers OK for a UID that no longer exists, so read the flags back.
     if _flagged(connection, uid) != flagged:
@@ -942,10 +967,60 @@ class ImapBackend:
             uid = _message_uid(connection, message)
             if not uid.isdigit():
                 raise ActionUnsupportedError()
-            _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
-            _ok(connection.uid("EXPUNGE", uid))
-            if _ok(connection.uid("SEARCH", None, "UID", uid)) != [b""]:
-                raise RuntimeError("IMAP permanent delete unconfirmed")
+            already_deleted = _imap_uid_present(connection, uid, "DELETED")
+            expunge_attempted = False
+            expunge_refused = False
+            try:
+                if not already_deleted:
+                    try:
+                        status, _ = connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+                    except imaplib.IMAP4.abort:
+                        raise
+                    except imaplib.IMAP4.error:
+                        # imaplib raises for tagged BAD instead of returning the status.
+                        status = "BAD"
+                    if status != "OK":
+                        raise _ImapDeleteRefused()
+                expunge_attempted = True
+                try:
+                    status, _ = connection.uid("EXPUNGE", uid)
+                except imaplib.IMAP4.abort:
+                    raise
+                except imaplib.IMAP4.error:
+                    # imaplib raises for tagged BAD instead of returning the status.
+                    status = "BAD"
+                if status != "OK":
+                    expunge_refused = True
+                    # Remove only the flag this call added. Never close with EXPUNGE.
+                    if not already_deleted:
+                        _ok(connection.uid("STORE", uid, "-FLAGS", "(\\Deleted)"))
+                    if (_imap_uid_present(connection, uid)
+                            and _imap_uid_present(connection, uid, "DELETED") == already_deleted):
+                        raise _ImapDeleteRefused()
+                elif not _imap_uid_present(connection, uid):
+                    return
+            except _ImapDeleteRefused:
+                raise
+            except (imaplib.IMAP4.error, OSError, RuntimeError):
+                # A dropped reply does not establish whether the provider ran the command.
+                pass
+
+        if expunge_attempted:
+            try:
+                with self._connection(host, port, password) as connection:
+                    # Recheck the exact mailbox and UID generation without issuing another write.
+                    _ok(connection.select(_quoted(trash), readonly=True))
+                    if _uidvalidity(connection) == message.provider_uid.partition(":")[0]:
+                        present = _imap_uid_present(connection, uid)
+                        if not present and not expunge_refused:
+                            return
+                        if present and expunge_refused and _imap_uid_present(connection, uid, "DELETED") == already_deleted:
+                            raise _ImapDeleteRefused()
+            except _ImapDeleteRefused:
+                raise
+            except (imaplib.IMAP4.error, OSError, RuntimeError):
+                pass
+        raise ActionDeleteUnconfirmedError()
 
     async def _run(self, message: MailMessage, folder: str, is_read: bool | None, is_flagged: bool | None = None,
                    *, named: bool = False) -> dict:

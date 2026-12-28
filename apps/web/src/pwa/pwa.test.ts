@@ -1,5 +1,6 @@
 import { describe, expect, mock, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 
 import { LOCALE_COOKIE } from '../i18n/locales'
@@ -445,5 +446,61 @@ describe('PWA bootstrap & manifest', () => {
     expect(rootSource).toContain('apple-mobile-web-app-title')
     expect(rootSource).toContain('crossOrigin: "use-credentials"')
     expect(rootSource).toContain('rel: "apple-touch-icon"')
+  })
+})
+
+describe('PWA matrix case 6 diagnostics (#286)', () => {
+  const require = createRequire(import.meta.url)
+  const { describeWorker, formatControllerChangeFailure } = require('../../../../tests/pwa_matrix.cjs') as {
+    describeWorker: (worker: { state: string; postMessage: (msg: unknown, transfer?: MessagePort[]) => void } | null, timeoutMs?: number) => Promise<string | null>
+    formatControllerChangeFailure: (
+      tab1Change: { changed: boolean; candidateRedundant: boolean; updateFailure: string | null; waited: number },
+      workers1: unknown,
+      tab2Change: { changed: boolean; candidateRedundant: boolean; updateFailure: string | null; waited: number },
+      workers2: unknown,
+      v2RequestsAtWaitEnd: number,
+    ) => string
+  }
+
+  test('describeWorker labels slow, silent, throwing and unexpected workers as unknown instead of v1', async () => {
+    expect(await describeWorker(null, 20)).toBeNull()
+
+    const v1 = { state: 'activated', postMessage: (_msg: unknown, ports?: MessagePort[]) => ports?.[0]?.postMessage('v1') }
+    const v2 = { state: 'installing', postMessage: (_msg: unknown, ports?: MessagePort[]) => ports?.[0]?.postMessage('v2') }
+    const silent = { state: 'activated', postMessage: () => {} }
+    const unexpected = { state: 'waiting', postMessage: (_msg: unknown, ports?: MessagePort[]) => ports?.[0]?.postMessage('v99') }
+    const throwing = { state: 'redundant', postMessage: () => { throw new Error('detached') } }
+
+    expect(await describeWorker(v1, 50)).toBe('activated/v1')
+    expect(await describeWorker(v2, 50)).toBe('installing/v2')
+    expect(await describeWorker(silent, 25)).toBe('activated/unknown')
+    expect(await describeWorker(unexpected, 50)).toBe('waiting/unknown')
+    expect(await describeWorker(throwing, 50)).toBe('redundant/unknown')
+  })
+
+  test('formatControllerChangeFailure always reports both tabs and v2 requests when either tab fails', () => {
+    const tab2Timeout = formatControllerChangeFailure(
+      { changed: true, candidateRedundant: false, updateFailure: null, waited: 120 },
+      { installing: null, waiting: null, active: 'activated/v2' },
+      { changed: false, candidateRedundant: false, updateFailure: null, waited: 15000 },
+      { installing: null, waiting: null, active: 'activated/unknown' },
+      2,
+    )
+    expect(tab2Timeout).toContain('tab 1: controller changed')
+    expect(tab2Timeout).toContain('tab 2: no controllerchange within 15000 ms')
+    expect(tab2Timeout).toContain('activated/unknown')
+    expect(tab2Timeout).toContain('v2 worker requests at end of wait: 2')
+
+    const tab1Redundant = formatControllerChangeFailure(
+      { changed: false, candidateRedundant: true, updateFailure: null, waited: 400 },
+      { installing: null, waiting: null, active: 'activated/v1' },
+      { changed: false, candidateRedundant: false, updateFailure: 'update-rejected: boom', waited: 450 },
+      'unknown',
+      1,
+    )
+    expect(tab1Redundant).toContain('tab 1: candidate became redundant')
+    expect(tab1Redundant).toContain('tab 2: update-rejected: boom')
+    expect(tab1Redundant).toContain('(registration workers "unknown")')
+    expect(tab1Redundant).toContain('v2 worker requests at end of wait: 1')
   })
 })

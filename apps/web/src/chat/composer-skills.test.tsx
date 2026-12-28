@@ -11,6 +11,7 @@ import { Route as StartRoute } from '../routes/_app/index'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
 import { I18nProvider } from '../i18n/I18n'
+import { ActiveSkillBanner } from './ActiveSkillBanner'
 import { Conversation } from './Conversation'
 import { ChatSessionProvider } from './session'
 import { SKILL_FAVORITES_STORAGE_KEY } from './skill-favorites'
@@ -946,12 +947,104 @@ test.each([['de', de], ['en', en]] as const)('phone-sized skill labels stay with
   expect(texts.skills.durationUntilStopped.length + texts.skills.showSteps(3).length).toBeLessThanOrEqual(30)
 })
 
-// Below 375 px the steps chip shows the list icon and the count (about 60 px). The measured row holds
-// 238 px at 320 px and 278 px at 360 px; the duration labels must leave room for the 60 px chip plus the 4 px gap.
-test.each([['de', de], ['en', en]] as const)('duration labels leave room for the compact steps chip at 320 px (%s)', (_locale, texts) => {
-  for (const label of [texts.skills.activeDuration, texts.skills.durationUntilStopped]) expect(label.length * 6.5 + 28).toBeLessThanOrEqual(238 - 64)
-  // A two-digit count only adds a few pixels to the compact chip.
-  expect(texts.skills.showSteps(12)).toContain('12')
+// Below 375 px the steps chip shows the list icon and the count; a two-digit count ("12") measured
+// 70.9 px in Chromium (Plus Jakarta Sans 600 at 13 px, ~6.5 px/char). The measured actions row holds
+// 238 px at 320 px and 278 px at 360 px. Derive chip chrome and gaps from the stylesheets so width
+// changes in CSS are caught alongside label growth.
+const CHAR_PX = 6.5
+const TWO_DIGIT_STEPS_MEASURED_PX = 70.9
+
+function readCompactBannerGeometry() {
+  const tokens = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8')
+  const ds = readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8')
+  const skills = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8')
+  const px = (css: string, pattern: RegExp) => {
+    const value = Number(css.match(pattern)?.[1])
+    expect(Number.isFinite(value)).toBe(true)
+    return value
+  }
+  const space1 = px(tokens, /--space-1:\s*(\d+(?:\.\d+)?)px/u)
+  const space2 = px(tokens, /--space-2:\s*(\d+(?:\.\d+)?)px/u)
+  const iconSm = px(ds, /\.le-ico--sm\s*\{[^}]*width:\s*(\d+(?:\.\d+)?)px/u)
+  const chipBorder = px(ds, /\.le-chip\s*\{[^}]*border:\s*(\d+(?:\.\d+)?)px/u)
+  const mediaBlocks = [...skills.matchAll(/@media\s*\(max-width:\s*(\d+)px\)\s*\{([\s\S]*?)\n\}/gu)]
+  const narrowMatch = mediaBlocks.find(([, , body]) => body!.includes('.le-steps-full { display: none; }'))
+  expect(narrowMatch).toBeDefined()
+  const compactMaxWidth = Number(narrowMatch![1])
+  const narrowBlock = narrowMatch![2] ?? ''
+  const actionsRule = skills.match(/\.le-composer-active-actions\s*\{([^}]*)\}/u)?.[1] ?? ''
+  const shortRule = narrowBlock.match(/\.le-composer-active-actions\s+\.le-steps-short\s*\{([^}]*)\}/u)?.[1] ?? ''
+  expect(actionsRule).toContain('gap: var(--space-1)')
+  expect(shortRule).toContain('gap: var(--space-1)')
+
+  const chipFrame = 2 * space2 + 2 * chipBorder
+  const rowGap = space1
+  const durationChipWidth = (label: string) => chipFrame + label.length * CHAR_PX + space1 + iconSm
+  const compactStepsChipWidth = (countText: string) => Math.max(
+    chipFrame + iconSm + space1 + countText.length * CHAR_PX + space1 + iconSm,
+    countText.length >= 2 ? TWO_DIGIT_STEPS_MEASURED_PX : 0,
+  )
+  return { compactMaxWidth, rowGap, durationChipWidth, compactStepsChipWidth }
+}
+
+const twelveStepSkill: SkillOut = {
+  ...dailySkill,
+  workflow_steps: Array.from({ length: 12 }, (_, index) => ({
+    id: `step_${index + 1}`,
+    title: `Step ${index + 1}`,
+    description: `Synthetic step ${index + 1}.`,
+    tool_names: [],
+  })),
+}
+
+test.each([
+  [320, 'de', 238, de],
+  [360, 'de', 278, de],
+  [320, 'en', 238, en],
+  [360, 'en', 278, en],
+] as const)('duration labels leave room for a two-digit compact steps chip at %i px (%s)', (viewport, locale, rowWidth, texts) => {
+  const { compactMaxWidth, rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry()
+  expect(viewport).toBeLessThanOrEqual(compactMaxWidth)
+
+  const states = [
+    ['turn', texts.skills.activeDuration],
+    ['until_stopped', texts.skills.durationUntilStopped],
+  ] as const
+
+  const view = render(
+    <I18nProvider locale={locale}>
+      <ActiveSkillBanner entry={{ skill: twelveStepSkill, persistence: 'turn' }} skillsLoaded onChangePersistence={() => {}} onRemove={() => {}} />
+    </I18nProvider>,
+  )
+
+  for (const [persistence, expectedLabel] of states) {
+    view.rerender(
+      <I18nProvider locale={locale}>
+        <ActiveSkillBanner entry={{ skill: twelveStepSkill, persistence }} skillsLoaded onChangePersistence={() => {}} onRemove={() => {}} />
+      </I18nProvider>,
+    )
+    const durationButton = screen.getByRole('button', { name: expectedLabel })
+    expect(durationButton.textContent).toBe(expectedLabel)
+    const stepsButton = screen.getByRole('button', { name: texts.skills.showSteps(12) })
+    const shortText = stepsButton.querySelector('.le-steps-short')?.textContent ?? ''
+    expect(shortText).toBe('12')
+    expect(stepsButton.querySelector('.le-steps-full')?.textContent).toBe(texts.skills.showSteps(12))
+
+    const stepsWidth = compactStepsChipWidth(shortText)
+    expect(stepsWidth).toBeGreaterThanOrEqual(TWO_DIGIT_STEPS_MEASURED_PX)
+    expect(stepsWidth).toBeGreaterThan(compactStepsChipWidth('3'))
+    expect(stepsWidth + rowGap).toBeGreaterThan(64)
+    expect(durationChipWidth(expectedLabel) + rowGap + stepsWidth).toBeLessThanOrEqual(rowWidth)
+  }
+})
+
+test('two-digit steps width budget rejects a 320 px duration label that only fit the old 64 px reservation', () => {
+  const { rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry()
+  const overlongLabel = 'x'.repeat(20)
+  // Under the previous fixed 64 px reservation (238 - 64 = 174 px), a 20-char label appeared to fit.
+  expect(durationChipWidth(overlongLabel)).toBeLessThanOrEqual(238 - 64)
+  // With a two-digit steps chip (70.9+ px plus 4 px gap), the same label overflows the 320 px row.
+  expect(durationChipWidth(overlongLabel) + rowGap + compactStepsChipWidth('12')).toBeGreaterThan(238)
 })
 
 test('the compact steps chip has responsive CSS rules', () => {

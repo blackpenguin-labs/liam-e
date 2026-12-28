@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
-import type { MailSetup as SetupResponse } from '../api/generated/types.gen'
+import type { MailSetup as SetupResponse, SetupSuggestions } from '../api/generated/types.gen'
 import { I18nProvider } from '../i18n/I18n'
 import { en } from '../i18n/en'
 import { de } from '../i18n/de'
@@ -29,10 +29,15 @@ const fixture: SetupResponse = {
 }
 
 const analysisPath = '/api/v1/settings/setup/preferences'
+const automationsPath = '/api/v1/settings/setup/skills-routines'
 const preferencesPath = '/api/v1/preferences'
+const skillsPath = '/api/v1/skills'
+const skillToolsPath = '/api/v1/skills/tools'
+const routinesPath = '/api/v1/routines'
 const existing = { id: 'existing', scope: 'one', key: 'signature', value: 'Regards\nAlex\nExample', status: 'active' }
 
-function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response, initial = [existing]) {
+function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response,
+  initial = [existing], accounts = fixture.accounts) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
   const methods: string[] = []
   const writes: [string, Record<string, unknown>][] = []
@@ -43,10 +48,15 @@ function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unk
     methods.push(`${request.method} ${url.pathname}${url.search}`)
     if (request.method === 'GET') {
       if (url.pathname === preferencesPath) return Response.json(preferences)
+      if (url.pathname === skillToolsPath) return Response.json([
+        { name: 'search_messages', kind: 'read', description: 'Search mail', skill_only: false, authorable: true },
+        { name: 'get_message', kind: 'read', description: 'Read mail', skill_only: false, authorable: true },
+        { name: 'show_mails', kind: 'ui', description: 'Show mails', skill_only: false, authorable: true },
+      ])
       if (url.pathname === '/api/v1/settings') return Response.json({ personalization: {
         recipient: { id: 'mistral', provider: 'mistral' }, use_preferences: false, suggest_preferences: false, version: 1,
       } })
-      return Response.json(url.searchParams.has('analyse') ? fixture : { accounts: fixture.accounts, destinations: [], rules: [] })
+      return Response.json(url.searchParams.has('analyse') ? fixture : { accounts, destinations: [], rules: [] })
     }
     const body = await request.json() as Record<string, unknown>
     writes.push([url.pathname, body])
@@ -149,6 +159,42 @@ test('a failed model request leaves filing analysis and previously saved prefere
   expect(writes).toEqual([[analysisPath, { recipient: 'mistral' }]])
 })
 
+test('a failed retry hides the previous no-suggestions notice', async () => {
+  const t = en.mailSetupPreferences
+  let attempts = 0
+  open('en', () => ++attempts === 1 ? Response.json({
+    accounts: style.accounts.map(account => ({ ...account, suggestions: [] })), answer_length: null,
+  }) : Response.json({}, { status: 504 }))
+  const analyse = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  await screen.findByText(t.noSuggestions)
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  await screen.findByText(t.analysisError)
+  expect(screen.queryByText(t.noSuggestions)).toBeNull()
+})
+
+test.each([['de', de], ['en', en]] as const)('a missing account has an unknown result until a later analysis reports it (%s)', async (locale, texts) => {
+  const t = texts.mailSetupPreferences
+  const accounts = [...fixture.accounts, { id: 'later', name: 'Club', count: 4, has_sent_mail: true }]
+  let includeAccount = false
+  open(locale, () => Response.json(includeAccount ? {
+    ...style, accounts: [...style.accounts, { account_id: 'later', sample: 'unusable', suggestions: [] }],
+  } : style), [existing], accounts)
+  const analyse = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  await screen.findByText(t.unknown('Club'))
+  expect(screen.getByText(t.empty('Empty'))).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: t.field(texts.preferences.keys.salutation, 'Work') })).toBeTruthy()
+
+  includeAccount = true
+  fireEvent.click(screen.getByRole('button', { name: t.analyse }))
+  await screen.findByText(t.unusable('Club'))
+  expect(screen.queryByText(t.unknown('Club'))).toBeNull()
+})
+
 test('a partial save retries only the selected preference still missing', async () => {
   const t = en.mailSetupPreferences
   let reject = true
@@ -201,4 +247,137 @@ test('reports individual failures, skips a dependent rule, and retries with the 
   fireEvent.click(screen.getByRole('button', { name: t.analyse }))
   await screen.findByRole('checkbox', { name: t.select(en.mailFiling.folder, 'example.org') })
   expect(screen.queryByRole('checkbox', { name: t.select(en.mailFiling.label, 'Travel') })).toBeNull()
+})
+
+const automationsFixture: SetupSuggestions = {
+  skills: [
+    {
+      slug: 'review-quotes',
+      name: 'Review quotes',
+      description: 'Summarizes open client quotes from your inbox.',
+      instructions: 'Search for quote emails with search_messages, read them with get_message, and display them with show_mails.',
+      workflow_steps: [
+        { id: 'find', title: 'Find quotes', description: 'Look up open quotes.', tool_names: ['search_messages'] },
+      ],
+      allowed_tools: ['search_messages', 'get_message', 'show_mails'],
+    },
+    {
+      slug: 'club-updates',
+      name: 'Club updates',
+      description: 'Collects club schedule updates.',
+      instructions: 'Search club messages with search_messages and list schedule changes.',
+      workflow_steps: [],
+      allowed_tools: ['search_messages'],
+    },
+  ],
+  routines: [
+    {
+      name: 'Weekly newsletter summary',
+      prompt: 'Summarize the key topics from newsletters received in the last seven days.',
+      start_local: '2026-12-28T08:00',
+      timezone: 'Europe/Berlin',
+      rrule: 'FREQ=WEEKLY;BYDAY=MO',
+    },
+    {
+      name: 'Daily mail check',
+      prompt: 'List unread emails that need a reply today.',
+      start_local: '2026-12-28T07:30',
+      timezone: 'Europe/Berlin',
+      rrule: 'FREQ=DAILY',
+    },
+  ],
+}
+
+test.each([['de', de], ['en', en]] as const)('names the recipient, displays full skill and routine text, and creates only checked entries (%s)', async (locale, texts) => {
+  const t = texts.mailSetupAutomations, p = texts.preferences
+  const { writes } = open(locale, (path, body) => {
+    if (path === automationsPath) return Response.json(automationsFixture)
+    if (path === skillsPath) return Response.json({ id: 'skill-1', ...body })
+    if (path === routinesPath) return Response.json({ id: 'routine-1', ...body })
+    return Response.json({})
+  })
+  await screen.findByText(t.transfer(p.recipientMistral))
+  expect(screen.getByRole('link', { name: t.skillsSettings }).getAttribute('href')).toBe('/settings/skills')
+  expect(screen.getByRole('link', { name: t.routinesSettings }).getAttribute('href')).toBe('/settings/routines')
+  expect(writes).toEqual([])
+
+  const analyse = screen.getByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+
+  const skillBox = await screen.findByRole<HTMLInputElement>('checkbox', { name: t.selectSkill('Review quotes') })
+  const otherSkillBox = screen.getByRole<HTMLInputElement>('checkbox', { name: t.selectSkill('Club updates') })
+  const routineBox = screen.getByRole<HTMLInputElement>('checkbox', { name: t.selectRoutine('Weekly newsletter summary') })
+  const otherRoutineBox = screen.getByRole<HTMLInputElement>('checkbox', { name: t.selectRoutine('Daily mail check') })
+  expect([skillBox.checked, otherSkillBox.checked, routineBox.checked, otherRoutineBox.checked]).toEqual([false, false, false, false])
+
+  // Full instructions and routine prompt are visible directly before creating.
+  const skillInstructions = screen.getByRole<HTMLTextAreaElement>('textbox', { name: t.skillInstructions('Review quotes') })
+  expect(skillInstructions.value).toBe(automationsFixture.skills[0]!.instructions)
+  const routinePrompt = screen.getByRole<HTMLTextAreaElement>('textbox', { name: t.routinePrompt('Weekly newsletter summary') })
+  expect(routinePrompt.value).toBe(automationsFixture.routines[0]!.prompt)
+  expect(screen.getAllByText(texts.skillProposal.toolNames.search_messages)).toHaveLength(2)
+  expect(writes).toHaveLength(1)
+  expect(writes[0]![0]).toBe(automationsPath)
+  expect(writes[0]![1]).toMatchObject({ recipient: 'mistral', locale })
+
+  // Edit and create only the first skill.
+  fireEvent.change(screen.getByRole('textbox', { name: t.skillName('Review quotes') }), { target: { value: 'Client quotes' } })
+  fireEvent.change(screen.getByRole('textbox', { name: t.skillDescription('Review quotes') }), { target: { value: 'Tracks open client quotes.' } })
+  fireEvent.change(skillInstructions, { target: { value: 'Check quote emails and summarize deadlines.' } })
+  fireEvent.click(skillBox)
+  fireEvent.click(screen.getByRole('button', { name: t.createSkills }))
+  await screen.findByText(t.created)
+  expect(writes.filter(([path]) => path === skillsPath)).toEqual([[skillsPath, {
+    slug: 'review-quotes',
+    name: 'Client quotes',
+    description: 'Tracks open client quotes.',
+    instructions: 'Check quote emails and summarize deadlines.',
+    workflow_steps: automationsFixture.skills[0]!.workflow_steps,
+    allowed_tools: automationsFixture.skills[0]!.allowed_tools,
+    status: 'active',
+  }]])
+
+  // Edit name, prompt and schedule of the first routine and create only that routine.
+  fireEvent.change(screen.getByRole('textbox', { name: t.routineName('Weekly newsletter summary') }), { target: { value: 'Morning newsletter brief' } })
+  fireEvent.change(routinePrompt, { target: { value: 'Summarize unread newsletters briefly.' } })
+  fireEvent.click(screen.getAllByRole('button', { name: texts.routines.frequencies.daily })[0]!)
+  fireEvent.change(screen.getByLabelText(t.routineTime('Weekly newsletter summary')), { target: { value: '09:15' } })
+  fireEvent.click(routineBox)
+  fireEvent.click(screen.getByRole('button', { name: t.createRoutines }))
+  await waitFor(() => expect(screen.getAllByText(t.created)).toHaveLength(2))
+  expect(writes.filter(([path]) => path === routinesPath)).toEqual([[routinesPath, {
+    name: 'Morning newsletter brief',
+    prompt: 'Summarize unread newsletters briefly.',
+    skill_id: null,
+    account_ids: null,
+    calendar_source_ids: [],
+    task_source: 'none',
+    task_source_account_id: null,
+    start_local: '2026-12-28T09:15',
+    timezone: 'Europe/Berlin',
+    rrule: 'FREQ=DAILY',
+  }]])
+})
+
+test('reports skill name conflicts and allows editing and retrying only the failed skill', async () => {
+  const t = en.mailSetupAutomations
+  let conflict = true
+  const { writes } = open('en', (path, body) => {
+    if (path === automationsPath) return Response.json(automationsFixture)
+    if (path === skillsPath && conflict) return Response.json({ detail: { code: 'skill_name_conflict' } }, { status: 409 })
+    return Response.json({ id: 'skill-ok', ...body })
+  })
+  const analyse = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  fireEvent.click(await screen.findByRole('checkbox', { name: t.selectSkill('Review quotes') }))
+  fireEvent.click(screen.getByRole('button', { name: t.createSkills }))
+  await screen.findByText(t.nameTaken)
+
+  conflict = false
+  fireEvent.change(screen.getByRole('textbox', { name: t.skillName('Review quotes') }), { target: { value: 'Open quotes' } })
+  fireEvent.click(screen.getByRole('button', { name: t.createSkills }))
+  await screen.findByText(t.created)
+  expect(writes.filter(([path]) => path === skillsPath).map(([, body]) => body.name)).toEqual(['Review quotes', 'Open quotes'])
 })

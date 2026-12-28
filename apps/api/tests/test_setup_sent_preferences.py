@@ -130,6 +130,48 @@ def test_revocation_after_transfer_hides_results_and_stops_other_accounts(client
     model.complete.assert_awaited_once()
 
 
+@pytest.mark.parametrize("accounts", [["work", "club"], ["club", "work"]])
+def test_slow_account_does_not_discard_other_results(client, monkeypatch, model, accounts):
+    monkeypatch.setattr(sent_mail, "TIMEOUT_SECONDS", 0.01)
+    chat_settings.granted_scope.return_value = (4, ["empty", *accounts])
+
+    async def complete(**kwargs):
+        excerpts = json.loads(kwargs["messages"][1]["content"])
+        if excerpts[0]["pieces"][0].startswith("Guten Tag,"):
+            await asyncio.Event().wait()
+        return style("Hallo zusammen,", "Bis bald\nAlex")
+
+    model.complete.side_effect = complete
+    response = client.post(PATH, json=BODY)
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {
+        "accounts": [
+            {"account_id": "empty", "sample": "empty", "suggestions": []},
+            {"account_id": "club", "sample": "ready", "suggestions": [
+                {"key": "salutation", "value": "Hallo zusammen,", "source_message_id": HTML_REPLY.id},
+                {"key": "signature", "value": "Bis bald\nAlex", "source_message_id": HTML_REPLY.id},
+            ]},
+        ],
+        "answer_length": "short",
+    }
+    assert model.complete.await_count == 2
+
+
+def test_scope_revoked_during_timeout_discards_partial_results(client, monkeypatch, model):
+    monkeypatch.setattr(sent_mail, "TIMEOUT_SECONDS", 0.01)
+
+    async def complete(**_):
+        if model.complete.await_count == 1:
+            return style("Guten Tag,", "Viele Grüße\nAlex Beispiel")
+        chat_settings.granted_scope.return_value = (5, [])
+        await asyncio.Event().wait()
+
+    model.complete.side_effect = complete
+    response = client.post(PATH, json=BODY)
+    assert response.status_code == 409
+    assert response.json() == {"detail": "mail_setup_scope_changed"}
+
+
 @pytest.mark.parametrize("failure, status", [("provider", 503), ("timeout", 504), ("invalid_json", 503), ("invalid_body", 422)])
 def test_failures_hide_sensitive_details(client, monkeypatch, model, caplog, failure, status):
     sensitive = "Private excerpt from sample@example.test"
@@ -163,6 +205,10 @@ def test_agent_cannot_run_analysis(client, monkeypatch, model, enabled, detail):
 
 @pytest.mark.parametrize("text, html, expected", [
     ("Own message\n\nOn Monday, the team\nwrote:\nUnmarked reply text", None, ["Own message"]),
+    ("Own message\n\nLe lundi, Sam Exemple\na écrit :\nUnmarked reply text", None, ["Own message"]),
+    ("Thanks.\nRegards\nAlex\nMontag, <sam@example.test>\nSam Beispiel schrieb:\nUnmarked reply text",
+     None, ["Thanks.\nRegards\nAlex"]),
+    ("Own message\n\nSam Beispiel <sam@example.test>\nschrieb:\nUnmarked reply text", None, ["Own message"]),
     ("Own message\n\n-----Original Message-----\nForwarded text", None, ["Own message"]),
     ("Own message\n\nVon: sample@example.test\nForwarded text", None, ["Own message"]),
     ("Flattened copy", '<p>Own message</p><div id="divRplyFwdMsg">From:</div><p>Forwarded text</p>', ["Own message"]),
@@ -172,17 +218,39 @@ def test_unprefixed_quote_tails_are_dropped(text, html, expected):
     assert sample.pieces == expected
 
 
-@pytest.mark.parametrize("attribution, gap", [
-    ("El lunes, Sam Muestra <sam@example.test> escribió:", "\n"),
-    ("El lunes, Sam Muestra <sam@example.test> escribió: \t", "\n\n \t\n"),
-    ("月曜日にサムさんが書きました：", "\n\n"),
+@pytest.mark.parametrize("separator, attribution, gap", [
+    ("\n\n", "El lunes, Sam Muestra <sam@example.test> escribió:", "\n"),
+    ("\n\n", "El lunes, Sam Muestra <sam@example.test> escribió: \t", "\n\n \t\n"),
+    ("\n \t\n", "El lunes, Sam Muestra <sam@example.test>\nescribió:", "\n"),
+    ("\n", "Il giorno lunedì, Sam Esempio <sam@example.test>\nha scritto:", "\n"),
+    ("\n\n", "Montag, <sam@example.test>\nSam Beispiel schrieb:", "\n"),
+    ("\n", "Am Montag schrieb Sam Beispiel\n<sam@example.test>:", "\n"),
+    ("\n\n", "月曜日にサムさんが書きました：", "\n\n"),
 ])
-def test_localized_reply_attribution_is_dropped_with_quote(attribution, gap):
+def test_localized_reply_attribution_is_dropped_with_quote(separator, attribution, gap):
     authored = "Hello,\n\nMy answer:\nThat works for me."
     signature = "Regards\nAlex"
-    text = f"{authored}\n\n{attribution}{gap} > Quoted text\n> More quoted text\n\n{signature}"
+    text = f"{authored}{separator}{attribution}{gap} > Quoted text\n> More quoted text\n\n{signature}"
     sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
     assert sample.pieces == [authored, signature]
+
+
+@pytest.mark.parametrize("attribution", [
+    "El lunes, Sam Muestra <sam@example.test> escribió:",
+    "El lunes, Sam Muestra\nescribió:",
+    "月曜日にサムさんが書きました：",
+])
+def test_attribution_directly_after_signature_keeps_authored_paragraph(attribution):
+    authored = "Thanks.\nRegards\nAlex"
+    text = f"{authored}\n{attribution}\n> Quoted text"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
+    assert sample.pieces == [authored]
+
+
+def test_authored_colon_at_end_without_following_quote_is_kept():
+    authored = "Hello,\n\nMy answer:"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", authored, None, "absent"))
+    assert sample.pieces == [authored]
 
 
 def test_excerpt_caps_and_length_use_authored_text():

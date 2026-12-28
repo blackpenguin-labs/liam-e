@@ -67,7 +67,14 @@ The list covers every table in `packages/py/db/src/db/models/`, which holds one 
 
 `mail_account.delete_account` removes the account and its rows in one transaction, the account row
 last, so a failed delete changes nothing and can be repeated. A new table that stores an account ID
-or a mail ID is added to that function, or to the last entry of this list.
+or a mail ID is added to that function, or to the retained entries in this list.
+
+The delete locks the account before sweeping its rows. Transactions that create credentials,
+reconnect intents, undo receipts or standalone account jobs check the same lock before writing.
+Sync and history publishing already use it. Filing and summaries lock their live message, so the
+delete waits for those locks before sweeping the dependent rows. Scoped rule mutations, rule
+workers and sync also use the installation lock because a scoped rule can have runs from an
+earlier scope.
 
 - Removed by account ID: `mail_message`, `mail_credential`, `mail_sync_state`, `mail_oauth_intent`,
   `mail_action`, `mail_unsubscribe_attempt`, `mail_rule_run`, `mail_rule` (only rules of this
@@ -79,6 +86,11 @@ or a mail ID is added to that function, or to the last entry of this list.
 - Taken out of stored selections: the account's entry in `chat_settings.account_ids` and
   `mcp_settings.account_ids`. Preferences scoped to the account become content-free removed rows,
   and their open candidates expire (`user_preference`, `preference_revision`, `preference_candidate`).
-- Kept on purpose, as IDs without mail content: `notification` (reads as a neutral entry), the source
-  references of `task_series`, the task account in `chat_task_settings` and `routine`, a routine's
-  `account_ids`, and the chat history (`chat_conversation`, `chat_context`, `chat_message`).
+- Kept chat history (`chat_conversation`, `chat_context`, `chat_message`): the history stays and can
+  still contain excerpts of the deleted account's mail, because `api/mail/agent.py` stores mail tool
+  results in `chat_message.content`, alongside assistant answers, proposal cards (`proposal_json`,
+  legacy `draft_json`) and `extras_json`.
+- Other retained references: `notification` (reads as a neutral entry), the source references of
+  `task_series` (`source_account_id`, `source_message_id`), the saved chat task default in
+  `chat_task_settings` (`task_source_account_id`), and `routine` (`account_ids`,
+  `task_source_account_id`).

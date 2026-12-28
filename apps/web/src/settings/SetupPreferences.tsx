@@ -103,10 +103,10 @@ export function SetupPreferences({ accounts }: { accounts?: SetupAccount[] }) {
     {analysis.isPending && <p role="status" className="le-sr">{t.analysing}</p>}
     {analysis.isError && <Notice tone="danger">{t.analysisError}</Notice>}
     {accounts?.map(account => {
-      const sample = samples?.get(account.id) ?? (account.has_sent_mail === false ? 'empty' : 'ready')
-      return sample !== 'ready' && <p key={account.id}>{t[sample](account.name)}</p>
+      const sample = samples ? samples.get(account.id) ?? 'unknown' : account.has_sent_mail === false ? 'empty' : undefined
+      return sample && sample !== 'ready' && <p key={account.id} role={sample === 'unknown' ? 'status' : undefined}>{t[sample](account.name)}</p>
     })}
-    {samples && !analysis.isError && Array.from(samples.values()).includes('ready') &&
+    {!analysis.isError && samples && accounts?.every(account => samples.has(account.id)) && Array.from(samples.values()).includes('ready') &&
       !suggestions.length && !saved && <p role="status">{t.noSuggestions}</p>}
     {!!(stored.length || suggestions.length) && <ul className="le-setup-list">
       {stored.map(entry => <li className="le-setup-entry" key={entry.id}>

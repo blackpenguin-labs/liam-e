@@ -152,3 +152,34 @@ def test_setup_sent_samples_require_own_verified_sent_rows_and_bound_the_read(pg
         assert await mail_message.setup_sent_mail("empty", limit=2, text_chars=6, html_chars=3) == []
 
     asyncio.run(run())
+
+
+def test_setup_recent_subjects_bounds_and_scopes_to_received_granted_mail(pg_db):
+    async def run():
+        now = datetime.now(UTC)
+        async with get_session_maker().begin() as session:
+            session.add_all([
+                MailMessage(id="recent-1", account_id="granted", provider_uid="1", folder="INBOX",
+                            subject="  First subject  ", internal_date=now),
+                MailMessage(id="recent-dup", account_id="granted", provider_uid="2", folder="ARCHIVE",
+                            subject="First subject", internal_date=now - timedelta(hours=1)),
+                MailMessage(id="recent-2", account_id="granted", provider_uid="3", folder=f"{PROVIDER_FOLDER}Work",
+                            subject="Long subject " + "x" * 40, internal_date=now - timedelta(hours=2)),
+                MailMessage(id="recent-3", account_id="granted", provider_uid="4", folder="INBOX",
+                            subject="Third subject", internal_date=now - timedelta(hours=3)),
+                MailMessage(id="blank", account_id="granted", provider_uid="5", folder="INBOX",
+                            subject="   ", internal_date=now),
+                MailMessage(id="unverified", account_id="granted", provider_uid="6", folder="INBOX",
+                            subject="Hidden unverified", unverified_connector=True, internal_date=now),
+                MailMessage(id="sent", account_id="granted", provider_uid="7", folder="SENT",
+                            subject="Hidden sent", internal_date=now),
+                MailMessage(id="trash", account_id="granted", provider_uid="8", folder="TRASH",
+                            subject="Hidden trash", internal_date=now),
+                MailMessage(id="private", account_id="private", provider_uid="9", folder="INBOX",
+                            subject="Hidden private", internal_date=now),
+            ])
+        subjects = await mail_message.setup_recent_subjects(["granted"], limit=2, max_chars=20)
+        assert subjects == ["First subject", "Long subject xxxxxxx"]
+        assert await mail_message.setup_recent_subjects([]) == []
+
+    asyncio.run(run())
