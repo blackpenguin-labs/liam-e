@@ -177,8 +177,11 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             # mail, so this page only adds or updates the mail it could use: nothing is removed,
             # moved or archived, a rebuild deletes nothing, and the scan position stays as it was.
             logger.warning("Sync page incomplete: an entry had no usable provider ID")
+            # A mail whose stored row sits in the trash is not brought back either: nothing is
+            # done for it, and its row is neither moved nor merged.
             changes.keep_additions()
-            native_moves = {uid: move for uid, move in native_moves.items() if move[1]}
+            changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in native_moves]
+            native_moves = {}
             checks, deferred_label_uids = [], set()
             if is_connector:
                 deferred = known_deferred if verified else previous.connector_deferred_threads
@@ -386,6 +389,13 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
             moved.discard(uid)
     # A verified Graph return reuses an existing row. Do not schedule it as new mail.
     known = await message_access.known_uids(account_id, "INBOX", session=session)
+    if changes.incomplete and label_folders:
+        # A label provider's ID follows its mail through the folders, and writing such a mail
+        # into the inbox moves its stored row there and merges its copies. An incomplete page
+        # does neither: a mail the index holds outside the inbox is left out.
+        listed = {row["provider_uid"] for row in upserts}
+        elsewhere = await message_access.held_uids(account_id, listed - known.keys())
+        upserts = [row for row in upserts if row["provider_uid"] not in elsewhere]
     imap_moves = {}
     imap_reset = False
     if changes.full_rebuild:
@@ -402,9 +412,13 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
             retained.update(imap_moves)
         if changes.incomplete:
             # An incomplete listing proves no stored mail gone: the rebuild deletes nothing. An
-            # IMAP row that is not proven to be the listed delivery is not overwritten either.
+            # IMAP row that is not proven to be the listed delivery is not overwritten either:
+            # that delivery waits, with the old scan position, for the rebuild of a complete page.
             if imap_validity:
-                upserts = [row for row in upserts if row["provider_uid"] not in known or row["provider_uid"] in retained]
+                waiting = {row["provider_uid"] for row in upserts if row["provider_uid"] in known} - retained
+                if waiting:
+                    logger.warning("IMAP rebuild incomplete: %d listed mails wait for a complete search answer", len(waiting))
+                upserts = [row for row in upserts if row["provider_uid"] not in waiting]
         else:
             await message_access.delete_folder(account_id, "INBOX", session=session, exclude_uids=retained)
             known = {uid: local_id for uid, local_id in known.items() if uid in retained}
@@ -426,7 +440,7 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
     if changes.deleted:
         # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
         await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, changes.deleted)
-    if label_folders:
+    if label_folders and not changes.incomplete:
         upserts = [row for row in upserts if row["provider_uid"] not in moved]
         # A refused mail is no evidence for a move: its row stays in the folder it is stored in.
         blocked, restored_ids = await message_access.reconcile_label_folders(session, account_id,

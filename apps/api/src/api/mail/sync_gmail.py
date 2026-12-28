@@ -40,18 +40,21 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response.raise_for_status()
                 page = response.json()
                 changes.cursor = page.get("historyId", changes.cursor)
-                for event in page.get("history", []):
+                for event in page.get("history") or []:
+                    if not isinstance(event, dict):
+                        _usable(None, changes)
+                        continue
                     for kind in ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"):
-                        for entry in event.get(kind, []):
-                            if (uid := entry.get("message", {}).get("id")) and _usable(uid, changes):
+                        for entry in event.get(kind) or []:
+                            if _usable(uid := _field(entry, "message", "id"), changes):
                                 ids.add(uid)
                                 if kind == "messagesDeleted":
                                     deleted.add(uid)
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
-                history = page.get("history", [])
-                if len(ids) >= limit and history and history[-1].get("id"):
+                history = page.get("history") or []
+                if len(ids) >= limit and history and _field(history[-1], "id"):
                     changes.cursor = str(history[-1]["id"])
                     break
         if rebuild:
@@ -69,7 +72,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response = await client.get("/messages", params=params, headers=headers)
                 response.raise_for_status()
                 page = response.json()
-                ids.update(ref["id"] for ref in page.get("messages", []) if _usable(ref["id"], changes))
+                ids.update(uid for ref in page.get("messages") or [] if _usable(uid := _field(ref, "id"), changes))
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
@@ -83,6 +86,10 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 continue
             response.raise_for_status()
             message = response.json()
+            if not _usable(_field(message, "id"), changes):
+                # The answer names its mail by an ID no request or row can carry: nothing is asked
+                # for under it, and its labels move no stored mail.
+                continue
             await _hydrate_html_parts(client, message, headers)
             labels = message.get("labelIds") or []
             if not inbox_labels(labels):
@@ -92,16 +99,24 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     return changes
 
 
-def _usable(uid: object, changes: SyncChanges) -> bool:
-    """Whether the message ID of a listed entry (a history page or the inbox listing) can be put
-    into a request and bound in a query (`usable_id`).
+def _field(entry: object, *path: str) -> object:
+    """The value under ``path`` in an answer, or None where the answer has another shape."""
+    for key in path:
+        entry = entry.get(key) if isinstance(entry, dict) else None
+    return entry
 
-    An entry whose ID cannot is left out here, before the ID is asked for, looked up or taken for
-    a deletion, and makes the page incomplete (`SyncChanges.incomplete`)."""
+
+def _usable(uid: object, changes: SyncChanges) -> bool:
+    """Whether the message ID of an entry (of a history page, of the inbox listing, or the full
+    message answer) can be put into a request and bound in a query (`usable_id`).
+
+    An entry without such an ID (missing, empty, no text, or text the database refuses) is left
+    out here, before the ID is asked for, looked up or taken for a deletion, and makes the page
+    incomplete (`SyncChanges.incomplete`)."""
     if usable_id(uid):
         return True
     changes.incomplete = True
-    logger.warning("Gmail poll: listed entry skipped, no usable message ID")
+    logger.warning("Gmail poll: entry skipped, no usable message ID")
     return False
 
 

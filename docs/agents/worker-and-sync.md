@@ -67,11 +67,12 @@ id of its own: the `Message-ID` header stands in, and one the index cannot hold 
 that mail is stored without a thread link.
 
 The live poll leaves out an entry whose id no request or query can carry (`sync_types.usable_id`:
-no text, empty, or text with U+0000 or half a surrogate pair), at the place where the provider
-answer is parsed and before the id is put into a request, bound in a query or stored:
+missing, no text, empty, or text with U+0000 or half a surrogate pair; an entry that is no object
+has no id), at the place where the provider answer is parsed and before the id is put into a
+request, bound in a query or stored:
 
-- Gmail: the message id of a history entry and of a line of the rebuild listing
-  (`sync_gmail._usable`).
+- Gmail: the message id of a history entry, of a line of the rebuild listing and of the full
+  message answer, before an HTML part is asked for under it (`sync_gmail._usable`).
 - Graph: the message id of a delta entry, a removal included (`sync_graph._delta`).
 - IMAP: a token of the UID search answer that is no UID (`sync_imap._fetch`).
 - Studio connector: the thread id of a listed thread (`_thread_page`), the message id of a member
@@ -79,16 +80,27 @@ answer is parsed and before the id is put into a request, bound in a query or st
   then counts as unknown).
 
 One rule applies to the page such an entry was on (`SyncChanges.incomplete`, applied in
-`sync._sync_account`). The left-out entry may have named any stored mail, so the page only adds
-or updates the mail it could use (`SyncChanges.keep_additions`): it removes, moves, trashes and
-archives nothing, a rebuild deletes no stored row, and the scan position stays where it was
-(the cursor, the connector's progress and deferred threads, the first-import state). A mail
-the page saw leave the inbox is not stored as inbox mail either. The next poll therefore reads
-the same page again, and a removal that page reported is applied once the answer can be used
-whole. While the provider keeps returning the unusable entry, the account takes in the mail of
-that page and nothing after it. The rule also leaves cases open: an unusable thread id on a
-Gmail or Graph mail (its row is refused by the write, as above), an answer of another shape
-than expected, and a rebuild that stops at its limit. #666 tracks what goes beyond this rule.
+`sync._sync_account` and `sync._apply_page`). The left-out entry may have named any stored mail,
+so the page only adds or updates the mail it could use (`SyncChanges.keep_additions`): it
+removes, moves, trashes and archives nothing, a rebuild deletes no stored row, and the scan
+position stays where it was (the cursor, the connector's progress and deferred threads, the
+first-import state). A mail the page saw leave the inbox is not stored as inbox mail either.
+
+Nor does such a page bring a stored row into the inbox. A mail whose row the index holds outside
+the inbox is left out of it, and its row is neither moved nor merged with a copy: for Gmail and
+the Studio connector a mail held in any other folder (`mail_message.held_uids`; the label
+reconciliation is not run), for Graph and IMAP a mail the app moved to the trash (the native
+trash reconciliation is not run), and for IMAP a mail whose row a `\Deleted` flag hides (the row
+is not restored). A rebuild after a new IMAP UIDVALIDITY that lists a UID an inbox row of the
+old generation also carries leaves that row as it is and does not store the delivery; a log line
+counts such deliveries, and the rebuild of the first complete answer stores them.
+
+The next poll therefore reads the same page again, and what that page reported beyond additions
+is applied once the answer can be used whole. While the provider keeps returning the unusable
+entry, the account takes in the mail of that page and nothing after it. The rule also leaves
+cases open: an unusable thread id on a Gmail or Graph mail (its row is refused by the write, as
+above), an answer of another shape than expected, and a rebuild that stops at its limit. #666
+tracks what goes beyond this rule.
 
 The history import also leaves out a mail it cannot read or parse
 ([A mail that cannot be read](#a-mail-that-cannot-be-read)).

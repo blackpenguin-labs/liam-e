@@ -57,9 +57,11 @@ class SyncChanges:
 
         Nothing leaves its folder because of such a page: it names no mail as moved, trashed,
         deleted or hidden. A mail the page saw leave the inbox is not stored as inbox mail
-        either; nothing is done for it."""
-        left = set(self.moved_out) - self.confirmed_inbox
+        either; nothing is done for it. Nor does a row come back because of it: a mail whose
+        IMAP row is hidden by a flag is left out, so that row is not restored."""
+        left = (set(self.moved_out) - self.confirmed_inbox) | self.imap_undeleted.keys()
         self.upserts = [row for row in self.upserts if row["provider_uid"] not in left]
+        self.imap_undeleted = {}
         self.moved_out = []
         self.deleted = set()
         self.trashed = set()

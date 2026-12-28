@@ -57,17 +57,19 @@ def _left_out() -> None:
 async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
     page = await connectors.call_read_tool_json(provider, "search_threads", args)
     threads = page.get("threads") if isinstance(page, dict) else None
-    if not isinstance(threads, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str)
-                                               and row["id"] for row in threads):
+    if not isinstance(threads, list) or (_page.get() is None and not all(
+            isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in threads)):
+        # Outside a live page (the history import) a listing with such an entry is read again.
         raise ValueError("Incomplete connector thread listing")
     token = page.get("nextPageToken")
     if token is None:
         token = ""
     if not isinstance(token, str):
         raise ValueError("Invalid connector page token")
-    # A thread ID that no request or query can carry only skips its entry, before the thread is
-    # read, compared or stored.
-    usable = [row for row in threads if usable_id(row["id"])]
+    # A thread without an ID that a request or query can carry (no object, no ID, an empty one, no
+    # text, or text the database refuses) only skips its entry, before the thread is read,
+    # compared or stored.
+    usable = [row for row in threads if isinstance(row, dict) and usable_id(row.get("id"))]
     if len(usable) < len(threads):
         _left_out()
     return usable, token
@@ -470,10 +472,9 @@ async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str,
 
 
 def _indexed_message(row, thread_id, max_body_chars):
-    if not isinstance(row, dict) or not row.get("id"):
-        return None
-    if not usable_id(row["id"]):
-        # A message ID that no query can carry: the member is not stored and not taken for moved.
+    if not isinstance(row, dict) or not usable_id(row.get("id")):
+        # No message ID that a query can carry (missing, empty, no text, or text the database
+        # refuses): the member is not stored and not taken for moved.
         _left_out()
         return None
     try:
@@ -487,10 +488,10 @@ def _member_labels(thread: dict) -> dict[str, Any] | None:
     rows = thread.get("messages")
     if rows is None:
         return {}
-    if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in rows):
+    if not isinstance(rows, list):
         return None
-    if not all(usable_id(row["id"]) for row in rows):
-        # A member ID that no query can carry: the list says nothing about its thread.
+    if not all(isinstance(row, dict) and usable_id(row.get("id")) for row in rows):
+        # A member without an ID that a query can carry: the list says nothing about its thread.
         _left_out()
         return None
     return {row["id"]: row.get("labelIds") for row in rows}
