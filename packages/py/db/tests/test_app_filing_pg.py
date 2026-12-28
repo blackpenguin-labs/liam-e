@@ -499,10 +499,11 @@ def test_verified_merge_preserves_rule_dispatch_deduplication(pg_db, monkeypatch
         import json
         from unittest.mock import AsyncMock
         from api.mail import actions, rules
-        from db.accessors import mail_message, mail_rule, mail_rule_run
+        from db.accessors import mail_account, mail_message, mail_rule, mail_rule_run
         from db.engine import get_session_maker
-        keep = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='uid')
-        duplicate = await mail_message.upsert_message(account_id='account-a', folder='ARCHIVE', provider_uid='uid')
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        keep = await mail_message.upsert_message(account_id=account.id, folder='INBOX', provider_uid='uid')
+        duplicate = await mail_message.upsert_message(account_id=account.id, folder='ARCHIVE', provider_uid='uid')
         rule = await mail_rule.create(name='Rule', mark_read=True)
         prior, _ = await mail_rule_run.create_once(rule.id, rule.version, duplicate.id, keep.account_id)
         async with get_session_maker().begin() as session:

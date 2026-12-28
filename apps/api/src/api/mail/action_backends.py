@@ -495,7 +495,12 @@ class GraphBackend:
                 trash_id = response.json().get("id")
                 if not isinstance(parent, str) or not parent or not isinstance(trash_id, str) or parent != trash_id:
                     raise ActionUnsupportedError()
-            response = await client.post(f"/me/messages/{uid}/permanentDelete")
+            try:
+                response = await client.post(f"/me/messages/{uid}/permanentDelete")
+            except httpx.TransportError:
+                raise ActionDeleteUnconfirmedError() from None
+            if response.status_code >= 500:
+                raise ActionDeleteUnconfirmedError()
             if response.status_code == 404:
                 raise LookupError("Graph message not found")
             response.raise_for_status()
@@ -722,7 +727,7 @@ def _uidvalidity(connection) -> str:
 
 
 class _ImapDeleteRefused(RuntimeError):
-    """The provider refused expunge and the original flag state was verified."""
+    """A command was refused and no flag change from this attempt remains."""
 
 
 def _imap_uid_present(connection, uid: str, *criteria: str) -> bool:
@@ -960,7 +965,15 @@ class ImapBackend:
             expunge_refused = False
             try:
                 if not already_deleted:
-                    _ok(connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)"))
+                    try:
+                        status, _ = connection.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
+                    except imaplib.IMAP4.abort:
+                        raise
+                    except imaplib.IMAP4.error:
+                        # imaplib raises for tagged BAD instead of returning the status.
+                        status = "BAD"
+                    if status != "OK":
+                        raise _ImapDeleteRefused()
                 expunge_attempted = True
                 try:
                     status, _ = connection.uid("EXPUNGE", uid)

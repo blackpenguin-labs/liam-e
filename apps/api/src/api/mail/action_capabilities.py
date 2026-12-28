@@ -66,19 +66,25 @@ _gmail_grant_hints: OrderedDict[str, tuple[float, bool]] = OrderedDict()
 async def _gmail_full_mail_hint(account: mail_account.MailAccount) -> bool:
     if not _uses_gmail_grant(account):
         return False
-    now = monotonic()
-    hint = _gmail_grant_hints.get(account.id)
-    if hint is not None and hint[0] > now:
-        return hint[1]
-    try:
-        granted = await _gmail_full_mail(account)
-    except SQLAlchemyError:
-        return False
-    _gmail_grant_hints[account.id] = (now + 30, granted)
-    _gmail_grant_hints.move_to_end(account.id)
-    if len(_gmail_grant_hints) > 256:
-        _gmail_grant_hints.popitem(last=False)
-    return granted
+    async with service.token_gate(account.id):
+        now = monotonic()
+        hint = _gmail_grant_hints.get(account.id)
+        if hint is not None and hint[0] > now:
+            return hint[1]
+        try:
+            granted = await _gmail_full_mail(account)
+        except SQLAlchemyError:
+            return False
+        _gmail_grant_hints[account.id] = (now + 30, granted)
+        _gmail_grant_hints.move_to_end(account.id)
+        if len(_gmail_grant_hints) > 256:
+            _gmail_grant_hints.popitem(last=False)
+        return granted
+
+
+def invalidate_gmail_grant_hint(account_id: str) -> None:
+    """Discard a display hint while holding the account's token gate."""
+    _gmail_grant_hints.pop(account_id, None)
 
 
 async def for_account(account: mail_account.MailAccount, state: MailSyncState | None = None) -> MailActionCapabilities:

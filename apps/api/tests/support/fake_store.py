@@ -276,7 +276,7 @@ class FakeStore:
                 job.run_after = now
 
         @asynccontextmanager
-        async def writing():
+        async def writing(*, account_id=None):
             yield None
 
         self.queue_insights_failure = None
@@ -479,7 +479,7 @@ class FakeStore:
         return validity if validity.isdigit() and position.partition(":")[0].isdigit() else None
 
     @asynccontextmanager
-    async def sync_transaction(self, account_id, previous, *, verified, connector=True):
+    async def sync_transaction(self, account_id, previous, *, verified):
         yield None, self.states[account_id]
 
     @asynccontextmanager

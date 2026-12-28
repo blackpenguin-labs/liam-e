@@ -9,6 +9,7 @@ from sqlalchemy import and_, case, cast, delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from db.accessors import mail_sync_state
+from db.accessors.mail_account import AccountGone, lock_for_write
 from db.engine import get_session_maker
 from db.models._common import new_id, utcnow
 from db.models.mail_job import MailJob
@@ -30,6 +31,11 @@ async def enqueue(kind: str, payload: dict, *, dedupe_key: str, run_after: datet
     row = MailJob(kind=kind, payload_json=json.dumps(payload), dedupe_key=dedupe_key, run_after=run_after or utcnow())
     stmt = insert(MailJob).values(**row.model_dump()).on_conflict_do_nothing().returning(MailJob)
     async with get_session_maker()() as session:
+        if (account_id := payload.get("account_id")) is not None:
+            try:
+                await lock_for_write(session, account_id)
+            except AccountGone:
+                return None
         result = (await session.execute(stmt)).scalar_one_or_none()
         await session.commit()
         return result

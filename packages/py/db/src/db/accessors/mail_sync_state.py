@@ -121,11 +121,12 @@ def same_sign_in_state(state: MailSyncState, observed: MailSyncState) -> bool:
 
 
 @asynccontextmanager
-async def sync_transaction(account_id: str, previous: MailSyncState | None, *, verified: bool, connector: bool = True):
+async def sync_transaction(account_id: str, previous: MailSyncState | None, *, verified: bool):
     """Publish a still-current poll atomically. Only a proven connector can mark rows verified."""
     async with get_session_maker().begin() as session:
-        if connector:
-            await user_preference.lock(session)
+        # A poll can record runs for global rules while another transaction is changing
+        # their scope or removing a scoped rule with historical runs on this account.
+        await user_preference.lock(session)
         account = await session.get(MailAccount, account_id, with_for_update=True)
         state = (await session.execute(select(MailSyncState).where(
             MailSyncState.account_id == account_id).with_for_update())).scalar_one_or_none()
@@ -278,7 +279,7 @@ async def defer_backfill(previous: MailSyncState, until: datetime, *, cursor: st
 async def backfill_transaction(account: MailAccount, previous: MailSyncState):
     """Fence the lease as well as a concurrent poll, sign-in, folder action or account removal."""
     connector = account.auth_type == "mistral_connector"
-    async with sync_transaction(account.id, previous, verified=connector, connector=connector) as (session, state):
+    async with sync_transaction(account.id, previous, verified=connector) as (session, state):
         current = await session.get(MailAccount, account.id)
         if (state.id != previous.id or state.backfill_after != previous.backfill_after
                 or state.status != "ok" or (connector and not state.connector_verified)

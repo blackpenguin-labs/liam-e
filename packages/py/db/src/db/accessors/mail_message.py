@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
+from db.accessors import mail_account, mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
@@ -428,6 +428,7 @@ async def stored_provider_folders(account_id: str) -> list[str]:
 async def delete_for_account(account_id: str) -> None:
     async with get_session_maker()() as session:
         ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
+        await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         result = await session.execute(
@@ -478,7 +479,8 @@ def _important():
 #   2: every search field, plus word beginnings, parts of addresses and codes, and parts of words.
 #   3: phrases and codes stay within one value, and an unsafe exclusion run only drops its alternative.
 #   4: phrases and codes keep their positions beyond the body vector's limits.
-SEARCH_MATCHER = 4
+#   5: colon-separated codes stay within one value.
+SEARCH_MATCHER = 5
 # A query with more terms than this is matched by whole words only, which bounds the statement.
 MAX_SEARCH_ITEMS = 12
 # pg_trgm needs three characters to narrow a search inside words.
@@ -502,6 +504,21 @@ _SKIPPED_RUN = re.compile(r'[\s!&|()<]+-?')
 # A quoted phrase or a word. The server ends a word at the characters it skips, too.
 _QUERY_TOKEN = re.compile(r'"([^"]*)"?|([^\s"!&|()<]+)')
 _OR_EDGES = _ASCII_SPACE + '"'
+_COLON_CODE = re.compile(r"-*[^\W_][\w.-]*(?::[^\W_][\w.-]*)+")
+# PostgreSQL can read OR after a colon as an operator.
+_COLON_OR = re.compile(r":or(?:[^\w-]|$)", re.IGNORECASE)
+
+
+def _quote_colon_codes(query: str) -> str:
+    """Keep a colon code together in websearch, where a colon normally separates operands."""
+    def quote(match: re.Match[str]) -> str:
+        word = match[2]
+        if word is None or not _COLON_CODE.fullmatch(word) or _COLON_OR.search(word):
+            return match[0]
+        code = word.lstrip("-")
+        return word[:-len(code)] + f'"{code}"'
+
+    return _QUERY_TOKEN.sub(quote, query) if ":" in query else query
 
 
 @dataclass(frozen=True)
@@ -655,13 +672,57 @@ def _phrase_word_matches(word, lexeme: str, prefix: bool):
     return func.starts_with(word, lexeme) if prefix else word == lexeme
 
 
+def _search_vector_for_words(vector, exact_words: list[str]):
+    # The stored vectors have only the default D weight. PostgreSQL can look up exact
+    # lexemes before expanding position arrays.
+    marked = func.setweight(vector, literal_column("'A'"), literal(exact_words, ARRAY(String)))
+    return func.ts_filter(marked, literal_column("""'{A}'::"char"[]"""))
+
+
 def _search_positions(vector, exact_words: list[str] | None = None):
     if exact_words is not None:
-        # Body vectors have only the default D weight. PostgreSQL can look up exact lexemes
-        # before expanding position arrays, keeping this check cheap on long bodies.
-        marked = func.setweight(vector, literal_column("'A'"), literal(exact_words, ARRAY(String)))
-        vector = func.ts_filter(marked, literal_column("""'{A}'::"char"[]"""))
+        vector = _search_vector_for_words(vector, exact_words)
     return func.unnest(vector).table_valued(column("lexeme", String), column("positions", ARRAY(SmallInteger)))
+
+
+def _search_positions_at_limit(vector, words, *, check_count=True, filtered=False):
+    has_prefix = any(prefix for _, prefix in words)
+    exact = None if filtered or has_prefix else list(dict.fromkeys(word for word, _ in words))
+    lexemes = _search_positions(vector, exact)
+    positions = lexemes.c.positions
+    count = func.cardinality(positions)
+    return exists(select(1).where(
+        or_(positions[count] == _MAX_VECTOR_POSITION, and_(count == _MAX_LEXEME_POSITIONS, check_count)),
+        or_(*(_phrase_word_matches(lexemes.c.lexeme, lexeme, prefix) for lexeme, prefix in words)),
+    ))
+
+
+def _indexed_phrase_candidate(vector, query, words, *, bytes_bound):
+    if any(prefix for _, prefix in words):
+        return case(
+            (vector.bool_op("@@")(query), True),
+            (bytes_bound >= _MAX_LEXEME_POSITIONS, _search_positions_at_limit(vector, words)),
+            else_=False,
+        )
+    # Keep one filtered vector for both checks so they share a single read of the stored vector.
+    exact_words = list(dict.fromkeys(word for word, _ in words))
+    filtered = (
+        select(_search_vector_for_words(vector, exact_words).label("value"))
+        .correlate(MailMessage)
+        .offset(0)
+        .subquery()
+    )
+    value = filtered.c.value
+    # Each stored position needs two bytes. The result of ts_filter is uncompressed,
+    # so a smaller result rules out a full position array for every requested lexeme.
+    maybe_full = func.pg_column_size(value) >= 2 * _MAX_LEXEME_POSITIONS
+    checked = select(case(
+        (value.bool_op("@@")(query), True),
+        (or_(bytes_bound >= _MAX_VECTOR_POSITION, maybe_full),
+         _search_positions_at_limit(value, words, filtered=True)),
+        else_=False,
+    )).select_from(filtered).correlate(MailMessage).scalar_subquery()
+    return case((bytes_bound < _MAX_LEXEME_POSITIONS, vector.bool_op("@@")(query)), else_=checked)
 
 
 def _body_phrase_from_tokens(words: list[tuple[str, bool]], distances: list[int], value, *, config: str):
@@ -700,15 +761,9 @@ def _same_search_value(query, candidate, words, distances, *, config: str, all_f
     vector_match = body.bool_op("@@")(query)
     body_bytes = func.octet_length(MailMessage.body_text)
     has_prefix = any(prefix for _, prefix in words)
-    lexemes = _search_positions(body, None if has_prefix else list(dict.fromkeys(word for word, _ in words)))
-    positions = lexemes.c.positions
-    count = func.cardinality(positions)
     # Only the query's lexemes can affect the result. Clamping can give a false match, while
-    # dropping repeated positions can only hide a match. The last stored position is the largest.
-    at_limit = exists(select(1).where(
-        or_(positions[count] == _MAX_VECTOR_POSITION, and_(count == _MAX_LEXEME_POSITIONS, not_(vector_match))),
-        or_(*(_phrase_word_matches(lexemes.c.lexeme, lexeme, prefix) for lexeme, prefix in words)),
-    ))
+    # dropping repeated positions can only hide a match.
+    at_limit = _search_positions_at_limit(body, words, check_count=not_(vector_match))
     can_use_match = body_bytes < _MAX_VECTOR_POSITION
     if has_prefix and words[-1][1] and not words[-2][1] and distances[-1] > 0:
         # A code's last word is a prefix. A match ending at the clamp must have its exact
@@ -806,8 +861,30 @@ def _indexed_match(normalized: str, *, config: str, all_fields: bool = True):
         quoted = word[:-2] if prefix else word
         lexeme = re.sub(r"''|\\(.)", lambda escape: escape[1] or "'", quoted[1:-1])
         lexemes.append((lexeme, prefix))
-    return and_(or_(*(index.bool_op("@@")(candidate) for index in indexes)),
-                _same_search_value(query, candidate, lexemes, distances, config=config, all_fields=all_fields))
+    # A phrase miss can hide a match only when a query lexeme has capped positions.
+    # Check the combined vectors here, since an earlier field can consume positions
+    # even when the matching field's own vector is well within the limits.
+    def bytes_in(*fields):
+        return sum(func.coalesce(func.octet_length(field), 0) for field in fields)
+
+    main_bytes = 2 + bytes_in(MailMessage.subject, MailMessage.sender, MailMessage.body_text)
+    # JSON normalization may add a space per separator and pad the three arrays.
+    other_bytes = 40 + bytes_in(MailMessage.sender_address) + 2 * bytes_in(
+        MailMessage.recipients_json, MailMessage.cc_json, MailMessage.attachments_json)
+    bounds = {
+        "simple": [main_bytes + other_bytes],
+        "german": [main_bytes, other_bytes] if all_fields else [main_bytes],
+    }
+    positional_candidate = or_(*(
+        _indexed_phrase_candidate(index, query, lexemes, bytes_bound=bound)
+        for index, bound in zip(indexes, bounds[config], strict=True)
+    ))
+    return and_(
+        or_(*(index.bool_op("@@")(candidate) for index in indexes)),
+        case((positional_candidate,
+              _same_search_value(query, candidate, lexemes, distances, config=config, all_fields=all_fields)),
+             else_=False),
+    )
 
 
 def _simple_query(item: _SearchItem):
@@ -877,8 +954,9 @@ async def _text_matches(query: str, *, session: AsyncSession | None = None):
     items = [item for group in groups for item in group]
     if len(items) > MAX_SEARCH_ITEMS:
         groups, items = [], []
-    item_queries = [expression for item in items for expression in (_websearch(item.websearch), cast(_simple_query(item), String))]
-    rows = await _search_read(select(_websearch(query), *item_queries), session)
+    item_queries = [expression for item in items for expression in (
+        _websearch(_quote_colon_codes(item.websearch)), cast(_simple_query(item), String))]
+    rows = await _search_read(select(_websearch(_quote_colon_codes(query)), *item_queries), session)
     if rows is None:
         return false()
     whole_query, *normalized = rows[0]
@@ -1041,15 +1119,15 @@ async def delete_duplicate(account_id: str, folder: str, provider_uid: str, *, k
     if not rfc_message_id:
         return False
     async with get_session_maker().begin() as session:
-        keep = await session.scalar(select(MailMessage).where(MailMessage.id == keep_id,
-            MailMessage.account_id == account_id).with_for_update())
-        duplicate = await session.scalar(select(MailMessage).where(
+        rows = (await session.scalars(select(MailMessage).where(
             MailMessage.account_id == account_id,
-            MailMessage.folder == folder,
-            MailMessage.provider_uid == provider_uid,
-            MailMessage.id != keep_id,
-            MailMessage.rfc_message_id == rfc_message_id,
-        ).with_for_update())
+            or_(MailMessage.id == keep_id, and_(
+                MailMessage.folder == folder, MailMessage.provider_uid == provider_uid,
+                MailMessage.rfc_message_id == rfc_message_id,
+            )),
+        ).order_by(MailMessage.id).with_for_update())).all()
+        keep = next((row for row in rows if row.id == keep_id), None)
+        duplicate = next((row for row in rows if row.id != keep_id), None)
         if keep is None or duplicate is None:
             return False
         await _merge_copy(session, keep, duplicate, verified=True, redirect=False)
@@ -1140,9 +1218,11 @@ async def unread_without_insight(*, since: datetime, limit: int, exclude_account
 
 
 @asynccontextmanager
-async def writing():
+async def writing(*, account_id: str | None = None):
     """One transaction for a caller that stores several rows and the job for them together."""
     async with get_session_maker().begin() as session:
+        if account_id is not None:
+            await mail_account.lock_for_write(session, account_id)
         yield session
 
 
@@ -1258,6 +1338,8 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
 
 
 async def _merge_copy(session, keep: MailMessage, duplicate: MailMessage, *, verified: bool, redirect: bool = True) -> None:
+    await session.execute(select(MailMessage.id).where(
+        MailMessage.id.in_([keep.id, duplicate.id])).order_by(MailMessage.id).with_for_update())
     if verified and not keep.unverified_connector and not duplicate.unverified_connector:
         await mail_rule_run.merge_verified(session, keep.id, duplicate.id)
         filing = await session.get(MailFiling, duplicate.id)
@@ -1599,6 +1681,9 @@ async def delete_folder(account_id: str, folder: str, *, session: AsyncSession |
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
     async with _writer(session) as session:
         ids = select(MailMessage.id).where(*conditions)
+        # A rebuild can finish just before account deletion. Sweep assignments after any
+        # concurrent filing finishes, while the message still identifies its account.
+        await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         result = await session.execute(delete(MailMessage).where(*conditions))
@@ -2059,6 +2144,7 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
             # The scan stored this mail again under the mailbox's new UIDVALIDITY. Only now the
             # row it loaded under the earlier one goes, so one row per mail remains.
             outlived.remove(replaced)
+            await session.execute(select(MailMessage.id).where(MailMessage.id == replaced.id).with_for_update())
             await _delete_rows(session, [replaced.id])
     return refused
 
@@ -2193,7 +2279,7 @@ async def drop_gone(session: AsyncSession, account_id: str, folders: Collection[
     for chunk in batched(sorted(uids), 1_000):
         ids = (await session.scalars(select(MailMessage.id).where(
             MailMessage.account_id == account_id, checked,
-            MailMessage.provider_uid.in_([*chunk, *(SEEN_IN_ARCHIVE + uid for uid in chunk)])).with_for_update())).all()
+            MailMessage.provider_uid.in_([*chunk, *(SEEN_IN_ARCHIVE + uid for uid in chunk)])).order_by(MailMessage.id).with_for_update())).all()
         await _delete_rows(session, ids)
         removed += len(ids)
     return removed

@@ -150,6 +150,22 @@ test('a failed model request leaves filing analysis and previously saved prefere
   expect(writes).toEqual([[analysisPath, { recipient: 'mistral' }]])
 })
 
+test('a failed retry hides the previous no-suggestions notice', async () => {
+  const t = en.mailSetupPreferences
+  let attempts = 0
+  open('en', () => ++attempts === 1 ? Response.json({
+    accounts: style.accounts.map(account => ({ ...account, suggestions: [] })), answer_length: null,
+  }) : Response.json({}, { status: 504 }))
+  const analyse = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  await screen.findByText(t.noSuggestions)
+  await waitFor(() => expect(analyse).toHaveProperty('disabled', false))
+  fireEvent.click(analyse)
+  await screen.findByText(t.analysisError)
+  expect(screen.queryByText(t.noSuggestions)).toBeNull()
+})
+
 test.each([['de', de], ['en', en]] as const)('a missing account has an unknown result until a later analysis reports it (%s)', async (locale, texts) => {
   const t = texts.mailSetupPreferences
   const accounts = [...fixture.accounts, { id: 'later', name: 'Club', count: 4, has_sent_mail: true }]

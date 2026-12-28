@@ -51,7 +51,8 @@ const checked = (over: Partial<AudioSettingsOut> = {}): AudioSettingsOut => off(
 type RecordedRequest = { method: string; path: string; body: unknown }
 let requests: RecordedRequest[]
 
-function setup({ initial = off(), respond, locale = 'de' }: {
+function setup({ initial = off(), respond, locale = 'de', reuse }: {
+  reuse?: QueryClient
   initial?: AudioSettingsOut
   respond?: (request: RecordedRequest) => Response | Promise<Response | undefined> | undefined
   locale?: 'de' | 'en'
@@ -82,7 +83,7 @@ function setup({ initial = off(), respond, locale = 'de' }: {
     return Response.json(current)
   }) as typeof fetch
 
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const client = reuse ?? new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(['audio', 'capabilities'], { stt: null, tts: null })
   render(
     <I18nProvider locale={locale}>
@@ -170,6 +171,80 @@ test('turning a switch off needs no revision and no confirmation', async () => {
   expect(posts()).toEqual([{ method: 'POST', path: '/api/v1/settings/audio/disable', body: { feature: 'dictation' } }])
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+})
+
+test('a confirmed turn-off reads „aus“ even when the follow-up read fails', async () => {
+  let disabled = false
+  setup({
+    initial: checked({ revision: 4, dictation: { enabled: true, ready: true } }),
+    respond: request => {
+      if (request.path.endsWith('/disable')) disabled = true
+      else if (disabled && request.method === 'GET' && request.path.endsWith('/settings/audio')) return Response.json({ detail: 'test-only' }, { status: 500 })
+      return undefined
+    },
+  })
+  const dictation = await toggle('dictation')
+  fireEvent.click(dictation)
+  await waitFor(() => expect(isOn(dictation)).toBe(false))
+  expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+  expect(isOn(await toggle('dictation'))).toBe(false)
+})
+
+test('a delayed turn-off acknowledgement does not overwrite a newer snapshot or stamp it with an older revision', async () => {
+  let release: () => void = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  let released = false
+  const { client } = setup({
+    initial: checked({ revision: 4, dictation: { enabled: true, ready: true } }),
+    respond: async request => {
+      if (request.path.endsWith('/disable')) { await held; return Response.json({ feature: 'dictation', revision: 5 }) }
+      // The follow-up read fails once released, so only the cache decides what shows.
+      if (released && request.method === 'GET' && request.path.endsWith('/settings/audio')) return Response.json({ detail: 'test-only' }, { status: 500 })
+      return undefined
+    },
+  })
+  const dictation = await toggle('dictation')
+  fireEvent.click(dictation)
+  await waitFor(() => expect(posts()).toHaveLength(1))
+  // Meanwhile another switch changed: a newer snapshot (revision 7) has read-aloud on.
+  const key = audioSettingsQuery().queryKey
+  client.setQueryData<AudioSettingsOut>(key, checked({ revision: 7, dictation: { enabled: true, ready: true }, read_aloud: { enabled: true, ready: true } }))
+  released = true
+  release()
+  expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+  const cached = client.getQueryData<AudioSettingsOut>(key)
+  // The older acknowledgement (revision 5) neither lowers the revision nor undoes the newer snapshot.
+  expect(cached?.revision).toBe(7)
+  expect(cached?.read_aloud.enabled).toBe(true)
+  expect(cached?.dictation.enabled).toBe(true)
+})
+
+test('a delayed enable response after a confirmed turn-off does not turn the switch back on', async () => {
+  let release: () => void = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  let failReads = false
+  const respond = (request: RecordedRequest) => {
+    if (request.path.endsWith('/enable')) {
+      // Dictation was on at revision 4; this enable (read-aloud) is answered late with revision 5.
+      return held.then(() => Response.json(checked({ revision: 5, dictation: { enabled: true, ready: true }, read_aloud: { enabled: true, ready: true } })))
+    }
+    if (request.path.endsWith('/disable')) { failReads = true; return Response.json({ feature: 'dictation', revision: 6 }) }
+    if (failReads && request.method === 'GET' && request.path.endsWith('/settings/audio')) return Response.json({ detail: 'test-only' }, { status: 500 })
+    return undefined
+  }
+  const { client } = setup({ initial: checked({ revision: 4, dictation: { enabled: true, ready: true } }), respond })
+  fireEvent.click(await toggle('read_aloud'))
+  await waitFor(() => expect(posts()).toHaveLength(1))
+  // Remount the page on the same cache while the enable is still pending.
+  cleanup()
+  setup({ initial: checked({ revision: 4, dictation: { enabled: true, ready: true } }), respond, reuse: client })
+  fireEvent.click(await toggle('dictation'))
+  await waitFor(() => expect(posts().some(request => request.path.endsWith('/disable'))).toBe(true))
+  await waitFor(() => expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.dictation.enabled).toBe(false))
+  release()
+  await waitFor(() => expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.read_aloud.enabled).toBe(true))
+  // The late response (revision 5) is older than the turn-off (revision 6): dictation stays off.
+  expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.dictation.enabled).toBe(false)
 })
 
 test('passed checks show model and stand, and dictation and read-aloud can turn on', async () => {
