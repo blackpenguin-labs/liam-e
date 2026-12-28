@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.errors import quiet_validation_route
-from api.llm.base import ChatProviderResponseError
+from api.llm.base import ChatCompletionTruncated, ChatProviderResponseError
 from api.locales import Locale
 from api.mail import setup, setup_suggestions
 from api.mail.chat_client import status_code
@@ -104,6 +104,8 @@ async def mail_setup_skills_routines(
         if (status := status_code(error)) is not None:
             kind = f"{kind} status={status}"
         logger.warning("Setup skills and routines analysis failed: %s", kind)
+        if isinstance(error, ChatCompletionTruncated):
+            raise HTTPException(503, detail={"code": "mail_setup_suggestions_truncated"}, headers=_NO_STORE) from None
         if isinstance(error, TimeoutError):
             raise HTTPException(504, detail="mail_setup_suggestions_timeout", headers=_NO_STORE) from None
         raise HTTPException(503, detail="mail_setup_suggestions_unavailable", headers=_NO_STORE) from None

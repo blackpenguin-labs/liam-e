@@ -197,6 +197,9 @@ export function SetupAutomations({ accounts }: { accounts?: SetupAccount[] }) {
   const locked = analysis.isPending || createSkills.isPending || createRoutines.isPending
   const hasMail = Boolean(accounts?.some(account => account.count > 0))
   const showResults = analysed && !analysis.isError
+  const skippedSkills = analysis.data?.skipped_skills ?? 0
+  const skippedRoutines = analysis.data?.skipped_routines ?? 0
+  const allSkipped = skippedSkills + skippedRoutines > 0 && skills.length === 0 && routines.length === 0
 
   const editSkill = (key: string, patch: Partial<Pick<SkillDraft, 'selected' | 'name' | 'slug' | 'description' | 'instructions'>>) =>
     setSkills(current => current.map(row => row.key === key ? { ...row, ...patch, outcome: 'selected' in patch ? row.outcome : undefined } : row))
@@ -229,8 +232,13 @@ export function SetupAutomations({ accounts }: { accounts?: SetupAccount[] }) {
           }}>{analysis.isPending ? t.analysing : t.analyse}</Button>
       </div>
       {analysis.isPending && <p role="status" className="le-sr">{t.analysing}</p>}
-      {analysis.isError && <Notice tone="danger">{t.analysisError}</Notice>}
-      {showResults && (skills.length === 0 ? <p role="status">{t.noSkills}</p> : <>
+      {analysis.isError && <Notice tone="danger">
+        {errorCode(analysis.error) === 'mail_setup_suggestions_truncated' ? t.truncated : t.analysisError}
+      </Notice>}
+      {showResults && allSkipped && <p role="status">{t.allSkipped}</p>}
+      {showResults && skippedSkills > 0 && <p role="status">{t.skippedSkills(skippedSkills)}</p>}
+      {showResults && !skippedSkills && skills.length === 0 && <p role="status">{t.noSkills}</p>}
+      {showResults && skills.length > 0 && <>
         <p>{t.skillsEffect}</p>
         <ul className="le-setup-list">
           {skills.map(entry => {
@@ -276,14 +284,16 @@ export function SetupAutomations({ accounts }: { accounts?: SetupAccount[] }) {
             createSkills.mutate(skills)
           }}>{createSkills.isPending ? t.creatingSkills : t.createSkills}</Button>
         </div>
-      </>)}
+      </>}
     </section>
 
     <section className="le-prompts">
       <h2 className="heading">{r.title}</h2>
       <p>{t.routinesIntro} <Link className="le-link" to="/settings/routines">{t.routinesSettings}</Link></p>
       {!showResults && !analysis.isPending && <p className="le-hint">{t.routinesBeforeAnalysis}</p>}
-      {showResults && (routines.length === 0 ? <p role="status">{t.noRoutines}</p> : <>
+      {showResults && skippedRoutines > 0 && <p role="status">{t.skippedRoutines(skippedRoutines)}</p>}
+      {showResults && !skippedRoutines && routines.length === 0 && <p role="status">{t.noRoutines}</p>}
+      {showResults && routines.length > 0 && <>
         <p>{t.routinesEffect}</p>
         <ul className="le-setup-list">
           {routines.map(entry => {
@@ -349,7 +359,7 @@ export function SetupAutomations({ accounts }: { accounts?: SetupAccount[] }) {
             createRoutines.mutate(routines)
           }}>{createRoutines.isPending ? t.creatingRoutines : t.createRoutines}</Button>
         </div>
-      </>)}
+      </>}
     </section>
   </>
 }
