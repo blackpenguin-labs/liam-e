@@ -778,11 +778,12 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set
             try:
                 outcome = await newsletters.unsubscribe(sender, account)
             except Exception as error:
-                # Dispatch may have started. Keep its receipt pending for an unknown outcome, and
-                # mark the item unconfirmed so a card with nothing else does not end as failed.
                 logger.warning("unsubscribe_unconfirmed %s", type(error).__name__)
-                result.failed.append(ItemProblem(id=item.id, code="interrupted", outcome="unconfirmed"))
-                return
+                outcome = newsletters.UnsubscribeOutcome(item.id, "unconfirmed")
+    if outcome.status == "unconfirmed":
+        # The request may have been accepted. Keep the receipt pending and leave the mail in place.
+        result.failed.append(ItemProblem(id=item.id, code="interrupted", outcome="unconfirmed"))
+        return
     if outcome.status == "done":
         # A receipt write failure cannot change the confirmed delivery.
         result.done += 1
