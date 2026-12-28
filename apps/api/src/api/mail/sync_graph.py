@@ -88,11 +88,15 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
             changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
-            if changes.full_rebuild and changes.incomplete:
-                # A fresh enumeration that left an entry out says nothing about the stored mails it
-                # does not list. Drop none of them; the inbox check below asks for each one instead.
+            if changes.full_rebuild and (changes.incomplete or changes.initial_pending):
+                # A fresh enumeration that left an entry out, or that stopped at its limit with
+                # pages still to read, says nothing about the stored mails it does not list: the
+                # pages to come may hold any of them, and any entry that cannot be used. Drop
+                # none; the inbox check asks for each stored mail instead, once the round is read.
                 changes.full_rebuild = False
-                pending = _InboxCheck()
+                listed = {row["provider_uid"] for row in changes.upserts}
+                if changes.incomplete or set(await message_access.known_uids(account.id, "INBOX")) - listed:
+                    pending = _InboxCheck()
         except _ResetRequired:
             if not link:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
@@ -100,9 +104,14 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
             pending = _InboxCheck()
+        if changes.incomplete and pending is None:
+            # An incomplete page removes nothing (`SyncChanges.removals`), and Graph reports a
+            # removal only once. The inbox check finds the mails that left with this page.
+            pending = _InboxCheck()
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
-        if pending is not None and not changes.initial_pending:
+        # Not with an incomplete page either: what the check found gone would not be applied.
+        if pending is not None and not changes.initial_pending and not changes.incomplete:
             pending = await _check_inbox(client, headers, account, changes, pending)
         if pending is not None and changes.cursor:
             changes.cursor = pending.cursor(changes.cursor)
@@ -207,12 +216,14 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
         if len(listed) < len(items):
             changes.incomplete = True
         for item in listed:
-            if "@removed" in item:
-                latest[item["id"]] = None
-            elif not usable_thread_id(item.get("conversationId")):
+            # Before anything is done for the entry, a removal included.
+            if not usable_thread_id(item.get("conversationId")):
                 # A thread ID the index cannot hold: the mail is not stored and not taken for removed.
                 changes.unanswered.add(item["id"])
-                logger.warning("Graph poll: mail skipped, no usable thread ID")
+                changes.incomplete = True
+                logger.warning("Graph poll: entry skipped, no usable thread ID")
+            elif "@removed" in item:
+                latest[item["id"]] = None
             else:
                 if item.get("hasAttachments"):
                     item["attachments"] = await fetch_attachments(client, item["id"], headers)
@@ -236,7 +247,10 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
     return changes
 
 
-async def confirm_inbox(account: MailAccount, uids) -> set[str]:
+async def confirm_inbox(account: MailAccount, uids, unanswered: set[str] | None = None) -> set[str]:
+    """Which of these mails Graph holds in the inbox. Only a 404 proves a mail gone from it: one
+    whose answer names another mail or none is added to ``unanswered``, and nothing is known
+    about it."""
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     confirmed = set()
@@ -246,8 +260,11 @@ async def confirm_inbox(account: MailAccount, uids) -> set[str]:
             if response.status_code == 404:
                 continue
             response.raise_for_status()
-            if response.json().get("id") == uid:
+            answer = response.json()
+            if isinstance(answer, dict) and answer.get("id") == uid:
                 confirmed.add(uid)
+            elif unanswered is not None:
+                unanswered.add(uid)
     return confirmed
 
 

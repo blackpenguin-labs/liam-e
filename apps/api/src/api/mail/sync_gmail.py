@@ -28,18 +28,6 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
         deleted: set[str] = set()
         rebuild = not cursor
         skipped = 0
-
-        def listed(ref) -> str | None:
-            """The message ID of one listed entry, or None for an entry without one a request or a
-            query can carry. Such an entry only skips itself: it is not asked for, not taken for a
-            deletion or a move, and does not count toward the page limit."""
-            nonlocal skipped
-            uid = ref.get("id") if isinstance(ref, dict) else None
-            if usable_id(uid):
-                return uid
-            skipped += 1
-            return None
-
         if cursor:
             page_token = ""
             while True:
@@ -53,19 +41,20 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response.raise_for_status()
                 page = response.json()
                 changes.cursor = page.get("historyId", changes.cursor)
-                for event in page.get("history", []):
-                    for kind in ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"):
-                        for entry in event.get(kind, []):
-                            if (uid := listed(entry.get("message"))) is not None:
-                                ids.add(uid)
-                                if kind == "messagesDeleted":
-                                    deleted.add(uid)
+                for kind, uid in _history_entries(page):
+                    if uid is None:
+                        skipped += 1
+                        continue
+                    ids.add(uid)
+                    if kind == "messagesDeleted":
+                        deleted.add(uid)
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
-                history = page.get("history", [])
-                if len(ids) >= limit and history and history[-1].get("id"):
-                    changes.cursor = str(history[-1]["id"])
+                history = page.get("history")
+                last = history[-1] if isinstance(history, list) and history else None
+                if len(ids) >= limit and isinstance(last, dict) and last.get("id"):
+                    changes.cursor = str(last["id"])
                     break
         if rebuild:
             ids.clear()
@@ -83,19 +72,26 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response = await client.get("/messages", params=params, headers=headers)
                 response.raise_for_status()
                 page = response.json()
-                ids.update(uid for ref in page.get("messages", []) if (uid := listed(ref)) is not None)
+                refs = page.get("messages") or []
+                # A listing that is no list is one entry that cannot be used.
+                usable = [uid for ref in (refs if isinstance(refs, list) else [None]) if (uid := _listed(ref)) is not None]
+                skipped += (len(refs) if isinstance(refs, list) else 1) - len(usable)
+                ids.update(usable)
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
-            # A rebuild replaces the indexed inbox by what was listed. A listing that left an
-            # entry out may have left out a stored mail: it adds what it lists and deletes nothing.
-            changes.incomplete = bool(skipped)
+            # A rebuild replaces the indexed inbox by what was listed. One that stopped at its
+            # limit has not read the rest of the listing, which may hold any stored mail and any
+            # entry that cannot be used: it is unfinished, adds what it lists and deletes nothing.
+            changes.incomplete = bool(page_token)
         if skipped:
-            logger.warning("Gmail poll: listed entries skipped, no usable message ID (%d)", skipped)
+            # The left-out entry may have named any stored mail: nothing leaves because of this answer.
+            changes.incomplete = True
+            logger.warning("Gmail poll: listed entries skipped, no usable message or thread ID (%d)", skipped)
         # A deletion is final: asking for those mails would only spend the per-minute quota.
         changes.moved_out.extend(deleted)
         changes.deleted = deleted
-        unanswered = 0
+        unanswered: set[str] = set()
         for uid in ids - deleted:
             response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "full"}, headers=headers)
             if response.status_code == 404:
@@ -107,9 +103,8 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             # with a thread ID the index can hold (text, or none at all). Any other answer says
             # nothing about it, so the mail is neither stored nor taken for moved or trashed, and a
             # rebuild keeps its row.
-            if not isinstance(message, dict) or message.get("id") != uid or not usable_thread_id(message.get("threadId")):
-                changes.unanswered.add(uid)
-                unanswered += 1
+            if not _answers(message, uid):
+                unanswered.add(uid)
                 continue
             await _hydrate_html_parts(client, message, headers)
             labels = message.get("labelIds") or []
@@ -118,31 +113,94 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 continue
             changes.upserts.append(parse_message(message, max_body_chars=max_body_chars))
         if unanswered:
-            logger.warning("Gmail poll: mails skipped, the answer names another mail or no usable thread ID (%d)", unanswered)
+            changes.no_answer(unanswered)
+            logger.warning("Gmail poll: mails skipped, the answer names another mail or no usable thread ID (%d)", len(unanswered))
     return changes
 
 
-async def current_labels(account: MailAccount, candidates: set[str]) -> dict[str, list[str]]:
+_HISTORY_KINDS = ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted")
+
+
+def _listed(ref: object) -> str | None:
+    """The message ID of one listed entry: the message of a history entry, or a line of the inbox
+    listing. None for an entry that is no object, has no message ID a request or a query can
+    carry, or names a thread ID the index cannot hold.
+
+    Every listed entry enters here, before anything is done for it. Such an entry only skips
+    itself: it is not asked for, not taken for a deletion or a move, and does not count toward the
+    page limit. Its answer is then incomplete (`SyncChanges.incomplete`)."""
+    if isinstance(ref, dict) and usable_id(ref.get("id")) and usable_thread_id(ref.get("threadId")):
+        return ref["id"]
+    return None
+
+
+def _history_entries(page: dict):
+    """Every entry of a history page as its kind and its message ID (`_listed`); the ID is None
+    for an entry to leave out. A part of the page that has another shape than a history has (an
+    event or an entry that is null or no object, a value that is no list) is one such entry."""
+    history = page.get("history")
+    if history is None:
+        return
+    if not isinstance(history, list):
+        yield "", None
+        return
+    for event in history:
+        if not isinstance(event, dict):
+            yield "", None
+            continue
+        for kind in _HISTORY_KINDS:
+            entries = event.get(kind)
+            if entries is None:
+                continue
+            if not isinstance(entries, list):
+                yield kind, None
+                continue
+            for entry in entries:
+                yield kind, _listed(entry.get("message") if isinstance(entry, dict) else None)
+
+
+def _answers(message: object, uid: str) -> bool:
+    """Whether the answer to the read of one mail is that mail, with a thread ID the index can
+    hold (text, or none at all). Every answer to such a read is checked here before it is used."""
+    return isinstance(message, dict) and message.get("id") == uid and usable_thread_id(message.get("threadId"))
+
+
+async def current_labels(account: MailAccount, candidates: set[str]) -> tuple[dict[str, list[str]], set[str]]:
+    """The current labels of these mails, and the mails whose read gave no answer that can be used.
+
+    A mail in neither is gone (404). A mail of the second set is not: nothing is known about it."""
     if not candidates:
-        return {}
+        return {}, set()
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     labels = {}
+    unanswered = set()
     async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers={"Authorization": f"Bearer {token}"}) as client:
         for uid in candidates:
-            if (found := await _labels(client, uid)) is not None:
+            try:
+                found = await _labels(client, uid)
+            except ValueError:
+                # Not that mail, no label list, or no JSON at all: the mail's own, not the account's.
+                unanswered.add(uid)
+                continue
+            if found is not None:
                 labels[uid] = found
-    return labels
+    if unanswered:
+        logger.warning("Gmail poll: label reads skipped, the answer names another mail or no usable thread ID (%d)", len(unanswered))
+    return labels, unanswered
 
 
 async def _labels(client: httpx.AsyncClient, uid: str) -> list[str] | None:
-    """The labels of one mail, from a ``format=minimal`` read; None when Gmail no longer has it."""
+    """The labels of one mail, from a ``format=minimal`` read; None when Gmail no longer has it.
+
+    Raises ``ValueError`` for an answer that is not that mail (`_answers`) or has no label list:
+    it proves the mail neither present nor gone."""
     response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "minimal"})
     if response.status_code == 404:
         return None
     response.raise_for_status()
     item = response.json()
-    if item.get("id") != uid or not isinstance(item.get("labelIds"), list):
+    if not _answers(item, uid) or not isinstance(item.get("labelIds"), list):
         raise ValueError("Missing Gmail message labels")
     return item["labelIds"]
 

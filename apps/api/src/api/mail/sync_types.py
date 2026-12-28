@@ -41,9 +41,12 @@ class SyncChanges:
     # Mails the provider lists but whose read gave no answer that can be used. Nothing is known
     # about them: they are neither stored nor moved, and a rebuild keeps their stored rows.
     unanswered: set[str] = field(default_factory=set)
-    # A listing of this page left out an entry without a usable ID. The page still says what it
-    # saw, but nothing about what it did not see: a mail missing from it is not gone, so a
-    # rebuild deletes no stored row.
+    # The one flag for "this answer is incomplete". A provider sets it where it parses its answer:
+    # an entry was left out because an ID in it cannot be used, a read gave no answer that can be
+    # used, or a rebuild stopped before the end of its listing. The page still says what it saw,
+    # but an entry it left out may have named any stored mail. Every step that removes, moves or
+    # archives a stored mail asks `removals`, which gives none for such a page, and a rebuild
+    # deletes no stored row.
     incomplete: bool = False
     imap_undeleted: dict[str, str] = field(default_factory=dict)
     # A reversible IMAP flag keeps its physical INBOX identity outside the visible lists.
@@ -96,6 +99,32 @@ class SyncChanges:
         left_out += len(self.imap_new_hidden) - len(kept_hidden)
         self.imap_new_hidden = kept_hidden
         return left_out
+
+    def removals(self) -> tuple[set[str], set[str], set[str]]:
+        """The mails this page takes out of the inbox, those of them the provider deleted for good,
+        and those it put into the trash. Every step that removes, moves or archives a stored mail
+        takes them from here, and an incomplete page gives none: no stored row leaves its folder
+        because of an answer that left something out."""
+        if self.incomplete:
+            return set(), set(), set()
+        return set(self.moved_out) - self.confirmed_inbox, set(self.deleted), set(self.trashed)
+
+    def no_answer(self, uids) -> None:
+        """A read of these mails gave no answer that can be used (it names another mail, or an ID
+        the index cannot hold). Nothing is known about them: whatever the page recorded for them is
+        taken back, a rebuild keeps their rows, and the page is incomplete."""
+        uids = set(uids)
+        if not uids:
+            return
+        self.incomplete = True
+        self.unanswered |= uids
+        self.upserts = [row for row in self.upserts if row["provider_uid"] not in uids]
+        self.moved_out = [uid for uid in self.moved_out if uid not in uids]
+        self.confirmed_inbox -= uids
+        self.trashed -= uids
+        for uid in uids:
+            self.read_updates.pop(uid, None)
+            self.flag_updates.pop(uid, None)
 
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)

@@ -251,10 +251,13 @@ async def _check_native_returns(account, changes):
         candidates = await message_access.trash_conflicts(account.id, uids, changes.moved_out)
         if candidates:
             remaining = set(candidates) - changes.deleted
-            labels = await sync_gmail.current_labels(account, remaining) if remaining else {}
+            labels, unanswered = await sync_gmail.current_labels(account, remaining) if remaining else ({}, set())
             rows = {row["provider_uid"]: row for row in changes.upserts}
             for uid in candidates:
-                changes.observe_current_labels(uid, labels.get(uid), rows.get(uid))
+                # A missing label list is a 404 only for a mail whose read was answered.
+                if uid not in unanswered:
+                    changes.observe_current_labels(uid, labels.get(uid), rows.get(uid))
+            changes.no_answer(unanswered)
         return {}
     graph = account.provider == providers.MICROSOFT
     origins = await message_access.trash_origins(account.id, uids | set(changes.moved_out), check_existing=graph,
@@ -262,7 +265,11 @@ async def _check_native_returns(account, changes):
     if not origins:
         return {}
     if graph:
-        confirmed = await sync_graph.confirm_inbox(account, origins)
+        unanswered: set[str] = set()
+        confirmed = await sync_graph.confirm_inbox(account, origins, unanswered)
+        # Neither in the inbox nor gone from it: nothing is done for these mails.
+        changes.no_answer(unanswered)
+        origins = {uid: original for uid, original in origins.items() if uid not in unanswered}
     else:
         confirmed = await sync_imap.confirm_inbox(account, origins, changes.cursor)
         # Unknown-generation records tell us what to check, never which local ID to merge.
@@ -362,7 +369,11 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
     # Narrowed below. The page's own list changes only once a pass is the last: a pass that is
     # taken back must leave the next one the same mails to decide on.
     upserts = changes.upserts
-    moved = set(changes.moved_out) - changes.confirmed_inbox
+    # Every removal, move and archive step below takes its mails from here: an incomplete page
+    # gives none, so no stored row leaves its folder because of it.
+    moved, deleted, trashed = changes.removals()
+    # What the page saw leave. Such a mail is not stored as inbox mail, also when nothing leaves.
+    left = set(changes.moved_out) - changes.confirmed_inbox
     graph = account.provider == providers.MICROSOFT
     imap_validity = changes.cursor.partition(":")[0] if account.provider == providers.IMAP and not connector else None
     restored_ids = {}
@@ -370,6 +381,9 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
         if uid in refused:
             # The provider holds this mail in the inbox, so its row is not one that left.
             moved.discard(uid)
+        elif changes.incomplete and not in_inbox:
+            # Merging the inbox row into its trash row removes it from the inbox.
+            continue
         elif await message_access.reconcile_native_trash(session, account_id, uid, original, in_inbox=in_inbox,
                                                         graph=graph, imap_validity=imap_validity):
             moved.discard(uid)
@@ -391,8 +405,9 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
         if imap_validity and known:
             imap_moves = await message_access.imap_inbox_moves_in_generation(session, account_id, imap_validity)
             retained.update(imap_moves)
-        if not changes.incomplete:
-            # Only a listing that left nothing out proves a stored mail gone from the inbox.
+        if not (changes.incomplete or changes.initial_pending):
+            # Only a listing that left nothing out and was read to its end proves a stored mail
+            # gone from the inbox. An unfinished rebuild never deletes.
             await message_access.delete_folder(account_id, "INBOX", session=session, exclude_uids=retained)
             known = {uid: local_id for uid, local_id in known.items() if uid in retained}
     for row in changes.imap_new_hidden:
@@ -410,15 +425,15 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
     if changes.imap_hidden or changes.imap_retired:
         await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired)
         moved.difference_update(changes.imap_hidden)
-    if changes.deleted:
+    if deleted:
         # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
-        await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, changes.deleted)
+        await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, deleted)
     if label_folders:
-        upserts = [row for row in upserts if row["provider_uid"] not in moved]
+        upserts = [row for row in upserts if row["provider_uid"] not in left]
         # A refused mail is no evidence for a move: its row stays in the folder it is stored in.
         blocked, restored_ids = await message_access.reconcile_label_folders(session, account_id,
             ({row["provider_uid"] for row in upserts} | changes.confirmed_inbox) - refused, moved,
-            verified=not unverified, restored=changes.confirmed_inbox - refused, trashed=changes.trashed)
+            verified=not unverified, restored=changes.confirmed_inbox - refused, trashed=trashed)
         upserts = [row for row in upserts if row["provider_uid"] not in blocked]
     # Rows this run rewrites that still hold text from an older extraction.
     old_texts = await message_access.stale_body_texts(account_id, "INBOX", BODY_VERSION, [parsed["provider_uid"] for parsed in upserts], session=session)
