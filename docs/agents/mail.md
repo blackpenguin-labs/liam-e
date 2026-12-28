@@ -220,7 +220,9 @@ under a row lock, so a concurrent restore that changed the indexed identity is p
 Deletion records no `MailAction`, so no undo toast can appear. An empty-trash card covers up to
 10,000 indexed messages. It reports the confirmed count and may leave mail in the provider trash.
 If the Graph deletion POST loses its response or returns a 5xx, the card reports the deletion as
-unconfirmed and keeps the index row.
+unconfirmed and keeps the index row. Gmail reports the same outcome if the DELETE loses its
+response, returns 408 or 5xx, or returns an acceptance without confirmation such as 202. A later
+confirmed card first reads the live message. A Gmail 404 reports it as gone without sending DELETE.
 
 Gmail OAuth requests the full mailbox scope (`https://mail.google.com/`). The `delete` capability
 requires that exact scope in the encrypted OAuth grant. Existing accounts can grant it through
@@ -255,12 +257,18 @@ but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked
 `\Trash`, the designation may have been removed, and the deletion is refused; any other flag
 refuses too. Attributes need a backslash and a single ASCII space between entries. The move paths
 keep their own, weaker name fallback. If the server refuses the initial `STORE +FLAGS`, deletion
-fails before expunge. If UID EXPUNGE is refused, IMAP removes a deletion flag added by this attempt
-and verifies the previous flag state. When expunge was attempted and its
-result cannot be verified in the session, a new read-only session checks the same mailbox and
-UIDVALIDITY. A positive absence check settles the deletion when expunge did not return a
+fails before expunge. If its reply is lost, a fresh session verifies the trash mailbox, its
+UIDVALIDITY and the message identity before clearing the flag this attempt may have added.
+If the message is verified present and unflagged, the action is reported as failed. Otherwise
+its outcome stays unconfirmed. This recovery never issues an expunge. If UID EXPUNGE is refused,
+IMAP removes a deletion flag added by this attempt and verifies the previous flag state.
+When an expunge result cannot be verified in the session, a new read-only session checks the
+same mailbox and UIDVALIDITY. A positive absence check settles the deletion when expunge did not return a
 definitive refusal. If the result still cannot be established, the card reports it as unconfirmed
-and keeps the index row. It does not retry the expunge.
+and keeps the index row. It does not retry the expunge. If a later confirmed card proves that the
+exact UID is absent in the current trash mailbox with the stored UIDVALIDITY, it reports the mail
+as gone without counting it as a new deletion. A UID that still exists but whose Message-ID does
+not match blocks deletion.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action
