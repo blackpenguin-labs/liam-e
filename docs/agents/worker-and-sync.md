@@ -107,7 +107,16 @@ the checkpoint was taken (`sync_connector.noting_left_out`).
 The flag also outlives a restart inside one poll. A Gmail history page or a Graph delta page that
 left an entry out, followed by a 404 or a reset request, keeps the rebuild that starts over
 incomplete: it deletes nothing and the cursor stays. And an incomplete first poll of an inbox-only
-connector saves no scan position at all, so the next poll is a first import again.
+connector saves no scan position at all, so the next poll is a first import again. The same holds
+for the historical scan of a connector import: when it left an entry out and its continuation is
+then refused, the scan that starts over (400, 410) or is deferred (any other failure) leaves the
+poll incomplete (`sync_connector.fetch_changes`).
+
+One unusable entry never discards what the answer says about usable ones. A connector listing
+that names a member without a usable ID still gives the labels of its other members, each for
+exactly that member (`sync_connector._Members`). It no longer says which members the thread has,
+so nothing is inferred from its size: a thread with one mail is not taken for an inbox mail, and
+an archived mail is not brought back.
 
 The next poll therefore reads the same page again, and what that page reported beyond additions
 is applied once the answer can be used whole. While the provider keeps returning the unusable
