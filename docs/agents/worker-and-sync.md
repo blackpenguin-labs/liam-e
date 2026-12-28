@@ -66,11 +66,14 @@ whose thread id the index cannot hold is refused with its row as above. Only IMA
 id of its own: the `Message-ID` header stands in, and one the index cannot hold is left out, so
 that mail is stored without a thread link.
 
-For the live poll the skip covers the write of a row and nothing before it. A message or thread
-id that no request or query can carry is not handled there: a provider request built from a
-listed id, and the queries that bind the ids of a whole page before any row is written, fail as
-they did before, and the poll is retried from the same place. The history import also leaves out
-a mail it cannot read or parse ([A mail that cannot be read](#a-mail-that-cannot-be-read)).
+The live poll also leaves out a message or thread id that no request or query can carry (U+0000
+or half a surrogate pair, or an empty id): `SyncChanges.drop_unusable` removes every entry that
+names one, right after the provider's changes are read and before any query binds the ids of the
+page (and Gmail leaves such a listed id out before it asks for the mail). The entry only skips
+itself: its mail is neither stored nor taken for moved, trashed or deleted, so no stored row
+changes folder because of it, and the cursor and the mailbox proof are untouched. A log line
+counts the entries. The history import also leaves out a mail it cannot read or parse
+([A mail that cannot be read](#a-mail-that-cannot-be-read)).
 
 The store of a history page (`mail_message.insert_history`) goes further. Its lookups over
 the rows of a page (the stored rows under the page's provider IDs, the rows of an earlier IMAP

@@ -169,6 +169,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             if provider is sync_imap:
                 options["poll"] = previous.connector_generation
             changes = await provider.fetch_changes(account, cursor=cursor, **options)
+            _drop_unusable(changes)
             stored_progress = changes.cursor
             native_moves = await _check_native_returns(account, changes)
         async with sync_state_access.sync_transaction(account_id, previous, verified=verified) as (session, state):
@@ -287,6 +288,7 @@ async def _refine_connector_changes(
     account, changes, deferred, options, *, initial_deferred, first_import=False, defer_probes=False,
     pending_labels=None,
 ):
+    _drop_unusable(changes)
     pending = list(dict.fromkeys([*deferred, *changes.restored_members]))
     retry_count = 0 if defer_probes else min(5, len(pending))
     initial_threads = set(initial_deferred) | changes.initial_deferred_threads
@@ -499,6 +501,12 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
     # mail the account already holds under another row (a provider that renumbers on a move).
     await message_access.mark_important_candidates(session, deliveries, not_before=account.created_at)
     return new_ids, invalidated
+
+
+def _drop_unusable(changes) -> None:
+    """Before any query or request binds the IDs of a page: entries whose ID cannot be carried skip themselves."""
+    if skipped := changes.drop_unusable():
+        logger.warning("Sync page: entries skipped, no usable provider ID (%d)", skipped)
 
 
 def _log_skipped(error: message_access.UnstorableMessage) -> None:

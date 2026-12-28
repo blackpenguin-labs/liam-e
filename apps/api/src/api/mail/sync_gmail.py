@@ -74,6 +74,13 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 if not page_token:
                     break
         # A deletion is final: asking for those mails would only spend the per-minute quota.
+        # An ID no request or query can carry only skips itself: it is not asked for and not taken
+        # for a deletion or a move.
+        unusable = {uid for uid in ids if not uid or unstorable(uid)}
+        if unusable:
+            logger.warning("Gmail poll: listed entries skipped, no usable message ID (%d)", len(unusable))
+        ids -= unusable
+        deleted -= unusable
         changes.moved_out.extend(deleted)
         changes.deleted = deleted
         for uid in ids - deleted:

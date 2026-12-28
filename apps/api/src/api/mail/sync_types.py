@@ -47,6 +47,43 @@ class SyncChanges:
     # is the sender's ``Date`` header there, which says nothing about delivery.
     imap_delivered_at: dict[str, datetime] = field(default_factory=dict)
 
+    def drop_unusable(self) -> int:
+        """Leave out every entry whose provider message or thread ID no request or query can carry.
+
+        Such an ID names no mail the index or the provider could be asked about, so its entry only
+        skips itself: it is neither stored nor treated as moved, trashed or deleted, so no stored
+        row changes folder because of it. The cursor stays as it is. Returns how many entries were
+        left out."""
+        def usable(value: object) -> bool:
+            return isinstance(value, str) and bool(value) and not unstorable(value)
+
+        left_out = 0
+        kept = [row for row in self.upserts if usable(row.get("provider_uid")) and usable(row.get("thread_id") or "x")]
+        left_out += len(self.upserts) - len(kept)
+        self.upserts = kept
+        for name in ("read_updates", "flag_updates", "restored_members", "imap_undeleted", "imap_hidden",
+                     "imap_retired", "imap_delivered_at"):
+            mapping = getattr(self, name)
+            bad = [key for key in mapping if not usable(key)]
+            left_out += len(bad)
+            for key in bad:
+                del mapping[key]
+        for name in ("deleted", "initial_history_uids", "initial_deferred_threads", "unconfirmed_uids",
+                     "confirmed_inbox", "trashed"):
+            values = getattr(self, name)
+            bad = {value for value in values if not usable(value)}
+            left_out += len(bad)
+            values.difference_update(bad)
+        for name in ("moved_out", "deferred_threads"):
+            values = getattr(self, name)
+            kept_values = [value for value in values if usable(value)]
+            left_out += len(values) - len(kept_values)
+            setattr(self, name, kept_values)
+        kept_hidden = [row for row in self.imap_new_hidden if usable(row.get("provider_uid"))]
+        left_out += len(self.imap_new_hidden) - len(kept_hidden)
+        self.imap_new_hidden = kept_hidden
+        return left_out
+
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)
         if isinstance(labels, list) and "TRASH" in labels:

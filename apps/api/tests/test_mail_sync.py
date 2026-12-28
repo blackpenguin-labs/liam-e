@@ -1682,3 +1682,16 @@ async def test_gmail_current_labels_skips_credentials_for_empty_candidates(monke
     monkeypatch.setattr(sync_gmail.service, "load_credentials", load_credentials)
     assert await sync_gmail.current_labels(account("google", "oauth2"), set()) == {}
     load_credentials.assert_not_awaited()
+
+
+def test_unusable_provider_ids_skip_themselves_without_moving_anything():
+    bad, good = "x\ud800y", "ok"
+    changes = sync_types.SyncChanges(
+        cursor="9", upserts=[{"provider_uid": bad}, {"provider_uid": "t", "thread_id": "a\x00b"}, {"provider_uid": good}],
+        moved_out=[bad, "gone", ""], deleted={bad, "gone"}, trashed={bad}, read_updates={bad: True, good: True},
+        deferred_threads=[bad, "thread"], restored_members={bad: {}})
+    assert changes.drop_unusable() == 9
+    assert [row["provider_uid"] for row in changes.upserts] == [good]
+    assert changes.moved_out == ["gone"] and changes.deleted == {"gone"} and not changes.trashed
+    assert changes.read_updates == {good: True} and changes.deferred_threads == ["thread"] and not changes.restored_members
+    assert changes.cursor == "9"
