@@ -89,8 +89,10 @@ earlier scope.
 - Kept chat history (`chat_conversation`, `chat_context`, `chat_message`): the history stays and can
   still contain excerpts of the deleted account's mail, because `api/mail/agent.py` stores mail tool
   results in `chat_message.content`, alongside assistant answers, proposal cards (`proposal_json`,
-  legacy `draft_json`) and `extras_json`.
-- Other retained references: `notification` (reads as a neutral entry), the source references of
-  `task_series` (`source_account_id`, `source_message_id`), the saved chat task default in
-  `chat_task_settings` (`task_source_account_id`), and `routine` (`account_ids`,
+  legacy `draft_json`) and `extras_json`. Stored tool-call arguments in
+  `chat_message.tool_payload_json` can also contain mail text, such as a draft subject and body.
+- Kept task series (`task_series`): `title` and `description` can contain mail text, and
+  `source_account_id` and `source_message_id` retain the source references.
+- Other retained references: `notification` (reads as a neutral entry), the saved chat task default
+  in `chat_task_settings` (`task_source_account_id`), and `routine` (`account_ids`,
   `task_source_account_id`).
