@@ -6,13 +6,21 @@ from typing import Literal
 from pydantic import BaseModel
 
 from db.accessors import chat_settings, mail_account, mail_filing, mail_message, mail_rule
+from db.models.mail_folder import MailFolder
 from db.models.mail_rule import CONDITION_FIELDS, MailRule
+
+from api.mail.providers import IMAP_PRESETS
 
 DestinationKind = Literal["folder", "label"]
 RuleCondition = Literal["sender_address", "sender_domain", "newsletter"]
 
 MAX_DESTINATIONS = {"folder": 3, "label": 6}
 _PER_SOURCE = 3
+_MAIL_PROVIDER_DOMAINS = frozenset(IMAP_PRESETS) | {
+    "aol.com", "gmx.com", "gmx.de", "gmx.net", "hotmail.co.uk", "hotmail.de", "hotmail.fr",
+    "live.de", "mail.com", "msn.com", "pm.me", "proton.me", "protonmail.com", "protonmail.ch",
+    "t-online.de", "web.de", "zoho.com", "zohomail.com",
+}
 _CATEGORY_NAMES = {
     "CATEGORY_PERSONAL": "Personal",
     "CATEGORY_SOCIAL": "Social",
@@ -60,25 +68,34 @@ class ScopeChanged(Exception):
     pass
 
 
-def _rule_coverage(rules: list[MailRule]) -> set[tuple[str, str, DestinationKind]]:
+def rule_coverage(rules: list[MailRule]) -> set[tuple[str, str, DestinationKind]]:
     """Single-condition triggers that already file into an app destination, even if renamed."""
     covered = set()
     for rule in rules:
         if rule.account_id or any(getattr(rule, "except_" + field) for field in CONDITION_FIELDS):
             continue
-        conditions = [(field, value.strip().casefold()) for field in CONDITION_FIELDS for value in getattr(rule, field)]
+        conditions = [(field, getattr(rule, field)) for field in CONDITION_FIELDS if getattr(rule, field)]
         if rule.newsletter:
-            conditions.append(("newsletter", ""))
+            conditions.append(("newsletter", [""]))
         if len(conditions) != 1:
             continue
-        condition, value = conditions[0]
-        if condition == "sender_domain":
-            value = value.lstrip("@")
-        if rule.folder_id:
-            covered.add((condition, value, "folder"))
-        if rule.label_ids:
-            covered.add((condition, value, "label"))
+        condition, values = conditions[0]
+        for value in values:
+            value = value.strip().casefold()
+            if condition == "sender_domain":
+                value = value.lstrip("@")
+            if rule.folder_id:
+                covered.add((condition, value, "folder"))
+            if rule.label_ids:
+                covered.add((condition, value, "label"))
     return covered
+
+
+def destinations_by_name(rows: list[MailFolder]) -> dict[tuple[str, str], MailFolder]:
+    existing = {}
+    for row in sorted(rows, key=lambda row: row.id):
+        existing.setdefault((row.kind, row.name.casefold()), row)
+    return existing
 
 
 async def overview(*, analyse: bool) -> MailSetup:
@@ -99,10 +116,13 @@ async def overview(*, analyse: bool) -> MailSetup:
 
 async def _suggest(ids: list[str], result: MailSetup) -> None:
     stats = await mail_message.setup_mail_stats(ids)
-    existing = {}
-    for row in sorted(await mail_filing.list_destinations(), key=lambda row: row.id):
-        existing.setdefault((row.kind, row.name.casefold()), row)
-    covered = _rule_coverage(await mail_rule.list_rules())
+    existing = destinations_by_name(await mail_filing.list_destinations())
+    covered = rule_coverage(await mail_rule.list_rules())
+    # A new domain folder would overlap any address already covered by a folder rule.
+    covered_folder_domains = {
+        value.rsplit("@", 1)[-1] for condition, value, kind in covered
+        if condition == "sender_address" and kind == "folder"
+    }
     added: Counter[DestinationKind] = Counter()
     seen = set()
 
@@ -132,6 +152,10 @@ async def _suggest(ids: list[str], result: MailSetup) -> None:
     ):
         accepted = 0
         for value, count in candidates:
+            if reason == "sender_domain":
+                domain = value.casefold()
+                if domain.rstrip(".") in _MAIL_PROVIDER_DOMAINS or domain in covered_folder_domains:
+                    continue
             if add(kind, _CATEGORY_NAMES.get(value, value) if reason == "provider_label" else value, reason, count):
                 accepted += 1
                 if accepted == _PER_SOURCE:

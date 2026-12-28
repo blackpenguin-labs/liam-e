@@ -333,6 +333,8 @@ def _setup_scope(account_ids: list[str]):
         MailMessage.account_id.in_(account_ids),
         MailMessage.unverified_connector.is_(False),
         or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED)), MailMessage.folder.startswith(PROVIDER_FOLDER)),
+        # Gmail can retain a Sent or Draft label on an inbox/archive row.
+        ~_setup_labels().bool_op("?|")(cast(["SENT", "DRAFT", "TRASH", "SPAM"], ARRAY(String))),
     )
 
 
@@ -390,6 +392,30 @@ _GMAIL_LABELS = ("INBOX", "UNREAD", "STARRED", "IMPORTANT", "SENT", "DRAFT", "TR
 _SETUP_CANDIDATE_LIMIT = 30
 
 
+def _setup_labels():
+    raw = MailMessage.labels_json
+    # Older rows may contain malformed JSON, non-arrays or escapes that jsonb cannot store.
+    parsed = case((case((func.length(raw) <= SEARCH_JSON_CHARS,
+                         func.pg_input_is_valid(raw, "jsonb")), else_=false()), cast(raw, JSONB)))
+    empty = literal_column("'[]'::jsonb")
+    return case((raw == "[]", empty), (func.jsonb_typeof(parsed) == "array", parsed), else_=empty)
+
+
+def _setup_label_names():
+    entries = func.jsonb_array_elements(_setup_labels()).table_valued(column("value", JSONB), joins_implicitly=True)
+    label = func.btrim(entries.c.value.op("#>>")(literal_column("'{}'")))
+    return label, (
+        func.jsonb_typeof(entries.c.value) == "string",
+        func.length(label).between(1, 120), ~label.op("~")("[[:cntrl:]]"),
+        ~func.upper(label).in_(_GMAIL_LABELS), ~label.op("~*")("^Label_[0-9]+$"),
+    )
+
+
+def _setup_sender():
+    sender = func.lower(func.btrim(MailMessage.sender_address))
+    return sender, sender.op("~")(r"^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")
+
+
 async def _top_setup_values(session: AsyncSession, value, count, scope, *conditions, minimum: int = 1) -> list[tuple[str, int]]:
     stmt = (select(value, count).where(*scope, *conditions)
             .group_by(value).having(count >= minimum).order_by(count.desc(), value).limit(_SETUP_CANDIDATE_LIMIT))
@@ -401,16 +427,9 @@ async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
     if not account_ids:
         return SetupMailStats([], [], [], 0)
     scope = _setup_scope(account_ids)
-    sender = func.lower(func.btrim(MailMessage.sender_address))
+    sender, valid_sender = _setup_sender()
     domain = func.regexp_replace(sender, "^.*@", "")
-    valid_sender = sender.op("~")(r"^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")
-    raw_labels = MailMessage.labels_json
-    # Older rows may contain malformed JSON, non-arrays or escapes that jsonb cannot store.
-    parsed = case((case((func.length(raw_labels) <= SEARCH_JSON_CHARS,
-                         func.pg_input_is_valid(raw_labels, "jsonb")), else_=false()), cast(raw_labels, JSONB)))
-    array = case((func.jsonb_typeof(parsed) == "array", parsed), else_=literal_column("'[]'::jsonb"))
-    entries = func.jsonb_array_elements(array).table_valued(column("value", JSONB), joins_implicitly=True)
-    label = func.btrim(entries.c.value.op("#>>")(literal_column("'{}'")))
+    label, valid_label = _setup_label_names()
     total = func.count()
     newsletters = (select(total).select_from(MailMessage)
                    .where(*scope, MailMessage.list_unsubscribe.op("~")("[^[:space:]]")))
@@ -418,12 +437,81 @@ async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
         return SetupMailStats(
             await _top_setup_values(session, sender, total, scope, valid_sender, func.length(sender) <= 120, minimum=2),
             await _top_setup_values(session, domain, total, scope, valid_sender, func.length(domain) <= 120, minimum=2),
-            await _top_setup_values(session, label, func.count(MailMessage.id.distinct()), scope,
-                                    func.jsonb_typeof(entries.c.value) == "string",
-                                    func.length(label).between(1, 120), ~label.op("~")("[[:cntrl:]]"),
-                                    ~func.upper(label).in_(_GMAIL_LABELS), ~label.op("~*")("^Label_[0-9]+$")),
+            await _top_setup_values(session, label, func.count(MailMessage.id.distinct()), scope, *valid_label),
             await session.scalar(newsletters) or 0,
         )
+
+
+@dataclass(frozen=True)
+class SetupTopicSender:
+    address: str
+    count: int
+    newsletter: bool
+    sender_header: str
+    subjects: list[str]
+    folder: str
+
+
+async def setup_topic_senders(account_ids: list[str]) -> list[SetupTopicSender]:
+    """Rank received senders and sample their metadata inside the database."""
+    if not account_ids:
+        return []
+    sender, valid_sender = _setup_sender()
+    scope = _setup_scope(account_ids)
+    total = func.count()
+    top = (
+        select(sender.label("address"), total.label("count"),
+               func.bool_or(MailMessage.list_unsubscribe.op("~")("[^[:space:]]")).label("newsletter"))
+        .where(*scope, valid_sender, func.length(sender) <= 320)
+        .group_by(sender).order_by(total.desc(), sender).limit(40).cte()
+    )
+    metadata = (
+        select(
+            top.c.address, func.left(MailMessage.sender, 512).label("header"),
+            func.left(func.btrim(MailMessage.subject), 120).label("subject"),
+            case((MailMessage.folder == IMAP_RETIRED, "ARCHIVE"), else_=MailMessage.folder).label("folder"),
+            MailMessage.internal_date.label("received"), MailMessage.id.label("id"),
+        )
+        .join(top, top.c.address == sender)
+        .where(*scope)
+        .cte()
+    )
+    folders = (
+        select(metadata.c.address, metadata.c.folder, func.row_number().over(
+            partition_by=metadata.c.address, order_by=(func.count().desc(), metadata.c.folder),
+        ).label("rank"))
+        .group_by(metadata.c.address, metadata.c.folder).subquery()
+    )
+    recent = (
+        select(metadata.c.address, metadata.c.header, metadata.c.subject, func.row_number().over(
+            partition_by=metadata.c.address,
+            order_by=(metadata.c.subject == "", metadata.c.received.desc().nulls_last(), metadata.c.id),
+        ).label("rank"))
+        .subquery()
+    )
+    stmt = (
+        select(top.c.address, top.c.count, top.c.newsletter, recent.c.header, recent.c.subject, folders.c.folder)
+        .join(recent, and_(recent.c.address == top.c.address, recent.c.rank <= 3))
+        .join(folders, and_(folders.c.address == top.c.address, folders.c.rank == 1))
+        .order_by(top.c.count.desc(), top.c.address, recent.c.rank)
+    )
+    senders: dict[str, SetupTopicSender] = {}
+    async with _setup_read_session() as session:
+        for address, count, newsletter, header, subject, folder in await session.execute(stmt):
+            entry = senders.setdefault(address, SetupTopicSender(address, count, newsletter, header, [], folder))
+            if subject:
+                entry.subjects.append(subject)
+    return list(senders.values())
+
+
+async def setup_provider_names(account_ids: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Indexed account/folder keys and provider label names in the granted received mail."""
+    scope = _setup_scope(account_ids)
+    label, valid_label = _setup_label_names()
+    async with _setup_read_session() as session:
+        folders = await session.execute(select(MailMessage.account_id, MailMessage.folder).where(*scope).distinct())
+        labels = await session.scalars(select(label).select_from(MailMessage).where(*scope, *valid_label).distinct())
+        return [(account_id, folder) for account_id, folder in folders], list(labels)
 
 
 async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_chars: int = 120) -> list[str]:
