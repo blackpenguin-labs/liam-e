@@ -257,7 +257,7 @@ async def test_send_cancelled_before_any_status_returns_no_result(monkeypatch, p
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("provider", ["google", "microsoft"])
-@pytest.mark.parametrize("failure", [httpx.ReadTimeout("no status line"), httpx.RemoteProtocolError("peer closed"), 503])
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("no status line"), httpx.RemoteProtocolError("peer closed"), 503, 408])
 async def test_send_without_an_accepting_status_stays_unconfirmed(monkeypatch, provider, failure):
     def handle(request):
         if isinstance(failure, int):
@@ -703,8 +703,7 @@ async def test_gmail_forward_never_replaces_a_missing_stable_part_by_name(monkey
     """A ``partId`` key that no live part carries means the selected part is gone.
 
     The name is unique in the index and in the live mail, and the live part has the same size and
-    type. Only a legacy ``attachmentId`` key may fall back to the name; a stable key never does,
-    at any depth.
+    type. No key falls back to the name, at any depth.
     """
     part = {"partId": stored_part_id, "mimeType": "text/plain", "filename": "report.txt", "body": {"size": 3, "attachmentId": "old"}}
     stored = sync_gmail.parse_message({"id": "provider-id", "payload": {"parts": [part]}}, max_body_chars=100)
@@ -713,9 +712,9 @@ async def test_gmail_forward_never_replaces_a_missing_stable_part_by_name(monkey
     assert await _fetch_report_by_key(monkeypatch, key, live_part_id="7") == (None, False)
 
 
-@pytest.mark.parametrize("stored_part_id", ["2", "0.1", "1.0.3"])
+@pytest.mark.parametrize("stored_part_id", ["2", "0.1", "1.0.3", "9.9.9.9.9.42", "1500", "0.0.0.0.0.0.0.0.1"])
 async def test_gmail_forward_never_replaces_a_missing_unmarked_part_by_name(monkeypatch, stored_part_id):
-    """Rows stored before part keys had a form of their own: an enumerated position is still refused."""
+    """Rows stored before part keys had a form of their own: refused at any position and depth."""
     key = sync_types.gmail_unmarked_part_key(stored_part_id)
     assert await _fetch_report_by_key(monkeypatch, key, live_part_id="7") == (None, False)
 
@@ -756,10 +755,14 @@ async def test_gmail_forward_with_a_legacy_key_matches_while_the_id_is_kept(monk
     assert found.data == b"two"
 
 
-async def test_gmail_forward_with_a_legacy_key_survives_a_rotated_attachment_id(monkeypatch):
-    """Neither key matches after the rotation; the name still identifies one file in index and mail."""
-    found = await _fetch_with_a_legacy_key(monkeypatch, names=["first.txt", "second.txt"], live_ids=["new-0", "new-1"])
-    assert (found.name, found.data, found.attachment_id) == ("second.txt", b"two", "new-1")
+async def test_gmail_forward_with_a_rotated_legacy_key_is_refused(monkeypatch):
+    """Neither key matches after the rotation, and the key has the form of an unmarked part key.
+
+    Nothing tells the rotated ``attachmentId`` key from the key of a part that is gone, so the
+    name does not stand in for it, even where it identifies one file in index and mail.
+    """
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _fetch_with_a_legacy_key(monkeypatch, names=["first.txt", "second.txt"], live_ids=["new-0", "new-1"])
 
 
 async def test_gmail_forward_with_a_rotated_legacy_key_refuses_an_ambiguous_name(monkeypatch):

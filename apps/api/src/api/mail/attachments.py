@@ -25,7 +25,6 @@ from dataclasses import dataclass, replace
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
-from itertools import product
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -35,8 +34,7 @@ from db.models.mail_message import MailMessage
 from env.mail import env as mail_env
 
 from api.mail import connectors, providers, service, transport
-from api.mail.sync_types import (GMAIL_PART_KEY_PREFIX, attachment_key, gmail_attachment_key, gmail_legacy_attachment_key,
-                                 gmail_unmarked_part_key)
+from api.mail.sync_types import attachment_key, gmail_attachment_key, gmail_legacy_attachment_key, gmail_unmarked_part_key
 
 logger = logging.getLogger(__name__)
 
@@ -376,52 +374,24 @@ def _gmail_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-# The ``partId`` values checked when an unmarked Gmail key matches no live part: per nesting depth,
-# how many positions each level covers. Gmail numbers the parts of a message by position ("1",
-# "0.2", "1.0.3"), so this covers up to 1000 parts side by side, and fewer per level the deeper
-# they nest.
-_GMAIL_PART_ID_SPACE = ((1000,), (100, 100), (20, 20, 20), (6, 6, 6, 6))
-
-
-def _is_gmail_part_key(key: str) -> bool:
-    """Whether ``key`` is the stable key of a Gmail ``partId``, as opposed to a legacy ``attachmentId`` key.
-
-    The form decides: a part key starts with ``GMAIL_PART_KEY_PREFIX``, at any position and depth.
-
-    Index rows stored between the introduction of part keys and of that form carry part keys in
-    the form of a legacy key. The hash does not say which of the two it is, so for those rows
-    alone the positions in ``_GMAIL_PART_ID_SPACE`` are tried (about 20,000 hashes, and only for
-    an unmarked key that matches no live part). A deeper or wider position among those rows is
-    not recognised; every row indexed since carries the marked form.
-    """
-    if key.startswith(GMAIL_PART_KEY_PREFIX):
-        return True
-    return any(gmail_unmarked_part_key(".".join(map(str, position))) == key
-               for widths in _GMAIL_PART_ID_SPACE for position in product(*map(range, widths)))
-
-
-def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, gmail: bool, stale_key_ok: bool = False) -> dict[str, Any]:
+def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, gmail: bool) -> dict[str, Any]:
     """The one live file a card entry names; no match or more than one raises.
 
-    Cards without IDs are safe only if the name identifies a single live file. With
-    ``stale_key_ok`` the same holds for a legacy Gmail key that no live part carries: index rows
-    stored before part keys put the ``attachmentId`` key on the card, and Gmail does not keep that
-    ID stable. The caller allows it only where the name is also unique in the mail index and among
-    the files recorded on the card, so two files of one name are never told apart by a key that
-    no longer says which is which. The caller still checks the file against the size and MIME
-    type stored on the card.
+    Cards without IDs are safe only if the name identifies a single live file.
 
-    A stable ``partId`` key is never dropped: one that no live part carries means the selected
-    part is gone, and another part of the same name, size and type must not take its place.
+    A key is never dropped. A Gmail key that no live part carries is either a ``partId`` key
+    whose part is gone or an ``attachmentId`` key from an index row stored before part keys,
+    whose ID Gmail has since changed. Part keys stored before they had a form of their own
+    (``gmail_unmarked_part_key``) are hashes of the same form as those ``attachmentId`` keys, so
+    nothing tells the two apart, and falling back to the name could put another part of the same
+    name, size and type in place of the selected one. Both are refused; a row indexed again
+    carries the marked part key and matches.
     """
     def live_keys(item: dict[str, Any]) -> set[str | None]:
         if not gmail:
             return {attachment_key(item.get("id"))}
         return {gmail_attachment_key(item), gmail_unmarked_part_key(item.get("partId")), gmail_legacy_attachment_key(item)}
 
-    if (key is not None and gmail and stale_key_ok and not any(key in live_keys(item) for item in items)
-            and not _is_gmail_part_key(key)):
-        key = None
     matches = [item for item in items
                if (key is None or key in live_keys(item)) and _same_name(item.get("filename" if gmail else "name"), name)]
     if len(matches) != 1:
@@ -429,14 +399,14 @@ def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, g
     return matches[0]
 
 
-async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: str, *, stale_key_ok: bool = False) -> ResolvedAttachment:
+async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: str) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         headers = {"Authorization": f"Bearer {token}"}
         full = await _get_json(client, f"/messages/{uid}", params={"format": "full"}, headers=headers, limit=MAX_ENCODED_FETCH_BYTES)
         payload = full.get("payload")
         parts = _gmail_parts(payload if isinstance(payload, dict) else {})
-        part = _original_item(parts, key=key, name=name, gmail=True, stale_key_ok=stale_key_ok)
+        part = _original_item(parts, key=key, name=name, gmail=True)
         body = part.get("body") if isinstance(part.get("body"), dict) else {}
         attachment_id = body.get("attachmentId")
         size = body.get("size")
@@ -593,14 +563,12 @@ def _matches_card(fetched: ResolvedAttachment, size: int, content_type: str) -> 
 
 
 async def fetch_original(account: MailAccount, message: MailMessage, *, index: int, name: str, draft_id: str | None = None,
-                         size: int = 0, content_type: str = "", card_names: list[str] | None = None) -> ResolvedAttachment:
+                         size: int = 0, content_type: str = "") -> ResolvedAttachment:
     """Fetch one original attachment of ``message`` from its provider, bounded in size.
 
     ``size`` and ``content_type`` are the values saved on the card; the fetched file must match
     them for every provider. Raises :class:`AttachmentUnavailableError` when the provider no
     longer serves it, so the caller can fail the send before dispatch. Never stores the content.
-    ``card_names`` are the names of all original files recorded on the card, selected or not: the
-    card may be the only remaining record that two files shared a name.
     """
     if account.auth_type == connectors.CONNECTOR:
         raise AttachmentsUnsupportedError()
@@ -615,15 +583,7 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
     credentials = await service.load_credentials(account)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        # A key from an index row stored before part keys may name a rotated attachmentId. Such a
-        # legacy key (never a stable part key, see ``_original_item``) may
-        # be dropped only while the name alone identifies the file, in the mail index and among
-        # the files the card recorded: the index may have lost a duplicate the card still holds,
-        # and the name would then pick the sibling of the selected file.
-        unique_name = sum(_same_name(entry.get("name"), name) for entry in _attachment_entries(message)) == 1
-        if card_names is not None and sum(_same_name(recorded, name) for recorded in card_names) != 1:
-            unique_name = False
-        return _matches_card(await _fetch_gmail(message, key, name, token, stale_key_ok=unique_name), size, content_type)
+        return _matches_card(await _fetch_gmail(message, key, name, token), size, content_type)
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
         return _matches_card(await _fetch_graph(message, key, name, token), size, content_type)

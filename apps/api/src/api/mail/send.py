@@ -168,9 +168,11 @@ async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str,
     The answer is streamed, so the status is known before any of the body is read. A 2xx status
     is an accepted send whatever happens afterwards: the body is optional, and one that times
     out, breaks off, is too large or cannot be decoded only makes this return ``None``. Without
-    a status (timeout or broken connection while submitting) or with a 5xx one, the outcome is
-    unknown. Any other status is a refusal and raises ``httpx.HTTPStatusError``. ``accepted`` is
-    set the moment a 2xx status is known, before anything else is awaited.
+    a status (timeout or broken connection while submitting) or with a 5xx or 408 one, the outcome
+    is unknown, as for a draft (``drafts._ambiguous``): a 408 says the server stopped waiting, not
+    that it did not act on what it had received. Any other status is a refusal and raises
+    ``httpx.HTTPStatusError``. ``accepted`` is set the moment a 2xx status is known, before
+    anything else is awaited.
     """
     request = client.build_request("POST", path, headers={**headers, **attachments_module.UNCOMPRESSED}, **kwargs)
     try:
@@ -186,7 +188,7 @@ async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str,
                     return await attachments_module.read_bounded(response, MAX_SEND_ANSWER_BYTES)
             except Exception:
                 return None
-        if response.is_server_error:
+        if response.is_server_error or response.status_code == 408:
             raise SendUnconfirmed()
         # The refusal is settled by the status; its body only serves the caller's error mapping.
         with suppress(Exception):

@@ -560,8 +560,7 @@ async def _resolve_attachments(draft: SendDraft, account, original) -> list:
             resolved.append(await attachments_module.fetch_original(
                 account, original, index=attachment.index if attachment.index is not None else 0,
                 name=attachment.name, draft_id=attachment.id,
-                size=attachment.size, content_type=attachment.content_type,
-                card_names=[item.name for item in draft.attachments if item.source == "original"]))
+                size=attachment.size, content_type=attachment.content_type))
     return resolved
 
 
