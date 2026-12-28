@@ -1,5 +1,5 @@
 // i18n-exempt: API error codes, feature keys, query keys and CSS classes.
-import { replaceEqualDeep, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import type { ProbeOut, UploadLimitOut } from '../api/generated/types.gen'
 import { apiErrorMessage, errorCode } from '../api/unwrap'
@@ -16,6 +16,9 @@ import {
   audioSettingsQuery,
   disableAudioFeature,
   enableAudioFeature,
+  latestDisabledAudioRevision,
+  mergeAudioSettings,
+  recordDisabledAudioRevision,
   type AudioFeature,
   type AudioSettingsOut,
   type AudioSwitchDisabled,
@@ -25,36 +28,6 @@ import './settings.css'
 type Texts = ReturnType<typeof useI18n>['texts']
 type Locale = ReturnType<typeof useI18n>['locale']
 type Outcome = { tone: 'success' | 'danger'; text: string; reload?: boolean }
-
-/** Revision of the last confirmed turn-off per switch; outlives a remount of the page, like the cache. */
-const disabledAt = new WeakMap<QueryClient, Map<AudioFeature, number>>()
-
-function latestDisabled(client: QueryClient): number {
-  const acknowledged = disabledAt.get(client)
-  return acknowledged ? Math.max(-1, ...acknowledged.values()) : -1
-}
-
-/**
- * Combine an incoming snapshot with the cached state and confirmed turn-offs. An older snapshot
- * never discards a newer cached revision, and a snapshot older than a confirmed turn-off never
- * turns that switch back on.
- */
-function mergeAudioSettings(
-  client: QueryClient,
-  cached: AudioSettingsOut | undefined,
-  next: AudioSettingsOut,
-): AudioSettingsOut {
-  if (cached && cached.revision > next.revision) return cached
-  const acknowledged = disabledAt.get(client)
-  if (!acknowledged) return next
-  let result = next
-  for (const feature of AUDIO_FEATURES) {
-    if (result[feature].enabled && (acknowledged.get(feature) ?? -1) > next.revision) {
-      result = { ...result, [feature]: { ...result[feature], enabled: false } }
-    }
-  }
-  return result
-}
 
 const COPY = { voice_mode: 'voiceMode', dictation: 'dictation', read_aloud: 'readAloud' } as const
 
@@ -188,11 +161,9 @@ export function AudioSettings() {
     const { queryKey } = audioSettingsQuery()
     const revision = done.revision ?? 0
     const cached = client.getQueryData<AudioSettingsOut>(queryKey)
-    const stale = (cached !== undefined && cached.revision > revision) || latestDisabled(client) > revision
+    const stale = (cached !== undefined && cached.revision > revision) || latestDisabledAudioRevision(client) > revision
     // Remember the confirmed turn-off apart from the snapshot revision, so a later, older enable response cannot undo it.
-    const acknowledged = disabledAt.get(client) ?? new Map<AudioFeature, number>()
-    acknowledged.set(feature, Math.max(acknowledged.get(feature) ?? -1, revision))
-    disabledAt.set(client, acknowledged)
+    recordDisabledAudioRevision(client, feature, revision)
     // Cancel without reverting so a pending read's older snapshot cannot undo a newer confirmed enable.
     if (!stale) await client.cancelQueries({ queryKey, exact: true }, { revert: false })
     // A newer cached state (a later enable or a change to another switch) wins over this older

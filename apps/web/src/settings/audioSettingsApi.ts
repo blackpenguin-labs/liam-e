@@ -1,5 +1,5 @@
 // i18n-exempt: API query keys and error codes.
-import { queryOptions } from '@tanstack/react-query'
+import { queryOptions, type QueryClient } from '@tanstack/react-query'
 import { audioSettingsDisable, audioSettingsEnable, audioSettingsGet } from '../api/generated/sdk.gen'
 import type { AudioSettingsOut, AudioSwitchDisabled, AudioSwitchEnable } from '../api/generated/types.gen'
 import { ApiError } from '../api/unwrap'
@@ -7,6 +7,43 @@ import { ApiError } from '../api/unwrap'
 export type { AudioSettingsOut, AudioSwitchDisabled }
 export type AudioFeature = AudioSwitchEnable['feature']
 export const AUDIO_FEATURES: readonly AudioFeature[] = ['voice_mode', 'dictation', 'read_aloud']
+const AUDIO_SETTINGS_KEY = ['audio-settings'] as const
+
+/** Revision of the last confirmed turn-off per switch; outlives a remount of the page, like the cache. */
+const disabledAt = new WeakMap<QueryClient, Map<AudioFeature, number>>()
+
+export function latestDisabledAudioRevision(client: QueryClient): number {
+  const acknowledged = disabledAt.get(client)
+  return acknowledged ? Math.max(-1, ...acknowledged.values()) : -1
+}
+
+export function recordDisabledAudioRevision(client: QueryClient, feature: AudioFeature, revision: number): void {
+  const acknowledged = disabledAt.get(client) ?? new Map<AudioFeature, number>()
+  acknowledged.set(feature, Math.max(acknowledged.get(feature) ?? -1, revision))
+  disabledAt.set(client, acknowledged)
+}
+
+/**
+ * Combine an incoming snapshot with the cached state and confirmed turn-offs. An older snapshot
+ * never discards a newer cached revision, and a snapshot older than a confirmed turn-off never
+ * turns that switch back on.
+ */
+export function mergeAudioSettings(
+  client: QueryClient,
+  cached: AudioSettingsOut | undefined,
+  next: AudioSettingsOut,
+): AudioSettingsOut {
+  if (cached && cached.revision > next.revision) return cached
+  const acknowledged = disabledAt.get(client)
+  if (!acknowledged) return next
+  let result = next
+  for (const feature of AUDIO_FEATURES) {
+    if (result[feature].enabled && (acknowledged.get(feature) ?? -1) > next.revision) {
+      result = { ...result, [feature]: { ...result[feature], enabled: false } }
+    }
+  }
+  return result
+}
 
 export class AudioSettingsError extends ApiError {
   readonly status?: number
@@ -26,11 +63,16 @@ async function callSettings<T>(
 }
 
 // Refetch on focus: the owner usually comes back from the device check in another tab.
+// Do not consume `signal`: TanStack Query cancels with `revert: true` on unmount when a query
+// reads `signal`, which can roll back a newer confirmed write to an older pre-fetch snapshot.
 export const audioSettingsQuery = () => queryOptions({
-  queryKey: ['audio-settings'],
+  queryKey: AUDIO_SETTINGS_KEY,
   refetchOnMount: 'always',
   refetchOnWindowFocus: 'always',
-  queryFn: ({ signal }) => callSettings(audioSettingsGet({ signal })),
+  queryFn: async ({ client }) => {
+    const next = await callSettings(audioSettingsGet())
+    return mergeAudioSettings(client, client.getQueryData<AudioSettingsOut>(AUDIO_SETTINGS_KEY), next)
+  },
 })
 
 export const disableAudioFeature = (feature: AudioFeature): Promise<AudioSwitchDisabled> =>
