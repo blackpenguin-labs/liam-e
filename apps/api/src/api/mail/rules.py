@@ -75,7 +75,11 @@ async def prepare_rule_run(rule_id: str, expected_version: int, message_id: str,
     return await mail_rule_run.prepare(run.id, matches, snapshot=snapshot)
 
 
-async def dispatch_rule_run(run, *, recover: bool = False):
+class DestinationLookupFailed(Exception):
+    """The live inventory could not be read before dispatch."""
+
+
+async def dispatch_rule_run(run, *, recover: bool = False, final_attempt: bool = False):
     """Dispatch supported provider actions at most once for a prepared run."""
     from fastapi import HTTPException
     from db.accessors import mail_account, mail_rule, mail_rule_run
@@ -83,6 +87,7 @@ async def dispatch_rule_run(run, *, recover: bool = False):
 
     if run.status not in {"local_done", "unknown"}:
         return run
+    lookup_failed = False
     states = json.loads(run.provider_results_json)
     rule = await mail_rule.get(run.rule_id)
     for kind, state in states.items():
@@ -112,6 +117,12 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             except actions.ActionUnsupportedError:
                 run, _ = await mail_rule_run.record_action(run.id, kind, expected="pending", result="skipped_unsupported")
                 continue
+            except Exception:
+                lookup_failed = True
+                if final_attempt:
+                    run, _ = await mail_rule_run.record_action(
+                        run.id, kind, expected="pending", result="skipped_inventory")
+                continue
         run, claimed = await mail_rule_run.record_action(run.id, kind, expected="pending", result="dispatching")
         if not claimed:
             continue
@@ -134,6 +145,8 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result="unknown")
         else:
             run, _ = await mail_rule_run.record_action(run.id, kind, expected="dispatching", result="done")
+    if lookup_failed:
+        raise DestinationLookupFailed()
     return run
 
 

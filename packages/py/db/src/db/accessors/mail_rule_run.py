@@ -25,9 +25,9 @@ PROVIDER_KINDS = ("mark_read", "mark_unread", "archive", "trash", "flag", "move"
 # Actions that decide where a mail ends up; at most one runs per rule and per mail.
 MOVING_KINDS = ("archive", "trash", "move")
 _OBSERVED_OUTCOMES = ("partial_permission", "partial", "reconciled_permission", "reconciled")
-_TERMINAL_OUTCOMES = {"done", "skipped_permission", "skipped_unsupported", "skipped_stale", "overridden", *_OBSERVED_OUTCOMES}
 # Skips recorded before any dispatch; an explicit manual apply may claim these again.
-_REARMABLE = {"skipped_unsupported", "skipped_permission", "skipped_stale"}
+_REARMABLE = {"skipped_unsupported", "skipped_permission", "skipped_stale", "skipped_inventory"}
+_TERMINAL_OUTCOMES = {"done", "overridden", *_REARMABLE, *_OBSERVED_OUTCOMES}
 
 
 class RuleGone(LookupError):
@@ -140,7 +140,7 @@ def _merged_outcome(values: set[str | None]) -> str:
         return "done"
     if observed := next((outcome for outcome in _OBSERVED_OUTCOMES if outcome in values), None):
         return observed
-    for outcome in ("skipped_permission", "skipped_unsupported", "skipped_stale", "overridden"):
+    for outcome in ("skipped_permission", "skipped_unsupported", "skipped_stale", "skipped_inventory", "overridden"):
         if outcome in values:
             return outcome
     return "pending"
@@ -358,16 +358,13 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
                          if kind in MOVING_KINDS and moving_winner(active_rules, message, matcher, rule) is not None}
             owned = []
             for kind in enabled_kinds(rule):
-                if kind in overridden:
-                    # A higher-priority matching rule decides where this mail moves.
-                    result['provider_skipped'] += 1
-                    continue
-                if not created and run.status == 'queued':
+                if kind not in overridden and not created and run.status == 'queued':
                     # A reserved run claims its actions when its worker prepares it.
                     result['provider_queued'] += 1
                     continue
-                # Within one run an uncertain outcome still stops its remaining actions.
-                if created or run.status != 'unknown':
+                # Priority blocks new moves, but an existing claim can still be in progress.
+                # An uncertain outcome stops the remaining actions of its run.
+                if kind not in overridden and (created or run.status != 'unknown'):
                     action, claimed = await _claim(session, run, kind, rearm=True, runs=by_run_id)
                 else:
                     action, claimed = await _lock_claim(session, run, kind), False

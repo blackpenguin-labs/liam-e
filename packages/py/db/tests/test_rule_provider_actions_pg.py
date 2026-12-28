@@ -376,6 +376,10 @@ def test_first_matching_rule_decides_where_the_mail_moves(pg_db, monkeypatch):
         # Without the higher-priority rule the second rule moves the mail itself, once.
         await mail_rule.delete_rule(first.id, first.version)
         assert await _apply(second) == NOTHING | {"matched": 1, "provider_queued": 1}
+        # A newly higher-priority rule does not cancel the move queued by the earlier snapshot.
+        await mail_rule.create(name="Higher priority", account_id="ms", sender_domain="example.org",
+                               archive=True, position=10)
+        assert await _apply(second) == NOTHING | {"matched": 1, "provider_queued": 1}
         assert await _drain() == 1
         assert writer.await_count == 2
         assert await _claims(second.id) == {(message.id, "move"): ("done", True)}
@@ -416,11 +420,14 @@ def test_uncertain_provider_result_is_never_resent(pg_db, monkeypatch):
     asyncio.run(run())
 
 
-def test_worker_retries_a_transient_destination_lookup_before_dispatch(pg_db, monkeypatch):
+@pytest.mark.parametrize("failed_lookups", [1, 3])
+def test_worker_retries_a_transient_destination_lookup_before_dispatch(pg_db, monkeypatch, failed_lookups):
     async def run():
         from datetime import datetime, timedelta, timezone
-        from api.mail import action_backends, jobs
-        from db.accessors import mail_rule, mail_rule_run
+        from unittest.mock import AsyncMock
+        from api.mail import action_backends, actions, jobs
+        from db.accessors import mail_job, mail_rule, mail_rule_run
+        from db.engine import get_session_maker
         from db.models.mail_message import PROVIDER_FOLDER
 
         await _account("microsoft", "oauth2", "ms")
@@ -430,28 +437,47 @@ def test_worker_retries_a_transient_destination_lookup_before_dispatch(pg_db, mo
         list_folders = action_backends.GraphBackend.list_folders
         lookups = 0
 
-        async def fail_once(backend):
+        async def list_with_failures(backend):
             nonlocal lookups
             lookups += 1
-            if lookups == 1:
+            if lookups <= failed_lookups:
                 raise TimeoutError()
             return await list_folders(backend)
 
-        monkeypatch.setattr(action_backends.GraphBackend, "list_folders", fail_once)
+        monkeypatch.setattr(action_backends.GraphBackend, "list_folders", list_with_failures)
         message = await _message("ms", uid="msg-1")
         rule = await mail_rule.create(name="Projects", account_id="ms", sender_domain="example.org",
                                       provider_folder=PROVIDER_FOLDER + "proj-1")
-        assert await _apply(rule) == NOTHING | {"matched": 1, "provider_queued": 1}
+        flag = await mail_rule.create(name="Flag", account_id="ms", sender_domain="example.org", flag=True)
+        flag_writer = AsyncMock()
+        monkeypatch.setattr(actions, "apply_action", flag_writer)
+        async with get_session_maker().begin() as session:
+            await mail_job.queue_mail_rules(session, "ms", [message.id])
+
         now = datetime.now(timezone.utc)
-        assert await jobs.run_once(now)
-        run = (await mail_rule_run.list_for_rule(rule.id))[0]
-        assert run.status == "local_done"
-        assert await _claims(rule.id) == {(message.id, "move"): ("pending", False)}
-        assert moves == []
-        assert not await jobs.run_once(now)
-        assert await jobs.run_once(now + timedelta(minutes=2))
-        assert not await jobs.run_once(now + timedelta(minutes=2))
-        assert lookups == 2 and moves == ["proj-1"]
+        for attempt in range(failed_lookups):
+            at = now + timedelta(minutes=2 * attempt)
+            assert await jobs.run_once(at)
+            flag_writer.assert_awaited_once_with(message.id, "flag")
+            assert await _claims(flag.id) == {(message.id, "flag"): ("done", True)}
+            assert moves == []
+            assert not await jobs.run_once(at)
+            if attempt < 2:
+                run = (await mail_rule_run.list_for_rule(rule.id))[0]
+                assert run.status == "local_done"
+                assert await _claims(rule.id) == {(message.id, "move"): ("pending", False)}
+
+        if failed_lookups == 3:
+            run = (await mail_rule_run.list_for_rule(rule.id))[0]
+            assert run.status == "done"
+            assert await _claims(rule.id) == {(message.id, "move"): ("skipped_inventory", False)}
+            assert not await jobs.run_once(now + timedelta(minutes=6))
+            assert await _apply(rule) == NOTHING | {"matched": 1, "provider_queued": 1}
+
+        assert await jobs.run_once(now + timedelta(minutes=6))
+        assert not await jobs.run_once(now + timedelta(minutes=6))
+        flag_writer.assert_awaited_once()
+        assert lookups == failed_lookups + 1 and moves == ["proj-1"]
         assert await _claims(rule.id) == {(message.id, "move"): ("done", True)}
     asyncio.run(run())
 
