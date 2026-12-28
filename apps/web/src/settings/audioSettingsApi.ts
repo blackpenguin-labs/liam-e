@@ -4,7 +4,7 @@ import { audioSettingsDisable, audioSettingsEnable, audioSettingsGet } from '../
 import type { AudioSettingsOut, AudioSwitchDisabled, AudioSwitchEnable } from '../api/generated/types.gen'
 import { ApiError } from '../api/unwrap'
 
-export type { AudioSettingsOut }
+export type { AudioSettingsOut, AudioSwitchDisabled }
 export type AudioFeature = AudioSwitchEnable['feature']
 export const AUDIO_FEATURES: readonly AudioFeature[] = ['voice_mode', 'dictation', 'read_aloud']
 
