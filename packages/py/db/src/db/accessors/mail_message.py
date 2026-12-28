@@ -537,7 +537,9 @@ _SKIPPED_RUN = re.compile(r'[\s!&|()<]+-?')
 # A quoted phrase or a word. The server ends a word at the characters it skips, too.
 _QUERY_TOKEN = re.compile(r'"([^"]*)"?|([^\s"!&|()<]+)')
 _OR_EDGES = _ASCII_SPACE + '"'
-_COLON_CODE = re.compile(r"-*[^\W_][\w.-]*(?::[^\W_][\w.-]*)+")
+# A colon code may contain punctuation such as the slash in "Kunde:AB/12345"; all of it belongs
+# to the same term and must stay quoted as one websearch operand.
+_COLON_CODE = re.compile(r"-*[^\W_][^\s\"!&|()<]*(?::[^\W_][^\s\"!&|()<]*)+")
 # PostgreSQL can read OR after a colon as an operator.
 _COLON_OR = re.compile(r":or(?:[^\w-]|$)", re.IGNORECASE)
 
