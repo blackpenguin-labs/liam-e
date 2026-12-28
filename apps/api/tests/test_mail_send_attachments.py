@@ -18,7 +18,7 @@ from db.models.chat_message import ChatMessage
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import attachments, connectors, proposals, send, service, sync_gmail, sync_graph, transport
+from api.mail import attachments, connectors, proposals, send, service, sync_gmail, sync_graph, sync_types, transport
 from api.mail.seed_ids import seed_id
 
 pytestmark = pytest.mark.anyio
@@ -666,19 +666,16 @@ async def test_gmail_forward_fails_when_the_part_is_gone(monkeypatch):
         await _fetch_second_after_rotation(monkeypatch, live_parts=_gmail_parts(["new-1", "new-2"])[:1])
 
 
-@pytest.mark.parametrize("stored_part_id", ["2", "0.1", "1.0.3"])
-async def test_gmail_forward_never_replaces_a_missing_stable_part_by_name(monkeypatch, stored_part_id):
-    """A ``partId`` key that no live part carries means the selected part is gone.
+async def _fetch_report_by_key(monkeypatch, key, *, live_part_id):
+    """One stored file under ``key``; the live mail has one file of the same name, size and type.
 
-    The name is unique in the index and in the live mail, and the live part has the same size and
-    type. Only a legacy ``attachmentId`` key may fall back to the name; a stable key never does.
+    Returns the fetched file, or ``None`` if the fetch was refused, and whether the bytes were requested.
     """
-    part = {"partId": stored_part_id, "mimeType": "text/plain", "filename": "report.txt", "body": {"size": 3, "attachmentId": "old"}}
-    stored = sync_gmail.parse_message({"id": "provider-id", "payload": {"parts": [part]}}, max_body_chars=100)
-    message = original(attachments_json=stored["attachments_json"])
+    stored = [{"id": key, "name": "report.txt", "size": 3, "content_type": "text/plain"}]
+    message = original(attachments_json=json.dumps(stored))
     entry, = attachments.draft_attachments_of_original(message)
-    assert entry["id"] == sync_gmail.gmail_attachment_key(part)
-    live = [{**part, "partId": "7", "body": {"size": 3, "attachmentId": "new"}}]
+    assert entry["id"] == key
+    live = [{"partId": live_part_id, "mimeType": "text/plain", "filename": "report.txt", "body": {"size": 3, "attachmentId": "new"}}]
     requested = []
 
     def handle(request):
@@ -691,10 +688,43 @@ async def test_gmail_forward_never_replaces_a_missing_stable_part_by_name(monkey
     monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
-    with pytest.raises(attachments.AttachmentUnavailableError):
-        await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), message, index=0, name="report.txt",
-                                         draft_id=entry["id"], size=3, content_type="text/plain")
-    assert not any(path.endswith("/attachments/new") for path in requested)
+    try:
+        found = await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), message, index=0, name="report.txt",
+                                                 draft_id=key, size=3, content_type="text/plain")
+    except attachments.AttachmentUnavailableError:
+        found = None
+    return found, any(path.endswith("/attachments/new") for path in requested)
+
+
+# "9.9.9.9.9.42", "1500" and the nine-level position lie outside every enumerated position: only
+# the form of the key says that they are part keys.
+@pytest.mark.parametrize("stored_part_id", ["2", "0.1", "1.0.3", "9.9.9.9.9.42", "1500", "0.0.0.0.0.0.0.0.1"])
+async def test_gmail_forward_never_replaces_a_missing_stable_part_by_name(monkeypatch, stored_part_id):
+    """A ``partId`` key that no live part carries means the selected part is gone.
+
+    The name is unique in the index and in the live mail, and the live part has the same size and
+    type. Only a legacy ``attachmentId`` key may fall back to the name; a stable key never does,
+    at any depth.
+    """
+    part = {"partId": stored_part_id, "mimeType": "text/plain", "filename": "report.txt", "body": {"size": 3, "attachmentId": "old"}}
+    stored = sync_gmail.parse_message({"id": "provider-id", "payload": {"parts": [part]}}, max_body_chars=100)
+    key = json.loads(stored["attachments_json"])[0]["id"]
+    assert key == sync_types.gmail_part_key(stored_part_id) and key.startswith(sync_types.GMAIL_PART_KEY_PREFIX)
+    assert await _fetch_report_by_key(monkeypatch, key, live_part_id="7") == (None, False)
+
+
+@pytest.mark.parametrize("stored_part_id", ["2", "0.1", "1.0.3"])
+async def test_gmail_forward_never_replaces_a_missing_unmarked_part_by_name(monkeypatch, stored_part_id):
+    """Rows stored before part keys had a form of their own: an enumerated position is still refused."""
+    key = sync_types.gmail_unmarked_part_key(stored_part_id)
+    assert await _fetch_report_by_key(monkeypatch, key, live_part_id="7") == (None, False)
+
+
+@pytest.mark.parametrize("part_id", ["2", "9.9.9.9.9.42"])
+@pytest.mark.parametrize("key_of", [sync_types.gmail_part_key, sync_types.gmail_unmarked_part_key])
+async def test_gmail_forward_finds_a_live_part_by_either_part_key_form(monkeypatch, part_id, key_of):
+    found, _ = await _fetch_report_by_key(monkeypatch, key_of(part_id), live_part_id=part_id)
+    assert found is not None and found.data == b"two"
 
 
 async def _fetch_with_a_legacy_key(monkeypatch, *, names, live_ids, index=1):

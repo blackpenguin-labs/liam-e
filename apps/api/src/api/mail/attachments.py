@@ -35,7 +35,8 @@ from db.models.mail_message import MailMessage
 from env.mail import env as mail_env
 
 from api.mail import connectors, providers, service, transport
-from api.mail.sync_types import attachment_key, gmail_attachment_key, gmail_legacy_attachment_key
+from api.mail.sync_types import (GMAIL_PART_KEY_PREFIX, attachment_key, gmail_attachment_key, gmail_legacy_attachment_key,
+                                 gmail_unmarked_part_key)
 
 logger = logging.getLogger(__name__)
 
@@ -375,25 +376,27 @@ def _gmail_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-# The ``partId`` values checked when a Gmail key matches no live part: per nesting depth, how many
-# positions each level covers. Gmail numbers the parts of a message by position ("1", "0.2",
-# "1.0.3"), so this covers up to 1000 parts side by side, and fewer per level the deeper they nest.
+# The ``partId`` values checked when an unmarked Gmail key matches no live part: per nesting depth,
+# how many positions each level covers. Gmail numbers the parts of a message by position ("1",
+# "0.2", "1.0.3"), so this covers up to 1000 parts side by side, and fewer per level the deeper
+# they nest.
 _GMAIL_PART_ID_SPACE = ((1000,), (100, 100), (20, 20, 20), (6, 6, 6, 6))
 
 
-def _is_gmail_part_key(key: str, parts: list[dict[str, Any]]) -> bool:
+def _is_gmail_part_key(key: str) -> bool:
     """Whether ``key`` is the stable key of a Gmail ``partId``, as opposed to a legacy ``attachmentId`` key.
 
-    Both kinds are hashes of one shape, so the key itself does not say which it is, and a legacy
-    key cannot be recognised at all once Gmail has rotated the ID it was made of. A part key can:
-    it is the hash of a position in the message. Checked are the ``partId`` values of the live
-    parts and every position in ``_GMAIL_PART_ID_SPACE`` (about 20,000 hashes, and only for a
-    key that matches no live part).
+    The form decides: a part key starts with ``GMAIL_PART_KEY_PREFIX``, at any position and depth.
+
+    Index rows stored between the introduction of part keys and of that form carry part keys in
+    the form of a legacy key. The hash does not say which of the two it is, so for those rows
+    alone the positions in ``_GMAIL_PART_ID_SPACE`` are tried (about 20,000 hashes, and only for
+    an unmarked key that matches no live part). A deeper or wider position among those rows is
+    not recognised; every row indexed since carries the marked form.
     """
-    live = (part.get("partId") for part in parts)
-    if any(isinstance(part_id, str) and attachment_key("part:" + part_id) == key for part_id in live):
+    if key.startswith(GMAIL_PART_KEY_PREFIX):
         return True
-    return any(attachment_key("part:" + ".".join(map(str, position))) == key
+    return any(gmail_unmarked_part_key(".".join(map(str, position))) == key
                for widths in _GMAIL_PART_ID_SPACE for position in product(*map(range, widths)))
 
 
@@ -412,10 +415,12 @@ def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, g
     part is gone, and another part of the same name, size and type must not take its place.
     """
     def live_keys(item: dict[str, Any]) -> set[str | None]:
-        return {gmail_attachment_key(item), gmail_legacy_attachment_key(item)} if gmail else {attachment_key(item.get("id"))}
+        if not gmail:
+            return {attachment_key(item.get("id"))}
+        return {gmail_attachment_key(item), gmail_unmarked_part_key(item.get("partId")), gmail_legacy_attachment_key(item)}
 
     if (key is not None and gmail and stale_key_ok and not any(key in live_keys(item) for item in items)
-            and not _is_gmail_part_key(key, items)):
+            and not _is_gmail_part_key(key)):
         key = None
     matches = [item for item in items
                if (key is None or key in live_keys(item)) and _same_name(item.get("filename" if gmail else "name"), name)]
