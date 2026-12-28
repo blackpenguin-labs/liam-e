@@ -164,11 +164,16 @@ async def _rules_with_lease(payload: dict, job_id: str, attempt: int) -> None:
                 prepared.append(await rules.prepare_rule_run(rule_id, version, payload["message_id"], snapshot=snapshot))
             except (AccountGone, RuleGone):
                 continue
+        lookup_failed = False
         for run in prepared:
             try:
-                await rules.dispatch_rule_run(run, recover=attempt > 1)
+                await rules.dispatch_rule_run(run, recover=attempt > 1, final_attempt=attempt >= _MAX_ATTEMPTS)
+            except rules.DestinationLookupFailed:
+                lookup_failed = True
             except (AccountGone, RuleGone):
                 continue
+        if lookup_failed:
+            raise JobFailed("rule_inventory_lookup_failed", retry=True)
 
     async def heartbeat():
         interval = max(0.01, min(60.0, mail_env.mail_sync_stale_minutes * 20.0))

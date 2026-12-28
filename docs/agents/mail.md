@@ -215,14 +215,22 @@ message deletable. At confirmation
 `actions.apply_delete` asks the provider (Gmail own-OAuth `DELETE users.messages/{id}`, Graph
 `permanentDelete`, IMAP `\Deleted` plus `UID EXPUNGE`) and only after the provider confirms
 does `mail_message.delete_message` remove the index row with its insight, undo, filing and label
-rows under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
+rows under the same sync fence. The index removal matches both the trash folder and provider UID
+under a row lock, so a concurrent restore that changed the indexed identity is preserved.
+Deletion records no `MailAction`, so no undo toast can appear. An empty-trash card covers up to
+10,000 indexed messages. It reports the confirmed count and may leave mail in the provider trash.
+If the Graph deletion POST loses its response or returns a 5xx, the card reports the deletion as
+unconfirmed and keeps the index row.
 
 Gmail OAuth requests the full mailbox scope (`https://mail.google.com/`). The `delete` capability
 requires that exact scope in the encrypted OAuth grant. Existing accounts can grant it through
 “Sign in again” on the account page. Without the scope, the account keeps its other capabilities,
 the destructive tools offer no card for that account, and a pending card refuses the affected
-items with `provider_action_unsupported`. The backend also checks the scope on the token it will
-use, after any refresh. The Studio connector reports `delete` as unsupported.
+items with `provider_action_unsupported`. If every selected deletion was refused for that reason,
+the confirmation endpoint returns 409 and the result remains in chat history. Capability reads
+cache the Gmail grant verdict for 30 seconds and discard it after a successful sign-in.
+A database error on a cache miss hides only permanent deletion. The backend also checks the scope on
+the token it will use, after any refresh. The Studio connector reports `delete` as unsupported.
 
 IMAP refuses permanent deletion without UIDPLUS — a
 mailbox-wide `EXPUNGE` could also remove another client's deletions — and also refuses a stored
@@ -245,7 +253,14 @@ known trash name is used only on a plain LIST server and only if that mailbox ca
 but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked`,
 `\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
 `\Trash`, the designation may have been removed, and the deletion is refused; any other flag
-refuses too. The move paths keep their own, weaker name fallback.
+refuses too. Attributes need a backslash and a single ASCII space between entries. The move paths
+keep their own, weaker name fallback. If the server refuses the initial `STORE +FLAGS`, deletion
+fails before expunge. If UID EXPUNGE is refused, IMAP removes a deletion flag added by this attempt
+and verifies the previous flag state. When expunge was attempted and its
+result cannot be verified in the session, a new read-only session checks the same mailbox and
+UIDVALIDITY. A positive absence check settles the deletion when expunge did not return a
+definitive refusal. If the result still cannot be established, the card reports it as unconfirmed
+and keeps the index row. It does not retry the expunge.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action

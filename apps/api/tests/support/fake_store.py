@@ -393,16 +393,32 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "absorb_loaded_copies", no_loaded_copies)
         monkeypatch.setattr(mail_message, "drop_gone", no_loaded_copies)
 
-        async def delete_message(message_id):
-            """The permanent delete's index removal: row plus its per-message undo and insight rows."""
-            if message_id not in self.messages:
-                return False
+        def remove_message_rows(message_id):
             del self.messages[message_id]
             self.actions = {key: row for key, row in self.actions.items() if row.message_id != message_id}
             self.insights.pop(message_id, None)
+
+        async def delete_message(message):
+            """Remove only the trash identity the provider confirmed."""
+            message_id = message.id
+            current = self.messages.get(message_id)
+            if current is None or (current.account_id, current.folder, current.provider_uid) != (
+                message.account_id, "TRASH", message.provider_uid
+            ):
+                return False
+            remove_message_rows(message_id)
             return True
 
         monkeypatch.setattr(mail_message, "delete_message", delete_message)
+
+        async def delete_folder(account_id, folder, *, provider_deleted):
+            assert provider_deleted
+            ids = [row.id for row in self.messages.values() if row.account_id == account_id and row.folder == folder]
+            for message_id in ids:
+                remove_message_rows(message_id)
+            return len(ids)
+
+        monkeypatch.setattr(mail_message, "delete_folder", delete_folder)
 
         async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None):
             """The indexed PROVIDER: keys follow a renamed mailbox."""

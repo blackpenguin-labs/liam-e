@@ -38,6 +38,10 @@ class ActionFailedError(RuntimeError):
     """The provider could not complete an action."""
 
 
+class ActionDeleteUnconfirmedError(ActionFailedError):
+    """A permanent delete may have changed the provider without a confirmed result."""
+
+
 class ActionUndoUnconfirmedError(RuntimeError):
     """The provider acted, but its undo record could not be confirmed."""
 
@@ -169,12 +173,16 @@ async def apply_delete(message_id: str) -> None:
     except LookupError:
         # The provider no longer knows the message id: it is gone there, not deleted by this call.
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.") from None
-    except (ActionUnsupportedError, HTTPException):
+    except (ActionDeleteUnconfirmedError, ActionUnsupportedError, HTTPException):
         raise
     except Exception as error:
         _log_action_failure(account, action_capabilities.DELETE_ACTION, type(error).__name__)
         raise ActionFailedError() from None
-    await message_access.delete_message(message.id)
+    try:
+        await message_access.delete_message(message)
+    except Exception as error:
+        # A local storage error cannot undo a confirmed provider deletion.
+        _log_action_failure(account, action_capabilities.DELETE_ACTION, type(error).__name__)
 
 
 def _log_action_failure(account: MailAccount, kind: ActionKind, code: str) -> None:
@@ -386,13 +394,12 @@ async def resolve_named_rule_destination(account, *, folder_name: str = "", labe
     raise ActionUnsupportedError()
 
 
-async def apply_rule_destination(message_id: str, rule, account, kind: str) -> MailAction:
+async def apply_rule_destination(message_id: str, destination: ProviderFolder | str, account) -> MailAction:
     """Dispatch one destination action of a rule: move to its provider folder or set its Gmail label."""
     message = await message_access.get_message(message_id)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
-    destination = await resolve_rule_destination(rule, account)
-    if kind == "move":
+    if isinstance(destination, ProviderFolder):
         return await apply_provider_move(message, account, destination)
     return await apply_provider_labels(message, "label", add={destination}, remove=set())
 

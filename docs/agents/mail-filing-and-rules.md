@@ -83,9 +83,11 @@ results without a claim and never dispatch. The claim identity is the action kin
 destination, so changing a rule's destination does not re-handle mail it already handled. Before a
 `move` or `label` is dispatched, the stored destination is resolved against the account's live
 inventory; a missing folder or label is recorded as `skipped_unsupported` without anything being
-sent, and an explicit apply resolves it again. The generated migration carries each
-legacy `label_id` into that list, and refuses a downgrade that would discard extra labels. New-message jobs and their versioned
-rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
+sent. If the inventory lookup fails, the worker continues the other rule runs for that mail and
+retries the lookup on the next job attempt. If the lookup still fails on the third attempt, it records
+`skipped_inventory` before dispatch so an explicit apply can queue the action again. The generated
+migration carries each legacy `label_id` into that list and refuses a downgrade that would discard
+extra labels. New-message jobs and their versioned rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
 actions pass through `require_action`, unsupported actions are recorded as skipped, and uncertain
 writes are not retried automatically. A sleeping Studio instance delays jobs until it resumes.
 The owner can preview and explicitly apply a rule to indexed provider-INBOX mail, including app-filed
@@ -101,8 +103,9 @@ for that rule and mail, and only the run holding the claim dispatches it. A rena
 adds no action queues nothing; a newly added action runs on the next apply; an action removed and
 added again stays handled for mail it already reached. Unknown, dispatched and observed outcomes
 are never sent again. An explicit manual apply, never an automatic run, claims again a skip that
-was recorded before any dispatch (`skipped_unsupported`, `skipped_permission` or `skipped_stale`
-with `dispatched` false) and a pending claim of an older version, which can no longer dispatch;
+was recorded before any dispatch (`skipped_unsupported`, `skipped_permission`, `skipped_stale`
+or `skipped_inventory` with `dispatched` false) and a pending claim of an older version, which can
+no longer dispatch;
 `require_action` then checks the capability again. A run with an uncertain outcome still stops its
 remaining actions. Preview and confirmation count an already claimed action as handled, or as
 queued while its run can still finish it. The generated migration collapses existing runs per

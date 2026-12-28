@@ -68,7 +68,9 @@ MAX_PROVIDER_DESTINATION_NAME_CHARS = 2048
 
 def stored_provider_destination_name(name: str) -> str:
     """The display name a rule stores for a provider destination: shortened to the shared bound."""
-    return name[:MAX_PROVIDER_DESTINATION_NAME_CHARS]
+    if len(name) <= MAX_PROVIDER_DESTINATION_NAME_CHARS:
+        return name
+    return name[:MAX_PROVIDER_DESTINATION_NAME_CHARS - 1] + "…"
 
 
 # How much of each JSON column is searched. A mail to thousands of recipients keeps its row within

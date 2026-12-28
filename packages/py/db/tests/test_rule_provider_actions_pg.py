@@ -364,13 +364,21 @@ def test_first_matching_rule_decides_where_the_mail_moves(pg_db, monkeypatch):
         assert await _apply(second) == NOTHING | {"matched": 1, "provider_skipped": 1}
         runs = await mail_rule_run.list_for_rule(second.id)
         assert len(runs) == 1 and json.loads(runs[0].provider_results_json) == {"move": "overridden"}
+        assert await _apply(second) == NOTHING | {"matched": 1, "provider_skipped": 1}
+        repeated = (await mail_rule_run.list_for_rule(second.id))[0]
+        assert repeated.status == "done"
+        assert json.loads(repeated.provider_results_json) == {"move": "overridden"}
         assert await _claims(second.id) == {}
         assert await _drain() == 1
         assert writer.await_count == 1
-        assert writer.await_args.args[0] == message.id and writer.await_args.args[3] == "move"
+        assert writer.await_args.args[0] == message.id and writer.await_args.args[1].key == PROVIDER_FOLDER + "a-1"
         assert await _claims(first.id) == {(message.id, "move"): ("done", True)}
         # Without the higher-priority rule the second rule moves the mail itself, once.
         await mail_rule.delete_rule(first.id, first.version)
+        assert await _apply(second) == NOTHING | {"matched": 1, "provider_queued": 1}
+        # A newly higher-priority rule does not cancel the move queued by the earlier snapshot.
+        await mail_rule.create(name="Higher priority", account_id="ms", sender_domain="example.org",
+                               archive=True, position=10)
         assert await _apply(second) == NOTHING | {"matched": 1, "provider_queued": 1}
         assert await _drain() == 1
         assert writer.await_count == 2
@@ -382,7 +390,7 @@ def test_uncertain_provider_result_is_never_resent(pg_db, monkeypatch):
     async def run():
         from unittest.mock import AsyncMock
         from api.mail import actions, rules
-        from db.accessors import mail_rule
+        from db.accessors import mail_rule, mail_rule_run
         from db.models.mail_message import PROVIDER_FOLDER
         await _account("microsoft", "oauth2", "ms")
         _fake_graph(monkeypatch, [("a-1", "Alpha")], [])
@@ -391,18 +399,86 @@ def test_uncertain_provider_result_is_never_resent(pg_db, monkeypatch):
         monkeypatch.setattr(actions, "apply_rule_destination", writer)
         message = await _message("ms", uid="msg-1")
         rule = await mail_rule.create(name="Alpha", account_id="ms", sender_domain="example.org",
-                                      provider_folder=PROVIDER_FOLDER + "a-1", provider_folder_name="Alpha")
+                                      provider_folder=PROVIDER_FOLDER + "a-1", provider_folder_name="Alpha", position=20)
         assert await _apply(rule) == NOTHING | {"matched": 1, "provider_queued": 1}
         assert await _drain() == 1
         assert await _claims(rule.id) == {(message.id, "move"): ("unknown", True)}
         writer.side_effect = None
         # Neither an apply nor an automatic replay resends the uncertain move.
         assert await _apply(rule) == NOTHING | {"provider_skipped": 1}
+        await mail_rule.create(name="Higher priority", account_id="ms", sender_domain="example.org",
+                               archive=True, position=10)
+        assert await _apply(rule) == NOTHING | {"matched": 1, "provider_skipped": 1}
+        repeated = (await mail_rule_run.list_for_rule(rule.id))[0]
+        assert repeated.status == "unknown"
+        assert json.loads(repeated.provider_results_json) == {"move": "unknown"}
         await rules.execute_rule_run(rule.id, rule.version, message.id)
         await rules.execute_rule_run(rule.id, rule.version, message.id, recover=True)
         assert await _drain() == 0
         assert writer.await_count == 1
         assert await _claims(rule.id) == {(message.id, "move"): ("unknown", True)}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failed_lookups", [1, 3])
+def test_worker_retries_a_transient_destination_lookup_before_dispatch(pg_db, monkeypatch, failed_lookups):
+    async def run():
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from api.mail import action_backends, actions, jobs
+        from db.accessors import mail_job, mail_rule, mail_rule_run
+        from db.engine import get_session_maker
+        from db.models.mail_message import PROVIDER_FOLDER
+
+        await _account("microsoft", "oauth2", "ms")
+        moves = []
+        _fake_graph(monkeypatch, [("proj-1", "Projects")], moves)
+        _grant(monkeypatch)
+        list_folders = action_backends.GraphBackend.list_folders
+        lookups = 0
+
+        async def list_with_failures(backend):
+            nonlocal lookups
+            lookups += 1
+            if lookups <= failed_lookups:
+                raise TimeoutError()
+            return await list_folders(backend)
+
+        monkeypatch.setattr(action_backends.GraphBackend, "list_folders", list_with_failures)
+        message = await _message("ms", uid="msg-1")
+        rule = await mail_rule.create(name="Projects", account_id="ms", sender_domain="example.org",
+                                      provider_folder=PROVIDER_FOLDER + "proj-1")
+        flag = await mail_rule.create(name="Flag", account_id="ms", sender_domain="example.org", flag=True)
+        flag_writer = AsyncMock()
+        monkeypatch.setattr(actions, "apply_action", flag_writer)
+        async with get_session_maker().begin() as session:
+            await mail_job.queue_mail_rules(session, "ms", [message.id])
+
+        now = datetime.now(timezone.utc)
+        for attempt in range(failed_lookups):
+            at = now + timedelta(minutes=2 * attempt)
+            assert await jobs.run_once(at)
+            flag_writer.assert_awaited_once_with(message.id, "flag")
+            assert await _claims(flag.id) == {(message.id, "flag"): ("done", True)}
+            assert moves == []
+            assert not await jobs.run_once(at)
+            if attempt < 2:
+                run = (await mail_rule_run.list_for_rule(rule.id))[0]
+                assert run.status == "local_done"
+                assert await _claims(rule.id) == {(message.id, "move"): ("pending", False)}
+
+        if failed_lookups == 3:
+            run = (await mail_rule_run.list_for_rule(rule.id))[0]
+            assert run.status == "done"
+            assert await _claims(rule.id) == {(message.id, "move"): ("skipped_inventory", False)}
+            assert not await jobs.run_once(now + timedelta(minutes=6))
+            assert await _apply(rule) == NOTHING | {"matched": 1, "provider_queued": 1}
+
+        assert await jobs.run_once(now + timedelta(minutes=6))
+        assert not await jobs.run_once(now + timedelta(minutes=6))
+        flag_writer.assert_awaited_once()
+        assert lookups == failed_lookups + 1 and moves == ["proj-1"]
+        assert await _claims(rule.id) == {(message.id, "move"): ("done", True)}
     asyncio.run(run())
 
 
@@ -416,7 +492,7 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
         from db.accessors import chat_context, chat_message, chat_settings, mail_rule
         from db.engine import get_session_maker
         from db.models.mail_account import MailAccount
-        from db.models.mail_message import PROVIDER_FOLDER
+        from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS, PROVIDER_FOLDER
 
         account = MailAccount(id="ms-proposal", provider="microsoft", auth_type="oauth2", email_address="ms-proposal@example.test")
         async with get_session_maker().begin() as session:
@@ -460,6 +536,23 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
         assert ambiguous.proposal_message is None
         assert json.loads(ambiguous.content)["error"] == "provider_destination_ambiguous"
         folders.pop()
+        long_name = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
+        folders.extend([("archive-id", "Read Later"), ("inbox-id", "Incoming"), ("long-id", long_name)])
+        names = json.loads((await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)).content)
+        assert {"Read Later", "Incoming", long_name} <= set(names["untrusted_folders"])
+        archive = await execute_tool("propose_rule", {**args, "provider_folder_name": "Read Later"}, ctx)
+        assert archive.proposal_message is not None
+        card = proposals.proposal_view(archive.proposal_message).rule
+        assert card.archive is True and card.provider_folder is None
+        inbox = await execute_tool("propose_rule", {**args, "provider_folder_name": "Incoming"}, ctx)
+        assert inbox.proposal_message is None
+        assert json.loads(inbox.content)["error"] == "provider_destination_not_movable"
+        shortened = await execute_tool("propose_rule", {**args, "provider_folder_name": long_name}, ctx)
+        assert shortened.proposal_message is not None
+        card = proposals.proposal_view(shortened.proposal_message).rule
+        assert card.provider_folder == PROVIDER_FOLDER + "long-id"
+        assert card.provider_folder_name == long_name[:MAX_PROVIDER_DESTINATION_NAME_CHARS - 1] + "…"
+
         # And again when the rule is saved: a folder that disappeared since the card was prepared.
         pending = await execute_tool("propose_rule", args, ctx)
         assert pending.proposal_message is not None
@@ -515,17 +608,25 @@ def test_rule_proposal_names_a_gmail_label_from_the_label_listing(pg_db, monkeyp
 def test_browser_save_resolves_the_destination_name_against_the_live_inventory(pg_db, monkeypatch):
     async def run():
         from fastapi import HTTPException
+        from api.routers.api.v1.mail.accounts import list_provider_folders
         from api.routers.api.v1.mail.rules import RuleIn, RuleUpdate, create_rule, update_rule
         from db.accessors import mail_rule
-        from db.models.mail_message import PROVIDER_FOLDER
+        from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS, PROVIDER_FOLDER
         await _account("microsoft", "oauth2", "ms")
         await _account("imap", "password", "im")
-        _fake_graph(monkeypatch, [("proj-1", "Projects")], [])
+        long_name = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
+        _fake_graph(monkeypatch, [("proj-1", "Projects"), ("long-id", long_name)], [])
         _grant(monkeypatch)
         base = {"name": "Move", "account_id": "ms", "sender_domain": "example.org"}
         # The stored name comes from the inventory, not from the request.
         rule = await create_rule(RuleIn(**base, provider_folder=PROVIDER_FOLDER + "proj-1", provider_folder_name="Forged"))
         assert rule.provider_folder == PROVIDER_FOLDER + "proj-1" and rule.provider_folder_name == "Projects"
+        listed = next(folder for folder in await list_provider_folders("ms") if folder.name == long_name)
+        saved = await update_rule(rule.id, RuleUpdate(**base, expected_version=rule.version,
+                                                      provider_folder=listed.key, provider_folder_name=listed.name))
+        assert saved.provider_folder == listed.key
+        assert saved.provider_folder_name == long_name[:MAX_PROVIDER_DESTINATION_NAME_CHARS - 1] + "…"
+        rule = saved
         # A key that is not in the live inventory is refused on create and on update.
         with pytest.raises(HTTPException) as error:
             await create_rule(RuleIn(**base, provider_folder=PROVIDER_FOLDER + "missing", provider_folder_name="X"))
@@ -540,8 +641,8 @@ def test_browser_save_resolves_the_destination_name_against_the_live_inventory(p
             await mail_rule.update(rule.id, rule.version, account_id="im", provider_folder_name="Projects")
         with pytest.raises(HTTPException) as error:
             await update_rule(rule.id, RuleUpdate(**{**base, "account_id": "im"}, expected_version=rule.version,
-                                                  provider_folder=PROVIDER_FOLDER + "proj-1",
-                                                  provider_folder_name="Projects"))
+                                                  provider_folder=listed.key,
+                                                  provider_folder_name=listed.name))
         assert error.value.status_code == 422 and error.value.detail["code"] == "rule_invalid"
     asyncio.run(run())
 

@@ -2579,7 +2579,7 @@ export type ItemProblem = {
     /**
      * Outcome
      */
-    outcome?: 'reconciled' | 'partial' | null;
+    outcome?: 'reconciled' | 'partial' | 'unconfirmed' | null;
 };
 
 /**
@@ -9268,6 +9268,10 @@ export type ChatProposalConfirmData = {
 };
 
 export type ChatProposalConfirmErrors = {
+    /**
+     * Proposal is no longer pending, its context was revoked, or no selected deletion is supported
+     */
+    409: unknown;
     /**
      * Validation Error
      */
