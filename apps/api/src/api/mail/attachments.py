@@ -23,7 +23,12 @@ import re
 import time
 from dataclasses import dataclass
 from email import policy
-from email.errors import InvalidBase64CharactersDefect, InvalidBase64LengthDefect
+from email.errors import (
+    InvalidBase64CharactersDefect,
+    InvalidBase64LengthDefect,
+    InvalidBase64PaddingDefect,
+    MissingHeaderBodySeparatorDefect,
+)
 from email.message import EmailMessage
 from email.parser import BytesParser
 from typing import Any
@@ -400,6 +405,8 @@ async def _download_graph(client: httpx.AsyncClient, url: str, headers: dict[str
         raise AttachmentUnavailableError()  # A link to a cloud file, not a file.
     response = await client.get(url + "/$value", headers=headers)
     response.raise_for_status()
+    if response.status_code != httpx.codes.OK:  # Partial content is not the file.
+        raise AttachmentUnavailableError()
     data = response.content
     if len(data) > MAX_FETCH_BYTES:
         raise AttachmentUnavailableError()
@@ -416,10 +423,15 @@ async def _download_graph(client: httpx.AsyncClient, url: str, headers: dict[str
 
 def _attached_message(part: EmailMessage) -> bytes:
     """The bytes of an attached mail, which the parser reads as a nested message."""
-    raw = part.get_payload(0).as_bytes()
+    inner = part.get_payload(0)
+    raw = inner.as_bytes()
     # A transfer-encoded nested message is parsed with its encoded text as the inner body.
     encoding = str(part.get("content-transfer-encoding", "")).strip().lower()
     if encoding == "quoted-printable":
+        # An encoded header line ends the parsed headers early, and re-serializing would insert a blank line there.
+        if any(isinstance(defect, MissingHeaderBodySeparatorDefect) for defect in inner.defects) and not inner.is_multipart():
+            headers = "".join(f"{key}: {value}\n" for key, value in inner.raw_items())
+            raw = (headers + inner.get_payload()).encode("ascii", "surrogateescape")
         return quopri.decodestring(raw)
     if encoding == "base64":
         try:
@@ -429,6 +441,7 @@ def _attached_message(part: EmailMessage) -> bytes:
     return raw
 
 
+_BASE64_DEFECTS = (InvalidBase64CharactersDefect, InvalidBase64LengthDefect, InvalidBase64PaddingDefect)
 _RFC822_SIZE = re.compile(rb"RFC822\.SIZE (\d+)")
 
 
@@ -487,7 +500,7 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
     else:
         payload = part.get_payload(decode=True)
         # The parser decodes broken Base64 to whatever is left, even to nothing.
-        if download and any(isinstance(defect, (InvalidBase64CharactersDefect, InvalidBase64LengthDefect)) for defect in part.defects):
+        if download and any(isinstance(defect, _BASE64_DEFECTS) for defect in part.defects):
             raise AttachmentUnavailableError()
     if not isinstance(payload, bytes) or (not payload and not download) or len(payload) > MAX_FETCH_BYTES:
         raise AttachmentUnavailableError()
