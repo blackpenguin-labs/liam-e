@@ -193,7 +193,8 @@ export function AudioSettings() {
     const acknowledged = disabledAt.get(client) ?? new Map<AudioFeature, number>()
     acknowledged.set(feature, Math.max(acknowledged.get(feature) ?? -1, revision))
     disabledAt.set(client, acknowledged)
-    if (!stale) await client.cancelQueries({ queryKey, exact: true })
+    // Cancel without reverting so a pending read's older snapshot cannot undo a newer confirmed enable.
+    if (!stale) await client.cancelQueries({ queryKey, exact: true }, { revert: false })
     // A newer cached state (a later enable or a change to another switch) wins over this older
     // acknowledgement. Otherwise only the confirmed switch flips and the revision is never stamped,
     // because the snapshot may miss changes between; the refetch that follows supplies it.
