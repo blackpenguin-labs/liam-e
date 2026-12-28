@@ -105,20 +105,37 @@ async def test_gmail_raw_carries_the_attachments(monkeypatch):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("body", [b"[" * 200_000, b"no JSON", b'["not", "an", "object"]', b""])
-async def test_gmail_accepted_send_stays_sent_when_the_answer_cannot_be_decoded(monkeypatch, body):
+@pytest.mark.parametrize("body,failure", [
+    (b'{"id": [[[[]]]]}', RecursionError("maximum recursion depth exceeded")),
+    (b'{"id": "sent-id"}', MemoryError()),
+    (b"no JSON", None), (b'["not", "an", "object"]', None), (b"", None),
+])
+async def test_gmail_accepted_send_stays_sent_when_the_answer_cannot_be_decoded(monkeypatch, body, failure):
     """Gmail answered 2xx, so the mail is out; the optional ID must not decide the outcome."""
-    if body.startswith(b"[["):
-        with pytest.raises(RecursionError):
-            json.loads(body)
+    # Every body is below the answer bound, so it reaches the decoder instead of being dropped
+    # by the bounded read. The decoder failure is injected: how deep a body must nest before
+    # the real decoder raises RecursionError depends on the interpreter.
+    assert len(body) < send.MAX_SEND_ANSWER_BYTES
+    decoded = []
+    real_loads = json.loads
+
+    def loads(data, *args, **kwargs):
+        decoded.append(bytes(data))
+        if failure is not None:
+            raise failure
+        return real_loads(data, *args, **kwargs)
+
     def handle(request):
         return httpx.Response(200, content=body)
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    # Only the decoder that send.py calls is replaced; httpx keeps the real module.
+    monkeypatch.setattr(send, "json", Mock(loads=loads))
     result = await send.send_message(MailAccount(provider="google", email_address="mira@example.org"), to=["toni@example.org"],
                                      subject="Hallo", body="Text", credentials={})
     assert result == {"status": "sent", "via": "gmail", "id": None}
+    assert decoded == [body]
 
 
 class BrokenBody(httpx.AsyncByteStream):
@@ -275,6 +292,40 @@ async def test_graph_forward_lists_the_draft_attachments_bounded_and_without_con
     assert listing.url.params["$select"] == "id"
     assert sum(served) <= 16 * 1024
     assert not any(r.url.path.endswith("/send") for r in requests)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("page", [{}, {"value": None}, {"value": {}}, {"value": ""}, {"value": 0}, {"@odata.context": "listing"}])
+async def test_graph_forward_with_a_malformed_draft_listing_stops_before_dispatch(monkeypatch, page):
+    """A 2xx listing without its ``value`` list is not "no attachments": the deselected file may still be on the draft."""
+    requests = []
+    def handle(request):
+        requests.append(request)
+        if request.method == "POST" and request.url.path.endswith("/createForward"):
+            return httpx.Response(200, json={"id": "draft-id"})
+        if request.method == "GET" and request.url.path == "/me/messages/draft-id/attachments":
+            return httpx.Response(200, json=page)
+        return httpx.Response(200, json={})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    # Every original was deselected; the forward draft Graph created still carries them.
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], subject="Hallo", body="Text",
+                                forward_of=original(), credentials={}, attachments=[])
+    assert [(r.method, r.url.path) for r in requests][-1] == ("GET", "/me/messages/draft-id/attachments")
+    assert not any(r.url.path.endswith("/send") for r in requests)
+
+
+@pytest.mark.anyio
+async def test_graph_listing_page_without_a_value_list_is_refused_on_a_later_page_too():
+    def handle(request):
+        if request.url.params.get("page") == "2":
+            return httpx.Response(200, json={"value": None})
+        return httpx.Response(200, json={"value": [{"id": "at-1"}], "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages/m/attachments?page=2"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.microsoft.com/v1.0") as client:
+        with pytest.raises(attachments.AttachmentUnavailableError):
+            await attachments.graph_list_attachments(client, "/me/messages/m/attachments?$select=id", {}, limit=1024)
 
 
 @pytest.mark.anyio
@@ -569,6 +620,53 @@ async def test_gmail_forward_with_a_legacy_key_survives_a_rotated_attachment_id(
 async def test_gmail_forward_with_a_rotated_legacy_key_refuses_an_ambiguous_name(monkeypatch):
     with pytest.raises(attachments.AttachmentUnavailableError):
         await _fetch_with_a_legacy_key(monkeypatch, names=["same.txt", "same.txt"], live_ids=["new-0", "new-1"])
+
+
+@pytest.mark.parametrize("save_draft", [False, True])
+async def test_rotated_legacy_key_never_sends_the_sibling_of_a_duplicate_the_card_recorded(store, original_message, monkeypatch, save_draft):
+    """The card holds two files of one name; index and mail now show one, with a rotated ID.
+
+    The name is unique in the current index and in the live mail, so only the card still says
+    that the key once told two files apart. The surviving file may be the sibling of the
+    selected one (same size and type), so neither send nor save-draft may take it by name.
+    """
+    stored = [{"id": sync_gmail.gmail_attachment_key({"body": {"attachmentId": f"old-{position}"}}), "name": "same.txt", "size": 3, "content_type": "text/plain"}
+              for position in range(2)]
+    original_message.attachments_json = json.dumps(stored)
+    entries = [proposals.DraftAttachment(source="original", **entry)
+               for entry in attachments.draft_attachments_of_original(original_message)]
+    row = await proposals.create_proposal("chat", forward_draft(store, attachments=entries))
+    original_message.attachments_json = json.dumps(stored[1:])
+    live = [{"partId": "1", "mimeType": "text/plain", "filename": "same.txt", "body": {"size": 3, "attachmentId": "new-1"}}]
+    requested = []
+
+    def handle(request):
+        requested.append(request.url.path)
+        if request.url.path.endswith("/attachments/new-1"):
+            return httpx.Response(200, json={"data": base64.urlsafe_b64encode(b"two").decode().rstrip("=")})
+        return httpx.Response(200, json={"payload": {"parts": live}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    sent = AsyncMock()
+    stored_draft = AsyncMock()
+    monkeypatch.setattr(send, "send_message", sent)
+    monkeypatch.setattr(proposals.drafts, "save_draft", stored_draft)
+    if save_draft:
+        card = proposals.proposal_view(row).draft
+        for entry in card.attachments:
+            entry.selected = entry.id == entries[0].id
+        with pytest.raises(proposals.DraftSaveError) as refused:
+            await proposals._store_draft(card)
+        assert refused.value.code == "attachment_unavailable"
+    else:
+        result = await proposals.confirm(row.id, selected_ids=[], attachment_ids=[entries[0].id])
+        assert proposals.proposal_view(result).result.failed[0].code == "attachment_unavailable"
+    sent.assert_not_awaited()
+    stored_draft.assert_not_awaited()
+    assert not any(path.endswith("/attachments/new-1") for path in requested)
 
 
 @pytest.mark.parametrize("data", [base64.urlsafe_b64encode(PNG).decode().rstrip("="), None, "", "!!!!", "YQ"])
@@ -1158,6 +1256,57 @@ async def test_fetch_original_reads_a_compressed_answer_within_the_bound(monkeyp
         # An encoding that cannot be inflated under the bound is refused.
         with pytest.raises(attachments.AttachmentUnavailableError):
             await attachments._get_json(direct, "/messages/provider-id", headers={}, limit=1024)
+
+
+def _gzip_without_trailer(body):
+    import gzip
+    return gzip.compress(body)[:-8]
+
+
+def _gzip_with_a_second_member(body):
+    import gzip
+    return gzip.compress(body) + gzip.compress(b" ")
+
+
+def _gzip_with_trailing_bytes(body):
+    import gzip
+    return gzip.compress(body) + b"\x00"
+
+
+def _zlib_without_trailer(body):
+    import zlib
+    return zlib.compress(body)[:-4]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("damage", [_gzip_without_trailer, _gzip_with_a_second_member, _gzip_with_trailing_bytes, _zlib_without_trailer])
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_compressed_answer_must_be_exactly_one_complete_stream(damage, chunked):
+    """A body that ends before its trailer, or goes on after it, is refused instead of cut short."""
+    import gzip
+    body = json.dumps({"data": base64.urlsafe_b64encode(PDF).decode().rstrip("=")}).encode()
+    wire = damage(body)
+    # The damaged stream still inflates to the whole JSON, so only the stream check can refuse it.
+    import zlib
+    assert zlib.decompressobj(wbits=47).decompress(wire) == body
+
+    class Chunks(httpx.AsyncByteStream):
+        def __init__(self, data):
+            self.data = data
+
+        async def __aiter__(self):
+            step = 5 if chunked else len(self.data)
+            for start in range(0, len(self.data), step):
+                yield self.data[start:start + step]
+
+    def handle(request):
+        encoding = "deflate" if damage is _zlib_without_trailer else "gzip"
+        return httpx.Response(200, stream=Chunks(gzip.compress(body) if request.url.path == "/whole" else wire), headers={"Content-Encoding": encoding})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org") as client:
+        if damage is not _zlib_without_trailer:
+            assert await attachments._get_json(client, "/whole", headers={}, limit=1024) == json.loads(body)
+        with pytest.raises(attachments.AttachmentUnavailableError):
+            await attachments._get_json(client, "/damaged", headers={}, limit=1024)
 
 
 @pytest.mark.anyio

@@ -278,7 +278,9 @@ async def read_bounded(response: httpx.Response, limit: int) -> bytes:
     The raw stream is read, so httpx never inflates a chunk before the bound applies and a missing
     ``Content-Length`` changes nothing. A server that compresses although asked not to is still
     read: gzip and deflate are inflated here, each step capped at what the bound leaves. Any other
-    content encoding is refused.
+    content encoding is refused. A compressed body must be exactly one complete stream: one that
+    ends before its trailer, or that carries anything after it (a second gzip member), is refused
+    instead of being returned cut short.
     """
     if response.is_stream_consumed:
         # A transport that hands over an answer already in memory (the mock transport of the
@@ -309,6 +311,8 @@ async def read_bounded(response: httpx.Response, limit: int) -> bytes:
         if total > limit:
             raise AttachmentUnavailableError()
         chunks.append(chunk)
+    if inflater is not None and (not inflater.eof or inflater.unused_data or inflater.unconsumed_tail):
+        raise AttachmentUnavailableError()
     return b"".join(chunks)
 
 
@@ -332,12 +336,14 @@ async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: d
     """Read every page of a Graph attachment listing; a partial or unsafe listing raises.
 
     Each page is refused beyond ``limit`` bytes while it is read. Callers pass a ``$select`` of
-    metadata fields in ``url``: without one every listed file arrives with its content.
+    metadata fields in ``url``: without one every listed file arrives with its content. Every page
+    must carry its ``value`` list: a successful answer without one (missing, null, another type)
+    is a malformed listing, never "no attachments".
     """
     items: list[dict[str, Any]] = []
     for _ in range(MAX_GRAPH_PAGES):
         page = await _get_json(client, url, headers=headers, limit=limit)
-        value = page.get("value") or []
+        value = page.get("value")
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             raise AttachmentUnavailableError()
         items.extend(value)
@@ -369,9 +375,10 @@ def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, g
     Cards without IDs are safe only if the name identifies a single live file. With
     ``stale_key_ok`` the same holds for a Gmail key that no live part carries: index rows stored
     before part keys put the ``attachmentId`` key on the card, and Gmail does not keep that ID
-    stable. The caller allows it only where the name is also unique in the mail index, so two
-    files of one name are never told apart by a key that no longer says which is which. The
-    caller still checks the file against the size and MIME type stored on the card.
+    stable. The caller allows it only where the name is also unique in the mail index and among
+    the files recorded on the card, so two files of one name are never told apart by a key that
+    no longer says which is which. The caller still checks the file against the size and MIME
+    type stored on the card.
     """
     def live_keys(item: dict[str, Any]) -> set[str | None]:
         return {gmail_attachment_key(item), gmail_legacy_attachment_key(item)} if gmail else {attachment_key(item.get("id"))}
@@ -549,12 +556,14 @@ def _matches_card(fetched: ResolvedAttachment, size: int, content_type: str) -> 
 
 
 async def fetch_original(account: MailAccount, message: MailMessage, *, index: int, name: str, draft_id: str | None = None,
-                         size: int = 0, content_type: str = "") -> ResolvedAttachment:
+                         size: int = 0, content_type: str = "", card_names: list[str] | None = None) -> ResolvedAttachment:
     """Fetch one original attachment of ``message`` from its provider, bounded in size.
 
     ``size`` and ``content_type`` are the values saved on the card; the fetched file must match
     them for every provider. Raises :class:`AttachmentUnavailableError` when the provider no
     longer serves it, so the caller can fail the send before dispatch. Never stores the content.
+    ``card_names`` are the names of all original files recorded on the card, selected or not: the
+    card may be the only remaining record that two files shared a name.
     """
     if account.auth_type == connectors.CONNECTOR:
         raise AttachmentsUnsupportedError()
@@ -570,8 +579,12 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
         # A key from an index row stored before part keys may name a rotated attachmentId. It may
-        # be dropped only while the name alone identifies the file in the mail index.
+        # be dropped only while the name alone identifies the file, in the mail index and among
+        # the files the card recorded: the index may have lost a duplicate the card still holds,
+        # and the name would then pick the sibling of the selected file.
         unique_name = sum(_same_name(entry.get("name"), name) for entry in _attachment_entries(message)) == 1
+        if card_names is not None and sum(_same_name(recorded, name) for recorded in card_names) != 1:
+            unique_name = False
         return _matches_card(await _fetch_gmail(message, key, name, token, stale_key_ok=unique_name), size, content_type)
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
