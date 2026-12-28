@@ -2032,3 +2032,106 @@ async def test_verified_connector_checkpoint_is_not_published_whole_after_an_unu
         newest = str(int(datetime.fromisoformat(stamp).timestamp()))
         assert (state.cursor, state.connector_cursor) == (newest, connector_mailbox.encode(binding, newest))
         assert reconcile.await_args.args[2:4] == ({"new"}, {"old"})
+
+
+@pytest.mark.anyio
+async def test_inbox_only_connector_retries_the_first_import_after_an_incomplete_first_poll(monkeypatch, fake_store):
+    """Both cursors start empty. The first poll lists a thread without a usable ID: it stores its
+    usable mail and saves no scan position, so the second poll is a first import again and not a
+    delta from "0"."""
+    from api.mail import connector_mailbox
+    owner = await fake_store.create_account(provider="gmail", auth_type="mistral_connector", email_address="me@example.test")
+    await fake_store.save_state(account_id=owner.id, cursor="", connector_cursor="")
+    stamp = "2026-01-20T10:00:00+00:00"
+    listings = [[{"id": NUL_ID}, {"id": "t"}], [{"id": "t"}]]
+    queries = []
+    async def provider(_, tool, args):
+        if tool == "get_thread":
+            return {"id": "t", "messages": [{"id": "new", "date": stamp, "labelIds": ["INBOX"]}]}
+        queries.append(args["query"])
+        return {"threads": listings[len(queries) - 1]}
+    monkeypatch.setattr(sync_connector.connectors, "call_read_tool_json", provider)
+    monkeypatch.setattr(connector_mailbox, "inbox_only", lambda account: True)
+    monkeypatch.setattr(sync, "refresh_bodies", AsyncMock(return_value=[]))
+    monkeypatch.setattr(sync, "refresh_html_bodies", AsyncMock())
+    monkeypatch.setattr(sync.message_access, "held_uids", held_anywhere(fake_store))
+    reconcile = AsyncMock(return_value=(set(), {}))
+    monkeypatch.setattr(sync.message_access, "reconcile_label_folders", reconcile)
+    upsert = AsyncMock(return_value=SimpleNamespace(id="local-new"))
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+    assert (await sync.sync_account(owner.id)).status == "ok"
+    state = fake_store.states[owner.id]
+    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new"]
+    assert (state.cursor, state.connector_cursor, state.rules_initial_import) == ("", "", "")
+    reconcile.assert_not_awaited()
+    assert (await sync.sync_account(owner.id)).status == "ok"
+    state = fake_store.states[owner.id]
+    # The second poll asked for the whole inbox again, not for mail after a saved position.
+    assert queries == ["in:inbox", "in:inbox"]
+    assert state.cursor == state.connector_cursor == str(int(datetime.fromisoformat(stamp).timestamp()))
+    reconcile.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("unusable", [True, False], ids=["unusable-id", "all-usable"])
+async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monkeypatch, fake_store, unusable):
+    """A history page holds an unusable ID, and the next page answers 404. The rebuild that
+    follows is incomplete as well: it stores what it lists, deletes nothing and keeps the cursor."""
+    await token_setup(monkeypatch, sync_gmail)
+    def gmail(request):
+        path = request.url.path
+        if path.endswith("/history"):
+            if "pageToken" in request.url.params:
+                return httpx.Response(404)
+            return as_sent({"historyId": "9", "nextPageToken": "p2", "history": [
+                {"messagesAdded": [{"message": {"id": NUL_ID if unusable else "new"}}]}]})
+        if path.endswith("/profile"):
+            return httpx.Response(200, json={"historyId": "42"})
+        if path.endswith("/messages"):
+            return httpx.Response(200, json={"messages": [{"id": "new"}, {"id": "back"}]})
+        return httpx.Response(200, json=gmail_message(path.rsplit("/", 1)[1]))
+    mock_client(monkeypatch, sync_gmail, gmail)
+    calls = gmail_store(monkeypatch, fake_store)
+    result = await sync.sync_account("a")
+    assert result.status == "ok"
+    written = sorted(call.kwargs["provider_uid"] for call in calls.upsert_message.await_args_list)
+    if unusable:
+        assert fake_store.states["a"].cursor == "7" == result.cursor
+        assert written == ["new"]
+        calls.delete_folder.assert_not_awaited()
+        calls.reconcile_label_folders.assert_not_awaited()
+    else:
+        # Negative case: after usable history entries only, the rebuild deletes what it did not list.
+        assert fake_store.states["a"].cursor == "42"
+        assert written == ["back", "new"]
+        calls.delete_folder.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("unusable", [True, False], ids=["unusable-id", "all-usable"])
+async def test_graph_reset_after_an_unusable_delta_id_stays_incomplete(monkeypatch, fake_store, unusable):
+    """A delta page holds an unusable ID, and its next link answers with a reset request. The
+    round that starts over is incomplete as well: the mail its inbox check finds gone keeps its
+    row, and the cursor stays."""
+    owner = await graph_owner_after_reset(fake_store, monkeypatch)
+    def graph(request):
+        if str(request.url) == STORED_LINK:
+            return as_sent({"@odata.nextLink": NEXT_LINK, "value": [{"id": NUL_ID} if unusable else {"id": "a", "subject": "A"}]})
+        if str(request.url) == NEXT_LINK:
+            return httpx.Response(410)
+        if (uid := checked_id(request)) is not None:
+            return httpx.Response(404) if uid == "gone" else httpx.Response(200, json={"id": uid})
+        return httpx.Response(200, json={"@odata.deltaLink": FRESH_LINK, "value": [{"id": "new", "subject": "N"}]})
+    mock_client(monkeypatch, sync_graph, graph)
+    delete_folder = AsyncMock(return_value=0)
+    monkeypatch.setattr(sync.message_access, "delete_folder", delete_folder)
+    assert (await sync.sync_account(owner.id)).status == "ok"
+    delete_folder.assert_not_awaited()
+    if unusable:
+        assert fake_store.states[owner.id].cursor == STORED_LINK
+        assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "INBOX", "new": "INBOX"}
+    else:
+        # Negative case: after usable entries only, the reset moves the cursor and the inbox
+        # check takes the mail Graph no longer has out of the inbox.
+        assert fake_store.states[owner.id].cursor == FRESH_LINK
+        assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "ARCHIVE", "new": "INBOX"}

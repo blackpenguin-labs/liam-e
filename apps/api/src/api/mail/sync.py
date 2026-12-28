@@ -229,7 +229,10 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                     state.connector_generation += 1
                 state.connector_verified = verified
                 state.connector_cursor = stored_progress
-                state.cursor = sync_connector.incremental_cursor(position)
+                # An incomplete page saves no scan position. After a first poll the numeric form
+                # of an empty position would be "0", and the next poll would take that for a
+                # finished first import.
+                state.cursor = cursor if changes.incomplete else sync_connector.incremental_cursor(position)
             else:
                 state.cursor = position
                 if changes.full_rebuild and not changes.incomplete:

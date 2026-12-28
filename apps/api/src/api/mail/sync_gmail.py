@@ -60,7 +60,9 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
         if rebuild:
             ids.clear()
             deleted.clear()
-            changes = SyncChanges(full_rebuild=True)
+            # An entry a history page left out keeps the rebuild incomplete: its listing proves no
+            # stored mail gone, and the cursor stays.
+            changes = SyncChanges(full_rebuild=True, incomplete=changes.incomplete)
             profile = await client.get("/profile", headers=headers)
             profile.raise_for_status()
             changes.cursor = profile.json().get("historyId", "")

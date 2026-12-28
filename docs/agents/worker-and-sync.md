@@ -104,6 +104,11 @@ verified poll that falls back to its checkpoint after a throttled read publishes
 as an incomplete page when any answer of the poll left an entry out, also an answer read after
 the checkpoint was taken (`sync_connector.noting_left_out`).
 
+The flag also outlives a restart inside one poll. A Gmail history page or a Graph delta page that
+left an entry out, followed by a 404 or a reset request, keeps the rebuild that starts over
+incomplete: it deletes nothing and the cursor stays. And an incomplete first poll of an inbox-only
+connector saves no scan position at all, so the next poll is a first import again.
+
 The next poll therefore reads the same page again, and what that page reported beyond additions
 is applied once the answer can be used whole. While the provider keeps returning the unusable
 entry, the account takes in the mail of that page and nothing after it. The rule also leaves

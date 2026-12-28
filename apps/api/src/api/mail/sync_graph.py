@@ -65,7 +65,14 @@ class _InboxCheck:
 
 
 class _ResetRequired(Exception):
-    """Graph asks for a full synchronization: the stored link cannot be continued."""
+    """Graph asks for a full synchronization: the stored link cannot be continued.
+
+    ``incomplete`` says whether a page read before the request left an entry out; the round that
+    starts over is then incomplete as well (`SyncChanges.incomplete`)."""
+
+    def __init__(self, incomplete: bool = False) -> None:
+        super().__init__()
+        self.incomplete = incomplete
 
 
 def _reset_requested(response: httpx.Response) -> bool:
@@ -88,12 +95,13 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
             changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
-        except _ResetRequired:
+        except _ResetRequired as reset:
             if not link:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
             # Start over without dropping stored mail; the inbox check below finds what already left.
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
+            changes.incomplete = changes.incomplete or reset.incomplete
             pending = _InboxCheck()
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
@@ -191,7 +199,7 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
             raise ValueError("Invalid Graph delta URL")
         response = await client.get(url, params=params, headers=headers, follow_redirects=False)
         if _reset_requested(response):
-            raise _ResetRequired()
+            raise _ResetRequired(changes.incomplete)
         response.raise_for_status()
         page = response.json()
         for item in page.get("value", []):
