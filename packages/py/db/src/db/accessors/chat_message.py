@@ -10,7 +10,7 @@ from sqlalchemy import select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from db.accessors import _claim_process, calendar_proposal_queue, calendar_source, chat_approval, chat_context, chat_settings, mail_message, user_preference
-from db.engine import get_session_maker
+from db.engine import get_session_maker, proposal_claim_lock
 from db.models._common import utcnow
 from db.models.chat_message import ChatMessage
 from db.models.chat_context import ChatContext
@@ -152,7 +152,10 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             return None
         marker["extras_json"] = json.dumps({
             **_json_object(extras),
-            "confirmation_process": {**_claim_process.current(operation), "claimed_at": claimed_at.isoformat()},
+            "confirmation_process": {
+                **_claim_process.current(), "operation": operation,
+                "session_lock": await proposal_claim_lock(), "claimed_at": claimed_at.isoformat(),
+            },
         })
     result = await session.execute(
         update(ChatMessage).where(
@@ -304,7 +307,7 @@ def _json_object(raw: str) -> dict:
 
 
 async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
-    """Settle only the exact running claim whose process the OS can prove has exited."""
+    """Settle only the exact running claim whose owner is gone."""
     from db.accessors import mail_draft_attachment
 
     if message.role != "proposal" or message.proposal_status != "running" or message.claimed_at is None:
@@ -312,8 +315,6 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
     claim = _json_object(message.extras_json).get("confirmation_process")
     # An older server may have claimed the card again without replacing the process marker.
     if not isinstance(claim, dict) or claim.get("claimed_at") != message.claimed_at.isoformat():
-        return message
-    if not _claim_process.is_gone(claim):
         return message
     proposal = _json_object(message.proposal_json)
     kind = proposal.get("kind")
@@ -335,9 +336,15 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
         proposal["result"] = {
             **result, "failed": [{"id": item_id, "code": code}, *result.get("failed", [])],
         }
-        status = "partial" if result.get("done") or result.get("undo_action_ids") or result.get("manual") else "failed"
+        has_item_outcome = any(isinstance(item, dict) and item.get("outcome") in ("partial", "unconfirmed")
+                               for item in result.get("failed", []))
+        status = "partial" if (
+            result.get("done") or result.get("undo_action_ids") or result.get("manual") or has_item_outcome
+        ) else "failed"
 
     async with get_session_maker().begin() as session:
+        if not await _claim_process.is_gone(session, claim):
+            return message
         settled = (await session.execute(
             update(ChatMessage).where(
                 ChatMessage.id == message.id, ChatMessage.role == "proposal",

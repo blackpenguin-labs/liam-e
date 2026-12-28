@@ -329,11 +329,13 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   then shows as running and counts from its `claimed_at`. A calendar card offers its own check
   instead. On an open page a timer shows the hint the moment the time is up. It also asks for the
   card once more, because the page stops asking after a minute, and does not wait for that
-  answer. Browser history reads settle a running claim when the local OS can prove its claiming
-  process has exited. The claim records the Linux boot, PID namespace, namespace init start time,
-  PID, process start time, operation and claim timestamp in internal message metadata. An elapsed time, a legacy
-  card without that marker or a different process namespace gives no proof. Recovery compares
-  the exact observed claim and stored progress before writing. It keeps confirmed progress and
+  answer. Browser history reads settle a running claim using its recorded process identity.
+  In the same Linux PID namespace, process start time distinguishes an exited process from a
+  reused PID. Across containers, each claiming process holds a dedicated Postgres session advisory
+  lock. Recovery can acquire the recorded lock only once that session has ended. Across process
+  namespaces this assumes Postgres keeps the session alive for the life of the confirmation.
+  A legacy claim without either form of evidence stays running. Recovery compares the exact
+  observed claim and stored progress before writing. It keeps confirmed progress and
   undo references, reports sends and draft saves as unconfirmed, and leaves calendar and Google
   Tasks receipts available for their own check. It never repeats a provider action. Every card
   carries the `claimed_at` of its last claim, whatever its status. An answer a tab still holds gives way to

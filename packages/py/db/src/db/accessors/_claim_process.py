@@ -1,7 +1,12 @@
-"""Local Linux process identity for durable proposal claims."""
+"""Process liveness evidence for durable proposal claims."""
 
 import os
 from pathlib import Path
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from db.engine import proposal_lock_parts
 
 
 def _start_time(pid: int) -> str:
@@ -19,24 +24,24 @@ def _process_domain() -> list[str]:
     ]
 
 
-def current(operation: str) -> dict:
+def current() -> dict:
     try:
         pid = os.getpid()
-        return {"domain": _process_domain(), "pid": pid, "start": _start_time(pid), "operation": operation}
+        return {"domain": _process_domain(), "pid": pid, "start": _start_time(pid)}
     except (OSError, ValueError, IndexError):
         # Without a verifiable process identity the claim is still allowed.
         return {}
 
 
-def is_gone(claim: object) -> bool:
+def _local_process_gone(claim: object) -> bool | None:
     if not isinstance(claim, dict):
-        return False
+        return None
     pid, start = claim.get("pid"), claim.get("start")
     if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start.isdecimal():
-        return False
+        return None
     try:
         if claim.get("domain") != _process_domain():
-            return False
+            return None
         try:
             return _start_time(pid) != start
         except FileNotFoundError:
@@ -46,5 +51,20 @@ def is_gone(claim: object) -> bool:
             except ProcessLookupError:
                 return True
             return False
-    except (OSError, ValueError, IndexError, OverflowError):
+    except PermissionError:
         return False
+    except (OSError, ValueError, IndexError, OverflowError):
+        return None
+
+
+async def is_gone(session: AsyncSession, claim: dict) -> bool:
+    local = _local_process_gone(claim)
+    if local is not None:
+        return local
+    key = claim.get("session_lock")
+    if type(key) is not int or not 0 <= key < 2**63:
+        return False
+    # Recovery uses a different connection. A shared transaction lock cannot acquire this key
+    # while the original session holds it, and rolls back automatically on any error.
+    return bool(await session.scalar(text("SELECT pg_try_advisory_xact_lock_shared(:high, :low)"),
+                                     proposal_lock_parts(key)))
