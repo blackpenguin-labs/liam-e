@@ -13,7 +13,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,8 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}"}
     changes = SyncChanges(cursor=cursor)
+    # One flag for the whole poll: it outlives the history pages a rebuild starts over from.
+    poll = PollFlag()
     async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:
         ids: set[str] = set()
         deleted: set[str] = set()
@@ -40,23 +42,30 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response.raise_for_status()
                 page = response.json()
                 changes.cursor = page.get("historyId", changes.cursor)
-                for event in page.get("history", []):
+                for event in page.get("history") or []:
+                    if not isinstance(event, dict):
+                        _usable(None, poll)
+                        continue
                     for kind in ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"):
-                        for entry in event.get(kind, []):
-                            if entry.get("message", {}).get("id"):
-                                ids.add(entry["message"]["id"])
+                        for entry in event.get(kind) or []:
+                            if _names_no_message(entry):
+                                continue
+                            if _usable(uid := _field(entry, "message", "id"), poll):
+                                ids.add(uid)
                                 if kind == "messagesDeleted":
-                                    deleted.add(entry["message"]["id"])
+                                    deleted.add(uid)
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
-                history = page.get("history", [])
-                if len(ids) >= limit and history and history[-1].get("id"):
+                history = page.get("history") or []
+                if len(ids) >= limit and history and _field(history[-1], "id"):
                     changes.cursor = str(history[-1]["id"])
                     break
         if rebuild:
             ids.clear()
             deleted.clear()
+            # An entry a history page left out keeps the rebuild incomplete (`poll.mark` below):
+            # its listing proves no stored mail gone, and the cursor stays.
             changes = SyncChanges(full_rebuild=True)
             profile = await client.get("/profile", headers=headers)
             profile.raise_for_status()
@@ -69,7 +78,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response = await client.get("/messages", params=params, headers=headers)
                 response.raise_for_status()
                 page = response.json()
-                ids.update(ref["id"] for ref in page.get("messages", []))
+                ids.update(uid for ref in page.get("messages") or [] if _usable(uid := _field(ref, "id"), poll))
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
@@ -83,13 +92,49 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 continue
             response.raise_for_status()
             message = response.json()
+            if not _usable(_field(message, "id"), poll):
+                # The answer names its mail by an ID no request or row can carry: nothing is asked
+                # for under it, and its labels move no stored mail.
+                continue
             await _hydrate_html_parts(client, message, headers)
             labels = message.get("labelIds") or []
             if not inbox_labels(labels):
                 changes.moved_from_inbox(uid, labels)
                 continue
             changes.upserts.append(parse_message(message, max_body_chars=max_body_chars))
+    poll.mark(changes)
     return changes
+
+
+def _field(entry: object, *path: str) -> object:
+    """The value under ``path`` in an answer, or None where the answer has another shape."""
+    for key in path:
+        entry = entry.get(key) if isinstance(entry, dict) else None
+    return entry
+
+
+def _names_no_message(entry: object) -> bool:
+    """Whether a history entry is an object that states no message ID (`absent_id`): no message,
+    or a message whose ID is missing, null or empty. It is skipped and the poll stays complete."""
+    if not isinstance(entry, dict):
+        return False
+    message = entry.get("message", {})
+    return isinstance(message, dict) and absent_id(message.get("id"))
+
+
+def _usable(uid: object, poll: PollFlag) -> bool:
+    """Whether the message ID of an entry (of a history page, of the inbox listing, or the full
+    message answer) can be put into a request and bound in a query (`usable_id`).
+
+    An entry without such an ID (missing, empty, no text, or text the database refuses) is left
+    out here, before the ID is asked for, looked up or taken for a deletion, and makes the poll
+    incomplete (`PollFlag`). The one exception is a history entry that states no message ID
+    (`_names_no_message`), which is skipped before it gets here."""
+    if usable_id(uid):
+        return True
+    poll.left_out()
+    logger.warning("Gmail poll: entry skipped, no usable message ID")
+    return False
 
 
 async def current_labels(account: MailAccount, candidates: set[str]) -> dict[str, list[str]]:

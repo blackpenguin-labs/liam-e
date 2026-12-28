@@ -38,6 +38,11 @@ class SyncChanges:
     restored_members: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     confirmed_inbox: set[str] = field(default_factory=set)
     trashed: set[str] = field(default_factory=set)
+    # Set where a provider answer is parsed: an entry was left out because its message or thread ID
+    # cannot be put into a request or bound in a query (`usable_id`). The left-out entry may have
+    # named any stored mail, so such a page only adds or updates the mail it could use
+    # (`keep_additions`), and the sync keeps its old scan position.
+    incomplete: bool = False
     imap_undeleted: dict[str, str] = field(default_factory=dict)
     # A reversible IMAP flag keeps its physical INBOX identity outside the visible lists.
     imap_hidden: dict[str, str] = field(default_factory=dict)
@@ -46,6 +51,23 @@ class SyncChanges:
     # IMAP only, by UID: when the server took the mail in (INTERNALDATE). A row's ``internal_date``
     # is the sender's ``Date`` header there, which says nothing about delivery.
     imap_delivered_at: dict[str, datetime] = field(default_factory=dict)
+
+    def keep_additions(self) -> None:
+        """Reduce an incomplete page to what it adds or updates.
+
+        Nothing leaves its folder because of such a page: it names no mail as moved, trashed,
+        deleted or hidden. A mail the page saw leave the inbox is not stored as inbox mail
+        either; nothing is done for it. Nor does a row come back because of it: a mail whose
+        IMAP row is hidden by a flag is left out, so that row is not restored."""
+        left = (set(self.moved_out) - self.confirmed_inbox) | self.imap_undeleted.keys()
+        self.upserts = [row for row in self.upserts if row["provider_uid"] not in left]
+        self.imap_undeleted = {}
+        self.moved_out = []
+        self.deleted = set()
+        self.trashed = set()
+        self.imap_hidden = {}
+        self.imap_new_hidden = []
+        self.imap_retired = {}
 
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)
@@ -107,6 +129,45 @@ _STATED_IDS = ("rfc_message_id", "references")
 def unstorable(value: object) -> bool:
     """Whether the value is no text, or holds a character no Postgres text value takes."""
     return not isinstance(value, str) or bool(_UNSTORABLE.search(value))
+
+
+@dataclass
+class PollFlag:
+    """Whether a provider answer of one poll left an entry out (`usable_id`). It is only ever set.
+
+    One flag lives as long as its poll, and each provider's parser sets it. A poll can drop the
+    page it was building and build another: a scan that starts over after an expired
+    continuation, a rebuild after a refused history or delta link, a continuation that fails and
+    is deferred, a fallback to an earlier checkpoint. The page built last does not know the entry
+    an earlier answer left out. The flag does, and `mark` hands it to the page that is published.
+    It holds no mail: a page that is dropped takes the mail it read with it, and the page that is
+    published holds only what its own run read."""
+
+    incomplete: bool = False
+
+    def left_out(self) -> None:
+        """An entry of an answer was left out because its ID cannot be used."""
+        self.incomplete = True
+
+    def mark(self, changes: SyncChanges) -> None:
+        """Mark the page that is published incomplete when an answer of the poll left an entry out."""
+        if self.incomplete:
+            changes.incomplete = True
+
+
+def usable_id(value: object) -> bool:
+    """Whether a provider's message or thread ID can be put into a request and bound in a query:
+    text that is not empty and holds no character Postgres refuses."""
+    return isinstance(value, str) and bool(value) and not _UNSTORABLE.search(value)
+
+
+def absent_id(value: object) -> bool:
+    """Whether an entry states no message ID at all: the field is missing, null or empty.
+
+    Such an entry names no mail. It is skipped without marking the poll incomplete, as before
+    `usable_id` existed: nothing can be asked, stored or inferred for it. An ID that is stated but
+    cannot be used (no text, or text the database refuses) is not absent."""
+    return value is None or (isinstance(value, str) and not value)
 
 
 def storable(row: dict[str, Any]) -> dict[str, Any]:

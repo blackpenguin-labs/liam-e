@@ -184,6 +184,10 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         uids.sort()
         selected = uids[-limit:] if rebuild else uids[:limit]
         changes = SyncChanges(full_rebuild=rebuild, cursor=f"{validity}:{selected[-1] if selected else last}")
+        # A UID token that is no UID was left out above, before any FETCH named it: the search
+        # answer is incomplete. This poll reads one search answer and builds one page from it,
+        # with no restart or fallback in between, so the page's own flag is the poll's.
+        changes.incomplete = bool(skipped)
         changes.imap_retired = {key: local_id for key, local_id in hidden.items() if not key.startswith(prefix)}
         numeric = [int(uid) for uid in known.keys() | pending.keys() if uid.isdigit()]
         recheck = []

@@ -19,7 +19,7 @@ from utils.mistral import MistralNotConfiguredError
 
 from api.mail import backfill, connector_mailbox, connector_throttle, connectors, drafts, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
 from api.mail.seed_ids import is_seed_account
-from api.mail.sync_types import BODY_VERSION, HTML_VERSION, SyncResult
+from api.mail.sync_types import BODY_VERSION, HTML_VERSION, PollFlag, SyncResult
 
 logger = logging.getLogger(__name__)
 # Bodies re-read per run after the text extraction changed; a backlog drains over the next runs.
@@ -120,43 +120,51 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             generation = previous.connector_generation if previous else 0
             checkpoint = None
             known_deferred = previous.connector_deferred_threads if previous.connector_verified else []
+            # Set when a connector answer of this poll leaves an entry out, also by a read that
+            # then fails and returns no page.
+            poll = PollFlag()
             try:
-                async with connector_mailbox.bound_mailbox(account, cursor=verified_cursor, generation=generation, observed=previous, bootstrap=True, check_after=True) as (binding, progress):
-                    first_import = not progress
-                    tracked = set() if first_import else initial_deferred
-                    label_jobs = await mail_job.connector_label_checks(account.id) if proof else []
-                    pending_labels = None
-                    if proof and label_jobs:
-                        uncertain_uids = await mail_job.uncertain_connector_label_uids(account.id, proof[0])
-                        pending_labels = sync_connector.PendingLabelChecks(label_jobs, proof[0], uncertain_uids)
+                with sync_connector.flagging(poll):
+                    async with connector_mailbox.bound_mailbox(account, cursor=verified_cursor, generation=generation, observed=previous, bootstrap=True, check_after=True) as (binding, progress):
+                        first_import = not progress
+                        tracked = set() if first_import else initial_deferred
+                        label_jobs = await mail_job.connector_label_checks(account.id) if proof else []
+                        pending_labels = None
+                        if proof and label_jobs:
+                            uncertain_uids = await mail_job.uncertain_connector_label_uids(account.id, proof[0])
+                            pending_labels = sync_connector.PendingLabelChecks(label_jobs, proof[0], uncertain_uids)
 
-                    async def save_checkpoint(current):
-                        nonlocal checkpoint
-                        if not progress.startswith("initial:"):
-                            if not (known_deferred or current.restored_members or label_jobs):
-                                return
-                            current = deepcopy(current)
-                        moved_out = set(current.moved_out)
-                        kept, deferred = await _refine_connector_changes(
-                            account, current, known_deferred, options,
-                            initial_deferred=tracked, defer_probes=True, pending_labels=pending_labels)
-                        await connector_mailbox.verify_bound_mailbox(account, binding, generation=generation, observed=previous)
-                        held = moved_out.difference(kept.moved_out)
+                        async def save_checkpoint(current):
+                            nonlocal checkpoint
+                            if not progress.startswith("initial:"):
+                                if not (known_deferred or current.restored_members or label_jobs):
+                                    return
+                                current = deepcopy(current)
+                            moved_out = set(current.moved_out)
+                            kept, deferred = await _refine_connector_changes(
+                                account, current, known_deferred, options,
+                                initial_deferred=tracked, defer_probes=True, pending_labels=pending_labels)
+                            await connector_mailbox.verify_bound_mailbox(account, binding, generation=generation, observed=previous)
+                            held = moved_out.difference(kept.moved_out)
+                            if pending_labels is not None:
+                                held.difference_update(pending_labels.protected_uids)
+                            checkpoint = kept, deferred, held
+
+                        changes, deferred = await _connector_changes(account, progress, known_deferred, options,
+                            initial_deferred=tracked, first_import=first_import, checkpoint_delta=save_checkpoint,
+                            pending_labels=pending_labels)
                         if pending_labels is not None:
-                            held.difference_update(pending_labels.protected_uids)
-                        checkpoint = kept, deferred, held
-
-                    changes, deferred = await _connector_changes(account, progress, known_deferred, options,
-                        initial_deferred=tracked, first_import=first_import, checkpoint_delta=save_checkpoint,
-                        pending_labels=pending_labels)
-                    if pending_labels is not None:
-                        checks = pending_labels.results()
+                            checks = pending_labels.results()
             except (connector_throttle.RateLimited, httpx.HTTPStatusError) as error:
                 if checkpoint is None or (isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (429, 503)):
                     raise
                 # The independently verified delta does not depend on the throttled probes.
                 changes, deferred, deferred_label_uids = checkpoint
                 checks = []
+            # An answer of this poll may have left an entry out, also after the checkpoint was
+            # taken. The checkpoint is then no complete result either: it is published as the
+            # incomplete page it belongs to, with the mail of the checkpoint only.
+            poll.mark(changes)
             stored_progress = connector_mailbox.encode(binding, changes.cursor)
         elif is_connector:
             progress = previous.connector_cursor or cursor
@@ -171,6 +179,21 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             changes = await provider.fetch_changes(account, cursor=cursor, **options)
             stored_progress = changes.cursor
             native_moves = await _check_native_returns(account, changes)
+        if changes.incomplete:
+            # A provider answer held an entry whose ID cannot be put into a request or a query, and
+            # the entry was left out where the answer was parsed. It may have named any stored
+            # mail, so this page only adds or updates the mail it could use: nothing is removed,
+            # moved or archived, a rebuild deletes nothing, and the scan position stays as it was.
+            logger.warning("Sync page incomplete: an entry had no usable provider ID")
+            changes.keep_additions()
+            checks, deferred_label_uids = [], set()
+            if is_connector:
+                deferred = known_deferred if verified else previous.connector_deferred_threads
+                stored_progress = connector_mailbox.encode(binding, progress) if verified else progress
+            else:
+                stored_progress = cursor
+        # Where the next poll starts.
+        position = changes.cursor if not changes.incomplete else progress if is_connector else cursor
         async with sync_state_access.sync_transaction(account_id, previous, verified=verified) as (session, state):
             import_id = import_state.get('id', '')
             if not import_id and (first_import or (is_connector and progress.startswith('initial:'))):
@@ -194,7 +217,8 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                     session, account_id, proof[0], deliveries, allow_full_fallback=True)
             pending_import = (scan_active and (sync_connector.import_scan_pending(changes.cursor) or not changes.cursor)) if is_connector else changes.initial_pending
             tracked_threads = changes.initial_deferred_threads if is_connector else set()
-            state.rules_initial_import = json.dumps({'id': import_id, 'threads': sorted(tracked_threads), 'scan_pending': pending_import}) if import_id and (pending_import or tracked_threads or not changes.cursor) else ''
+            if not changes.incomplete:
+                state.rules_initial_import = json.dumps({'id': import_id, 'threads': sorted(tracked_threads), 'scan_pending': pending_import}) if import_id and (pending_import or tracked_threads or not changes.cursor) else ''
             if is_connector:
                 state.connector_deferred_threads = deferred
                 if verified:
@@ -204,10 +228,13 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                     state.connector_generation += 1
                 state.connector_verified = verified
                 state.connector_cursor = stored_progress
-                state.cursor = sync_connector.incremental_cursor(changes.cursor)
+                # An incomplete page saves no scan position. After a first poll the numeric form
+                # of an empty position would be "0", and the next poll would take that for a
+                # finished first import.
+                state.cursor = cursor if changes.incomplete else sync_connector.incremental_cursor(position)
             else:
-                state.cursor = changes.cursor
-                if changes.full_rebuild:
+                state.cursor = position
+                if changes.full_rebuild and not changes.incomplete:
                     state.backfill_cursor = ""
                 # The next Gmail delta owns arrivals during this poll, even after a worker
                 # restart. A rebuild takes its new historyId before listing the inbox.
@@ -244,6 +271,16 @@ async def _sync_account(account: MailAccount) -> SyncResult:
 
 async def _check_native_returns(account, changes):
     uids = {row["provider_uid"] for row in changes.upserts}
+    if changes.incomplete:
+        # An incomplete page brings no mail back from the trash, so it asks the provider for no
+        # confirmation: a failing answer would cost the page its usable mail. A mail whose stored
+        # row sits in the trash is left out, and its row is neither moved nor merged. Gmail's ID
+        # follows its mail, so `_apply_page` leaves such a mail out by the row it finds.
+        if account.provider != providers.GOOGLE:
+            origins = await message_access.trash_origins(account.id, uids,
+                imap_validity=None if account.provider == providers.MICROSOFT else changes.cursor.partition(":")[0])
+            changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in origins]
+        return {}
     if account.provider == providers.GOOGLE:
         candidates = await message_access.trash_conflicts(account.id, uids, changes.moved_out)
         if candidates:
@@ -309,7 +346,11 @@ async def _refine_connector_changes(
     if pending_labels is not None:
         sync_connector.exclude_label_observations(changes, pending_labels.protected_uids)
         candidates = {uid: thread for uid, thread in candidates.items() if uid not in pending_labels.protected_uids}
-    if candidates or pending_labels is not None:
+    if changes.incomplete:
+        # An incomplete page settles no trash conflict and asks for no point read: a failing one
+        # would cost the page its usable mail. The conflicting mail is left out.
+        sync_connector.exclude_label_observations(changes, set(candidates))
+    elif candidates or pending_labels is not None:
         await sync_connector.confirm_trash_conflicts(
             account, changes, candidates, pending=pending_labels, defer_probes=defer_probes)
     remaining = list(dict.fromkeys([*pending[retry_count:], *changes.deferred_threads]))
@@ -369,6 +410,13 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
             moved.discard(uid)
     # A verified Graph return reuses an existing row. Do not schedule it as new mail.
     known = await message_access.known_uids(account_id, "INBOX", session=session)
+    if changes.incomplete and label_folders:
+        # A label provider's ID follows its mail through the folders, and writing such a mail
+        # into the inbox moves its stored row there and merges its copies. An incomplete page
+        # does neither: a mail the index holds outside the inbox is left out.
+        listed = {row["provider_uid"] for row in upserts}
+        elsewhere = await message_access.held_uids(account_id, listed - known.keys())
+        upserts = [row for row in upserts if row["provider_uid"] not in elsewhere]
     imap_moves = {}
     imap_reset = False
     if changes.full_rebuild:
@@ -383,8 +431,18 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
         if imap_validity and known:
             imap_moves = await message_access.imap_inbox_moves_in_generation(session, account_id, imap_validity)
             retained.update(imap_moves)
-        await message_access.delete_folder(account_id, "INBOX", session=session, exclude_uids=retained)
-        known = {uid: local_id for uid, local_id in known.items() if uid in retained}
+        if changes.incomplete:
+            # An incomplete listing proves no stored mail gone: the rebuild deletes nothing. An
+            # IMAP row that is not proven to be the listed delivery is not overwritten either:
+            # that delivery waits, with the old scan position, for the rebuild of a complete page.
+            if imap_validity:
+                waiting = {row["provider_uid"] for row in upserts if row["provider_uid"] in known} - retained
+                if waiting:
+                    logger.warning("IMAP rebuild incomplete: %d listed mails wait for a complete search answer", len(waiting))
+                upserts = [row for row in upserts if row["provider_uid"] not in waiting]
+        else:
+            await message_access.delete_folder(account_id, "INBOX", session=session, exclude_uids=retained)
+            known = {uid: local_id for uid, local_id in known.items() if uid in retained}
     for row in changes.imap_new_hidden:
         # A restore can publish this very delivery before the first page in its new generation.
         uid = row["provider_uid"].removeprefix(f"{imap_validity}:")
@@ -403,7 +461,7 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
     if changes.deleted:
         # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
         await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, changes.deleted)
-    if label_folders:
+    if label_folders and not changes.incomplete:
         upserts = [row for row in upserts if row["provider_uid"] not in moved]
         # A refused mail is no evidence for a move: its row stays in the folder it is stored in.
         blocked, restored_ids = await message_access.reconcile_label_folders(session, account_id,

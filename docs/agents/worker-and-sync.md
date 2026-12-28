@@ -66,11 +66,95 @@ whose thread id the index cannot hold is refused with its row as above. Only IMA
 id of its own: the `Message-ID` header stands in, and one the index cannot hold is left out, so
 that mail is stored without a thread link.
 
-For the live poll the skip covers the write of a row and nothing before it. A message or thread
-id that no request or query can carry is not handled there: a provider request built from a
-listed id, and the queries that bind the ids of a whole page before any row is written, fail as
-they did before, and the poll is retried from the same place. The history import also leaves out
-a mail it cannot read or parse ([A mail that cannot be read](#a-mail-that-cannot-be-read)).
+The live poll leaves out an entry whose id no request or query can carry (`sync_types.usable_id`:
+missing, no text, empty, or text with U+0000 or half a surrogate pair; an entry that is no object
+has no id), at the place where the provider answer is parsed and before the id is put into a
+request, bound in a query or stored:
+
+- Gmail: the message id of a history entry, of a line of the rebuild listing and of the full
+  message answer, before an HTML part is asked for under it (`sync_gmail._usable`).
+- Graph: the message id of a delta entry, a removal included (`sync_graph._delta`).
+- IMAP: a token of the UID search answer that is no UID (`sync_imap._fetch`).
+- Studio connector: the thread id of a listed thread and the message id of a listed member, both
+  before the thread is read in full (`_thread_page`; the member list then counts as unknown), the
+  thread id of a full thread answer (`_thread_messages`: an answer that does not name its thread
+  by a usable id, a missing one included, gives no members), and the message id of a member in a
+  thread answer (`_indexed_message`).
+
+Two entries are skipped without marking the page, as they were before this rule
+(`sync_types.absent_id`: the message id is missing, null or empty, so the entry names no mail): a
+Gmail history entry (`sync_gmail._names_no_message`) and a Studio thread member, in a listing or
+in a thread answer (`sync_connector._no_member_id`). The poll stays complete and the scan position
+advances. The valid members beside a skipped one keep the labels the listing gave them, the member
+list still counts as partial, so nothing is inferred from its size, and a thread answer with such
+a member is read again later as a deferred thread. A message id that is stated but cannot be used,
+and every other entry above (a thread id, a line of the Gmail rebuild listing, the full message
+answer), keeps the page incomplete.
+
+One rule applies to the page such an entry was on (`SyncChanges.incomplete`, applied in
+`sync._sync_account` and `sync._apply_page`). The left-out entry may have named any stored mail,
+so the page only adds or updates the mail it could use (`SyncChanges.keep_additions`): it
+removes, moves, trashes and archives nothing, a rebuild deletes no stored row, and the scan
+position stays where it was (the cursor, the connector's progress and deferred threads, the
+first-import state). A mail the page saw leave the inbox is not stored as inbox mail either.
+
+Nor does such a page bring a stored row into the inbox. A mail whose row the index holds outside
+the inbox is left out of it, and its row is neither moved nor merged with a copy: for Gmail and
+the Studio connector a mail held in any other folder (`mail_message.held_uids`; the label
+reconciliation is not run), for Graph and IMAP a mail the app moved to the trash (the native
+trash reconciliation is not run), and for IMAP a mail whose row a `\Deleted` flag hides (the row
+is not restored). The page asks the provider for no confirmation of such a mail either (Gmail's
+label read, the Graph and IMAP inbox check, the connector's point read for a trash conflict), so
+a failing confirmation cannot stop the usable mail from being saved. A rebuild after a new IMAP
+UIDVALIDITY that lists a UID an inbox row of the old generation also carries leaves that row as
+it is and does not store the delivery; a log line counts such deliveries, and the rebuild of the
+first complete answer stores them.
+
+Two connector cases follow from the same rule. A search for unread threads that left an entry out
+marks no stored mail read: it names its unread threads and proves nothing about the others. And a
+verified poll that falls back to its checkpoint after a throttled read publishes that checkpoint
+as an incomplete page when any answer of the poll left an entry out, also an answer read after
+the checkpoint was taken.
+
+A poll can drop the page it was building and build another, and the page built last then does not
+know the entry an earlier answer left out. One flag per poll (`sync_types.PollFlag`) therefore
+outlives the page: it is only ever set, it holds no mail, and it marks the page that is published
+incomplete (`PollFlag.mark`). Once an unusable ID was seen anywhere in the poll, nothing is
+removed, moved, merged or rebuild-deleted and no scan position advances:
+
+- Gmail: a history page followed by a 404. The rebuild that starts over deletes nothing and keeps
+  the cursor.
+- Graph: a delta page followed by a reset request. The round that starts over keeps the cursor
+  and moves nothing out.
+- Studio connector: the historical scan of an import whose continuation is refused, whether it
+  starts over (400, 410) or is deferred (any other failure, `sync_connector.fetch_changes`), and
+  the fallback of a verified poll to its checkpoint (`sync._sync_account`).
+- IMAP: one search answer builds one page, with no restart or fallback in between, so the page's
+  own flag is the poll's.
+
+The flag carries no rows. A restart, reset or fallback publishes only what its own run read: the
+usable mail of a page that was dropped is not stored by this poll. Since the scan position stays,
+a later poll reads from the same place again, and the mail is indexed once a poll reads it on a
+page it publishes (#666 tracks this limit).
+
+An incomplete first poll of an inbox-only connector saves no scan position at all, so the next
+poll is a first import again.
+
+One unusable entry never discards what the answer says about usable ones. A connector listing
+that names a member without a usable ID still gives the labels of its other members, each for
+exactly that member (`sync_connector._Members`). It no longer says which members the thread has,
+so nothing is inferred from its size: a thread with one mail is not taken for an inbox mail, and
+an archived mail is not brought back.
+
+The next poll therefore reads the same page again, and what that page reported beyond additions
+is applied once the answer can be used whole. While the provider keeps returning the unusable
+entry, the account takes in the mail of that page and nothing after it. The rule also leaves
+cases open: an unusable thread id on a Gmail or Graph mail (its row is refused by the write, as
+above), an answer of another shape than expected, and a rebuild that stops at its limit. #666
+tracks what goes beyond this rule.
+
+The history import also leaves out a mail it cannot read or parse
+([A mail that cannot be read](#a-mail-that-cannot-be-read)).
 
 The store of a history page (`mail_message.insert_history`) goes further. Its lookups over
 the rows of a page (the stored rows under the page's provider IDs, the rows of an earlier IMAP
@@ -88,7 +172,7 @@ the mail listed after it, and a log line counts the skipped entries without thei
 ID of that form that Graph then refuses to read is left out as well
 ([A mail that cannot be read](#a-mail-that-cannot-be-read)). A Gmail history listing leaves
 out a listed ID that holds U+0000 or a surrogate before its own lookup (`known_uids`) binds
-the IDs of the page. The lookups of the live poll are not covered.
+the IDs of the page. The live poll leaves such an ID out as described above.
 
 Subject and From are stored cleaned and capped, so for such a mail the stored header differs
 from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail
