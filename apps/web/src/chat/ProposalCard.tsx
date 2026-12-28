@@ -313,10 +313,15 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const entirelyFailed = message.proposal_status === 'failed'
   const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing') : undefined
   const deleteKind = proposal.kind === 'delete' || proposal.kind === 'empty_trash'
+  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed').length
+  // An unsubscribe request whose delivery is unknown is neither requested nor failed.
+  const unsubscribeUnknown = proposal.kind === 'unsubscribe' && unconfirmed > 0
+  const onlyUnknown = unsubscribeUnknown && !result?.done && !result?.manual?.length
   const text = entirelyFailed
     ? otherFailure && failureText(otherFailure.code, proposal.kind, texts)
     : deleteKind && !result?.done ? texts.proposal.noDeletionConfirmed
     : undone ? texts.proposal.undone
+    : onlyUnknown ? texts.proposalErrors.interrupted
     : proposal.kind === 'unsubscribe' ? !result?.done && result?.manual?.some(entry => entry.attempt_id)
       ? texts.proposal.manualPending : texts.proposal.results.unsubscribe(result?.done ?? 0, archived.length)
       : proposal.kind === 'send' && result?.draft_saved ? texts.proposal.draftSaved
@@ -328,7 +333,6 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const changed = failed.filter(item => item.code === 'item_changed').length
   const reconciled = failed.filter(item => item.outcome === 'reconciled').length
   const partlyChanged = failed.filter(item => item.outcome === 'partial').length
-  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed').length
   const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed
   const partial = texts.proposal.partial
   const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
@@ -337,7 +341,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && goneText(gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && failureCount(other)}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
-      {unconfirmed > 0 && <> {texts.proposal.deleteUnconfirmed(unconfirmed)}</>}
+      {unconfirmed > 0 && !onlyUnknown && <> {unsubscribeUnknown ? texts.proposalErrors.interrupted : texts.proposal.deleteUnconfirmed(unconfirmed)}</>}
       {proposal.kind === 'empty_trash' && <> {texts.proposal.trashMayContainMail}</>}
       {skipped > 0 && <> {texts.proposal.search.skipped(skipped)}</>}</span>
   </Notice>{result?.manual?.map(entry => {
