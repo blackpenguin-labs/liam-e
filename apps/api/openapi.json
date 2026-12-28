@@ -4676,7 +4676,8 @@
               {
                 "enum": [
                   "reconciled",
-                  "partial"
+                  "partial",
+                  "unconfirmed"
                 ],
                 "type": "string"
               },
@@ -16875,6 +16876,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "description": "Proposal is no longer pending, its context was revoked, or no selected deletion is supported"
           },
           "422": {
             "content": {

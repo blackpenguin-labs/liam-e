@@ -37,8 +37,12 @@ def client() -> TestClient:
 
 @pytest.fixture
 def fake_store(monkeypatch):
+    from collections import OrderedDict
+
+    from api.mail import action_capabilities
     from support.fake_store import FakeStore
 
+    monkeypatch.setattr(action_capabilities, "_gmail_grant_hints", OrderedDict())
     return FakeStore(monkeypatch)
 
 

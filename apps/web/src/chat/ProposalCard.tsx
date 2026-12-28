@@ -308,8 +308,10 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   if (searchProgress?.total === 0 && message.proposal_status === 'done') return <Notice tone="info">{texts.proposal.search.empty}</Notice>
   const entirelyFailed = message.proposal_status === 'failed'
   const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing') : undefined
+  const deleteKind = proposal.kind === 'delete' || proposal.kind === 'empty_trash'
   const text = entirelyFailed
     ? otherFailure && failureText(otherFailure.code, proposal.kind, texts)
+    : deleteKind && !result?.done ? texts.proposal.noDeletionConfirmed
     : undone ? texts.proposal.undone
     : proposal.kind === 'unsubscribe' ? !result?.done && result?.manual?.some(entry => entry.attempt_id)
       ? texts.proposal.manualPending : texts.proposal.results.unsubscribe(result?.done ?? 0, archived.length)
@@ -322,7 +324,8 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const changed = failed.filter(item => item.code === 'item_changed').length
   const reconciled = failed.filter(item => item.outcome === 'reconciled').length
   const partlyChanged = failed.filter(item => item.outcome === 'partial').length
-  const other = failed.length - gone - changed - reconciled - partlyChanged
+  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed').length
+  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed
   const partial = texts.proposal.partial
   const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
   const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
@@ -330,6 +333,8 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && goneText(gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && failureCount(other)}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
+      {unconfirmed > 0 && <> {texts.proposal.deleteUnconfirmed(unconfirmed)}</>}
+      {proposal.kind === 'empty_trash' && <> {texts.proposal.trashMayContainMail}</>}
       {skipped > 0 && <> {texts.proposal.search.skipped(skipped)}</>}</span>
   </Notice>{result?.manual?.map(entry => {
     const href = safeLink(entry.link)
@@ -554,7 +559,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       }
       if ((proposal?.kind === 'google_task' || proposal?.kind === 'unsubscribe') && code === 'proposal_not_pending') setUpdated(null)
-      if (code === 'proposal_not_pending') void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
+      if (code === 'proposal_not_pending' || (code === 'provider_action_unsupported'
+        && (proposal?.kind === 'delete' || proposal?.kind === 'empty_trash'))) void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
     } finally {
       if (proposal?.kind === 'google_task') {
         void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
@@ -620,7 +626,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {
       const failures = proposal.result?.failed ?? []
       const failure = failures.find(item => item.code === 'provider_permission_missing') ?? failures[0]
-      return settled(<Notice tone="danger">{failureText(failure?.code, proposal.kind, texts)}</Notice>)
+      return settled(<Notice tone="danger">
+        <span>{failureText(failure?.code, proposal.kind, texts)}</span>
+        {proposal.kind === 'empty_trash' && <> {texts.proposal.noDeletionConfirmed} {texts.proposal.trashMayContainMail}</>}
+      </Notice>)
     }
     if (current.proposal_status === 'done' || current.proposal_status === 'partial' || current.proposal_status === 'failed') return settled(<>
       <Result key={current.id + (proposal.result?.done ?? 0)} message={current} proposal={proposal} clock={clock} onUndone={() => outcome.current?.focus()} composer={composer}

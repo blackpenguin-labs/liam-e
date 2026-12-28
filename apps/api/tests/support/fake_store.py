@@ -393,9 +393,13 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "absorb_loaded_copies", no_loaded_copies)
         monkeypatch.setattr(mail_message, "drop_gone", no_loaded_copies)
 
-        async def delete_message(message_id):
+        async def delete_message(message):
             """The permanent delete's index removal: row plus its per-message undo and insight rows."""
-            if message_id not in self.messages:
+            message_id = message.id
+            current = self.messages.get(message_id)
+            if current is None or (current.account_id, current.folder, current.provider_uid) != (
+                message.account_id, "TRASH", message.provider_uid
+            ):
                 return False
             del self.messages[message_id]
             self.actions = {key: row for key, row in self.actions.items() if row.message_id != message_id}
