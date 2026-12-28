@@ -60,6 +60,7 @@ All screenshots use the synthetic sample data from `api.mail.dev_seed`.
 | **Tasks** | One-off and recurring tasks with due dates, created by hand or proposed in chat. With Mistral Studio you can also connect Google Tasks; the self-hosted Compose stack does not pass those settings yet. |
 | **Setup and settings** | A setup page suggests folders, rules, preferences, skills and routines from the mail you already have; nothing is created until you choose it. Settings hold your templates, preferences such as answer length or signature, built-in and own skills, swipe actions and app language. |
 | **Voice** | Dictation, read-aloud and a live voice mode, off until you turn them on. They use Mistral's audio models in Studio or your own speech servers when self-hosted. |
+| **Access for other assistants** | In Mistral Studio, MCP clients can use four read-only mail tools at `/api/mcp` once you configure it. Outside access is off by default, and self-hosted installations refuse it. [MCP setup](docs/mcp.md) |
 
 iCloud, Yahoo and other providers connect through IMAP/SMTP with an app password. Gmail and
 Outlook connect through your own OAuth2 client, or in Studio through its connectors. Not every
