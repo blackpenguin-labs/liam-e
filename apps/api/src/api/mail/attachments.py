@@ -18,10 +18,12 @@ import imaplib
 import json
 import logging
 import mimetypes
+import quopri
 import re
 import time
 from dataclasses import dataclass
 from email import policy
+from email.errors import InvalidBase64CharactersDefect, InvalidBase64LengthDefect
 from email.message import EmailMessage
 from email.parser import BytesParser
 from typing import Any
@@ -365,16 +367,8 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
         if not attachment_id:
             raise AttachmentUnavailableError()
         url = f"/me/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}"
-        if download and item.get("@odata.type") == "#microsoft.graph.itemAttachment":
-            # An attached Outlook item has no contentBytes; its raw form is MIME, iCalendar or vCard.
-            response = await client.get(url + "/$value", headers=headers)
-            response.raise_for_status()
-            data = response.content
-            if not data or len(data) > MAX_FETCH_BYTES:
-                raise AttachmentUnavailableError()
-            suffix = ".ics" if data.startswith(b"BEGIN:VCALENDAR") else ".vcf" if data.startswith(b"BEGIN:VCARD") else ".eml"
-            full = name if name.lower().endswith(suffix) else sanitize_name(name)[:200 - len(suffix)] + suffix
-            return ResolvedAttachment(name=full, content_type=DEFAULT_CONTENT_TYPE, data=data, attachment_id=str(attachment_id))
+        if download:
+            return await _download_graph(client, url, headers, item, name)
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         # A missing or undecodable payload must fail the send, never become an empty file.
@@ -382,18 +376,57 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
         if detail.get("id", attachment_id) != attachment_id:
             raise AttachmentUnavailableError()
         encoded = detail.get("contentBytes")
-        if not isinstance(encoded, str) or (not encoded and not download):
+        if not isinstance(encoded, str) or not encoded:
             raise AttachmentUnavailableError()
         try:
             data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             raise AttachmentUnavailableError() from None
-        if (not data and not download) or len(data) > MAX_FETCH_BYTES:
+        if not data or len(data) > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
-        # Graph counts its own overhead into ``size``, so a download only refuses a longer payload.
-        if isinstance(item.get("size"), int) and (len(data) > item["size"] if download else len(data) != item["size"]):
+        if isinstance(item.get("size"), int) and len(data) != item["size"]:
             raise AttachmentUnavailableError()
         return ResolvedAttachment(name=name, content_type=str(item.get("contentType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=str(attachment_id))
+
+
+async def _download_graph(client: httpx.AsyncClient, url: str, headers: dict[str, str], item: dict[str, Any], name: str) -> ResolvedAttachment:
+    """The raw bytes of one Outlook attachment for the mail view.
+
+    Graph counts its own overhead into the listed ``size``, which therefore proves nothing about
+    completeness. The raw form is framed by HTTP instead: a body cut short fails the request.
+    """
+    kind = item.get("@odata.type")
+    if kind == "#microsoft.graph.referenceAttachment":
+        raise AttachmentUnavailableError()  # A link to a cloud file, not a file.
+    response = await client.get(url + "/$value", headers=headers)
+    response.raise_for_status()
+    data = response.content
+    if len(data) > MAX_FETCH_BYTES:
+        raise AttachmentUnavailableError()
+    content_type = str(item.get("contentType") or DEFAULT_CONTENT_TYPE)
+    if kind == "#microsoft.graph.itemAttachment":
+        # An attached Outlook item comes as MIME, iCalendar or vCard and needs a matching suffix.
+        if not data:
+            raise AttachmentUnavailableError()
+        suffix = ".ics" if data.startswith(b"BEGIN:VCALENDAR") else ".vcf" if data.startswith(b"BEGIN:VCARD") else ".eml"
+        name = name if name.lower().endswith(suffix) else sanitize_name(name)[:200 - len(suffix)] + suffix
+        content_type = DEFAULT_CONTENT_TYPE
+    return ResolvedAttachment(name=name, content_type=content_type, data=data, attachment_id=str(item["id"]))
+
+
+def _attached_message(part: EmailMessage) -> bytes:
+    """The bytes of an attached mail, which the parser reads as a nested message."""
+    raw = part.get_payload(0).as_bytes()
+    # A transfer-encoded nested message is parsed with its encoded text as the inner body.
+    encoding = str(part.get("content-transfer-encoding", "")).strip().lower()
+    if encoding == "quoted-printable":
+        return quopri.decodestring(raw)
+    if encoding == "base64":
+        try:
+            return base64.b64decode(b"".join(raw.split()), validate=True)
+        except (binascii.Error, ValueError):
+            raise AttachmentUnavailableError() from None
+    return raw
 
 
 _RFC822_SIZE = re.compile(rb"RFC822\.SIZE (\d+)")
@@ -449,10 +482,13 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
     if len(parts) <= index or not _same_name(parts[index].get_filename(), name):
         raise AttachmentUnavailableError()
     part = parts[index]
-    if download and part.get_content_type() == "message/rfc822" and part.is_multipart():
-        payload = part.get_payload(0).as_bytes()
+    if download and part.get_content_type() in ("message/rfc822", "message/global") and part.is_multipart():
+        payload = _attached_message(part)
     else:
         payload = part.get_payload(decode=True)
+        # The parser decodes broken Base64 to whatever is left, even to nothing.
+        if download and any(isinstance(defect, (InvalidBase64CharactersDefect, InvalidBase64LengthDefect)) for defect in part.defects):
+            raise AttachmentUnavailableError()
     if not isinstance(payload, bytes) or (not payload and not download) or len(payload) > MAX_FETCH_BYTES:
         raise AttachmentUnavailableError()
     return ResolvedAttachment(name=name, content_type=parts[index].get_content_type() or DEFAULT_CONTENT_TYPE, data=payload)
