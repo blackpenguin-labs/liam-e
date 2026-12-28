@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError
 from api.preferences import sent_mail
 from db.accessors import agent_access, chat_settings, mail_message, user_preference
 
@@ -193,6 +194,36 @@ def test_failures_hide_sensitive_details(client, monkeypatch, model, caplog, fai
     assert response.status_code == status
     assert sensitive not in response.text and sensitive not in caplog.text
     assert "example.test" not in response.text and "example.test" not in caplog.text
+
+
+@pytest.mark.parametrize("failure, logged", [
+    (ChatProviderResponseError("Completion finished unsuccessfully"),
+     "ChatProviderResponseError: Completion finished unsuccessfully"),
+    (ChatProviderHTTPError(507), "ChatProviderHTTPError status=507"),
+    (RuntimeError("Private excerpt from sample@example.test"), "RuntimeError"),
+])
+def test_failed_analysis_logs_the_error_kind_without_mail_content(client, model, caplog, failure, logged):
+    model.complete.side_effect = failure
+    assert client.post(PATH, json=BODY).status_code == 503
+    assert f"Setup preference analysis failed: {logged}" in caplog.text
+    assert "example.test" not in caplog.text
+
+
+def test_timed_out_account_is_logged(client, monkeypatch, model, caplog):
+    monkeypatch.setattr(sent_mail, "TIMEOUT_SECONDS", 0.01)
+
+    async def stall(**_):
+        await asyncio.sleep(10)
+
+    model.complete.side_effect = stall
+    assert client.post(PATH, json=BODY).status_code == 504
+    assert caplog.text.count("Setup preference analysis timed out for one account") == 2
+
+
+def test_model_gets_room_for_a_local_model(client, model):
+    assert client.post(PATH, json=BODY).status_code == 200
+    assert model.complete.await_args.kwargs["max_tokens"] == 2_000
+    assert sent_mail.TIMEOUT_SECONDS == 60
 
 
 @pytest.mark.parametrize("enabled, detail", [(False, "agent_access_disabled"), (True, "agent_operation_refused")])
