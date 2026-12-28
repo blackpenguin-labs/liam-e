@@ -250,6 +250,10 @@ test('long references in nowrap cells can wrap while short nowrap labels stay in
   const preCell = buildMailDocument(`<table><tr><td style="white-space:pre">${longUrl}</td></tr></table>`, false, 'Unavailable')
   expect(preCell).toContain('white-space:pre-wrap')
   expect(preCell).toContain('overflow-wrap:anywhere')
+
+  const nowrapPre = buildMailDocument(`<pre style="white-space:nowrap">${longUrl}</pre>`, false, 'Unavailable')
+  expect(nowrapPre).toContain('white-space:pre-wrap')
+  expect(nowrapPre).toContain('overflow-wrap:anywhere')
 })
 
 test('gradients outside the small colour list keep a visible background and bgcolor fallback', () => {
@@ -278,4 +282,9 @@ test('gradients outside the small colour list keep a visible background and bgco
   const inlineFallback = buildMailDocument('<div style="background:#0b6e4f;background:linear-gradient(transparent,transparent);color:#ffffff">Track</div>', false, 'Unavailable')
   expect(inlineFallback).not.toContain('gradient')
   expect(inlineFallback).toContain('background:#0b6e4f')
+
+  const translucentGradient = '<table bgcolor="#0b6e4f" style="background:linear-gradient(rgba(255,255,255,0.5),rgba(255,255,255,0.5))"><tr><td><a href="https://example.test" style="color:#ffffff">Track</a></td></tr></table>'
+  const translucentFallback = buildMailDocument(translucentGradient, false, 'Unavailable')
+  expect(translucentFallback).not.toContain('gradient')
+  expect(translucentFallback).toContain('background-color:#0b6e4f')
 })
