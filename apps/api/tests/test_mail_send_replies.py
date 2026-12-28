@@ -223,8 +223,7 @@ async def test_graph_reply_uses_create_reply_then_send(monkeypatch, mode, operat
     requests = []
     def handle(request):
         requests.append(request)
-        # The attachment listing of the draft reads "value"; an answer without the list is refused.
-        return httpx.Response(200, json={"id": "draft-id", "value": []})
+        return httpx.Response(200, json={"id": "draft-id"})
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
@@ -273,8 +272,7 @@ async def test_graph_reply_clears_provider_copied_bcc(monkeypatch):
     requests = []
     def handle(request):
         requests.append(request)
-        # The attachment listing of the draft reads "value"; an answer without the list is refused.
-        return httpx.Response(200, json={"id": "draft-id", "value": []})
+        return httpx.Response(200, json={"id": "draft-id"})
     client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://graph.example.org")
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))

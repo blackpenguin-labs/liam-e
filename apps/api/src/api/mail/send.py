@@ -161,6 +161,18 @@ async def _keeping_acceptance(start: Callable[[asyncio.Event], Coroutine[Any, An
             caller.cancel()
 
 
+async def _read_answer(response: httpx.Response) -> bytes:
+    """Read the optional answer body of an accepted send, giving up beyond the bound."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > MAX_SEND_ANSWER_BYTES:
+            raise ValueError("send answer too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str, str],
                      accepted: asyncio.Event | None = None, **kwargs: Any) -> bytes | None:
     """Submit the message and classify the outcome by the status line alone.
@@ -168,13 +180,11 @@ async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str,
     The answer is streamed, so the status is known before any of the body is read. A 2xx status
     is an accepted send whatever happens afterwards: the body is optional, and one that times
     out, breaks off, is too large or cannot be decoded only makes this return ``None``. Without
-    a status (timeout or broken connection while submitting) or with a 5xx or 408 one, the outcome
-    is unknown, as for a draft (``drafts._ambiguous``): a 408 says the server stopped waiting, not
-    that it did not act on what it had received. Any other status is a refusal and raises
-    ``httpx.HTTPStatusError``. ``accepted`` is set the moment a 2xx status is known, before
-    anything else is awaited.
+    a status (timeout or broken connection while submitting) or with a 5xx one, the outcome is
+    unknown. Any other status is a refusal and raises ``httpx.HTTPStatusError``. ``accepted`` is
+    set the moment a 2xx status is known, before anything else is awaited.
     """
-    request = client.build_request("POST", path, headers={**headers, **attachments_module.UNCOMPRESSED}, **kwargs)
+    request = client.build_request("POST", path, headers=headers, **kwargs)
     try:
         response = await client.send(request, stream=True)
     except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.DecodingError):
@@ -185,10 +195,10 @@ async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str,
                 accepted.set()
             try:
                 async with asyncio.timeout(MAX_SEND_ANSWER_SECONDS):
-                    return await attachments_module.read_bounded(response, MAX_SEND_ANSWER_BYTES)
+                    return await _read_answer(response)
             except Exception:
                 return None
-        if response.is_server_error or response.status_code == 408:
+        if response.is_server_error:
             raise SendUnconfirmed()
         # The refusal is settled by the status; its body only serves the caller's error mapping.
         with suppress(Exception):
@@ -244,9 +254,7 @@ async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], 
     # deselected: reconcile every page of the draft's attachments against the confirmed set,
     # matched by the provider's stable attachment ID (names can repeat), so exactly the
     # selected files remain on the draft.
-    # Only the IDs are needed: without the selection every file would arrive with its content.
-    existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments?$select=id", headers,
-                                                             limit=attachments_module.MAX_LISTING_BYTES)
+    existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
     # A file the listing names without an ID can be neither matched nor removed: fail rather
     # than leave a possibly deselected file on the draft.
     if not all(item.get("id") for item in existing):

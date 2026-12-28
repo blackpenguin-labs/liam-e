@@ -855,8 +855,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         # signed mail supplies must stay authorized here, too.
         # Only the requested senders are verified (one original fetch each); the results are
         # reused for the card, so a sender is not verified a second time in this call.
-        # The card takes the first 50 distinct IDs, so no more than those are verified.
-        for id in list(dict.fromkeys(arguments['sender_ids']))[:50]:
+        for id in dict.fromkeys(arguments['sender_ids']):
             parts = id.split('|', 1) if isinstance(id, str) else []
             if len(parts) != 2 or not all(parts) or parts[0] not in scope:
                 return result({'error': 'sender_not_found'})

@@ -380,31 +380,15 @@ def gmail_legacy_attachment_key(part: dict[str, Any]) -> str | None:
     return None
 
 
-# The form of a Gmail part key. A key of this form says by itself that it names a MIME position
-# and not an ``attachmentId``, whatever the position is and however deep it nests.
-GMAIL_PART_KEY_PREFIX = "original-part-"
-
-
-def gmail_part_key(part_id: Any) -> str | None:
-    if not isinstance(part_id, str) or not part_id:
-        return None
-    return GMAIL_PART_KEY_PREFIX + hashlib.sha256(("part:" + part_id).encode()).hexdigest()
-
-
-def gmail_unmarked_part_key(part_id: Any) -> str | None:
-    """The part key of index rows stored before part keys had a form of their own.
-
-    It has the form of a legacy ``attachmentId`` key, so it still has to match its live part.
-    """
-    return attachment_key("part:" + part_id) if isinstance(part_id, str) and part_id else None
-
-
 def gmail_attachment_key(part: dict[str, Any]) -> str | None:
     """Key a Gmail file by its MIME ``partId``, which is fixed by the message structure.
 
     Only a part without a ``partId`` falls back to the ``attachmentId``.
     """
-    return gmail_part_key(part.get("partId")) or gmail_legacy_attachment_key(part)
+    part_id = part.get("partId")
+    if isinstance(part_id, str) and part_id:
+        return attachment_key("part:" + part_id)
+    return gmail_legacy_attachment_key(part)
 
 
 def attachments(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

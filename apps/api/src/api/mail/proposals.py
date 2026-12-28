@@ -559,8 +559,7 @@ async def _resolve_attachments(draft: SendDraft, account, original) -> list:
                     raise attachments_module.AttachmentUnavailableError()
             resolved.append(await attachments_module.fetch_original(
                 account, original, index=attachment.index if attachment.index is not None else 0,
-                name=attachment.name, draft_id=attachment.id,
-                size=attachment.size, content_type=attachment.content_type))
+                name=attachment.name, draft_id=attachment.id))
     return resolved
 
 
