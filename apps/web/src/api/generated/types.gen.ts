@@ -6275,6 +6275,14 @@ export type SetupSuggestions = {
      * Skills
      */
     skills: Array<SetupSkillSuggestion>;
+    /**
+     * Skipped Routines
+     */
+    skipped_routines?: number;
+    /**
+     * Skipped Skills
+     */
+    skipped_skills?: number;
 };
 
 /**

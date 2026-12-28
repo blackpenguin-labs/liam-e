@@ -138,7 +138,7 @@ def test_proposes_valid_skills_and_routines_and_drops_forbidden_tools_and_freque
     assert "Do not mention confirmation" in system_prompt
     assert "mail-only" in system_prompt and "no calendar" in system_prompt and "appointments" in system_prompt
     assert '"routines":[{"name":"...","prompt":"...","time":"08:00","rrule":"FREQ=DAILY"}]}' in system_prompt
-    routine_schema_props = setup_suggestions.SUGGESTIONS_SCHEMA["schema"]["$defs"]["_SchemaRoutine"]["properties"]
+    routine_schema_props = model.complete.await_args.kwargs["json_schema"]["schema"]["$defs"]["_SchemaRoutine"]["properties"]
     assert "description" not in routine_schema_props
     model_input = "\n".join(msg["content"] for msg in messages)
     for forbidden in ("Updates", "ConfidentialLabel"):
@@ -838,3 +838,54 @@ def test_seed_data_summary_produces_skill_and_routine_with_fake_provider(client,
     data = response.json()
     assert len(data["skills"]) >= 1 and data["skills"][0]["instructions"]
     assert len(data["routines"]) >= 1 and data["routines"][0]["prompt"]
+
+
+def test_setup_requests_a_compact_schema_with_the_authorable_tools(client, model):
+    response = client.post(PATH, json=BODY)
+    assert response.status_code == 200
+    options = model.complete.await_args.kwargs
+    assert options["max_tokens"] == 2200 and options["thinking_budget"] == 128
+    assert options["json_schema"]["strict"]
+    schema = options["json_schema"]["schema"]
+    for obj in [schema, *schema["$defs"].values()]:
+        assert obj["additionalProperties"] is False
+        assert set(obj["required"]) == set(obj["properties"])
+    for key, count in (("skills", 2), ("routines", 1)):
+        assert schema["properties"][key]["minItems"] == schema["properties"][key]["maxItems"] == count
+    skill = schema["$defs"]["_SchemaSkill"]["properties"]
+    assert list(skill).index("allowed_tools") < list(skill).index("workflow_steps")
+    assert skill["workflow_steps"]["maxItems"] == 1
+    expected = [t.name for t in setup_suggestions.TOOL_REGISTRY.authorable_tools()]
+    assert skill["allowed_tools"]["items"]["enum"] == expected
+    assert schema["$defs"]["_SchemaStep"]["properties"]["tool_names"]["items"]["enum"] == expected
+
+
+def test_bad_tool_assignment_has_counts_without_dropping_valid_siblings(client, model, caplog):
+    bad = _valid_skill(allowed_tools=["search_messages"])
+    model.complete.return_value = json.dumps({
+        "skills": [bad, _valid_skill(slug="fristen-lesen", name="Fristen lesen")],
+        "routines": [_valid_routine(), _valid_routine(name="Unzulässig", rrule="FREQ=MINUTELY")],
+    })
+    with caplog.at_level("INFO", logger=setup_suggestions.__name__):
+        response = client.post(PATH, json=BODY)
+    data = response.json()
+    assert [skill["slug"] for skill in data["skills"]] == ["fristen-lesen"]
+    assert len(data["routines"]) == 1
+    assert data["skipped_skills"] == data["skipped_routines"] == 1
+    assert "skills_dropped={'invalid_payload': 1}" in caplog.text
+    assert "routines_dropped={'invalid_schedule': 1}" in caplog.text
+    assert bad["slug"] not in caplog.text and bad["instructions"] not in caplog.text
+    assert "Unzulässig" not in response.text and "Unzulässig" not in caplog.text
+
+
+def test_truncated_result_returns_a_safe_specific_error(client, model, caplog):
+    from api.llm.base import ChatCompletionTruncated
+
+    model.complete.side_effect = ChatCompletionTruncated("confidential subject")
+    response = client.post(PATH, json=BODY)
+    assert response.status_code == 503
+    assert response.json() == {"detail": {"code": "mail_setup_suggestions_truncated"}}
+    assert response.headers["cache-control"] == "no-store"
+    assert caplog.messages.count("Setup skills and routines analysis failed: ChatCompletionTruncated") == 1
+    assert "confidential subject" not in caplog.text
+    model.complete.assert_awaited_once()

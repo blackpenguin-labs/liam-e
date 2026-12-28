@@ -403,3 +403,27 @@ test('reports skill name conflicts and allows editing and retrying only the fail
   await screen.findByText(t.created)
   expect(writes.filter(([path]) => path === skillsPath).map(([, body]) => body.name)).toEqual(['Review quotes', 'Open quotes'])
 })
+
+test.each([['de', de], ['en', en]] as const)('reports truncation and filtered suggestions separately (%s)', async (locale, texts) => {
+  const t = texts.mailSetupAutomations
+  let truncated = true
+  const { writes } = open(locale, path => {
+    if (path !== automationsPath) throw new Error('Unexpected request')
+    if (truncated) return Response.json({ detail: { code: 'mail_setup_suggestions_truncated' } }, { status: 503 })
+    return Response.json({ skills: [], routines: [automationsFixture.routines[0]], skipped_skills: 2, skipped_routines: 1 })
+  })
+  const button = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(button).toHaveProperty('disabled', false))
+  fireEvent.click(button)
+  await screen.findByText(t.truncated)
+  expect(screen.queryByText(t.analysisError)).toBeNull()
+  truncated = false
+  await waitFor(() => expect(button).toHaveProperty('disabled', false))
+  fireEvent.click(button)
+  await screen.findByText(t.skippedSkills(2))
+  expect(screen.queryByText(t.truncated)).toBeNull()
+  expect(screen.queryByText(t.noSkills)).toBeNull()
+  expect(screen.getByText(t.skippedRoutines(1))).toBeTruthy()
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: t.selectRoutine('Weekly newsletter summary') }).checked).toBe(false)
+  expect(writes).toHaveLength(2)
+})

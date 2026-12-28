@@ -42,7 +42,7 @@ from typing import Any
 
 import httpx
 
-from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError, LLMConfigurationError, ProviderCapabilities
+from api.llm.base import ChatCompletionTruncated, ChatProviderHTTPError, ChatProviderResponseError, LLMConfigurationError, ProviderCapabilities
 
 # The request fields that turn thinking off, by ``LLM_THINKING`` value.
 THINKING_OFF = {
@@ -221,7 +221,7 @@ class OpenAICompatibleProvider:
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
                        max_tokens: int | None = None,
                        resend_allowed: Callable[[], Awaitable[bool]] | None = None,
-                       json_schema: dict[str, Any] | None = None) -> Any:
+                       json_schema: dict[str, Any] | None = None, thinking_budget: int | None = None) -> Any:
         """One completion. With ``json_object``, a 400 for the JSON format sends the same request once
         more in the other format, but only when ``resend_allowed`` is given and still returns True:
         the request carries the caller's data (a mail, a message), so the caller re-checks its grant
@@ -229,6 +229,8 @@ class OpenAICompatibleProvider:
         body: dict[str, Any] = {"model": model, "messages": messages}
         if max_tokens is not None:
             body[self.token_limit_field] = max_tokens
+        if thinking_budget is not None and not self.thinking_off and self.token_limit_field == "max_tokens":
+            body["thinking_budget"] = thinking_budget
         body.update(self.thinking_off)
         headers = await self._headers()
         with _quiet_transport():
@@ -240,6 +242,8 @@ class OpenAICompatibleProvider:
             content, finish_reason = choice["message"]["content"], choice.get("finish_reason")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise ChatProviderResponseError("Unreadable chat completion") from None
+        if finish_reason == "length":
+            raise ChatCompletionTruncated("Completion finished unsuccessfully")
         if finish_reason not in SUCCESSFUL_FINISH_REASONS:
             raise ChatProviderResponseError("Completion finished unsuccessfully")
         return content
@@ -252,6 +256,16 @@ class OpenAICompatibleProvider:
                 return await client.post(self.url, json=body, headers=headers)
             schema_format = {"type": "json_schema", "json_schema": json_schema} if json_schema else JSON_SCHEMA_FORMAT
             key = (self.url, model)
+            # A bounded, strict generation should not depend on format negotiation by an
+            # unrelated call to this model. Never teach the shared cache from this override.
+            if json_schema and json_schema.get("strict"):
+                body["response_format"] = schema_format
+                response = await client.post(self.url, json=body, headers=headers)
+                if response.status_code in (400, 422) and resend_allowed is not None and await resend_allowed():
+                    body.pop("thinking_budget", None)
+                    body["response_format"] = JSON_OBJECT_FORMAT
+                    response = await client.post(self.url, json=body, headers=headers)
+                return response
             schema_first = key in _JSON_SCHEMA_ONLY
             body["response_format"] = schema_format if schema_first else JSON_OBJECT_FORMAT
             response = await client.post(self.url, json=body, headers=headers)

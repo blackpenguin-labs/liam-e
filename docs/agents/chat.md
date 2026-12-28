@@ -162,6 +162,23 @@ An access refusal (401, 402, 403) is `model_access` / `insight_model_access` und
 `model_server_access` / `insight_model_server_access` under an OpenAI-compatible server, so the
 recovery text names the right place to fix it.
 
+### Skill and routine suggestions during setup
+
+The setup analysis asks for two short one-step skills and one read-only routine within 2,200
+output tokens and 30 seconds. On the OpenAI-compatible path it requests a strict JSON schema first.
+The optional `thinking_budget` of 128 is specific to this request. It is omitted with explicit
+thinking-off settings or the `max_completion_tokens` dialect. The native Mistral request continues
+to use JSON object mode. If the server refuses the strict request (400 or 422), the adapter may
+retry once with JSON object mode and without the budget, after rechecking the recipient and chat
+grant. This negotiation leaves the normal JSON format cache alone.
+
+The prompt and schema list each skill's tools before the workflow step. The server still checks
+every tool and rejects any step that references a tool outside the skill's selection. Tool lists
+are never expanded to repair a proposal. Duplicates, invalid entries and surplus proposals are
+omitted. Only aggregate counts go into the response or log. A truncated answer fails as
+`mail_setup_suggestions_truncated` even if a JSON prefix parses. The browser never creates a
+skill or routine during analysis.
+
 ## Server-side skill runtime (#84)
 
 Executable tools are registered only in trusted server application code (`api/skills/registry.py`,

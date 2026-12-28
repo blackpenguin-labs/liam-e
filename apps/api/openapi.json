@@ -11597,6 +11597,16 @@
             },
             "title": "Skills",
             "type": "array"
+          },
+          "skipped_routines": {
+            "default": 0,
+            "title": "Skipped Routines",
+            "type": "integer"
+          },
+          "skipped_skills": {
+            "default": 0,
+            "title": "Skipped Skills",
+            "type": "integer"
           }
         },
         "required": [

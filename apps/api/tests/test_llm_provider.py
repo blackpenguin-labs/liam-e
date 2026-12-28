@@ -3470,3 +3470,102 @@ async def test_an_ordinary_call_id_is_stored_as_sent(store, server, monkeypatch)
     (tool_row,) = [row for row in store.rows if row.role == 'tool']
     assert json.loads(assistant.tool_payload_json)[0]['id'] == 'call_plain'
     assert json.loads(tool_row.tool_payload_json)['tool_call_id'] == 'call_plain'
+
+
+async def test_strict_setup_and_budget_leave_following_calls_alone(server, fresh_json_mode):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    strict = _suggestions_schema()
+    server.answers.extend([completion('{}'), completion('{}')])
+    p = provider()
+    await p.complete(model='auto', messages=[], json_object=True, json_schema=strict,
+                     thinking_budget=128, max_tokens=2200, resend_allowed=allowed)
+    await p.complete(model='auto', messages=[], json_object=True, json_schema=insights.INSIGHT_SCHEMA)
+    first, second = server.bodies
+    assert first['thinking_budget'] == 128 and first['max_tokens'] == 2200
+    assert first['response_format'] == {'type': 'json_schema', 'json_schema': strict}
+    assert second['response_format'] == {'type': 'json_object'}
+    assert 'thinking_budget' not in second
+
+
+@pytest.mark.parametrize('status', [400, 422])
+@pytest.mark.parametrize('permitted', [True, False])
+async def test_strict_json_fallback_rechecks_access_and_drops_optional_fields(server, status, permitted, fresh_json_mode):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    guard = AsyncMock(return_value=permitted)
+    server.answers.extend([status, completion('{}')])
+    call = provider().complete(model='auto', messages=[], json_object=True, json_schema=_suggestions_schema(),
+                               thinking_budget=128, max_tokens=2200, resend_allowed=guard)
+    if permitted:
+        assert await call == '{}'
+        assert server.bodies[1] == {'model': 'auto', 'messages': [], 'max_tokens': 2200,
+                                     'response_format': {'type': 'json_object'}}
+    else:
+        with pytest.raises(ChatProviderHTTPError):
+            await call
+        assert len(server.requests) == 1
+    guard.assert_awaited_once()
+
+
+@pytest.mark.parametrize('options', [
+    {'thinking_off': {'chat_template_kwargs': {'enable_thinking': False}}},
+    {'token_limit_field': 'max_completion_tokens'},
+])
+async def test_setup_budget_does_not_override_thinking_off_or_completion_token_dialects(server, options):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    server.answers.append(completion('{}'))
+    p = OpenAICompatibleProvider(base_url=BASE_URL, **options)
+    await p.complete(model='test', messages=[], json_object=True, max_tokens=2200,
+                     json_schema=_suggestions_schema(), thinking_budget=128)
+    assert 'thinking_budget' not in server.bodies[0]
+    assert server.bodies[0][p.token_limit_field] == 2200
+    if p.thinking_off:
+        assert server.bodies[0]['chat_template_kwargs'] == {'enable_thinking': False}
+
+
+async def test_length_is_identifiable_even_with_complete_json_and_no_retry(server):
+    from api.llm.base import ChatCompletionTruncated
+
+    answer = completion('{}')
+    answer['choices'][0]['finish_reason'] = 'length'
+    server.answers.append(answer)
+    with pytest.raises(ChatCompletionTruncated):
+        await provider().complete(model='auto', messages=[], json_object=True, resend_allowed=allowed)
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize('feature', ['chat-preferences', 'sent-mail'])
+async def test_other_preference_calls_reject_even_parseable_truncated_json(server, feature):
+    from api.llm.base import ChatCompletionTruncated
+    from api.preferences import sent_mail
+
+    content = '{"candidates":[]}' if feature == 'chat-preferences' else '{"salutation":null,"signature":null}'
+    answer = completion(content)
+    answer['choices'][0]['finish_reason'] = 'length'
+    server.answers.append(answer)
+    with pytest.raises(ChatCompletionTruncated):
+        if feature == 'chat-preferences':
+            await ex.extract('Bitte antworte künftig kurz.', 'auto', allowed)
+        else:
+            samples = [sent_mail.Sample(id='sample', pieces=['Viele Grüße'], words=2)]
+            await sent_mail._suggest(provider(), 'auto', samples, allowed)
+    (request,) = server.bodies
+    assert request['max_tokens'] == (1800 if feature == 'chat-preferences' else 2000)
+    assert 'thinking_budget' not in request
+
+
+@pytest.mark.parametrize('reason', ['length', 'model_length'])
+async def test_truncated_mistral_completion_keeps_the_native_request_format(reason):
+    from api.llm.base import ChatCompletionTruncated
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    client = Mock()
+    client.chat.complete_async = AsyncMock(return_value=Mock(choices=[Mock(finish_reason=reason)]))
+    with pytest.raises(ChatCompletionTruncated):
+        await MistralChatProvider(client).complete(model='test', messages=[], max_tokens=2200, json_object=True,
+                                                   json_schema=_suggestions_schema(), thinking_budget=128)
+    client.chat.complete_async.assert_awaited_once_with(
+        model='test', messages=[], max_tokens=2200, response_format={'type': 'json_object'},
+    )
