@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import postcss, { type Container } from 'postcss'
 import * as sdk from '../api/generated/sdk.gen'
 import type { ChatMessageOut, ChatModelOut, ConversationOut, PromptDetailOut, PromptOut, SkillOut } from '../api/generated/types.gen'
 import { Route as StartRoute } from '../routes/_app/index'
@@ -949,226 +950,486 @@ test.each([['de', de], ['en', en]] as const)('phone-sized skill labels stay with
 
 // Below 375 px the steps chip shows the list icon and the count; a two-digit count ("12") measured
 // 70.9 px in Chromium (Plus Jakarta Sans 600 at 13 px, ~6.5 px/char). The measured actions row holds
-// 238 px at 320 px and 278 px at 360 px. Derive chip padding, border, and gaps from the stylesheets
-// so CSS spacing changes are caught alongside label growth.
+// 238 px at 320 px and 278 px at 360 px.
+//
+// Resolve chip and container geometry through jsdom's real CSS cascade (`getComputedStyle` on the
+// rendered composer DOM) after unwrapping matching `@media` rules for the tested viewport and
+// pointer profile. This catches base-rule, specificity, `!important`, and `@media` changes across
+// `tokens.css`, `ds.css`, `ds-app.css`, and `composer-skills.css`.
+//
+// Limits of jsdom (no browser layout/font engine):
+// - Text glyph widths stay estimated from the Chromium-measured 6.5 px/char at 13 px (scaled with
+//   computed `font-size` and `letter-spacing`) plus the 70.9 px floor; font-family or font-weight
+//   glyph shifts and real flex wrapping still require a browser check.
+// - Styles outside the four loaded CSS files (e.g. build-time Tailwind utility classes) are not
+//   compiled here.
+// - Layout-dependent spacing (`%`, `@container`, non-zero `env(safe-area-inset-*)`, viewport-scaled
+//   `vw`) cannot be laid out by jsdom; non-`px` computed spacing, `@container`, and unknown `@media`
+//   features therefore fail loudly instead of silently passing.
 const CHAR_PX = 6.5
+const BASE_CHIP_FONT_PX = 13
+const ROOT_FONT_PX = 16
 const TWO_DIGIT_STEPS_MEASURED_PX = 70.9
 
-type CssRule = { selector: string; declarations: [string, string][]; maxWidth: number }
+const DEFAULT_TOKENS_CSS = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8')
+const DEFAULT_DS_CSS = readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8')
+const DEFAULT_DS_APP_CSS = readFileSync(new URL('../styles/ds-app.css', import.meta.url), 'utf8')
+const DEFAULT_SKILLS_CSS = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8')
 
-function splitSelectors(header: string): string[] {
-  const selectors: string[] = []
+type MediaEnv = {
+  width: number
+  pointer: 'coarse' | 'fine'
+  hover: 'hover' | 'none'
+  colorScheme?: 'light' | 'dark'
+  reducedMotion?: 'reduce' | 'no-preference'
+  orientation?: 'portrait' | 'landscape'
+}
+
+type StylesheetOverrides = {
+  tokens?: string
+  ds?: string
+  dsApp?: string
+  skills?: string
+}
+
+function parseMediaLength(raw: string): number | undefined {
+  const value = raw.trim().toLowerCase()
+  if (value === '0') return 0
+  const match = value.match(/^(\d+(?:\.\d+)?)(px|rem|em)$/u)
+  if (!match) return undefined
+  const amount = Number(match[1])
+  return match[2] === 'px' ? amount : amount * ROOT_FONT_PX
+}
+
+function splitTopLevel(input: string, separator: ',' | 'and' | 'or'): string[] {
+  const parts: string[] = []
   let depth = 0
   let start = 0
-  for (let i = 0; i < header.length; i++) {
-    const ch = header[i]
-    if (ch === '(') depth++
-    else if (ch === ')') depth = Math.max(0, depth - 1)
-    else if (ch === ',' && depth === 0) {
-      selectors.push(header.slice(start, i))
+  const lower = input.toLowerCase()
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (ch === '(') {
+      depth++
+      continue
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1)
+      continue
+    }
+    if (depth !== 0) continue
+    if (separator === ',') {
+      if (ch === ',') {
+        parts.push(input.slice(start, i).trim())
+        start = i + 1
+      }
+      continue
+    }
+    if (
+      lower.startsWith(separator, i) &&
+      (i === 0 || /[\s)]/u.test(input[i - 1]!)) &&
+      (i + separator.length === input.length || /[\s(]/u.test(input[i + separator.length]!))
+    ) {
+      parts.push(input.slice(start, i).trim())
+      i += separator.length - 1
       start = i + 1
     }
   }
-  selectors.push(header.slice(start))
-  return selectors.map(s => s.trim().replace(/\s+/gu, ' ')).filter(Boolean)
+  parts.push(input.slice(start).trim())
+  return parts
 }
 
-function parseCssRules(css: string, maxWidth = Number.POSITIVE_INFINITY): CssRule[] {
-  const clean = css.replace(/\/\*[\s\S]*?\*\//gu, '')
-  const rules: CssRule[] = []
-  let index = 0
-  while (index < clean.length) {
-    const open = clean.indexOf('{', index)
-    if (open === -1) break
-    const semi = clean.indexOf(';', index)
-    if (semi !== -1 && semi < open) {
-      index = semi + 1
-      continue
-    }
-    const header = clean.slice(index, open).trim()
-    let depth = 1
-    let close = open + 1
-    while (close < clean.length && depth > 0) {
-      if (clean[close] === '{') depth++
-      else if (clean[close] === '}') depth--
-      close++
-    }
-    const body = clean.slice(open + 1, close - 1)
-    index = close
-    if (!header) continue
-    if (header.startsWith('@media')) {
-      const mediaMax = header.match(/^@media\s*\(\s*max-width:\s*(\d+(?:\.\d+)?)px\s*\)$/u)
-      if (mediaMax) rules.push(...parseCssRules(body, Math.min(maxWidth, Number(mediaMax[1]))))
-      continue
-    }
-    if (header.startsWith('@')) continue
-    const declarations: [string, string][] = []
-    for (const part of body.split(';')) {
-      const colon = part.indexOf(':')
-      if (colon === -1) continue
-      const property = part.slice(0, colon).trim().toLowerCase()
-      const value = part.slice(colon + 1).trim()
-      if (property && value) declarations.push([property, value])
-    }
-    for (const selector of splitSelectors(header)) {
-      rules.push({ selector, declarations, maxWidth })
+function hasWrappingParens(raw: string): boolean {
+  if (!raw.startsWith('(') || !raw.endsWith(')')) return false
+  let depth = 0
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '(') depth++
+    else if (raw[i] === ')') {
+      depth--
+      if (depth === 0 && i < raw.length - 1) return false
     }
   }
-  return rules
+  return depth === 0
 }
 
-function readCompactBannerGeometry({
-  viewport = 320,
-  tokens = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8'),
-  ds = readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8'),
-  skills = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8'),
-}: {
-  viewport?: number
-  tokens?: string
-  ds?: string
-  skills?: string
-} = {}) {
-  const tokenValues = new Map<string, number>()
-  for (const [, name, value] of tokens.replace(/\/\*[\s\S]*?\*\//gu, '').matchAll(/(--[a-z0-9-]+):\s*(\d+(?:\.\d+)?)px\b/gu)) {
-    tokenValues.set(name!, Number(value))
-  }
-  const resolvePx = (raw: string) => {
-    const value = raw.trim()
-    if (value === '0') return 0
-    const literal = value.match(/^(\d+(?:\.\d+)?)px$/u)
-    if (literal) return Number(literal[1])
-    const token = value.match(/^var\(\s*(--[a-z0-9-]+)\s*\)$/u)
-    const resolved = token ? tokenValues.get(token[1]!) : undefined
-    expect(resolved !== undefined && Number.isFinite(resolved)).toBe(true)
-    return resolved!
-  }
-  const cssValues = (raw: string) => raw.match(/var\([^)]*\)|\S+/gu) ?? []
-  const parseBorderWidth = (parts: string[]) => {
-    if (parts.includes('none')) return 0
-    const widthToken = parts.find(part => /^(?:0|\d+(?:\.\d+)?px|var\(\s*--[a-z0-9-]+\s*\))$/u.test(part))
-    return widthToken ? resolvePx(widthToken) : undefined
-  }
+function compareRange(left: number, op: string, right: number): boolean {
+  if (op === '<') return left < right
+  if (op === '<=') return left <= right
+  if (op === '>') return left > right
+  if (op === '>=') return left >= right
+  return left === right
+}
 
-  const dsRules = parseCssRules(ds).filter(rule => rule.maxWidth >= viewport)
-  const allSkillsRules = parseCssRules(skills)
-  const narrowRule = allSkillsRules.find(
-    rule =>
-      Number.isFinite(rule.maxWidth) &&
-      (rule.selector === '.le-composer-active-actions .le-steps-full' || rule.selector === '.le-steps-full') &&
-      rule.declarations.some(([prop, val]) => prop === 'display' && val === 'none'),
+function evaluateMediaFeature(inner: string, env: MediaEnv, source: string): boolean {
+  const expr = inner.trim()
+
+  const doubleRange = expr.match(
+    /^(\d+(?:\.\d+)?(?:px|rem|em)|0)\s*(<=|<|>=|>)\s*width\s*(<=|<|>=|>)\s*(\d+(?:\.\d+)?(?:px|rem|em)|0)$/iu,
   )
-  expect(narrowRule).toBeDefined()
-  const compactMaxWidth = narrowRule!.maxWidth
-  const skillsRules = allSkillsRules.filter(rule => rule.maxWidth >= viewport)
-
-  const iconSmDecl = dsRules
-    .filter(rule => rule.selector === '.le-ico--sm')
-    .flatMap(rule => rule.declarations)
-    .filter(([prop]) => prop === 'width')
-    .at(-1)
-  expect(iconSmDecl).toBeDefined()
-  const iconSm = resolvePx(iconSmDecl![1])
-
-  const chipSelectors = new Set([
-    '.le-composer-active-actions .le-chip',
-    '.le-composer-active-actions > .le-chip',
-    '.le-composer-active-actions .le-chip--quiet',
-    '.le-composer-active-actions .le-chip.le-chip--quiet',
-  ])
-  const chipDecls = [
-    ...dsRules.filter(rule => rule.selector === '.le-chip'),
-    ...dsRules.filter(rule => rule.selector === '.le-chip--quiet'),
-    ...skillsRules.filter(rule => chipSelectors.has(rule.selector)),
-  ].flatMap(rule => rule.declarations)
-
-  let chipPadStart: number | undefined
-  let chipPadEnd: number | undefined
-  let chipBorderStart: number | undefined
-  let chipBorderEnd: number | undefined
-  let chipGap: number | undefined
-  for (const [prop, raw] of chipDecls) {
-    const parts = cssValues(raw)
-    if (prop === 'padding') {
-      expect(parts.length >= 1 && parts.length <= 4).toBe(true)
-      if (parts.length === 1) chipPadStart = chipPadEnd = resolvePx(parts[0]!)
-      else if (parts.length === 2 || parts.length === 3) chipPadStart = chipPadEnd = resolvePx(parts[1]!)
-      else { chipPadEnd = resolvePx(parts[1]!); chipPadStart = resolvePx(parts[3]!) }
-    } else if (prop === 'padding-inline') {
-      expect(parts.length === 1 || parts.length === 2).toBe(true)
-      if (parts.length === 1) chipPadStart = chipPadEnd = resolvePx(parts[0]!)
-      else { chipPadStart = resolvePx(parts[0]!); chipPadEnd = resolvePx(parts[1]!) }
-    } else if (prop === 'padding-inline-start' || prop === 'padding-left') {
-      chipPadStart = resolvePx(raw)
-    } else if (prop === 'padding-inline-end' || prop === 'padding-right') {
-      chipPadEnd = resolvePx(raw)
-    } else if (prop === 'gap') {
-      expect(parts.length === 1 || parts.length === 2).toBe(true)
-      chipGap = resolvePx(parts.length === 2 ? parts[1]! : parts[0]!)
-    } else if (prop === 'column-gap') {
-      chipGap = resolvePx(raw)
-    } else if (prop === 'border' || prop === 'border-inline') {
-      const width = parseBorderWidth(parts)
-      if (width !== undefined) chipBorderStart = chipBorderEnd = width
-    } else if (prop === 'border-left' || prop === 'border-inline-start') {
-      const width = parseBorderWidth(parts)
-      if (width !== undefined) chipBorderStart = width
-    } else if (prop === 'border-right' || prop === 'border-inline-end') {
-      const width = parseBorderWidth(parts)
-      if (width !== undefined) chipBorderEnd = width
-    } else if (prop === 'border-width') {
-      expect(parts.length >= 1 && parts.length <= 4).toBe(true)
-      if (parts.length === 1) chipBorderStart = chipBorderEnd = resolvePx(parts[0]!)
-      else if (parts.length === 2 || parts.length === 3) chipBorderStart = chipBorderEnd = resolvePx(parts[1]!)
-      else { chipBorderEnd = resolvePx(parts[1]!); chipBorderStart = resolvePx(parts[3]!) }
-    } else if (prop === 'border-inline-width') {
-      expect(parts.length === 1 || parts.length === 2).toBe(true)
-      if (parts.length === 1) chipBorderStart = chipBorderEnd = resolvePx(parts[0]!)
-      else { chipBorderStart = resolvePx(parts[0]!); chipBorderEnd = resolvePx(parts[1]!) }
-    } else if (prop === 'border-left-width' || prop === 'border-inline-start-width') {
-      chipBorderStart = resolvePx(raw)
-    } else if (prop === 'border-right-width' || prop === 'border-inline-end-width') {
-      chipBorderEnd = resolvePx(raw)
+  if (doubleRange) {
+    const low = parseMediaLength(doubleRange[1]!)
+    const high = parseMediaLength(doubleRange[4]!)
+    if (low !== undefined && high !== undefined) {
+      return compareRange(low, doubleRange[2]!, env.width) && compareRange(env.width, doubleRange[3]!, high)
     }
   }
-  expect(chipPadStart).toBeDefined()
-  expect(chipPadEnd).toBeDefined()
-  expect(chipBorderStart).toBeDefined()
-  expect(chipBorderEnd).toBeDefined()
-  expect(chipGap).toBeDefined()
 
-  const readColumnGap = (decls: [string, string][]) => {
-    let gap: number | undefined
-    for (const [prop, raw] of decls) {
-      const parts = cssValues(raw)
-      if (prop === 'gap') {
-        expect(parts.length === 1 || parts.length === 2).toBe(true)
-        gap = resolvePx(parts.length === 2 ? parts[1]! : parts[0]!)
-      } else if (prop === 'column-gap') {
-        gap = resolvePx(raw)
+  const leftRange = expr.match(/^width\s*(<=|<|>=|>|=)\s*(\d+(?:\.\d+)?(?:px|rem|em)|0)$/iu)
+  if (leftRange) {
+    const bound = parseMediaLength(leftRange[2]!)
+    if (bound !== undefined) return compareRange(env.width, leftRange[1]!, bound)
+  }
+
+  const rightRange = expr.match(/^(\d+(?:\.\d+)?(?:px|rem|em)|0)\s*(<=|<|>=|>|=)\s*width$/iu)
+  if (rightRange) {
+    const bound = parseMediaLength(rightRange[1]!)
+    if (bound !== undefined) return compareRange(bound, rightRange[2]!, env.width)
+  }
+
+  const colon = expr.indexOf(':')
+  if (colon !== -1) {
+    const feature = expr.slice(0, colon).trim().toLowerCase()
+    const value = expr.slice(colon + 1).trim().toLowerCase()
+    if (feature === 'max-width' || feature === 'min-width' || feature === 'width') {
+      const bound = parseMediaLength(value)
+      if (bound !== undefined) {
+        if (feature === 'max-width') return env.width <= bound
+        if (feature === 'min-width') return env.width >= bound
+        return env.width === bound
       }
     }
-    expect(gap).toBeDefined()
-    return gap!
+    if ((feature === 'pointer' || feature === 'any-pointer') && (value === 'coarse' || value === 'fine' || value === 'none')) {
+      return env.pointer === value
+    }
+    if ((feature === 'hover' || feature === 'any-hover') && (value === 'hover' || value === 'none')) {
+      return env.hover === value
+    }
+    if (feature === 'prefers-color-scheme' && (value === 'light' || value === 'dark')) {
+      return (env.colorScheme ?? 'light') === value
+    }
+    if (feature === 'prefers-reduced-motion' && (value === 'reduce' || value === 'no-preference')) {
+      return (env.reducedMotion ?? 'no-preference') === value
+    }
+    if (feature === 'orientation' && (value === 'portrait' || value === 'landscape')) {
+      return (env.orientation ?? 'portrait') === value
+    }
   }
 
-  const rowGap = readColumnGap(
-    skillsRules.filter(rule => rule.selector === '.le-composer-active-actions').flatMap(rule => rule.declarations),
-  )
-  const shortGap = readColumnGap(
-    skillsRules
-      .filter(rule => rule.selector === '.le-composer-active-actions .le-steps-short' || rule.selector === '.le-steps-short')
-      .flatMap(rule => rule.declarations),
-  )
+  throw new Error(`Unsupported @media feature "${expr}" in "${source}"`)
+}
 
-  const chipFrame = chipPadStart! + chipPadEnd! + chipBorderStart! + chipBorderEnd!
-  const durationChipWidth = (label: string) => chipFrame + label.length * CHAR_PX + chipGap! + iconSm
+function evaluateMediaCondition(raw: string, env: MediaEnv, source: string): boolean {
+  const expr = raw.trim()
+  const orParts = splitTopLevel(expr, 'or')
+  if (orParts.length > 1) return orParts.some(part => evaluateMediaCondition(part, env, source))
+  const andParts = splitTopLevel(expr, 'and')
+  if (andParts.length > 1) return andParts.every(part => evaluateMediaCondition(part, env, source))
+  const notMatch = expr.match(/^not(?:\s+|(?=\())(.*)$/iu)
+  if (notMatch) return !evaluateMediaCondition(notMatch[1]!, env, source)
+  if (hasWrappingParens(expr)) {
+    const inner = expr.slice(1, -1).trim()
+    if (
+      inner.startsWith('(') ||
+      /^not(?:\s+|\()/iu.test(inner) ||
+      splitTopLevel(inner, 'and').length > 1 ||
+      splitTopLevel(inner, 'or').length > 1
+    ) {
+      return evaluateMediaCondition(inner, env, source)
+    }
+    return evaluateMediaFeature(inner, env, source)
+  }
+  throw new Error(`Unsupported @media condition "${expr}" in "${source}"`)
+}
+
+function evaluateSingleMediaQuery(raw: string, env: MediaEnv): boolean {
+  let rest = raw.replace(/\s+/gu, ' ').trim()
+  if (!rest) return true
+  let negated = false
+  const prefix = rest.match(/^(not|only)(?:\s+|(?=\())(.*)$/iu)
+  if (prefix) {
+    negated = prefix[1]!.toLowerCase() === 'not'
+    rest = prefix[2]!.trim()
+  }
+  const typeMatch = rest.match(/^(all|screen|print)(?:\s+and\s+(.*))?$/iu)
+  let matched: boolean
+  if (typeMatch) {
+    const typeMatches = typeMatch[1]!.toLowerCase() !== 'print'
+    matched = typeMatch[2] ? typeMatches && evaluateMediaCondition(typeMatch[2], env, raw) : typeMatches
+  } else {
+    matched = evaluateMediaCondition(rest, env, raw)
+  }
+  return negated ? !matched : matched
+}
+
+function evaluateMediaQueryList(params: string, env: MediaEnv): boolean {
+  return splitTopLevel(params, ',').some(query => evaluateSingleMediaQuery(query, env))
+}
+
+function flattenContainer(container: Container, env: MediaEnv): void {
+  for (const node of [...(container.nodes ?? [])]) {
+    if (node.type === 'atrule') {
+      const name = node.name.toLowerCase()
+      if (name === 'container') {
+        throw new Error(`Unsupported @container query in banner width guard: @${node.name} ${node.params}`)
+      }
+      if (name === 'media') {
+        if (evaluateMediaQueryList(node.params, env)) {
+          flattenContainer(node, env)
+          node.replaceWith(node.nodes ?? [])
+        } else {
+          node.remove()
+        }
+        continue
+      }
+      if (node.nodes) flattenContainer(node, env)
+    } else if (node.type === 'rule' && node.nodes) {
+      flattenContainer(node, env)
+    }
+  }
+}
+
+function flattenMediaForEnvironment(css: string, env: MediaEnv): string {
+  const root = postcss.parse(css)
+  flattenContainer(root, env)
+  return root.toString()
+}
+
+function parseComputedPx(
+  raw: string,
+  label: string,
+  { allowNormal = false, allowAuto = false }: { allowNormal?: boolean; allowAuto?: boolean } = {},
+): number {
+  const value = raw.trim().toLowerCase()
+  if (allowNormal && value === 'normal') return 0
+  if (allowAuto && (value === 'auto' || value === 'none')) return 0
+  const match = value.match(/^(-?\d+(?:\.\d+)?)px$/u)
+  if (!match) throw new Error(`Expected resolved px value for ${label}, got "${raw}"`)
+  return Number(match[1])
+}
+
+function inlineChrome(el: Element): number {
+  const cs = getComputedStyle(el)
+  return (
+    parseComputedPx(cs.paddingLeft, 'padding-left') +
+    parseComputedPx(cs.paddingRight, 'padding-right') +
+    parseComputedPx(cs.borderLeftWidth, 'border-left-width') +
+    parseComputedPx(cs.borderRightWidth, 'border-right-width') +
+    parseComputedPx(cs.marginLeft, 'margin-left') +
+    parseComputedPx(cs.marginRight, 'margin-right')
+  )
+}
+
+function anchorChrome(chip: HTMLElement, boundary: HTMLElement): number {
+  let total = 0
+  let current = chip.parentElement
+  while (current && current !== boundary) {
+    total += inlineChrome(current)
+    current = current.parentElement
+  }
+  expect(current).toBe(boundary)
+  return total
+}
+
+function iconOuterWidth(icon: Element): number {
+  const cs = getComputedStyle(icon)
+  const width = parseComputedPx(cs.width, 'icon width')
+  const margins =
+    parseComputedPx(cs.marginLeft, 'icon margin-left') +
+    parseComputedPx(cs.marginRight, 'icon margin-right')
+  const padBorder = cs.boxSizing === 'content-box'
+    ? parseComputedPx(cs.paddingLeft, 'icon padding-left') +
+      parseComputedPx(cs.paddingRight, 'icon padding-right') +
+      parseComputedPx(cs.borderLeftWidth, 'icon border-left-width') +
+      parseComputedPx(cs.borderRightWidth, 'icon border-right-width')
+    : 0
+  return width + padBorder + margins
+}
+
+function createChipMeasurer(chip: HTMLElement, actionsEl: HTMLElement) {
+  const cs = getComputedStyle(chip)
+  const padBorder =
+    parseComputedPx(cs.paddingLeft, 'chip padding-left') +
+    parseComputedPx(cs.paddingRight, 'chip padding-right') +
+    parseComputedPx(cs.borderLeftWidth, 'chip border-left-width') +
+    parseComputedPx(cs.borderRightWidth, 'chip border-right-width')
+  const margins =
+    parseComputedPx(cs.marginLeft, 'chip margin-left') +
+    parseComputedPx(cs.marginRight, 'chip margin-right')
+  const chipGap = parseComputedPx(cs.columnGap, 'chip column-gap', { allowNormal: true })
+  const minWidth = parseComputedPx(cs.minWidth, 'chip min-width', { allowAuto: true })
+  const explicitWidth = cs.width === 'auto' ? 0 : parseComputedPx(cs.width, 'chip width')
+  const fontSize = parseComputedPx(cs.fontSize, 'chip font-size')
+  const letterSpacing = parseComputedPx(cs.letterSpacing, 'chip letter-spacing', { allowNormal: true })
+  const charPx = CHAR_PX * (fontSize / BASE_CHIP_FONT_PX)
+  const wrapperChrome = anchorChrome(chip, actionsEl)
+  const contentBox = cs.boxSizing === 'content-box'
+
+  const textWidth = (text: string) =>
+    text.length * charPx + Math.max(0, text.length - 1) * letterSpacing
+
+  const outerWidth = (contentWidth: number) => {
+    const intrinsic = padBorder + contentWidth
+    const minBox = contentBox && minWidth > 0 ? minWidth + padBorder : minWidth
+    const explicitBox = contentBox && explicitWidth > 0 ? explicitWidth + padBorder : explicitWidth
+    return Math.max(intrinsic, minBox, explicitBox) + margins + wrapperChrome
+  }
+
+  return { chipGap, textWidth, outerWidth }
+}
+
+const COMPOSER_ANCESTOR_SELECTORS = [
+  '.le-app',
+  '.le-sheet',
+  '.le-chat-view',
+  '.le-chat-composer',
+  '.le-composer',
+  '.le-composer-selection',
+  '.le-composer-active',
+  '.le-composer-active-row',
+  '.le-composer-active-actions',
+] as const
+
+function withBannerStylesheets<T>(
+  {
+    viewport = 320,
+    pointer = 'coarse',
+    hover = pointer === 'fine' ? 'hover' : 'none',
+    tokens = DEFAULT_TOKENS_CSS,
+    ds = DEFAULT_DS_CSS,
+    dsApp = DEFAULT_DS_APP_CSS,
+    skills = DEFAULT_SKILLS_CSS,
+  }: StylesheetOverrides & {
+    viewport?: number
+    pointer?: 'coarse' | 'fine'
+    hover?: 'hover' | 'none'
+  },
+  run: () => T,
+): T {
+  const env: MediaEnv = { width: viewport, pointer, hover }
+  const style = document.createElement('style')
+  style.textContent = [tokens, ds, dsApp, skills].map(css => flattenMediaForEnvironment(css, env)).join('\n')
+  document.head.appendChild(style)
+  try {
+    return run()
+  } finally {
+    style.remove()
+  }
+}
+
+function ComposerBannerHarness({
+  locale,
+  persistence,
+}: {
+  locale: 'de' | 'en'
+  persistence: 'turn' | 'until_stopped'
+}) {
+  return (
+    <I18nProvider locale={locale}>
+      <div className="le-app">
+        <main className="le-sheet">
+          <div className="le-chat-view">
+            <div className="le-chat-composer">
+              <div className="le-composer">
+                <div className="le-composer-selection">
+                  <ActiveSkillBanner
+                    entry={{ skill: twelveStepSkill, persistence }}
+                    skillsLoaded
+                    onChangePersistence={() => {}}
+                    onRemove={() => {}}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </I18nProvider>
+  )
+}
+
+function measureRenderedBannerRow(
+  container: HTMLElement,
+  {
+    viewport,
+    durationButton,
+    stepsButton,
+  }: {
+    viewport: number
+    durationButton: HTMLElement
+    stepsButton: HTMLElement
+  },
+) {
+  let ancestorChrome = 0
+  for (const selector of COMPOSER_ANCESTOR_SELECTORS) {
+    const el = container.querySelector(selector)
+    expect(el).not.toBeNull()
+    ancestorChrome += inlineChrome(el!)
+  }
+  const rowEl = container.querySelector<HTMLElement>('.le-composer-active-row')!
+  expect(getComputedStyle(rowEl).gridTemplateAreas).toContain('"actions actions"')
+
+  const actionsEl = container.querySelector<HTMLElement>('.le-composer-active-actions')!
+  const rowWidth = viewport - ancestorChrome
+  const rowGap = parseComputedPx(getComputedStyle(actionsEl).columnGap, 'actions column-gap', { allowNormal: true })
+
+  const stepsShort = stepsButton.querySelector<HTMLElement>('.le-steps-short')
+  const stepsFull = stepsButton.querySelector<HTMLElement>('.le-steps-full')
+  expect(stepsShort).not.toBeNull()
+  expect(stepsFull).not.toBeNull()
+  expect(getComputedStyle(stepsFull!).display).toBe('none')
+  expect(getComputedStyle(stepsShort!).display).not.toBe('none')
+
+  const durationIcon = durationButton.querySelector('.le-ico')
+  const shortIcon = stepsShort!.querySelector('.le-ico')
+  const chevronIcon = stepsButton.querySelector(':scope > .le-ico')
+  expect(durationIcon).not.toBeNull()
+  expect(shortIcon).not.toBeNull()
+  expect(chevronIcon).not.toBeNull()
+
+  const durationChip = createChipMeasurer(durationButton, actionsEl)
+  const stepsChip = createChipMeasurer(stepsButton, actionsEl)
+  const shortGap = parseComputedPx(getComputedStyle(stepsShort!).columnGap, 'steps-short column-gap', { allowNormal: true })
+  const shortChrome = inlineChrome(stepsShort!)
+  const durationIconWidth = iconOuterWidth(durationIcon!)
+  const shortIconWidth = iconOuterWidth(shortIcon!)
+  const chevronIconWidth = iconOuterWidth(chevronIcon!)
+
+  const durationChipWidth = (label: string) =>
+    durationChip.outerWidth(durationChip.textWidth(label) + durationChip.chipGap + durationIconWidth)
   const computedStepsChipWidth = (countText: string) =>
-    chipFrame + iconSm + shortGap + countText.length * CHAR_PX + chipGap! + iconSm
+    stepsChip.outerWidth(
+      shortChrome + shortIconWidth + shortGap + stepsChip.textWidth(countText) + stepsChip.chipGap + chevronIconWidth,
+    )
   const compactStepsChipWidth = (countText: string) => Math.max(
     computedStepsChipWidth(countText),
     countText.length >= 2 ? TWO_DIGIT_STEPS_MEASURED_PX : 0,
   )
-  return { compactMaxWidth, rowGap, durationChipWidth, computedStepsChipWidth, compactStepsChipWidth }
+
+  return { rowWidth, rowGap, durationChipWidth, computedStepsChipWidth, compactStepsChipWidth }
+}
+
+function readCompactBannerGeometry(
+  options: StylesheetOverrides & {
+    viewport?: number
+    pointer?: 'coarse' | 'fine'
+    locale?: 'de' | 'en'
+    persistence?: 'turn' | 'until_stopped'
+  } = {},
+) {
+  const viewport = options.viewport ?? 320
+  const locale = options.locale ?? 'de'
+  const persistence = options.persistence ?? 'until_stopped'
+  const texts = locale === 'de' ? de : en
+  const expectedDurationLabel = persistence === 'until_stopped' ? texts.skills.durationUntilStopped : texts.skills.activeDuration
+  const view = render(<ComposerBannerHarness locale={locale} persistence={persistence} />)
+  try {
+    return withBannerStylesheets(options, () => {
+      const durationButton = within(view.container).getByRole('button', { name: expectedDurationLabel })
+      const stepsButton = within(view.container).getByRole('button', { name: texts.skills.showSteps(12) })
+      return measureRenderedBannerRow(view.container, { viewport, durationButton, stepsButton })
+    })
+  } finally {
+    view.unmount()
+  }
 }
 
 const twelveStepSkill: SkillOut = {
@@ -1186,94 +1447,210 @@ test.each([
   [360, 'de', 278, de],
   [320, 'en', 238, en],
   [360, 'en', 278, en],
-] as const)('duration labels leave room for a two-digit compact steps chip at %i px (%s)', (viewport, locale, rowWidth, texts) => {
-  const { compactMaxWidth, rowGap, durationChipWidth, computedStepsChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({ viewport })
-  expect(viewport).toBeLessThanOrEqual(compactMaxWidth)
-
+] as const)('duration labels leave room for a two-digit compact steps chip at %i px (%s)', (viewport, locale, measuredRowWidth, texts) => {
   const states = [
     ['turn', texts.skills.activeDuration],
     ['until_stopped', texts.skills.durationUntilStopped],
   ] as const
 
-  const view = render(
-    <I18nProvider locale={locale}>
-      <ActiveSkillBanner entry={{ skill: twelveStepSkill, persistence: 'turn' }} skillsLoaded onChangePersistence={() => {}} onRemove={() => {}} />
-    </I18nProvider>,
-  )
+  const view = render(<ComposerBannerHarness locale={locale} persistence="turn" />)
 
-  for (const [persistence, expectedLabel] of states) {
-    view.rerender(
-      <I18nProvider locale={locale}>
-        <ActiveSkillBanner entry={{ skill: twelveStepSkill, persistence }} skillsLoaded onChangePersistence={() => {}} onRemove={() => {}} />
-      </I18nProvider>,
-    )
-    const durationButton = screen.getByRole('button', { name: expectedLabel })
-    expect(durationButton.textContent).toBe(expectedLabel)
-    const stepsButton = screen.getByRole('button', { name: texts.skills.showSteps(12) })
-    const shortText = stepsButton.querySelector('.le-steps-short')?.textContent ?? ''
-    expect(shortText).toBe('12')
-    expect(stepsButton.querySelector('.le-steps-full')?.textContent).toBe(texts.skills.showSteps(12))
+  for (const pointer of ['coarse', 'fine'] as const) {
+    withBannerStylesheets({ viewport, pointer }, () => {
+      for (const [persistence, expectedLabel] of states) {
+        view.rerender(<ComposerBannerHarness locale={locale} persistence={persistence} />)
+        const durationButton = screen.getByRole('button', { name: expectedLabel })
+        expect(durationButton.textContent).toBe(expectedLabel)
+        const stepsButton = screen.getByRole('button', { name: texts.skills.showSteps(12) })
+        const shortText = stepsButton.querySelector('.le-steps-short')?.textContent ?? ''
+        expect(shortText).toBe('12')
+        expect(stepsButton.querySelector('.le-steps-full')?.textContent).toBe(texts.skills.showSteps(12))
 
-    // Compare the unclamped width against the measured floor and single-digit / old 64 px baselines
-    // before applying the measured floor to the row budget check.
-    const rawStepsWidth = computedStepsChipWidth(shortText)
-    expect(rawStepsWidth).toBeGreaterThanOrEqual(TWO_DIGIT_STEPS_MEASURED_PX)
-    expect(rawStepsWidth).toBeGreaterThan(computedStepsChipWidth('3'))
-    expect(rawStepsWidth + rowGap).toBeGreaterThan(64)
-    expect(durationChipWidth(expectedLabel) + rowGap + compactStepsChipWidth(shortText)).toBeLessThanOrEqual(rowWidth)
+        const { rowWidth, rowGap, durationChipWidth, computedStepsChipWidth, compactStepsChipWidth } =
+          measureRenderedBannerRow(view.container, { viewport, durationButton, stepsButton })
+        // Compare the unclamped width against the measured floor and single-digit / old 64 px baselines
+        // before applying the measured floor to the row budget check.
+        const rawStepsWidth = computedStepsChipWidth(shortText)
+        expect(rawStepsWidth).toBeGreaterThanOrEqual(TWO_DIGIT_STEPS_MEASURED_PX)
+        expect(rawStepsWidth).toBeGreaterThan(computedStepsChipWidth('3'))
+        expect(rawStepsWidth + rowGap).toBeGreaterThan(64)
+        expect(durationChipWidth(expectedLabel) + rowGap + compactStepsChipWidth(shortText)).toBeLessThanOrEqual(
+          Math.min(measuredRowWidth, rowWidth),
+        )
+      }
+    })
   }
 })
 
 test('two-digit steps width budget rejects a 320 px duration label that only fit the old 64 px reservation', () => {
-  const { rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({ viewport: 320 })
+  const { rowWidth, rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({ viewport: 320 })
+  expect(rowWidth).toBe(238)
   const overlongLabel = 'x'.repeat(20)
   // Under the previous fixed 64 px reservation (238 - 64 = 174 px), a 20-char label appeared to fit.
-  expect(durationChipWidth(overlongLabel)).toBeLessThanOrEqual(238 - 64)
+  expect(durationChipWidth(overlongLabel)).toBeLessThanOrEqual(rowWidth - 64)
   // With a two-digit steps chip (70.9+ px plus 4 px gap), the same label overflows the 320 px row.
-  expect(durationChipWidth(overlongLabel) + rowGap + compactStepsChipWidth('12')).toBeGreaterThan(238)
+  expect(durationChipWidth(overlongLabel) + rowGap + compactStepsChipWidth('12')).toBeGreaterThan(rowWidth)
 })
 
-test('composer chip width budget catches stylesheet padding or gap growth and compares before clamping', () => {
-  const skills = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8')
-  const totalAt320 = (css: string) => {
-    const { rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({ viewport: 320, skills: css })
-    return durationChipWidth(de.skills.durationUntilStopped) + rowGap + compactStepsChipWidth('12')
+test('composer chip width budget catches stylesheet, base-rule, media-query, and specificity overflows and compares before clamping', () => {
+  const overflowsAt320 = (overrides: StylesheetOverrides & { pointer?: 'coarse' | 'fine' }) => {
+    const { rowWidth, rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({
+      viewport: 320,
+      ...overrides,
+    })
+    return durationChipWidth(de.skills.durationUntilStopped) + rowGap + compactStepsChipWidth('12') > Math.min(238, rowWidth)
   }
 
-  // Raising padding-inline or inner gap on .le-composer-active-actions .le-chip overflows 320 px.
-  const widerPadding = skills.replace('padding-inline: var(--space-2);', 'padding-inline: var(--space-3);')
-  expect(widerPadding).not.toBe(skills)
-  expect(totalAt320(widerPadding)).toBeGreaterThan(238)
+  // Baseline fits at 320 px under both coarse and fine pointer profiles.
+  expect(overflowsAt320({ pointer: 'coarse' })).toBe(false)
+  expect(overflowsAt320({ pointer: 'fine' })).toBe(false)
 
-  const widerChipGap = skills.replace(
+  // Direct phone-rule padding and gap growth overflows 320 px.
+  const widerPadding = DEFAULT_SKILLS_CSS.replace('padding-inline: var(--space-2);', 'padding-inline: var(--space-3);')
+  expect(widerPadding).not.toBe(DEFAULT_SKILLS_CSS)
+  expect(overflowsAt320({ skills: widerPadding })).toBe(true)
+
+  const widerChipGap = DEFAULT_SKILLS_CSS.replace(
     /(\.le-composer-active-actions \.le-chip\s*\{[^}]*)gap: var\(--space-1\);/u,
     '$1gap: var(--space-2);',
   )
-  expect(widerChipGap).not.toBe(skills)
-  expect(totalAt320(widerChipGap)).toBeGreaterThan(238)
+  expect(widerChipGap).not.toBe(DEFAULT_SKILLS_CSS)
+  expect(overflowsAt320({ skills: widerChipGap })).toBe(true)
 
-  const widerRowGap = skills.replace(
+  const widerRowGap = DEFAULT_SKILLS_CSS.replace(
     /(\.le-composer-active-actions\s*\{[^}]*)gap: var\(--space-1\);/u,
     '$1gap: var(--space-2);',
   )
-  expect(widerRowGap).not.toBe(skills)
-  expect(totalAt320(widerRowGap)).toBeGreaterThan(238)
+  expect(widerRowGap).not.toBe(DEFAULT_SKILLS_CSS)
+  expect(overflowsAt320({ skills: widerRowGap })).toBe(true)
 
-  const widerShortGap = skills.replace(
+  const widerShortGap = DEFAULT_SKILLS_CSS.replace(
     /(\.le-composer-active-actions \.le-steps-short\s*\{[^}]*)gap: var\(--space-1\);/u,
     '$1gap: var(--space-2);',
   )
-  expect(widerShortGap).not.toBe(skills)
-  expect(totalAt320(widerShortGap)).toBeGreaterThan(238)
+  expect(widerShortGap).not.toBe(DEFAULT_SKILLS_CSS)
+  expect(overflowsAt320({ skills: widerShortGap })).toBe(true)
 
   // Dropping the phone rule falls back to .le-chip--quiet padding and .le-chip gap, overflowing 320 px.
-  const withoutPhoneChipRule = skills.replace(/\.le-composer-active-actions \.le-chip\s*\{[^}]*\}/u, '')
-  expect(withoutPhoneChipRule).not.toBe(skills)
-  expect(totalAt320(withoutPhoneChipRule)).toBeGreaterThan(238)
+  const withoutPhoneChipRule = DEFAULT_SKILLS_CSS.replace(/\.le-composer-active-actions \.le-chip\s*\{[^}]*\}/u, '')
+  expect(withoutPhoneChipRule).not.toBe(DEFAULT_SKILLS_CSS)
+  expect(overflowsAt320({ skills: withoutPhoneChipRule })).toBe(true)
+
+  // Changed base rules: chip border/!important padding in ds.css, later base rule in composer-skills.css,
+  // container padding in composer-skills.css or ds-app.css, and token growth in tokens.css.
+  const widerBaseBorder = DEFAULT_DS_CSS.replace(
+    /(\.le-chip \{[^}]*)border: 1px solid var\(--control-border\);/u,
+    '$1border: 2px solid var(--control-border);',
+  )
+  expect(widerBaseBorder).not.toBe(DEFAULT_DS_CSS)
+  expect(overflowsAt320({ ds: widerBaseBorder })).toBe(true)
+
+  const importantBasePadding = DEFAULT_DS_CSS.replace(
+    /(\.le-chip--quiet \{[^}]*)padding: var\(--space-1\) var\(--space-3\);/u,
+    '$1padding: var(--space-1) var(--space-3) !important;',
+  )
+  expect(importantBasePadding).not.toBe(DEFAULT_DS_CSS)
+  expect(overflowsAt320({ ds: importantBasePadding })).toBe(true)
+
+  expect(overflowsAt320({
+    skills: `${DEFAULT_SKILLS_CSS}\n.le-composer-active .le-chip { padding-inline: var(--space-3); }`,
+  })).toBe(true)
+
+  const widerSelectionPadding = DEFAULT_SKILLS_CSS.replace(
+    /(\.le-composer-selection\s*\{[^}]*)padding: var\(--space-3\) var\(--space-4\) 0;/u,
+    '$1padding: var(--space-3) var(--space-5) 0;',
+  )
+  expect(widerSelectionPadding).not.toBe(DEFAULT_SKILLS_CSS)
+  expect(overflowsAt320({ skills: widerSelectionPadding })).toBe(true)
+
+  const widerComposerPadding = DEFAULT_DS_APP_CSS.replace(
+    '.le-chat-composer { width: 100%; max-width: var(--chat-width); box-sizing: border-box; align-self: center; padding: var(--space-3) var(--space-5); }',
+    '.le-chat-composer { width: 100%; max-width: var(--chat-width); box-sizing: border-box; align-self: center; padding: var(--space-3) var(--space-6); }',
+  )
+  expect(widerComposerPadding).not.toBe(DEFAULT_DS_APP_CSS)
+  expect(overflowsAt320({ dsApp: widerComposerPadding })).toBe(true)
+
+  const widerSpaceToken = DEFAULT_TOKENS_CSS.replace('--space-2: 8px;', '--space-2: 10px;')
+  expect(widerSpaceToken).not.toBe(DEFAULT_TOKENS_CSS)
+  expect(overflowsAt320({ tokens: widerSpaceToken })).toBe(true)
+
+  // Later media queries in Level 3, Level 4 range, rem, compound, comma-list, coarse-pointer, and nested forms.
+  for (const mediaHeader of [
+    '@media (max-width: 374px)',
+    '@media (width <= 639px)',
+    '@media (max-width: 40rem)',
+    '@media screen and (min-width: 300px) and (max-width: 639px)',
+    '@media (max-width: 639px), (pointer: coarse)',
+    '@media (pointer: coarse)',
+    '@media not (min-width: 640px)',
+  ]) {
+    expect(overflowsAt320({
+      pointer: 'coarse',
+      skills: `${DEFAULT_SKILLS_CSS}\n${mediaHeader} { .le-composer-active-actions .le-chip { padding-inline: var(--space-3); } }`,
+    })).toBe(true)
+  }
+
+  expect(overflowsAt320({
+    pointer: 'coarse',
+    skills: `${DEFAULT_SKILLS_CSS}\n@media (max-width: 639px) { @media (pointer: coarse) { .le-composer-active-actions .le-chip { padding-inline: var(--space-3); } } }`,
+  })).toBe(true)
+
+  // Non-matching media queries do not trigger false overflows at 320 px.
+  expect(overflowsAt320({
+    pointer: 'coarse',
+    skills: `${DEFAULT_SKILLS_CSS}\n@media (min-width: 640px) { .le-composer-active-actions .le-chip { padding-inline: var(--space-6); } }`,
+  })).toBe(false)
+  expect(overflowsAt320({
+    pointer: 'coarse',
+    skills: `${DEFAULT_SKILLS_CSS}\n@media (pointer: fine) { .le-composer-active-actions .le-chip { padding-inline: var(--space-6); } }`,
+  })).toBe(false)
+
+  expect(overflowsAt320({
+    pointer: 'coarse',
+    dsApp: `${DEFAULT_DS_APP_CSS}\n@media (pointer: coarse) { .le-composer .le-chip { min-width: 100px; } }`,
+  })).toBe(true)
+
+  // More specific selectors — including earlier in the same file, in an earlier stylesheet,
+  // with unlisted tag/ancestor/attribute selectors, and targeting only one of the two chips.
+  expect(overflowsAt320({
+    skills: `.le-composer-active-actions .le-chip.le-chip--quiet { padding-inline: var(--space-3); }\n${DEFAULT_SKILLS_CSS}`,
+  })).toBe(true)
+
+  expect(overflowsAt320({
+    ds: `${DEFAULT_DS_CSS}\n.le-composer .le-chip.le-chip--quiet { padding-inline: var(--space-3); }`,
+  })).toBe(true)
+
+  expect(overflowsAt320({
+    skills: `.le-composer-active-actions button.le-chip { padding-inline: var(--space-3); }\n${DEFAULT_SKILLS_CSS}`,
+  })).toBe(true)
+
+  expect(overflowsAt320({
+    skills: `${DEFAULT_SKILLS_CSS}\n.le-composer-active-actions .le-menu-anchor .le-chip { padding-inline: var(--space-4); }`,
+  })).toBe(true)
+
+  expect(overflowsAt320({
+    skills: `${DEFAULT_SKILLS_CSS}\n.le-composer-active-actions .le-chip[aria-label] { padding-inline: var(--space-4); }`,
+  })).toBe(true)
+
+  // Unsupported @media features, @container queries, and non-px computed spacing fail loudly instead of silently passing.
+  expect(() => readCompactBannerGeometry({
+    viewport: 320,
+    skills: `${DEFAULT_SKILLS_CSS}\n@media (aspect-ratio: 1/1) { .le-composer-active-actions .le-chip { padding-inline: var(--space-4); } }`,
+  })).toThrow(/Unsupported @media/u)
+
+  expect(() => readCompactBannerGeometry({
+    viewport: 320,
+    skills: `${DEFAULT_SKILLS_CSS}\n@container (max-width: 400px) { .le-composer-active-actions .le-chip { padding-inline: var(--space-4); } }`,
+  })).toThrow(/Unsupported @container/u)
+
+  expect(() => readCompactBannerGeometry({
+    viewport: 320,
+    skills: `${DEFAULT_SKILLS_CSS}\n@media (max-width: 639px) { .le-composer-active-actions .le-chip { padding-inline: 10%; } }`,
+  })).toThrow(/Expected resolved px value/u)
 
   // Shrinking chip padding drops the unclamped computed width below the measured floor and 64 px
   // baseline, while the clamped width still keeps the measured floor.
-  const zeroPadding = skills.replace('padding-inline: var(--space-2);', 'padding-inline: 0;')
+  const zeroPadding = DEFAULT_SKILLS_CSS.replace('padding-inline: var(--space-2);', 'padding-inline: 0;')
   const narrowed = readCompactBannerGeometry({ viewport: 320, skills: zeroPadding })
   expect(narrowed.computedStepsChipWidth('12')).toBeLessThan(TWO_DIGIT_STEPS_MEASURED_PX)
   expect(narrowed.computedStepsChipWidth('12') + narrowed.rowGap).toBeLessThan(64)
