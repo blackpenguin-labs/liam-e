@@ -120,43 +120,52 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             generation = previous.connector_generation if previous else 0
             checkpoint = None
             known_deferred = previous.connector_deferred_threads if previous.connector_verified else []
+            # Filled when a connector answer of this poll leaves an entry out, also by a read that
+            # then fails and returns no page.
+            left_out: list[bool] = []
             try:
-                async with connector_mailbox.bound_mailbox(account, cursor=verified_cursor, generation=generation, observed=previous, bootstrap=True, check_after=True) as (binding, progress):
-                    first_import = not progress
-                    tracked = set() if first_import else initial_deferred
-                    label_jobs = await mail_job.connector_label_checks(account.id) if proof else []
-                    pending_labels = None
-                    if proof and label_jobs:
-                        uncertain_uids = await mail_job.uncertain_connector_label_uids(account.id, proof[0])
-                        pending_labels = sync_connector.PendingLabelChecks(label_jobs, proof[0], uncertain_uids)
+                with sync_connector.noting_left_out(left_out):
+                    async with connector_mailbox.bound_mailbox(account, cursor=verified_cursor, generation=generation, observed=previous, bootstrap=True, check_after=True) as (binding, progress):
+                        first_import = not progress
+                        tracked = set() if first_import else initial_deferred
+                        label_jobs = await mail_job.connector_label_checks(account.id) if proof else []
+                        pending_labels = None
+                        if proof and label_jobs:
+                            uncertain_uids = await mail_job.uncertain_connector_label_uids(account.id, proof[0])
+                            pending_labels = sync_connector.PendingLabelChecks(label_jobs, proof[0], uncertain_uids)
 
-                    async def save_checkpoint(current):
-                        nonlocal checkpoint
-                        if not progress.startswith("initial:"):
-                            if not (known_deferred or current.restored_members or label_jobs):
-                                return
-                            current = deepcopy(current)
-                        moved_out = set(current.moved_out)
-                        kept, deferred = await _refine_connector_changes(
-                            account, current, known_deferred, options,
-                            initial_deferred=tracked, defer_probes=True, pending_labels=pending_labels)
-                        await connector_mailbox.verify_bound_mailbox(account, binding, generation=generation, observed=previous)
-                        held = moved_out.difference(kept.moved_out)
+                        async def save_checkpoint(current):
+                            nonlocal checkpoint
+                            if not progress.startswith("initial:"):
+                                if not (known_deferred or current.restored_members or label_jobs):
+                                    return
+                                current = deepcopy(current)
+                            moved_out = set(current.moved_out)
+                            kept, deferred = await _refine_connector_changes(
+                                account, current, known_deferred, options,
+                                initial_deferred=tracked, defer_probes=True, pending_labels=pending_labels)
+                            await connector_mailbox.verify_bound_mailbox(account, binding, generation=generation, observed=previous)
+                            held = moved_out.difference(kept.moved_out)
+                            if pending_labels is not None:
+                                held.difference_update(pending_labels.protected_uids)
+                            checkpoint = kept, deferred, held
+
+                        changes, deferred = await _connector_changes(account, progress, known_deferred, options,
+                            initial_deferred=tracked, first_import=first_import, checkpoint_delta=save_checkpoint,
+                            pending_labels=pending_labels)
                         if pending_labels is not None:
-                            held.difference_update(pending_labels.protected_uids)
-                        checkpoint = kept, deferred, held
-
-                    changes, deferred = await _connector_changes(account, progress, known_deferred, options,
-                        initial_deferred=tracked, first_import=first_import, checkpoint_delta=save_checkpoint,
-                        pending_labels=pending_labels)
-                    if pending_labels is not None:
-                        checks = pending_labels.results()
+                            checks = pending_labels.results()
             except (connector_throttle.RateLimited, httpx.HTTPStatusError) as error:
                 if checkpoint is None or (isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (429, 503)):
                     raise
                 # The independently verified delta does not depend on the throttled probes.
                 changes, deferred, deferred_label_uids = checkpoint
                 checks = []
+            if left_out:
+                # An answer of this poll left an entry out, possibly after the checkpoint was
+                # taken. The checkpoint is then no complete result either: it is published as the
+                # incomplete page it belongs to.
+                changes.incomplete = True
             stored_progress = connector_mailbox.encode(binding, changes.cursor)
         elif is_connector:
             progress = previous.connector_cursor or cursor
@@ -177,11 +186,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             # mail, so this page only adds or updates the mail it could use: nothing is removed,
             # moved or archived, a rebuild deletes nothing, and the scan position stays as it was.
             logger.warning("Sync page incomplete: an entry had no usable provider ID")
-            # A mail whose stored row sits in the trash is not brought back either: nothing is
-            # done for it, and its row is neither moved nor merged.
             changes.keep_additions()
-            changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in native_moves]
-            native_moves = {}
             checks, deferred_label_uids = [], set()
             if is_connector:
                 deferred = known_deferred if verified else previous.connector_deferred_threads
@@ -264,6 +269,16 @@ async def _sync_account(account: MailAccount) -> SyncResult:
 
 async def _check_native_returns(account, changes):
     uids = {row["provider_uid"] for row in changes.upserts}
+    if changes.incomplete:
+        # An incomplete page brings no mail back from the trash, so it asks the provider for no
+        # confirmation: a failing answer would cost the page its usable mail. A mail whose stored
+        # row sits in the trash is left out, and its row is neither moved nor merged. Gmail's ID
+        # follows its mail, so `_apply_page` leaves such a mail out by the row it finds.
+        if account.provider != providers.GOOGLE:
+            origins = await message_access.trash_origins(account.id, uids,
+                imap_validity=None if account.provider == providers.MICROSOFT else changes.cursor.partition(":")[0])
+            changes.upserts = [row for row in changes.upserts if row["provider_uid"] not in origins]
+        return {}
     if account.provider == providers.GOOGLE:
         candidates = await message_access.trash_conflicts(account.id, uids, changes.moved_out)
         if candidates:
@@ -329,7 +344,11 @@ async def _refine_connector_changes(
     if pending_labels is not None:
         sync_connector.exclude_label_observations(changes, pending_labels.protected_uids)
         candidates = {uid: thread for uid, thread in candidates.items() if uid not in pending_labels.protected_uids}
-    if candidates or pending_labels is not None:
+    if changes.incomplete:
+        # An incomplete page settles no trash conflict and asks for no point read: a failing one
+        # would cost the page its usable mail. The conflicting mail is left out.
+        sync_connector.exclude_label_observations(changes, set(candidates))
+    elif candidates or pending_labels is not None:
         await sync_connector.confirm_trash_conflicts(
             account, changes, candidates, pending=pending_labels, defer_probes=defer_probes)
     remaining = list(dict.fromkeys([*pending[retry_count:], *changes.deferred_threads]))

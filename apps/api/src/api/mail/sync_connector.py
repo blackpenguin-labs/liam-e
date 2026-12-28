@@ -31,7 +31,7 @@ from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Rerea
 logger = logging.getLogger(__name__)
 
 # The page of changes a connector answer is being parsed for. The places where such an answer
-# enters (`_thread_page`, `_member_labels`, `_indexed_message`) mark it incomplete when they leave
+# enters (`_thread_page`, `_indexed_message`) mark it incomplete when they leave
 # out an entry whose ID cannot be used (`_left_out`). Empty for the history import and the body
 # re-read, which only add.
 _page: ContextVar[SyncChanges | None] = ContextVar("connector_sync_page", default=None)
@@ -46,11 +46,29 @@ def _parsing_for(changes: SyncChanges):
         _page.reset(token)
 
 
+# Whether any answer of the running poll left an entry out (`noting_left_out`). Unlike the page,
+# this outlives a read that fails after the entry was seen.
+_poll: ContextVar[list[bool] | None] = ContextVar("connector_sync_poll", default=None)
+
+
+@contextmanager
+def noting_left_out(seen: list[bool]):
+    """Collect in ``seen`` whether a connector answer parsed inside left an entry out, also when
+    the read that parsed it fails afterwards and returns no page. It stays empty until one does."""
+    token = _poll.set(seen)
+    try:
+        yield seen
+    finally:
+        _poll.reset(token)
+
+
 def _left_out() -> None:
     """An entry of the answer being parsed was left out because its ID cannot be used: the page it
     is parsed for is incomplete (`SyncChanges.incomplete`)."""
     if (changes := _page.get()) is not None:
         changes.incomplete = True
+    if (seen := _poll.get()) is not None:
+        seen.append(True)
     logger.warning("Connector answer: entry skipped, no usable provider ID")
 
 
@@ -70,9 +88,17 @@ async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
     # text, or text the database refuses) only skips its entry, before the thread is read,
     # compared or stored.
     usable = [row for row in threads if isinstance(row, dict) and usable_id(row.get("id"))]
-    if len(usable) < len(threads):
+    # A listed member is checked here as well, before its thread is read in full: that read may
+    # fail or return nothing, and the listing would then pass for complete.
+    if len(usable) < len(threads) or not all(_usable_members(row) for row in usable):
         _left_out()
     return usable, token
+
+
+def _usable_members(thread: dict) -> bool:
+    """Whether every member a listing names for a thread has an ID a query can carry."""
+    rows = thread.get("messages")
+    return not isinstance(rows, list) or all(isinstance(row, dict) and usable_id(row.get("id")) for row in rows)
 
 
 async def _search(provider: str, query: str) -> list[dict[str, Any]]:
@@ -467,8 +493,13 @@ async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str,
             else:
                 fallback[uid] = message.thread_id
         if fallback:
-            unread = {thread["id"] for thread in await _search(account.provider, "is:unread in:inbox newer_than:14d")}
-            changes.read_updates.update({uid: thread_id not in unread for uid, thread_id in fallback.items()})
+            with _parsing_for(SyncChanges()) as search:
+                unread = {thread["id"] for thread in await _search(account.provider, "is:unread in:inbox newer_than:14d")}
+            changes.incomplete = changes.incomplete or search.incomplete
+            # A search that left an entry out names its unread threads but proves no other thread
+            # read: the left-out entry may be one of them, and its mail keeps the stored state.
+            changes.read_updates.update({uid: thread_id not in unread for uid, thread_id in fallback.items()
+                                         if thread_id in unread or not search.incomplete})
 
 
 def _indexed_message(row, thread_id, max_body_chars):
@@ -490,9 +521,9 @@ def _member_labels(thread: dict) -> dict[str, Any] | None:
         return {}
     if not isinstance(rows, list):
         return None
-    if not all(isinstance(row, dict) and usable_id(row.get("id")) for row in rows):
+    if not _usable_members(thread):
         # A member without an ID that a query can carry: the list says nothing about its thread.
-        _left_out()
+        # `_thread_page` marked the page incomplete when it parsed the listing.
         return None
     return {row["id"]: row.get("labelIds") for row in rows}
 

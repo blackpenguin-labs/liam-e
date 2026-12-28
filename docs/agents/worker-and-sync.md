@@ -75,9 +75,9 @@ request, bound in a query or stored:
   message answer, before an HTML part is asked for under it (`sync_gmail._usable`).
 - Graph: the message id of a delta entry, a removal included (`sync_graph._delta`).
 - IMAP: a token of the UID search answer that is no UID (`sync_imap._fetch`).
-- Studio connector: the thread id of a listed thread (`_thread_page`), the message id of a member
-  in a thread answer (`_indexed_message`) and of a listed member (`_member_labels`, whose list
-  then counts as unknown).
+- Studio connector: the thread id of a listed thread and the message id of a listed member, both
+  before the thread is read in full (`_thread_page`; the member list then counts as unknown), and
+  the message id of a member in a thread answer (`_indexed_message`).
 
 One rule applies to the page such an entry was on (`SyncChanges.incomplete`, applied in
 `sync._sync_account` and `sync._apply_page`). The left-out entry may have named any stored mail,
@@ -91,9 +91,18 @@ the inbox is left out of it, and its row is neither moved nor merged with a copy
 the Studio connector a mail held in any other folder (`mail_message.held_uids`; the label
 reconciliation is not run), for Graph and IMAP a mail the app moved to the trash (the native
 trash reconciliation is not run), and for IMAP a mail whose row a `\Deleted` flag hides (the row
-is not restored). A rebuild after a new IMAP UIDVALIDITY that lists a UID an inbox row of the
-old generation also carries leaves that row as it is and does not store the delivery; a log line
-counts such deliveries, and the rebuild of the first complete answer stores them.
+is not restored). The page asks the provider for no confirmation of such a mail either (Gmail's
+label read, the Graph and IMAP inbox check, the connector's point read for a trash conflict), so
+a failing confirmation cannot stop the usable mail from being saved. A rebuild after a new IMAP
+UIDVALIDITY that lists a UID an inbox row of the old generation also carries leaves that row as
+it is and does not store the delivery; a log line counts such deliveries, and the rebuild of the
+first complete answer stores them.
+
+Two connector cases follow from the same rule. A search for unread threads that left an entry out
+marks no stored mail read: it names its unread threads and proves nothing about the others. And a
+verified poll that falls back to its checkpoint after a throttled read publishes that checkpoint
+as an incomplete page when any answer of the poll left an entry out, also an answer read after
+the checkpoint was taken (`sync_connector.noting_left_out`).
 
 The next poll therefore reads the same page again, and what that page reported beyond additions
 is applied once the answer can be used whole. While the provider keeps returning the unusable
