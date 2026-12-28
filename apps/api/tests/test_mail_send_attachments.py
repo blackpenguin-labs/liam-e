@@ -208,15 +208,43 @@ async def test_accepted_send_stays_sent_when_the_client_raises_while_it_shuts_do
     assert paths[-1].endswith("/send" if provider == "google" or route == "draft" else "/sendMail")
 
 
-@pytest.mark.parametrize("provider", ["google", "microsoft"])
-async def test_refused_send_still_raises_when_the_client_fails_to_shut_down(monkeypatch, provider):
-    """Without an acceptance a shutdown error is not swallowed, and never reads as sent."""
-    client = httpx.AsyncClient(transport=FailingShutdown(lambda request: httpx.Response(400)), base_url="https://mail.example.org")
+@pytest.mark.parametrize("provider,route", [("google", "direct"), ("microsoft", "direct"), ("microsoft", "draft")])
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("no status line"), httpx.RemoteProtocolError("peer closed"), 503])
+async def test_lost_submit_answer_stays_unconfirmed_when_the_client_fails_to_shut_down(monkeypatch, provider, route, failure):
+    """The shutdown error must not replace the unknown outcome with a definite failure."""
+    def handle(request):
+        if request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft-1"})
+        if request.url.path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": []})
+        if request.method == "PATCH":
+            return httpx.Response(200, json={})
+        if isinstance(failure, int):
+            return httpx.Response(failure)
+        raise failure
+
+    transport = FailingShutdown(handle)
+    client = httpx.AsyncClient(transport=transport, base_url="https://mail.example.org")
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
-    with pytest.raises((httpx.HTTPStatusError, RuntimeError)):
+    reply_to = original(id="orig") if route == "draft" else None
+    with pytest.raises(send.SendUnconfirmed):
+        await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                subject="Hallo", body="Text", credentials={}, reply_to=reply_to)
+    assert transport.closes == 1
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_refused_send_keeps_its_refusal_when_the_client_fails_to_shut_down(monkeypatch, provider):
+    """The refusal is the send's outcome; the shutdown error neither replaces it nor reads as sent."""
+    transport = FailingShutdown(lambda request: httpx.Response(400))
+    client = httpx.AsyncClient(transport=transport, base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    with pytest.raises(httpx.HTTPStatusError):
         await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
                                 subject="Hallo", body="Text", credentials={})
+    assert transport.closes == 1
 
 
 class StalledBody(httpx.AsyncByteStream):

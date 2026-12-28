@@ -995,6 +995,47 @@ async def test_confirm_mailto_unknown_send_outcome_is_unconfirmed_not_failed(sto
     archive.assert_not_awaited()
 
 
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_confirm_mailto_lost_send_answer_with_shutdown_error_is_unconfirmed(fake_store, store, monkeypatch, provider):
+    """The submit answer is lost and the client then fails to close: still an unknown outcome."""
+    import httpx
+
+    from api.mail import newsletters, service
+
+    class FailingShutdown(httpx.MockTransport):
+        closes = 0
+
+        async def aclose(self):
+            self.closes += 1
+            raise RuntimeError("shutdown failed")
+
+    def lose_answer(request):
+        raise httpx.ReadTimeout("no status line")
+
+    transport = FailingShutdown(lose_answer)
+    client = httpx.AsyncClient(transport=transport, base_url="https://mail.example.org")
+    monkeypatch.setattr(newsletters.send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    account = await fake_store.create_account(provider=provider, auth_type="oauth2", email_address="work@example.org")
+    address = "weekly@example.org"
+    target = "mailto:leave@example.org"
+    sender_id = f"{account.id}|{address}"
+    sender = newsletters.NewsletterSender(sender_id, account.id, address, "Weekly", 1, 0, None, "mailto", target)
+    monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
+    archive = AsyncMock()
+    monkeypatch.setattr(newsletters.actions, "apply_action", archive)
+    item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
+    card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
+    stored = await proposals.confirm(card.id, selected_ids=[sender_id])
+    assert transport.closes == 1
+    attempt, = fake_store.attempts.values()
+    problem, = proposals.proposal_view(stored).result.failed
+    assert (problem.code, problem.outcome) == ("interrupted", "unconfirmed")
+    assert (stored.proposal_status, attempt.outcome) == ("partial", "pending")
+    archive.assert_not_awaited()
+
+
 @pytest.mark.parametrize("method,failed", [("link", False), ("mailto", False), ("mailto", True)])
 async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake_store, monkeypatch, caplog, method, failed):
     from api.mail import newsletters
