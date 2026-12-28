@@ -1,6 +1,6 @@
 // i18n-exempt: synthetic API fixtures, model IDs and test labels.
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
 import { createQueryClient } from '../api/queryClient'
@@ -114,6 +114,7 @@ const posts = () => requests.filter(request => request.method === 'POST').map(({
 
 afterEach(() => {
   cleanup()
+  onlineManager.setOnline(true)
   globalThis.fetch = original
   api.setConfig(config)
 })
@@ -553,6 +554,66 @@ test('a replacement settings read that never settles times out so retry and turn
   expect(await toggle('dictation')).toBeTruthy()
   expect(reads).toBe(3)
   expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(2)
+})
+
+test('when the browser is considered offline with an empty cache, the paused read still offers Retry and recovers', async () => {
+  let reads = 0
+  const respond = (request: RecordedRequest) => {
+    if (request.method !== 'GET' || !request.path.endsWith('/settings/audio')) return undefined
+    reads += 1
+    if (reads === 1) return refused(503, 'audio_settings_unavailable')
+    return Response.json(checked({ revision: 2 }))
+  }
+  onlineManager.setOnline(false)
+  const { client } = setup({ respond, reuse: createQueryClient() })
+  const key = audioSettingsQuery().queryKey
+
+  // The read is paused while offline, yet the page never stays stuck on loading without Retry.
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(screen.queryByText(de.audioSettings.loading)).toBeNull()
+  expect(client.getQueryState(key)?.fetchStatus).toBe('paused')
+  expect(reads).toBe(0)
+  expect(screen.getByRole('button', { name: de.audioSettings.turnOffAll })).toBeTruthy()
+
+  // Clicking Retry while still offline tries once; if that fails, Retry stays offered.
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  await waitFor(() => expect(reads).toBe(1))
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(screen.getByRole('button', { name: de.chat.retry })).toBeTruthy()
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
+
+  // Clicking Retry again while still offline (e.g. local server reachable despite stale offline flag) loads.
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  expect(await toggle('dictation')).toBeTruthy()
+  expect(reads).toBe(2)
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(2)
+})
+
+test('when offline with a paused read, „Audio ausschalten“ completes without hanging on a paused refetch', async () => {
+  let reads = 0
+  const respond = (request: RecordedRequest) => {
+    if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+      reads += 1
+      return Response.json(checked({ revision: 3 }))
+    }
+    return undefined
+  }
+  onlineManager.setOnline(false)
+  const { client } = setup({ respond, reuse: createQueryClient() })
+  const key = audioSettingsQuery().queryKey
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(client.getQueryState(key)?.fetchStatus).toBe('paused')
+
+  fireEvent.click(screen.getByRole('button', { name: de.audioSettings.turnOffAll }))
+  expect(await screen.findByText(de.audioSettings.turnedOffAll)).toBeTruthy()
+  expect(reads).toBe(0)
+  expect(posts()).toEqual(['voice_mode', 'dictation', 'read_aloud'].map(feature => ({ method: 'POST', path: '/api/v1/settings/audio/disable', body: { feature } })))
+  expect(isDisabled(screen.getByRole('button', { name: de.audioSettings.turnOffAll }))).toBe(false)
+
+  // Once the browser comes back online, the settings load cleanly.
+  onlineManager.setOnline(true)
+  expect(await toggle('dictation')).toBeTruthy()
+  expect(reads).toBe(1)
 })
 
 test('a late disable response after unmount updates the cache without starting a settings read', async () => {

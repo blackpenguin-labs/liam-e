@@ -1,5 +1,5 @@
 // i18n-exempt: API error codes, feature keys, query keys and CSS classes.
-import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
+import { onlineManager, replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import type { ProbeOut, UploadLimitOut } from '../api/generated/types.gen'
 import { apiErrorMessage, errorCode } from '../api/unwrap'
@@ -120,25 +120,49 @@ export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }
   const { texts, locale } = useI18n()
   const t = texts.audioSettings
   const client = useQueryClient()
-  const query = useQuery({
+  const readOptions = {
     ...audioSettingsQuery(readTimeoutMs),
     // Every read merges against the cached revision and confirmed turn-offs, so a stale read
     // cannot overwrite a newer state and `settle` does not have to cancel an in-flight read.
-    structuralSharing: (prev, next) =>
+    structuralSharing: (prev: unknown, next: unknown) =>
       next === undefined
         ? next
         : replaceEqualDeep(prev, mergeAudioSettings(client, prev as AudioSettingsOut | undefined, next as AudioSettingsOut)),
-  })
+  }
+  const query = useQuery(readOptions)
   // The server never has this query; render its loading state until hydration is done (#223).
   const hydrated = useHydrated()
   const [busy, setBusy] = useState<AudioFeature | 'all' | null>(null)
   const [outcome, setOutcome] = useState<Outcome>()
   const lock = useRef(false)
+  const retrying = useRef(false)
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
+
+  const retryRead = async () => {
+    if (retrying.current || query.isFetching) return
+    retrying.current = true
+    try {
+      if (query.isPaused || !onlineManager.isOnline()) {
+        if (query.isPaused) await client.cancelQueries({ queryKey: readOptions.queryKey, exact: true }, { revert: true })
+        if (!mounted.current) return
+        await client.fetchQuery({ ...readOptions, networkMode: 'always', staleTime: 0 }).catch(() => undefined)
+        return
+      }
+      await query.refetch()
+    } finally {
+      retrying.current = false
+    }
+  }
+
+  const refreshAfterDisable = async (cancelRefetch: boolean) => {
+    // A paused refetch never settles while offline, which would leave `busy` and `lock` stuck.
+    if (!mounted.current || !onlineManager.isOnline()) return
+    await query.refetch({ cancelRefetch })
+  }
 
   const settle = (next: AudioSettingsOut) => {
     const { queryKey } = audioSettingsQuery()
@@ -189,7 +213,7 @@ export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }
   const disable = (feature: AudioFeature) => run(feature, async () => {
     let cancelRefetch = true
     try { cancelRefetch = await markOff(feature, await disableAudioFeature(feature)) }
-    finally { if (mounted.current) await query.refetch({ cancelRefetch }) }
+    finally { await refreshAfterDisable(cancelRefetch) }
     return t.turnedOff(label(feature))
   })
   const disableAll = () => run('all', async () => {
@@ -201,7 +225,7 @@ export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }
         ran = true
         fresh = fresh || current
       }
-    } finally { if (mounted.current) await query.refetch({ cancelRefetch: !ran || fresh }) }
+    } finally { await refreshAfterDisable(!ran || fresh) }
     return t.turnedOffAll
   })
   const enable = (feature: AudioFeature, revision: number) => run(feature, async () => {
@@ -209,7 +233,7 @@ export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }
     return t.turnedOn(label(feature))
   })
 
-  const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void query.refetch() } } : undefined}>{outcome.text}</Notice>
+  const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void retryRead() } } : undefined}>{outcome.text}</Notice>
   const header = <>
     <h2 id="le-audio-title" className="heading">{t.title}</h2>
     <p className="le-access-description">{providerText(t.description, t.descriptionFor, provider)}</p>
@@ -218,10 +242,10 @@ export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }
   if (!hydrated || !query.data) {
     return <section className="le-access" aria-labelledby="le-audio-title">
       {header}
-      {!hydrated || query.isPending
+      {!hydrated || query.isLoading
         ? <><p role="status">{t.loading}</p><div className="le-access-placeholder" aria-hidden="true" /></>
         : <>
-            <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{identityUnconfirmed(query.error) ? texts.errors.caller_identity_unavailable : t.errorUnavailable}</Notice>
+            <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void retryRead() } }}>{identityUnconfirmed(query.error) ? texts.errors.caller_identity_unavailable : t.errorUnavailable}</Notice>
             <div className="le-access-actions">
               <Tooltip content={t.turnOffAllTip}><Button variant="secondary" disabled={busy !== null} onClick={() => { void disableAll() }}>{t.turnOffAll}</Button></Tooltip>
             </div>
