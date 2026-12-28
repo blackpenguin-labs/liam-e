@@ -560,7 +560,7 @@ test('self-hosted settings show the account grant and revoke only the chosen cli
 })
 
 test('consent shows the server-bound destination and posts only the request reference and decision', async () => {
-  const { McpConsent } = await import('../routes/mcp-consent')
+  const { McpConsent } = await import('./McpConsent')
   api.setConfig({ baseUrl: 'https://api.example.test' })
   const before = window.location.hash
   window.location.hash = '#test-only'
