@@ -161,8 +161,9 @@ delete, the model supplies the ID and version from
 the listing.
 Every destination the discovery lists is usable on a rule: discovery is limited by the
 folder key only (`MAX_FOLDER_KEY_BYTES`), a listed folder path or label name of any length
-is accepted, and the stored display name is shortened to the shared bound
-(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) on save instead of being refused. A built-in folder
+is accepted, and a stored display name longer than the shared bound
+(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) is shortened to that length ending in an ellipsis (`…`)
+on save instead of being refused. A built-in folder
 from the list tool means its own action — the archive folder the archive action, the trash
 folder the trash action — while inbox and spam are refused with
 `provider_destination_not_movable`, not `rule_invalid`.
