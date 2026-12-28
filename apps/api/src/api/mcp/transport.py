@@ -176,6 +176,15 @@ def build_transport_security() -> TransportSecuritySettings:
     it, otherwise ``MCP_ALLOWED_HOSTS``), never the public app host. Allowed hosts come only from
     configuration and platform variables, never from request headers.
     """
+    from api.owner_access import selfhosted
+    from api.selfhost_auth import selfhost_binding
+
+    if selfhosted() and (owner := selfhost_binding()):
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[urlsplit(owner.origin).netloc],
+            allowed_origins=[owner.origin],
+        )
     allowed_hosts: list[str] = []
     allowed_origins: list[str] = []
     loopback = False
@@ -213,7 +222,7 @@ def build_transport_security() -> TransportSecuritySettings:
     )
 
 
-class _PrincipalRateLimiter:
+class PrincipalRateLimiter:
     """In-process sliding-window rate limiter keyed by verified principal."""
 
     def __init__(self, limit: int, window_seconds: float, *, max_principals: int = 1024) -> None:
@@ -270,7 +279,7 @@ class McpTransportApp:
         self._module_host_state = _platform_module_host()[1]
         self._security = TransportSecurityMiddleware(security_settings)
         self._max_body_bytes = max(1, max_body_bytes)
-        self._rate_limiter = _PrincipalRateLimiter(rate_limit_requests, rate_limit_window_seconds)
+        self._rate_limiter = PrincipalRateLimiter(rate_limit_requests, rate_limit_window_seconds)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":

@@ -1,12 +1,10 @@
 """Fail-closed integration boundary for verified external mail read grants.
 
-When ``MCP_STUDIO_OWNER`` is valid, :func:`get_read_access_verifier` returns
+In Studio, when ``MCP_STUDIO_OWNER`` is valid, :func:`get_read_access_verifier` returns
 :class:`~api.mcp.verifier.StudioMcpReadVerifier`; otherwise it falls back to
 :class:`DenyReadAccess` and rejects every request with 401.
 
-In the ``selfhosted`` deployment profile (#255) there is no Studio gateway to sign MCP clients in,
-so every agent path (``/api/mcp`` and ``/api/agent-read``) answers 401 before the switch is read,
-and the verifier is always ``DenyReadAccess``, whatever ``MCP_STUDIO_OWNER`` says.
+Self-hosted OAuth applies only to the native transport. The HTTP facade stays closed.
 """
 
 from dataclasses import dataclass
@@ -26,9 +24,9 @@ async def ensure_agent_access(*, path_group: PathGroup = "agent-read") -> None:
     """Fail closed unless the owner's outside-access switch is enabled.
 
     Reads the single-row switch on every call with no process-local cache so a change applies to
-    the next request across all instances. In the selfhosted profile every caller gets 401 first.
+    the next request across all instances.
     """
-    if deployment_env.deployment_profile == "selfhosted":
+    if deployment_env.deployment_profile == "selfhosted" and path_group != "mcp":
         _LOG.info("agent_access=refused path_group=%s profile=selfhosted", path_group)
         raise HTTPException(status_code=401, detail="unauthorized", headers={"Cache-Control": "no-store"})
     try:
@@ -65,10 +63,15 @@ class DenyReadAccess:
 
 
 def get_read_access_verifier() -> ReadAccessVerifier:
-    """Return ``StudioMcpReadVerifier`` when ``MCP_STUDIO_OWNER`` is valid, else fail closed."""
+    """Choose the profile's verifier only with a configured owner."""
     from api.mcp.verifier import StudioMcpReadVerifier, mcp_owner_binding
 
-    if deployment_env.deployment_profile == "selfhosted" or mcp_owner_binding() is None:
+    if deployment_env.deployment_profile == "selfhosted":
+        from api.mcp.oauth_grants import SelfhostMcpVerifier
+        from api.selfhost_auth import selfhost_binding
+
+        return SelfhostMcpVerifier() if selfhost_binding() else DenyReadAccess()
+    if mcp_owner_binding() is None:
         return DenyReadAccess()
     return StudioMcpReadVerifier()
 

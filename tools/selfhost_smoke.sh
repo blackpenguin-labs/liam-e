@@ -165,6 +165,23 @@ expect_sign_in "$base/api/health/ready" >/dev/null
 expect_sign_in -H 'X-Auth-Request-User: owner-test' -H 'X-Liam-Proxy-Secret: test-only-forged' \
   "$base/api/v1/mail/accounts" >/dev/null
 
+echo "== only MCP transport, discovery and the two public OAuth endpoints bypass sign-in"
+expect_api_refusal agent_access_disabled -X POST "$base/api/mcp"
+expect_api_refusal agent_access_disabled -X POST "$base/api/oauth/register"
+expect_api_refusal agent_access_disabled -X POST "$base/api/oauth/token"
+"${curl_tls[@]}" --fail "$base/.well-known/oauth-protected-resource/api/mcp" |
+  jq --exit-status --arg base "$base" '.resource == ($base + "/api/mcp") and .authorization_servers == [$base]' >/dev/null
+"${curl_tls[@]}" --fail "$base/.well-known/oauth-authorization-server" |
+  jq --exit-status --arg base "$base" '.issuer == $base and .authorization_endpoint == ($base + "/api/oauth/authorize")' >/dev/null
+for path in /api/agent-read/v1/mail/accounts /api/mcp/other /api/oauth/token/ /api/v1/settings/mcp/clients /mcp-consent; do
+  expect_sign_in "$base$path" >/dev/null
+done
+expect_sign_in -X POST "$base/api/oauth/authorize" >/dev/null
+request_path='/api/oauth/authorize?response_type=code&resource=https%3A%2F%2Flocalhost%2Fapi%2Fmcp'
+sign_in=$(expect_sign_in "$base$request_path")
+result=$(login_callback "$work/mcp.cookies" owner-test '{"email":"owner@example.org","email_verified":true,"groups":["app-test"]}')
+test "$result" = "302 $base$request_path" || die "MCP authorization parameters lost through sign-in"
+
 echo "== browser sign-in returns to the requested page"
 sign_in=$(expect_sign_in "$base$deep_link?q=signin-query-marker")
 test "$sign_in" = "$base/oauth2/sign_in?rd=%2Fmail%2Finbox" || die "unexpected deep-link sign-in redirect"

@@ -3,7 +3,9 @@ from contextlib import asynccontextmanager
 
 from api.mcp.access_log import install as install_access_log_filter
 from api.mcp.exposure import SelfhostAuthenticationMiddleware
-from api.mcp.transport import mount_mcp_transport
+from api.mcp.oauth import mount_oauth
+from api.mcp.transport import MCP_MOUNT_PATH, mount_mcp_transport
+from api.owner_access import selfhosted
 from api.websocket_log import install as install_websocket_log_filter
 from env.api import env as http_env
 from env.logging import env as logging_env
@@ -16,8 +18,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from mistralai_capabilities.fastapi.hooks import FastAPIHooks
 from mistralai_capabilities.fastapi.openapi import operation_id
 from mistralai_capabilities.fastapi.routing import create_api_router
+from starlette.types import Receive, Scope, Send
 from utils.logging import configure_logging
 from utils.telemetry import configure_telemetry, shutdown_telemetry
+
+
+class AppCORS(CORSMiddleware):
+    """The native self-hosted transport owns every method, including preflight OPTIONS."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if selfhosted() and scope.get("path") == MCP_MOUNT_PATH and scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
@@ -61,9 +74,10 @@ def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
     manager.configure(app)
     app.include_router(create_api_router("api.routers"))
     mcp_server = mount_mcp_transport(app)
+    mount_oauth(app)
     app.add_middleware(SelfhostAuthenticationMiddleware)
     app.add_middleware(
-        CORSMiddleware,
+        AppCORS,
         allow_origins=[http_env.cors_origin],
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],

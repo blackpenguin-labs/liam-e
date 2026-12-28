@@ -1210,7 +1210,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   ausschalten“ as a button. „Mailkonten für MCP“ follows on the same page: the accounts as `.le-check`
   boxes for the save bar, one notice on what a client reads, the steps under „Zugriff beenden“ in the
   open, and a closed disclosure „Was ein Client lesen kann“ in plain sentences. `/settings/mcp`
-  redirects here.
+  redirects here. Self-hosted installations with access on also show „Verbundene MCP-Clients“
+  with the client name, redirect host, client ID and „Zugriff entziehen“ (#683, approved 2026-12-28).
 - „Chat“ (`/settings/chat`) starts with „Mailkonten für den Chat freigeben“: the chat accounts as
   `.le-check` boxes for the save bar. „Freigaben“ follows: one switch per action kind the chat may
   carry out without a click (§9.2), grouped as „Mails“, „Ordner und Labels“, „Aufgaben“ and „Kalender“ with
@@ -1358,6 +1359,7 @@ and disclosure titles (`settings/sectionHeadings.test.tsx`). Dialogs are not lis
 | access | `/settings/access` | Mailkonten für MCP | Mail accounts for MCP |
 | access | `/settings/access` | Zugriff beenden | Ending access |
 | access | `/settings/access` | Was ein Client lesen kann | What a client can read |
+| access | `/settings/access` | Verbundene MCP-Clients | Connected MCP clients |
 
 ### 9.8 Preferences
 

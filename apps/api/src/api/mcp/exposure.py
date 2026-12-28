@@ -38,14 +38,14 @@ The owner binding plays no part here: a missing binding only stops turning acces
 audio owner routes.
 
 **Self-hosted profile (#253).** With ``DEPLOYMENT_PROFILE=selfhosted`` there is no gateway, no
-Users API and no outside agent access. :func:`selfhost_caller_policy` runs first and admits only the
+Users API and no agent access to /api/v1. :func:`selfhost_caller_policy` runs first and admits only the
 bound owner signed in through the trusted OIDC proxy (:func:`api.selfhost_auth.proxy_verdict`), on
 every ``/api/v1`` route including GETs and the turn-off operations. The ASGI middleware checks HTTP
 before FastAPI can read the body. CORS preflights and unsupported HEAD requests are handled by
 the CORS middleware and routing, respectively.
 
 - no valid proxy secret, or a missing, empty or repeated identity header: 401 ``unauthenticated``;
-- an ``x-api-key`` header: 403 ``agent_access_unavailable``;
+- an ``x-api-key`` or ``Authorization`` header: 403 ``agent_access_unavailable``;
 - another subject, or a missing or malformed ``SELFHOST_OWNER``: 403 ``owner_required``;
 - a write or a websocket without the bound browser origin: 403 ``origin_refused``.
 
@@ -142,6 +142,8 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "chat_task_settings_get",
         "calendar_settings_get",
         "mcp_settings_get",
+        "mcp_clients_list",
+        "mcp_consent_get",
         "chat_mail_reference_get",
         "mail_account_oauth_authorize",
         "mail_account_oauth_callback",
@@ -227,7 +229,7 @@ def selfhost_caller_policy(request: HTTPConnection) -> None:
     if verdict is ProxyVerdict.UNAUTHENTICATED:
         _LOG.warning("selfhost_caller=unauthenticated")
         raise HTTPException(status_code=401, detail="unauthenticated", headers=_NO_STORE)
-    if "x-api-key" in request.headers:
+    if "x-api-key" in request.headers or "authorization" in request.headers:
         _LOG.info("selfhost_caller=agent_refused")
         raise HTTPException(status_code=403, detail="agent_access_unavailable", headers=_NO_STORE)
     owner = owner_binding()

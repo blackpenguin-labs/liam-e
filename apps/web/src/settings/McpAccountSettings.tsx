@@ -15,11 +15,11 @@ function sameAccounts(a: string[], b: string[]) {
   return a.length === b.length && a.every(id => b.includes(id))
 }
 
-export function McpAccountSettings() {
-  return <SettingsSaveScope><McpAccountSettingsForm /></SettingsSaveScope>
+export function McpAccountSettings({ selfhosted = false }: { selfhosted?: boolean } = {}) {
+  return <SettingsSaveScope><McpAccountSettingsForm selfhosted={selfhosted} /></SettingsSaveScope>
 }
 
-function McpAccountSettingsForm() {
+function McpAccountSettingsForm({ selfhosted }: { selfhosted: boolean }) {
   const { texts } = useI18n()
   const t = texts.mcpAccounts
   const client = useQueryClient()
@@ -122,7 +122,7 @@ function McpAccountSettingsForm() {
       </div>}
     <div className="le-mcp-revoke">
       <h3>{t.revokeTitle}</h3>
-      <p>{t.revokeBody}</p>
+      <p>{selfhosted ? texts.agentAccess.localRevoke : t.revokeBody}</p>
     </div>
     <details className="le-mcp-details">
       <summary>{t.details}</summary>

@@ -457,9 +457,9 @@ def test_verifier_denies_even_with_a_studio_owner(selfhosted, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_switch_on_still_refuses_agents(selfhosted):
+async def test_switch_on_still_refuses_facade(selfhosted):
     with pytest.raises(HTTPException) as caught:
-        await access.ensure_agent_access(path_group="mcp")
+        await access.ensure_agent_access(path_group="agent-read")
     assert caught.value.status_code == 401
 
 

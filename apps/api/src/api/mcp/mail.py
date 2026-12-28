@@ -97,7 +97,7 @@ def _decode_cursor(cursor: str, query: str, scope: list[str]) -> tuple[datetime,
 
 
 async def liam_mail_accounts(grant: ReadGrant) -> AccountsResult:
-    await ensure_agent_access()
+    await ensure_agent_access(path_group="mcp")
     scope = _scope(grant, None)
     accounts = []
     for row in await mail_account.list_for_ids(scope):
@@ -118,7 +118,7 @@ async def liam_mail_accounts(grant: ReadGrant) -> AccountsResult:
 
 async def liam_mail_search(grant: ReadGrant, *, query: str = "", account_ids: list[str] | None = None,
                            cursor: str = "", limit: int = 50) -> SearchResult:
-    await ensure_agent_access()
+    await ensure_agent_access(path_group="mcp")
     if not 1 <= limit <= 50 or len(query) > 1000:
         raise HTTPException(status_code=422, detail="invalid_search")
     scope = _scope(grant, account_ids)
@@ -141,7 +141,7 @@ async def liam_mail_search(grant: ReadGrant, *, query: str = "", account_ids: li
 
 
 async def liam_mail_read(grant: ReadGrant, message_id: str) -> ReadResult:
-    await ensure_agent_access()
+    await ensure_agent_access(path_group="mcp")
     scope = _scope(grant, None)
     # Invalid, absent and foreign IDs all have the same response.
     try:
@@ -167,7 +167,7 @@ async def liam_mail_read(grant: ReadGrant, message_id: str) -> ReadResult:
 
 
 async def liam_mail_summary(grant: ReadGrant, *, account_ids: list[str] | None = None) -> SummaryResult:
-    await ensure_agent_access()
+    await ensure_agent_access(path_group="mcp")
     scope = _scope(grant, account_ids)
     values = await mail_message.inbox_counts(scope, verified_only=True)
     counts = [AccountCount(account_id=id, total=values.get(id, (0, 0))[0], unread=values.get(id, (0, 0))[1]) for id in scope]

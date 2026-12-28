@@ -3,6 +3,54 @@
 liam-e mounts its four curated read-only mail tools over a stateless Streamable HTTP MCP endpoint
 at `/api/mcp`.
 
+## Self-hosted OAuth
+
+In the self-hosted profile liam-e issues its own credentials for the four read tools below.
+The OIDC proxy signs the owner into the browser. The identity provider needs no MCP configuration.
+Use the [self-hosted setup guide](self-hosting.md#7-connect-an-mcp-client-optional) for the proxy
+routes and the settings. The rest of this document describes Studio.
+
+### Connecting a public client
+
+1. Send a Streamable HTTP POST to `https://<app-host>/api/mcp`. With outside access off the
+   answer is 403 `agent_access_disabled`. With access on, follow the 401 Bearer
+   `resource_metadata` challenge to `/.well-known/oauth-protected-resource/api/mcp` (RFC 9728).
+   The resource is the full MCP URL. The issuer is the configured owner origin. Discover its
+   endpoints at `/.well-known/oauth-authorization-server` (RFC 8414).
+2. Supply an HTTPS Client ID Metadata Document URL with a non-root path, no query or fragment,
+   and a matching `client_id`. liam-e retrieves JSON through the pinned public-address guard,
+   with no redirects or compression, a five-second deadline and a 16 KiB limit. Alternatively
+   register dynamically at `/api/oauth/register`. Supply a client name and up to ten callback
+   URLs. Only public clients with token endpoint authentication method `none` are supported.
+   Choose HTTPS or loopback HTTP. A loopback HTTP URL registered without a port accepts any
+   valid port on the same host with the exact path and query. A registration that specifies
+   a port allows it to change only for `http://localhost:<port>/callback`. All other URLs must
+   match exactly. The token exchange must repeat the exact URL used for authorization.
+3. Open `/api/oauth/authorize` with response type `code`, PKCE S256, the client ID, redirect URI,
+   state and the exact `resource` (RFC 8707). The sole scope is `mail:read`. The bound owner
+   checks the client name and destination in the browser. A name supplied by a client is
+   unverified. Only a same-origin decision within five minutes can release the one-time code.
+   Check the returned state and `iss` (RFC 9207) before exchanging the code within one minute.
+4. POST form data to `/api/oauth/token`. Both code and refresh exchanges require `client_id`
+   and the same `resource`. Send the opaque access token as a Bearer header only to the MCP
+   resource. It lasts at most ten minutes. Each refresh replaces both tokens. Save the new
+   pair before making another request. A second use of a spent refresh token revokes the
+   whole family, including the latest access token. Sign in again after 30 days or 10,000
+   rotations. Each client ID has one current family and one pending sign-in.
+5. The enabled switch revision, owner and resource bind the grant. Turning access off ends all
+   current sign-ins and pending approvals. Re-enabling requires new consent. Revoking a single
+   client removes its registration and credentials. Account changes apply on the next read.
+   Neither action can recall mail already disclosed.
+
+The API limits registration to 20 requests and token exchange to 120 requests per minute per
+process. At 100 stored clients it evicts the oldest inactive registration or refuses registration
+if every slot is in use. Only hashes of codes, consent references and tokens are stored. Keep
+query strings, redirects, authorization headers and request and response bodies out of logs.
+The SDK test covers discovery through all four tools. A live Claude Code sign-in is still
+pending owner verification after release.
+
+## Studio
+
 > **Current status — fail-closed until configured per deployment:** `mistral.json` flags
 > `{"path": "/api/mcp", "mcp": true}`, and `get_read_access_verifier()` binds
 > `StudioMcpReadVerifier` whenever `MCP_STUDIO_OWNER` is configured with valid UUIDs. Without
