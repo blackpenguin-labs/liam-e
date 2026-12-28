@@ -5,7 +5,7 @@ import base64
 import re
 from collections import deque
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
@@ -51,6 +51,24 @@ class ProviderFolder(BaseModel):
 def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
     matches = [folder for folder in folders if folder.name == name]
     return matches[0] if len(matches) == 1 else None
+
+
+def _graph_folder_page_matches(url: str, parent: str | None) -> bool:
+    """Match the original collection while keeping the continuation URL opaque on the wire."""
+    collection = httpx.URL(providers.GRAPH_API).path + "/me/mailFolders"
+    path = httpx.URL(url).raw_path.partition(b"?")[0].decode("ascii").removesuffix("/")
+    if parent is None:
+        return path == collection
+    if not path.startswith(collection) or not path.endswith("/childFolders"):
+        return False
+    key = path[len(collection):-len("/childFolders")]
+    # Split the path before decoding so encoded separators stay inside the folder ID.
+    if key.startswith("/") and "/" not in key[1:]:
+        return unquote(key[1:], errors="strict") == parent
+    if "/" in key:
+        return False
+    quoted = re.fullmatch(r"\('((?:[^']|'')+)'\)", unquote(key, errors="strict"))
+    return quoted is not None and quoted[1].replace("''", "'") == parent
 
 
 async def graph_folders(
@@ -160,7 +178,7 @@ async def graph_folders(
                     count += 1
                 url = page.get("@odata.nextLink")
                 if mutable_only and "@odata.nextLink" in page and (
-                    not isinstance(url, str) or not url or httpx.URL(url).path != response.request.url.path
+                    not isinstance(url, str) or not url or not _graph_folder_page_matches(url, parent)
                 ):
                     raise ValueError("Invalid Graph folder continuation")
                 if url and not _safe_delta_url(url):
