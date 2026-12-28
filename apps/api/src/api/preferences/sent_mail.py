@@ -38,6 +38,12 @@ _GERMAN_ADDRESS_LINE = r"(?![^\S\n]*>)[^\n@]*[^\s@]@\w[^\n]*\n"
 _GERMAN_WRAP_LINE = r"(?![^\S\n]*(?:>|$))[^\n]+\n"
 _GERMAN_REPLY_END = r"(?![^\S\n]*>)[ \t]*(?:[^\n:]+ )?schrieb[ \t]*:"
 _BEFORE_QUOTE = r"(?=[^\S\n]*\n\s*>)"
+_GERMAN_DATE_LINE = (
+    r"[ \t]*(?:(?:Montag|Dienstag|Mittwoch|Donnerstag|Freitag|Samstag|Sonntag)(?=[ \t]*(?:,|\n))|"
+    r"\d{1,2}\.\d{1,2}\.\d{2,4}\b)[^\n]*\n"
+)
+_GERMAN_ADDRESS = r"<[^\s<>@]+@\w[^\s<>]*>"
+_GERMAN_NAME_ADDRESS_END = rf"(?![^\S\n]*>)[^\n:]+ schrieb[ \t]*\n[ \t]*{_GERMAN_ADDRESS}[ \t]*:"
 _REPLY_HEADER = re.compile(
     r"(?im)^[ \t]*(?:On [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)wrote|"
     r"Le [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)a écrit)[^\S\n]*:[^\S\n]*$|"
@@ -48,10 +54,19 @@ _REPLY_HEADER = re.compile(
     r":(?=[^\S\n]*\n\s*>)|"
     r"^[ \t]*Il [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)ha scritto[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
     r"^[ \t]*El [^\n]*(?:\n(?![^\S\n]*>)[^\n]*)??escribió[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
-    # The address can be on the second line of a three-line attribution.
-    rf"^{_GERMAN_WRAP_LINE}{_GERMAN_ADDRESS_LINE}{_GERMAN_REPLY_END}{_BEFORE_QUOTE}|"
+    # A standalone angle-bracketed address followed by bare "schrieb" is a
+    # continuation of the sender line even without a paragraph break.
+    rf"^{_GERMAN_WRAP_LINE}[ \t]*{_GERMAN_ADDRESS}[ \t]*\n"
+    rf"[ \t]*schrieb[ \t]*:{_BEFORE_QUOTE}|"
+    # Extend a partial ending only with date evidence at a paragraph boundary.
+    # A complete one-line attribution can immediately follow an authored signature.
+    rf"^(?:\A|[ \t]*\n){_GERMAN_DATE_LINE}"
+    rf"(?:{_GERMAN_NAME_ADDRESS_END}|"
+    rf"(?!{_GERMAN_ADDRESS_LINE}){_GERMAN_WRAP_LINE}"
+    rf"[ \t]*schrieb[ \t]*:){_BEFORE_QUOTE}|"
+    rf"^{_GERMAN_NAME_ADDRESS_END}{_BEFORE_QUOTE}|"
     # Skip an unquoted wrap as a unit so its last line cannot match as a standalone header.
-    rf"^(?:{_GERMAN_ADDRESS_LINE}(?:{_GERMAN_WRAP_LINE})??|[ \t]*Am [^\n]*\n)"
+    rf"^(?:{_GERMAN_ADDRESS_LINE}(?:{_GERMAN_WRAP_LINE})??|[ \t]*Am [^\n]*\n(?:{_GERMAN_WRAP_LINE})??)"
     rf"{_GERMAN_REPLY_END}(?:{_BEFORE_QUOTE}|(?P<unquoted_wrap>[ \t]*$))|"
     r"^(?![^\S\n]*>)[^\n:]+ schrieb[ \t]*:[ \t]*$|"
     # A bare colon before a marked quote identifies only that line.
