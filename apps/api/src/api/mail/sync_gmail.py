@@ -13,7 +13,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id, usable_thread_id
 
 logger = logging.getLogger(__name__)
 
@@ -87,10 +87,9 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
-            if skipped and not ids:
-                # A rebuild replaces the indexed inbox by what was listed. A listing without one
-                # usable ID proves no inbox empty: the poll fails and the index stays as it is.
-                raise ValueError("Gmail inbox listing without a usable message ID")
+            # A rebuild replaces the indexed inbox by what was listed. A listing that left an
+            # entry out may have left out a stored mail: it adds what it lists and deletes nothing.
+            changes.incomplete = bool(skipped)
         if skipped:
             logger.warning("Gmail poll: listed entries skipped, no usable message ID (%d)", skipped)
         # A deletion is final: asking for those mails would only spend the per-minute quota.
@@ -105,10 +104,10 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             response.raise_for_status()
             message = response.json()
             # Before anything is recorded for this mail: the answer has to be the mail asked for,
-            # with a thread ID the index can hold. Any other answer says nothing about it, so the
-            # mail is neither stored nor taken for moved or trashed, and a rebuild keeps its row.
-            if (not isinstance(message, dict) or message.get("id") != uid
-                    or not usable_id(message.get("threadId") or "none")):
+            # with a thread ID the index can hold (text, or none at all). Any other answer says
+            # nothing about it, so the mail is neither stored nor taken for moved or trashed, and a
+            # rebuild keeps its row.
+            if not isinstance(message, dict) or message.get("id") != uid or not usable_thread_id(message.get("threadId")):
                 changes.unanswered.add(uid)
                 unanswered += 1
                 continue

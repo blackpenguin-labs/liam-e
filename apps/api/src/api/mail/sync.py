@@ -391,8 +391,10 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
         if imap_validity and known:
             imap_moves = await message_access.imap_inbox_moves_in_generation(session, account_id, imap_validity)
             retained.update(imap_moves)
-        await message_access.delete_folder(account_id, "INBOX", session=session, exclude_uids=retained)
-        known = {uid: local_id for uid, local_id in known.items() if uid in retained}
+        if not changes.incomplete:
+            # Only a listing that left nothing out proves a stored mail gone from the inbox.
+            await message_access.delete_folder(account_id, "INBOX", session=session, exclude_uids=retained)
+            known = {uid: local_id for uid, local_id in known.items() if uid in retained}
     for row in changes.imap_new_hidden:
         # A restore can publish this very delivery before the first page in its new generation.
         uid = row["provider_uid"].removeprefix(f"{imap_validity}:")

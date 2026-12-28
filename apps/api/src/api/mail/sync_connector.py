@@ -29,37 +29,44 @@ from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Rerea
 logger = logging.getLogger(__name__)
 
 
-async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
+async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str, bool]:
+    """One page of a thread listing: its threads, the next page token and whether it is complete.
+
+    Every thread listing enters here. An entry without a thread ID a request or query can carry
+    (no object, or an ID that is missing, empty, no text or text Postgres refuses) only skips
+    itself, before it is read, compared or stored: the entries beside it still count. The page is
+    then incomplete. It may have named a stored thread under the ID it left out, so a thread
+    missing from an incomplete page is never taken for gone from the listing."""
     page = await connectors.call_read_tool_json(provider, "search_threads", args)
     threads = page.get("threads") if isinstance(page, dict) else None
-    if not isinstance(threads, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str)
-                                               and row["id"] for row in threads):
+    if not isinstance(threads, list):
         raise ValueError("Incomplete connector thread listing")
     token = page.get("nextPageToken")
     if token is None:
         token = ""
     if not isinstance(token, str):
         raise ValueError("Invalid connector page token")
-    # Every thread listing enters here. A thread whose ID no request or query can carry only skips
-    # itself, before it is read, compared or stored; no stored mail belongs to such a thread.
-    usable = [row for row in threads if usable_id(row["id"])]
+    usable = [row for row in threads if isinstance(row, dict) and usable_id(row.get("id"))]
     if len(usable) < len(threads):
         logger.warning("Connector listing: threads skipped, no usable thread ID (%d)", len(threads) - len(usable))
-    return usable, token
+    return usable, token, len(usable) == len(threads)
 
 
-async def _search(provider: str, query: str) -> list[dict[str, Any]]:
+async def _search(provider: str, query: str) -> tuple[list[dict[str, Any]], bool]:
+    """Every thread a query lists, and whether the listing is complete (`_thread_page`)."""
     threads = []
     seen = set()
     token = ""
+    complete = True
     while True:
         args: dict[str, Any] = {"query": query, "pageSize": 50}
         if token:
             args["pageToken"] = token
-        rows, token = await _thread_page(provider, args)
+        rows, token, whole = await _thread_page(provider, args)
+        complete = complete and whole
         threads.extend(rows)
         if not token:
-            return threads
+            return threads, complete
         if token in seen:
             raise ValueError("Repeated connector page token")
         seen.add(token)
@@ -333,7 +340,8 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
             args: dict[str, Any] = {"query": query, "pageSize": 50 if valid else min(50, limit)}
             if token:
                 args["pageToken"] = token
-            threads, next_token = await _thread_page(account.provider, args)
+            # A left-out entry only skips itself here: the scan infers nothing from a missing thread.
+            threads, next_token, _ = await _thread_page(account.provider, args)
             for thread in threads:
                 if valid and len(changes.upserts) >= limit and frontier is not None:
                     return False, frontier, latest
@@ -398,7 +406,7 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
             gap = None
     changes.cursor = str(newest) + (f":{gap[0]}:{gap[1]}" if gap else "")
     if valid:
-        threads = await _search(account.provider, "in:inbox newer_than:14d")
+        threads, complete = await _search(account.provider, "in:inbox newer_than:14d")
         present = {thread["id"] for thread in threads}
         members_by_thread = {thread["id"]: _member_labels(thread) for thread in threads}
         listed_members = {uid: (thread_id, labels) for thread_id, members in members_by_thread.items()
@@ -429,13 +437,18 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
                 else:
                     changes.read_updates[uid] = "UNREAD" not in labels
                     changes.flag_updates[uid] = "STARRED" in labels
-            elif message.thread_id not in present:
-                changes.moved_out.append(uid)
-            else:
+            elif message.thread_id in present:
                 fallback[uid] = message.thread_id
+            elif complete:
+                changes.moved_out.append(uid)
+            # Otherwise the listing left an entry out, which may be this mail's thread: nothing
+            # is known about the mail, and its row stays as it is.
         if fallback:
-            unread = {thread["id"] for thread in await _search(account.provider, "is:unread in:inbox newer_than:14d")}
-            changes.read_updates.update({uid: thread_id not in unread for uid, thread_id in fallback.items()})
+            unread_threads, complete = await _search(account.provider, "is:unread in:inbox newer_than:14d")
+            unread = {thread["id"] for thread in unread_threads}
+            # A thread missing from an incomplete unread listing is not known to be read.
+            changes.read_updates.update({uid: thread_id not in unread for uid, thread_id in fallback.items()
+                                         if complete or thread_id in unread})
     return changes
 
 
@@ -453,22 +466,26 @@ def _member_labels(thread: dict) -> dict[str, Any] | None:
     rows = thread.get("messages")
     if rows is None:
         return {}
-    if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in rows):
+    if not isinstance(rows, list):
         return None
-    # Every listed member enters here. One whose ID no request or query can carry only skips
-    # itself. A list that names no other member says nothing about the thread (not "no members").
-    members = {row["id"]: row.get("labelIds") for row in rows if usable_id(row["id"])}
+    # Every listed member enters here. An entry without an ID a request or query can carry (no
+    # object, or an ID that is missing, empty, no text or text Postgres refuses) only skips itself:
+    # the labels of the members beside it still count. Callers read a member's own labels from
+    # this and never take a member missing from it for moved. A list that names no usable member
+    # says nothing about the thread (not "no members").
+    members = {row["id"]: row.get("labelIds") for row in rows if isinstance(row, dict) and usable_id(row.get("id"))}
     return members if members or not rows else None
 
 
 def _readable(messages: list) -> list:
-    """The members of a thread answer, without those whose ID no request or query can carry.
+    """The members of a thread answer, without the entries that have no ID a request or query can
+    carry: no object, or an ID that is missing, empty, no text or text Postgres refuses.
 
-    Such a member names no mail the index could hold, so it only skips itself: it is not stored,
-    not taken for moved and not a reason to read the thread again. A member without any ID stays
-    in: its thread is read again later, as before. The size of a thread is still that of the
-    whole answer."""
-    kept = [row for row in messages if not (isinstance(row, dict) and row.get("id") and not usable_id(row["id"]))]
+    Such an entry names no mail the index could hold, so it only skips itself: it is not stored,
+    not taken for moved and not a reason to read the thread again, which would return the same
+    entry. Nothing is inferred from a member missing from the answer. The size of a thread is
+    still that of the whole answer."""
+    kept = [row for row in messages if isinstance(row, dict) and usable_id(row.get("id"))]
     if len(kept) < len(messages):
         logger.warning("Connector thread: members skipped, no usable message ID (%d)", len(messages) - len(kept))
     return kept
@@ -499,17 +516,20 @@ async def _inbox_evidence(provider: str, thread_id: str, stamp: int):
     """Check the current inbox near the message date, even for mail outside the recent window."""
     token = ""
     query = f"in:inbox after:{max(0, stamp - 1)} before:{stamp + 2}"
+    complete = True
     for _ in range(10):
         args = {"query": query, "pageSize": 50}
         if token:
             args["pageToken"] = token
-        threads, token = await _thread_page(provider, args)
+        threads, token, whole = await _thread_page(provider, args)
+        complete = complete and whole
         for item in threads:
             if item["id"] != thread_id:
                 continue
             return True, _member_labels(item)
         if not token:
-            return False, {}
+            # A listing that left an entry out may have named this thread there: not known.
+            return (False if complete else None), {}
     return None, {}
 
 
@@ -568,7 +588,8 @@ async def retry_threads(account: MailAccount, thread_ids: list[str], max_body_ch
         # Some connectors expose message labels only in the recent listing. Reread it
         # after the full threads. A sibling or an earlier positive is never sufficient.
         try:
-            threads = await _search(account.provider, "in:inbox newer_than:14d")
+            # Only a member's own labels are read from this, so a left-out entry changes nothing.
+            threads, _ = await _search(account.provider, "in:inbox newer_than:14d")
         except httpx.HTTPStatusError as error:
             if error.response.status_code in (401, 403):
                 raise
@@ -715,7 +736,8 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     if request.cursor:
         args["pageToken"] = request.cursor
     with request.listing():
-        threads, cursor = await _thread_page(account.provider, args)
+        # The history import only adds: a left-out entry skips itself and proves nothing gone.
+        threads, cursor, _ = await _thread_page(account.provider, args)
     if len(threads) > args["pageSize"]:
         raise ValueError("Oversized connector history page")
     page = HistoryPage(cursor=cursor)

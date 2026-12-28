@@ -41,6 +41,10 @@ class SyncChanges:
     # Mails the provider lists but whose read gave no answer that can be used. Nothing is known
     # about them: they are neither stored nor moved, and a rebuild keeps their stored rows.
     unanswered: set[str] = field(default_factory=set)
+    # A listing of this page left out an entry without a usable ID. The page still says what it
+    # saw, but nothing about what it did not see: a mail missing from it is not gone, so a
+    # rebuild deletes no stored row.
+    incomplete: bool = False
     imap_undeleted: dict[str, str] = field(default_factory=dict)
     # A reversible IMAP flag keeps its physical INBOX identity outside the visible lists.
     imap_hidden: dict[str, str] = field(default_factory=dict)
@@ -160,6 +164,13 @@ def usable_id(value: object) -> bool:
     text that is not empty and holds no character Postgres refuses. Every provider answer is
     checked with this where it enters the app, before the ID is used anywhere."""
     return isinstance(value, str) and bool(value) and not _UNSTORABLE.search(value)
+
+
+def usable_thread_id(value: object) -> bool:
+    """Whether a provider answer names its mail's thread in a way the index can hold: text without
+    a character Postgres refuses, or no thread at all. Any other value (a number, a list, text
+    with U+0000) makes the answer unusable, whether it is falsey or not."""
+    return value is None or not unstorable(value)
 
 
 def storable(row: dict[str, Any]) -> dict[str, Any]:

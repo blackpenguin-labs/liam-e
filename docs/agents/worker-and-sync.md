@@ -73,23 +73,42 @@ request, bound in a query or stored. The entry only skips itself: its mail is ne
 taken for moved, trashed or deleted, so no stored row changes folder because of it, and the
 cursor and the mailbox proof are untouched. A log line counts the entries and names no value.
 
+One rule follows from that: an answer that left an entry out is incomplete, and an incomplete
+answer never removes, moves or archives a stored mail. The left-out entry may have named that
+very mail. Such an answer still counts for what it does say about its usable entries (a listed
+mail, a member's own labels). Only what it does not list proves nothing: a mail or thread
+missing from it is not gone. A mail that really left while an answer was incomplete therefore
+keeps its row until an answer about that mail itself says so.
+
 - Gmail (`sync_gmail.fetch_changes`) checks every listed id of the history delta and of a
   rebuild listing. A left-out entry does not count toward the page limit, so a rebuild still
-  reads up to the limit of mails. A rebuild listing without one usable id proves no inbox
-  empty: the poll fails and the index stays as it is. The answer to the read of one mail must
-  name that mail and a thread id the index can hold before anything is recorded for it;
-  otherwise the mail is unanswered (`SyncChanges.unanswered`): not stored, not moved, and a
-  rebuild keeps its stored row.
+  reads up to the limit of mails. A rebuild whose listing left an entry out is incomplete
+  (`SyncChanges.incomplete`): it stores what it lists, moves the cursor on and deletes no
+  stored row, also when no listed id could be used. The answer to the read of one mail must
+  name that mail and a thread id the index can hold (text, or none at all; a number or a list
+  is neither, falsey or not) before anything is recorded for it; otherwise the mail is
+  unanswered (`SyncChanges.unanswered`): not stored, not moved, and a rebuild keeps its stored
+  row.
 - Graph (`sync_graph._delta`) keeps only the entries of a delta page whose id has the form of a
   Graph message id (`_listed`, as for a history listing), for a removal as for a mail, and puts
   the id into the attachment request in quoted form. A mail whose thread id cannot be used is
-  unanswered as above.
-- The Studio connector drops a thread without a usable id from every thread listing
-  (`sync_connector._thread_page`), a listed member without one from the member labels
-  (`_member_labels`; a list that names no other member says nothing about the thread), and a
-  member of a thread answer without one before it is parsed (`_readable`). Such a member is no
-  reason to read the thread again, and the size of the thread is still that of the whole answer.
-  Deferred threads from the stored state pass the same check before they are read again.
+  unanswered as above. A fresh enumeration (empty cursor) that left an entry out drops no
+  stored row: it is handled like a restart after a reset, so the inbox check asks for each
+  stored mail the round did not settle. That check takes only a 404 for absence. An answer
+  that names another mail or none keeps the stored mail, like an id Graph cannot read, and a
+  mail the round listed as unanswered is not asked for.
+- The Studio connector drops an entry without a usable thread id from every thread listing
+  (`sync_connector._thread_page`: no object, or an id that is missing, empty, no text or text
+  the database refuses), an entry without a usable message id from the listed member labels
+  (`_member_labels`; a list that names no usable member says nothing about the thread), and
+  one from a thread answer before it is parsed (`_readable`). The entries beside it still
+  count. Such a member is no reason to read the thread again, and the size of the thread is
+  still that of the whole answer. `_thread_page` also says whether its page is complete. In an
+  incomplete recent listing a stored mail whose thread is missing is not taken for moved, in
+  an incomplete unread listing a missing thread is not taken for read, and a deferred inbox
+  probe (`_inbox_evidence`) that does not find its thread in an incomplete listing has no
+  answer, so the thread stays deferred. Deferred threads from the stored state pass the same
+  check before they are read again.
 
 `SyncChanges.drop_unusable` applies the same rule to a whole page once more, before the queries
 of the page run and before the connector checkpoint takes its snapshot. It decides by the message

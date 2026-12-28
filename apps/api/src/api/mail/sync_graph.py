@@ -16,7 +16,7 @@ from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
+from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_thread_id
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +88,11 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
             changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
+            if changes.full_rebuild and changes.incomplete:
+                # A fresh enumeration that left an entry out says nothing about the stored mails it
+                # does not list. Drop none of them; the inbox check below asks for each one instead.
+                changes.full_rebuild = False
+                pending = _InboxCheck()
         except _ResetRequired:
             if not link:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
@@ -132,7 +137,8 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
     at the first unanswered mail. A mail Graph refuses with a client error on ``INBOX_CHECK_FAILED_POLLS``
     polls in a row keeps its row, and the check goes on after it; a server error never moves it on.
     """
-    settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
+    # A mail the round listed without a usable thread ID is in the inbox as well: nothing to ask.
+    settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out) | changes.unanswered
     waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > pending.after and uid not in settled)
     batch = waiting[:INBOX_CHECKS_PER_POLL]
     queue = iter(batch)
@@ -144,10 +150,11 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
                                     headers={"Authorization": headers["Authorization"]}, follow_redirects=False)
         if response.status_code == 404:
             return False
-        if response.status_code == 400:
-            return True  # An id Graph cannot read proves nothing; keep the stored mail.
-        response.raise_for_status()
-        return response.json().get("id") == uid
+        # Only the 404 above proves the mail gone. An id Graph cannot read (400) proves nothing, and
+        # neither does an answer that names another mail or none: the stored mail keeps its row.
+        if response.status_code != 400:
+            response.raise_for_status()
+        return True
 
     async def check_next() -> None:
         # Take the next id until the batch ends or any check fails; checks already sent may still finish.
@@ -195,10 +202,14 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
         response.raise_for_status()
         page = response.json()
         # Only entries with a Graph message ID: any other one is left out before its ID is used.
-        for item in _listed(page.get("value", []), "poll"):
+        items = page.get("value", [])
+        listed = _listed(items, "poll")
+        if len(listed) < len(items):
+            changes.incomplete = True
+        for item in listed:
             if "@removed" in item:
                 latest[item["id"]] = None
-            elif not usable_id(item.get("conversationId") or "none"):
+            elif not usable_thread_id(item.get("conversationId")):
                 # A thread ID the index cannot hold: the mail is not stored and not taken for removed.
                 changes.unanswered.add(item["id"])
                 logger.warning("Graph poll: mail skipped, no usable thread ID")
