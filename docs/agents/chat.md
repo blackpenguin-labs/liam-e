@@ -309,12 +309,11 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   a write that reports a failure may have gone through all the same. A card it settled or reopened
   (a refused draft save, an unsubscribe card with a manual step) may be
   claimed again by then. A failed one is logged as `proposal_end_failed` with the card ID, the
-  kind and the error class; a card it leaves `running` is left to the hint below. A refused draft
-  save looks before that one write whether a newer card holds the conversation's open slot, and
+  kind and the error class. A card it leaves `running` follows the recovery and hint below.
+  A refused draft save looks before that one write whether a newer card holds the conversation's open slot, and
   then ends as cancelled instead of reopening; a reopening the database refuses all the same is
   such a failed write and is not followed by a second one. A claim that commits while its
-  acknowledgement is lost also leaves a `running` card that no code ends; the same hint covers it
-  (ending such cards: #565).
+  acknowledgement is lost also leaves a `running` card for the same recovery and hint.
   Confirmations that claim and change in one transaction (task, filing, rule, preference, skill,
   routine) need none of this: a rollback leaves the card pending.
 - **Still running after 15 minutes.** A claim stores `claimed_at`. The web app shows a card of any
@@ -330,9 +329,14 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   then shows as running and counts from its `claimed_at`. A calendar card offers its own check
   instead. On an open page a timer shows the hint the moment the time is up. It also asks for the
   card once more, because the page stops asking after a minute, and does not wait for that
-  answer. The stored status is not changed, and nothing ends a card of another request
-  automatically (a card whose process died stays `running`; #565). Every card carries the
-  `claimed_at` of its last claim, whatever its status. An answer a tab still holds gives way to
+  answer. Browser history reads settle a running claim when the local OS can prove its claiming
+  process has exited. The claim records the Linux boot, PID namespace, namespace init start time,
+  PID, process start time, operation and claim timestamp in internal message metadata. An elapsed time, a legacy
+  card without that marker or a different process namespace gives no proof. Recovery compares
+  the exact observed claim and stored progress before writing. It keeps confirmed progress and
+  undo references, reports sends and draft saves as unconfirmed, and leaves calendar and Google
+  Tasks receipts available for their own check. It never repeats a provider action. Every card
+  carries the `claimed_at` of its last claim, whatever its status. An answer a tab still holds gives way to
   a history row with a newer `claimed_at` (`canApplyResult`): an unsubscribe card that settled
   with a manual step and was claimed again elsewhere shows as running and gets the hint, also
   when its count of finished senders is the same. A cached running card also yields to a draft

@@ -329,12 +329,14 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const reconciled = failed.filter(item => item.outcome === 'reconciled').length
   const partlyChanged = failed.filter(item => item.outcome === 'partial').length
   const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed').length
-  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed
+  const interrupted = failed.some(item => item.id === message.id && item.code === 'interrupted')
+  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed - Number(interrupted)
   const partial = texts.proposal.partial
   const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
   const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
   return <><Notice tone={entirelyFailed ? 'danger' : message.proposal_status === 'done' && !result?.manual?.length ? 'success' : 'info'} action={!entirelyFailed && ids.length && visible && !busy && !confirming ? { label: texts.proposal.undo, onClick: () => { void undo() } } : undefined}>
     <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && goneText(gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && failureCount(other)}</>}
+      {interrupted && <> {texts.proposalErrors.interrupted}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
       {unconfirmed > 0 && <> {texts.proposal.deleteUnconfirmed(unconfirmed)}</>}

@@ -91,6 +91,8 @@ async def history(
     replaced = await context_access.replaced_feed_contexts(contexts)
     result = []
     for message in messages:
+        if not external and message.role == "proposal" and message.proposal_status == "running":
+            message = await message_access.end_interrupted_proposal(message)
         output = to_message_out(message)
         if external and output.proposal:
             output.proposal = _agent_proposal(output.proposal)

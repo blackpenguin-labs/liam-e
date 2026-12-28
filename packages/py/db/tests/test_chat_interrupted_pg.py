@@ -1,4 +1,4 @@
-"""Live Postgres contract: a claim records when the card started running, and nothing else moves it on."""
+"""Live Postgres contracts for claiming and recovering interrupted proposals."""
 
 import asyncio
 import json
@@ -53,4 +53,64 @@ def test_a_claim_that_is_rolled_back_leaves_no_time_and_the_next_claim_has_its_o
         stored = await m.get_message(card.id)
         # The card another request claimed later carries that request's time, not the lost one.
         assert stored.proposal_status == "running" and stored.claimed_at == kept_time != lost_time
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("operation", "code"), [
+    ("confirm", "send_unconfirmed"), ("save_draft", "draft_save_unconfirmed"),
+])
+def test_recovery_distinguishes_send_from_save_and_leaves_live_and_legacy_claims_alone(pg_db, monkeypatch, operation, code):
+    async def run():
+        from db.accessors import chat_context
+        from db.accessors import chat_message as m
+
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None,
+            revision_id=None, account_id=None, app_prompt_version="test")
+        card = await m.add_message(conversation_id=conversation.id, context_id=context.id, role="proposal",
+            proposal_status="pending", proposal_json=json.dumps({"kind": "send"}))
+        claimed = await m.claim_proposal(card.id, operation=operation)
+        assert (await m.end_interrupted_proposal(claimed)).proposal_status == "running"
+        legacy = await m.add_message(conversation_id=conversation.id, context_id=context.id, role="proposal",
+            proposal_status="running", proposal_json=card.proposal_json)
+        with monkeypatch.context() as patch:
+            patch.setattr(m._claim_process, "is_gone", lambda claim: claim is not None)
+            assert (await m.end_interrupted_proposal(legacy)).proposal_status == "running"
+            # An older process can claim a reused card and leave the prior claim's metadata behind.
+            from datetime import timedelta
+            other_claim = claimed.model_copy(update={"claimed_at": claimed.claimed_at + timedelta(seconds=1)})
+            assert await m.end_interrupted_proposal(other_claim) is other_claim
+            settled, repeated = await asyncio.gather(
+                m.end_interrupted_proposal(claimed), m.end_interrupted_proposal(claimed))
+        assert settled.proposal_status == repeated.proposal_status == "failed"
+        assert settled.claimed_at == claimed.claimed_at
+        assert json.loads(settled.proposal_json)["result"]["failed"] == [{"id": "draft", "code": code}]
+        assert await m.claim_proposal(card.id) is None
+
+    asyncio.run(run())
+
+
+def test_recovery_keeps_confirmed_progress_and_uses_the_current_row(pg_db, monkeypatch):
+    async def run():
+        from db.accessors import chat_context
+        from db.accessors import chat_message as m
+
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None,
+            revision_id=None, account_id=None, app_prompt_version="test")
+        card = await m.add_message(conversation_id=conversation.id, context_id=context.id, role="proposal",
+            proposal_status="pending", proposal_json=json.dumps({"kind": "archive"}))
+        claim = await m.claim_proposal(card.id)
+        progress = {"done": 1, "undo_action_ids": ["undo-1"], "search_progress": {"processed": 1, "total": 3}}
+        checkpoint = await m.set_proposal(card.id, proposal_status="running",
+            proposal_json=json.dumps({"kind": "archive", "result": progress}))
+
+        monkeypatch.setattr(m._claim_process, "is_gone", lambda _: True)
+        # Another transaction has changed the stored progress since the history snapshot.
+        current = await m.end_interrupted_proposal(claim)
+        assert current.proposal_status == "running" and current.proposal_json == checkpoint.proposal_json
+        settled = await m.end_interrupted_proposal(current)
+        assert settled.proposal_status == "partial"
+        assert json.loads(settled.proposal_json)["result"] == {
+            **progress, "failed": [{"id": card.id, "code": "interrupted"}],
+        }
+
     asyncio.run(run())

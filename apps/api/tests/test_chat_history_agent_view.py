@@ -77,3 +77,27 @@ def test_browser_only_card_kinds_are_refused(kind):
     with pytest.raises(HTTPException) as error:
         history._agent_proposal(Proposal.model_construct(kind=kind, reason="x", items=[]))
     assert error.value.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_only_browser_history_attempts_interrupted_card_recovery(client, store, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from db.models.chat_message import ChatMessage
+
+    conversation = await store.create(id="interrupted-conversation")
+    proposal = Proposal(kind="archive", reason="Tidy up", items=[_item()])
+    row = ChatMessage(conversation_id=conversation.id, role="proposal", proposal_status="running",
+                      proposal_json=proposal.model_dump_json())
+    store.rows.append(row)
+    recover = AsyncMock(return_value=row.model_copy(update={"proposal_status": "failed"}))
+    monkeypatch.setattr(history.message_access, "end_interrupted_proposal", recover)
+    params = {"conversation_id": conversation.id}
+
+    monkeypatch.setattr(history, "agent_caller", lambda request: True)
+    assert client.get("/api/v1/chat/history", params=params).json()[0]["proposal_status"] == "running"
+    recover.assert_not_awaited()
+
+    monkeypatch.setattr(history, "agent_caller", lambda request: False)
+    assert client.get("/api/v1/chat/history", params=params).json()[0]["proposal_status"] == "failed"
+    recover.assert_awaited_once_with(row)

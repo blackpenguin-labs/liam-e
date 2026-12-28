@@ -909,7 +909,7 @@ async def test_revoked_or_ungranted_context_cannot_save(store, fake_store, provi
     with pytest.raises(proposals.ProposalContextRevokedError):
         await proposals.save_draft(card.id)
     # The claim is bound to the sender account and the original mail, like a send.
-    assert claim.await_args.kwargs == {"required_accounts": {store.id}, "mail_ids": {"orig"}}
+    assert claim.await_args.kwargs == {"required_accounts": {store.id}, "mail_ids": {"orig"}, "operation": "save_draft"}
     provider.saved.assert_not_awaited()
 
 
