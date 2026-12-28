@@ -1545,6 +1545,8 @@ export const de = {
     originalTitle: 'Original der Mail', originalLoading: 'Original wird abgerufen …', originalHeaders: 'Kopfzeilen', originalSource: 'Quelltext',
     originalTruncated: 'Die Mail ist groß, deshalb siehst du hier nur den Anfang des Quelltexts.', originalEmpty: 'Der Anbieter hat zu dieser Mail keinen Quelltext geliefert.',
     originalRefused: 'Bei dieser Mail lässt sich das Original nicht abrufen.', originalError: 'Das Original ließ sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.',
+    attachmentLoading: 'Anhang wird geladen …', attachmentDownload: 'Datei herunterladen',
+    attachmentGone: 'Der Anhang lässt sich nicht abrufen. Er ist beim Anbieter nicht mehr da oder größer als 25 MB.', attachmentError: 'Der Anhang ließ sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.',
     addressTo: (address: string, to: string) => `${address} an ${to}`,
     attachment: (name: string, size: string) => `${name} · ${size}`,
   },

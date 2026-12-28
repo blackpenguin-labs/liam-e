@@ -115,6 +115,7 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "push_get",  # Web Push setup of the owner's own browsers; browser-only.
         "audio_voices_list",
         "mail_message_html_get",  # Browser-only untrusted markup.
+        "mail_message_attachment_get",  # Files from strangers, fetched live; browser-only.
         "mail_folders_list",  # Private owner-managed folder and label names.
         "mail_folders_page",  # The paginated inventory is also private.
         "mail_account_provider_folders_list",  # Provider folder names are private too.

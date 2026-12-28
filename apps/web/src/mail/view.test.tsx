@@ -320,8 +320,8 @@ test.each([{ mobile: false }, { mobile: true }])('"Im Chat fragen" and "Antwort 
   await settle()
 })
 
-test('mail body is literal text and attachment is non-interactive', async () => {
-  const { view } = setup(); await screen.findByRole('heading', { name: 'Termin' })
+test('mail body is literal text; without original access an attachment is non-interactive', async () => {
+  const { view } = setup({ referenceOnly: true }); await screen.findByRole('heading', { name: 'Termin' })
   expect(screen.getByText('<b>fett</b>')).toBeTruthy()
   expect(view.container.querySelector('b')).toBeNull()
   const chip = screen.getByText('Abrechnung_2025.pdf').closest('.le-mail-attachment') as HTMLElement
@@ -335,6 +335,64 @@ test('mail body is literal text and attachment is non-interactive', async () => 
   for (const property of ['min-height: var(--control-height)', 'border: 1px solid var(--control-border)', 'border-radius: var(--radius-pill)']) expect(rule).toContain(property)
   expect(css).toMatch(/\.le-mail-attachment-name \{[^}]*font-weight: 600;/u)
   expect(css).toMatch(/\.le-mail-attachment-size \{[^}]*color: var\(--ink-muted\);/u)
+})
+
+const attachmentAnswer = (type: string) => spyOn(sdk, 'mailMessageAttachmentGet').mockResolvedValue({ data: new Blob(['x'], { type }) } as never)
+const openAttachment = async () => {
+  await screen.findByRole('heading', { name: 'Termin' })
+  fireEvent.click(screen.getByRole('button', { name: /Abrechnung_2025\.pdf/u }))
+  await settle()
+}
+const urls = () => {
+  const create = URL.createObjectURL, revoke = URL.revokeObjectURL
+  URL.createObjectURL = () => 'blob:test-only'
+  URL.revokeObjectURL = () => {}
+  return () => { URL.createObjectURL = create; URL.revokeObjectURL = revoke }
+}
+
+test('a PDF attachment opens in the tab that the click opened', async () => {
+  const restore = urls()
+  const tab = { opener: {} as unknown, location: { href: '' }, close: mock() }
+  const open = spyOn(window, 'open').mockReturnValue(tab as never)
+  const get = attachmentAnswer('application/pdf')
+  setup(); await openAttachment()
+  expect(open).toHaveBeenCalledWith('', '_blank')
+  expect(tab.opener).toBeNull()
+  expect(tab.location.href).toBe('blob:test-only')
+  expect(get.mock.calls[0]?.[0]).toMatchObject({ path: { message_id: 'm1', index: 0 }, parseAs: 'blob' })
+  restore()
+})
+
+test('content that is not what its name says is downloaded and the tab is closed', async () => {
+  const restore = urls()
+  const tab = { opener: null, location: { href: '' }, close: mock() }
+  spyOn(window, 'open').mockReturnValue(tab as never)
+  const click = spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  attachmentAnswer('application/octet-stream')
+  setup(); await openAttachment()
+  expect(tab.close).toHaveBeenCalled()
+  expect(tab.location.href).toBe('')
+  expect((click.mock.contexts.at(-1) as HTMLAnchorElement).download).toBe('Abrechnung_2025.pdf')
+  restore()
+})
+
+test('an image attachment is shown in a dialog', async () => {
+  const restore = urls()
+  spyOn(window, 'open').mockReturnValue(null)
+  attachmentAnswer('image/png')
+  setup(); await openAttachment()
+  const dialog = await screen.findByRole('dialog', { name: 'Abrechnung_2025.pdf' })
+  expect(within(dialog).getByRole('img').getAttribute('src')).toBe('blob:test-only')
+  expect(within(dialog).getByRole('button', { name: de.mail.attachmentDownload })).toBeTruthy()
+  restore()
+})
+
+test('a failed attachment says so and stays clickable', async () => {
+  spyOn(window, 'open').mockReturnValue(null)
+  spyOn(sdk, 'mailMessageAttachmentGet').mockResolvedValue({ error: { detail: { code: 'provider_failed', message: 'x' } } } as never)
+  setup(); await openAttachment()
+  expect(screen.getByText(de.mail.attachmentError)).toBeTruthy()
+  expect((screen.getByRole('button', { name: /Abrechnung_2025\.pdf/u }) as HTMLButtonElement).disabled).toBe(false)
 })
 
 test('not found offers return to inbox', async () => {

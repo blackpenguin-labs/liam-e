@@ -319,6 +319,13 @@
 .le-mail-attachment { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height); max-width: 100%; padding: var(--space-1) var(--space-3); border: 1px solid var(--control-border); border-radius: var(--radius-pill); }
 .le-mail-attachment-name { font-weight: 600; overflow-wrap: anywhere; }
 .le-mail-attachment-size { color: var(--ink-muted); white-space: nowrap; }
+/* As a button the chip keeps long file names inside and grows with them. */
+.le-btn.le-mail-attachment { min-width: 0; white-space: normal; text-align: start; }
+.le-btn.le-mail-attachment .le-ico { flex: none; }
+.le-btn.le-mail-attachment .le-mail-attachment-name { min-width: 0; }
+@media (pointer: coarse) { .le-btn.le-mail-attachment { min-height: var(--control-height-lg); } }
+.le-attachment-preview { display: flex; justify-content: center; min-height: 0; overflow: auto; }
+.le-attachment-preview img { max-width: 100%; height: auto; object-fit: contain; }
 .le-mail-bottom { display: flex; gap: var(--space-2); border-top: 1px solid var(--line); padding: var(--space-2) var(--space-3) var(--space-3); }
 .le-mail-bottom > .le-tooltip-anchor { flex: 1 1 0; min-width: 0; }
 .le-mail-bottom .le-btn { width: 100%; min-height: var(--control-height-lg); }

@@ -4,7 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import logging
 from datetime import UTC, datetime
 from typing import Annotated
@@ -16,12 +16,12 @@ from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, connector_throttle, connector_write_results as write_result, insights, newsletters, original
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.mcp.exposure import agent_caller, agent_operation_refused
@@ -298,6 +298,40 @@ async def get_message_html(message_id: str, response: Response) -> MessageHtmlOu
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     response.headers["Cache-Control"] = "no-store"
     return MessageHtmlOut(html=message.body_html if message.html_status == "available" else None)
+
+
+@router.get("/{message_id}/attachments/{index}", operation_id="mail_message_attachment_get", summary="Download one attachment of a message",
+            response_class=Response, responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
+async def get_message_attachment(message_id: str, index: Annotated[int, Path(ge=0)]) -> Response:
+    """Fetch one attachment from the provider, without storing it or changing the read status.
+
+    Browser-only. The bytes come from a stranger: the content type follows the leading bytes,
+    never the sender's declaration, and the response is never rendered on this origin.
+    """
+    message = await message_access.get_message(message_id)
+    if message is None:
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
+    entries = json.loads(message.attachments_json or "[]")
+    if index >= len(entries):
+        raise refuse(404, "attachment_not_found", "Diesen Anhang gibt es nicht.")
+    account = await account_access.get_account(message.account_id)
+    # Attachments are readable exactly where the original message is.
+    if not original.available(account, message):
+        raise refuse(409, "attachment_download_unsupported", "Bei dieser Mail lassen sich Anhänge nicht abrufen.")
+    name = str(entries[index].get("name") or "")
+    try:
+        result = await attachments.fetch_original(account, message, index=index, name=name)
+    except attachments.AttachmentsUnsupportedError:
+        raise refuse(409, "attachment_download_unsupported", "Bei dieser Mail lassen sich Anhänge nicht abrufen.") from None
+    except attachments.AttachmentUnavailableError:
+        raise refuse(409, "attachment_unretrievable", "Der Anhang lässt sich nicht abrufen.") from None
+    except Exception as error:
+        logger.warning("Attachment fetch failed: %s", type(error).__name__)
+        raise refuse(502, "provider_failed", "Der Anhang ließ sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.") from None
+    return Response(content=result.data, media_type=attachments.viewable_type(result.data), headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(attachments.sanitize_name(name), safe='')}",
+        "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox", "Cache-Control": "no-store",
+    })
 
 
 @router.get("/{message_id}", operation_id="mail_message_get", summary="Read one synced message in full")
