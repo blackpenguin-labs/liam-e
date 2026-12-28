@@ -184,7 +184,10 @@ reads are browser-only and every non-GET operation is in the MCP mutating invent
 
 The analysis uses verified received rows from chat-granted accounts, including retired IMAP rows
 shown in the archive view. The history worker keeps one row for an archive copy when it can prove
-the match. [Archive reconciliation](worker-and-sync.md#one-archive-row-per-mail)
+the match. An IMAP message flagged as deleted is excluded while it is in `IMAP_DELETED`.
+After an expunge, its retained index row counts again because `IMAP_RETIRED` also holds
+archived deliveries. Sent, spam, trash and draft rows are excluded.
+[Archive reconciliation](worker-and-sync.md#one-archive-row-per-mail)
 
 Every suggested sender, domain or newsletter destination has a corresponding rule suggestion.
 Provider labels can be suggested as standalone labels.
