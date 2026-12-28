@@ -609,12 +609,13 @@ def test_base_worker_cannot_claim_targeted_refreshes_even_after_expiry_or_retry(
 def test_long_sync_renews_its_claim_before_a_competing_poll(pg_db, monkeypatch):
     from datetime import UTC, datetime, timedelta
     from api.mail import jobs
-    from db.accessors import mail_job
+    from db.accessors import mail_account, mail_job
 
     async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
         now = datetime.now(UTC)
         start = now - timedelta(minutes=12)
-        await mail_job.enqueue("sync", {"account_id": "synthetic"}, dedupe_key="sync:synthetic", run_after=start)
+        await mail_job.enqueue("sync", {"account_id": account.id}, dedupe_key=f"sync:{account.id}", run_after=start)
         job = await mail_job.claim_next(start, stale_after=timedelta(minutes=10))
         renewed, finish = asyncio.Event(), asyncio.Event()
         original = mail_job.renew
@@ -629,7 +630,7 @@ def test_long_sync_renews_its_claim_before_a_competing_poll(pg_db, monkeypatch):
         monkeypatch.setattr(jobs.mail_env, "mail_sync_stale_minutes", 0.001)
         monkeypatch.setattr(jobs, "_sync", work)
         monkeypatch.setattr(mail_job, "renew", observe_renew)
-        active = asyncio.create_task(jobs._sync_with_lease({"account_id": "synthetic"}, job.id, job.attempts))
+        active = asyncio.create_task(jobs._sync_with_lease({"account_id": account.id}, job.id, job.attempts))
         try:
             await asyncio.wait_for(renewed.wait(), 5)
             assert await mail_job.claim_next(now, stale_after=timedelta(minutes=10)) is None

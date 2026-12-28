@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
+from db.accessors import mail_account, mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
@@ -428,6 +428,7 @@ async def stored_provider_folders(account_id: str) -> list[str]:
 async def delete_for_account(account_id: str) -> None:
     async with get_session_maker()() as session:
         ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
+        await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         result = await session.execute(
@@ -1041,15 +1042,15 @@ async def delete_duplicate(account_id: str, folder: str, provider_uid: str, *, k
     if not rfc_message_id:
         return False
     async with get_session_maker().begin() as session:
-        keep = await session.scalar(select(MailMessage).where(MailMessage.id == keep_id,
-            MailMessage.account_id == account_id).with_for_update())
-        duplicate = await session.scalar(select(MailMessage).where(
+        rows = (await session.scalars(select(MailMessage).where(
             MailMessage.account_id == account_id,
-            MailMessage.folder == folder,
-            MailMessage.provider_uid == provider_uid,
-            MailMessage.id != keep_id,
-            MailMessage.rfc_message_id == rfc_message_id,
-        ).with_for_update())
+            or_(MailMessage.id == keep_id, and_(
+                MailMessage.folder == folder, MailMessage.provider_uid == provider_uid,
+                MailMessage.rfc_message_id == rfc_message_id,
+            )),
+        ).order_by(MailMessage.id).with_for_update())).all()
+        keep = next((row for row in rows if row.id == keep_id), None)
+        duplicate = next((row for row in rows if row.id != keep_id), None)
         if keep is None or duplicate is None:
             return False
         await _merge_copy(session, keep, duplicate, verified=True, redirect=False)
@@ -1140,9 +1141,11 @@ async def unread_without_insight(*, since: datetime, limit: int, exclude_account
 
 
 @asynccontextmanager
-async def writing():
+async def writing(*, account_id: str | None = None):
     """One transaction for a caller that stores several rows and the job for them together."""
     async with get_session_maker().begin() as session:
+        if account_id is not None:
+            await mail_account.lock_for_write(session, account_id)
         yield session
 
 
@@ -1258,6 +1261,8 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
 
 
 async def _merge_copy(session, keep: MailMessage, duplicate: MailMessage, *, verified: bool, redirect: bool = True) -> None:
+    await session.execute(select(MailMessage.id).where(
+        MailMessage.id.in_([keep.id, duplicate.id])).order_by(MailMessage.id).with_for_update())
     if verified and not keep.unverified_connector and not duplicate.unverified_connector:
         await mail_rule_run.merge_verified(session, keep.id, duplicate.id)
         filing = await session.get(MailFiling, duplicate.id)
@@ -1599,6 +1604,9 @@ async def delete_folder(account_id: str, folder: str, *, session: AsyncSession |
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
     async with _writer(session) as session:
         ids = select(MailMessage.id).where(*conditions)
+        # A rebuild can finish just before account deletion. Sweep assignments after any
+        # concurrent filing finishes, while the message still identifies its account.
+        await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         result = await session.execute(delete(MailMessage).where(*conditions))
@@ -1621,6 +1629,7 @@ async def delete_message(message_id: str) -> bool:
         if row is None:
             return False
         await mail_sync_state.fence_folder_change(session, row.account_id)
+        await session.execute(select(MailMessage.id).where(MailMessage.id == message_id).with_for_update())
         await session.execute(delete(MailInsight).where(MailInsight.message_id == message_id))
         await session.execute(delete(MailAction).where(MailAction.message_id == message_id))
         await session.execute(delete(MailFiling).where(MailFiling.message_id == message_id))
@@ -2063,6 +2072,7 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
             # The scan stored this mail again under the mailbox's new UIDVALIDITY. Only now the
             # row it loaded under the earlier one goes, so one row per mail remains.
             outlived.remove(replaced)
+            await session.execute(select(MailMessage.id).where(MailMessage.id == replaced.id).with_for_update())
             await _delete_rows(session, [replaced.id])
     return refused
 
@@ -2197,7 +2207,7 @@ async def drop_gone(session: AsyncSession, account_id: str, folders: Collection[
     for chunk in batched(sorted(uids), 1_000):
         ids = (await session.scalars(select(MailMessage.id).where(
             MailMessage.account_id == account_id, checked,
-            MailMessage.provider_uid.in_([*chunk, *(SEEN_IN_ARCHIVE + uid for uid in chunk)])).with_for_update())).all()
+            MailMessage.provider_uid.in_([*chunk, *(SEEN_IN_ARCHIVE + uid for uid in chunk)])).order_by(MailMessage.id).with_for_update())).all()
         await _delete_rows(session, ids)
         removed += len(ids)
     return removed

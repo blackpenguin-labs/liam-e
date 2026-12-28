@@ -171,7 +171,7 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             changes = await provider.fetch_changes(account, cursor=cursor, **options)
             stored_progress = changes.cursor
             native_moves = await _check_native_returns(account, changes)
-        async with sync_state_access.sync_transaction(account_id, previous, verified=verified, connector=is_connector) as (session, state):
+        async with sync_state_access.sync_transaction(account_id, previous, verified=verified) as (session, state):
             import_id = import_state.get('id', '')
             if not import_id and (first_import or (is_connector and progress.startswith('initial:'))):
                 import_id = str(previous.connector_generation)
@@ -530,12 +530,15 @@ async def refresh_bodies(account, provider) -> list[str]:
             mail_job.queue_verified_insights(session, account.id, dropped, mail_env.mail_insight_batch_limit)
             return dropped
     found = await provider.fetch_bodies(account, stale, max_body_chars=mail_env.mail_sync_max_body_chars)
-    async with message_access.writing() as session:
-        dropped = await _apply_bodies(stale, found, now, session=session)
-        if dropped:
-            # The dropped insights and the job that computes them again commit together.
-            await mail_job.queue_insights(session, account.id)
-        return dropped
+    try:
+        async with message_access.writing(account_id=account.id) as session:
+            dropped = await _apply_bodies(stale, found, now, session=session)
+            if dropped:
+                # The dropped insights and the job that computes them again commit together.
+                await mail_job.queue_insights(session, account.id)
+            return dropped
+    except account_access.AccountGone:
+        return []
 
 
 async def refresh_html_bodies(account, provider) -> None:

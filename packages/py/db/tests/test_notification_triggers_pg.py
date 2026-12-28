@@ -457,13 +457,17 @@ def test_the_insight_job_commits_with_its_transaction_and_a_waiting_one_is_moved
     async def run():
         from sqlalchemy import select
 
-        from db.accessors import mail_job, mail_message
+        from db.accessors import mail_account, mail_job, mail_message
         from db.engine import get_session_maker
+        from db.models.mail_account import MailAccount
         from db.models.mail_job import MailJob
 
         async def jobs():
             async with get_session_maker()() as session:
                 return list((await session.scalars(select(MailJob).where(MailJob.kind == 'insights').order_by(MailJob.created_at))).all())
+
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='a@example.org'))
 
         # A transaction that fails takes the job with it, as it takes the mail.
         with pytest.raises(RuntimeError):
@@ -507,7 +511,8 @@ def test_the_insight_job_commits_with_its_transaction_and_a_waiting_one_is_moved
             await mail_job.queue_insights(session, 'a')
         assert [row.status for row in await jobs()] == ['done', 'queued']
         # Another account has its own job.
-        assert await mail_job.enqueue_insights('b') is True
+        other = await mail_account.create_account(provider='imap', auth_type='imap_password', email_address='b@example.org')
+        assert await mail_job.enqueue_insights(other.id) is True
         assert len(await jobs()) == 3
 
     asyncio.run(run())
@@ -595,17 +600,19 @@ def test_the_entry_brings_its_push_job_in_the_same_transaction(pg_db):
 
 def test_an_open_job_is_found_by_its_key_until_it_is_finished(pg_db):
     async def run():
-        from db.accessors import mail_job
+        from db.accessors import mail_account, mail_job
 
-        assert await mail_job.has_open('insights:a') is False
-        await mail_job.enqueue('insights', {'account_id': 'a'}, dedupe_key='insights:a', run_after=T0)
-        assert await mail_job.has_open('insights:a') is True
+        account = await mail_account.create_account(provider='imap', auth_type='imap_password', email_address='a@example.org')
+        key = f'insights:{account.id}'
+        assert await mail_job.has_open(key) is False
+        await mail_job.enqueue('insights', {'account_id': account.id}, dedupe_key=key, run_after=T0)
+        assert await mail_job.has_open(key) is True
         assert await mail_job.has_open('insights:b') is False
 
         job = await mail_job.claim_next(LATER, stale_after=timedelta(minutes=5))
-        assert await mail_job.has_open('insights:a') is True
+        assert await mail_job.has_open(key) is True
         assert await mail_job.finish(job.id, job.attempts) is True
-        assert await mail_job.has_open('insights:a') is False
+        assert await mail_job.has_open(key) is False
 
     asyncio.run(run())
 

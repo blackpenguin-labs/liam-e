@@ -314,7 +314,7 @@ def test_an_expiry_stays_open_whatever_error_follows_until_the_sign_in_works_aga
         assert await open_expiries() == {account.id: 0}
 
         # Only the proof that the sign-in works ends it, in the commit that publishes the sync.
-        async with mail_sync_state.sync_transaction(account.id, await claim(), verified=False, connector=False) as (_, state):
+        async with mail_sync_state.sync_transaction(account.id, await claim(), verified=False) as (_, state):
             state.status, state.last_error = 'ok', ''
             state.start_sign_in_episode()
         state = await mail_sync_state.get_state(account.id)

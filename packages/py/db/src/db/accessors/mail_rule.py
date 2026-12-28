@@ -3,6 +3,7 @@
 from sqlalchemy import select
 from contextlib import asynccontextmanager
 
+from db.accessors import user_preference
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.mail_account import MailAccount
@@ -80,13 +81,15 @@ async def _writer(session):
 async def create(*, session=None, **values) -> MailRule:
     rule = MailRule(**values)
     async with _writer(session) as session:
+        if rule.account_id is not None:
+            await user_preference.lock(session)
         await _check_targets(session, rule)
         session.add(rule)
     return rule
 
 
 async def create_from_message(source_message_id: str, source_account_id: str, **values) -> MailRule:
-    from db.accessors import mail_message, user_preference
+    from db.accessors import mail_message
     from db.models.mail_message import MailMessage
     async with get_session_maker().begin() as session:
         await user_preference.lock(session)  # Serialize with account removal.
@@ -132,6 +135,8 @@ async def update(rule_id: str, expected_version: int, *, session=None, permitted
             raise ValueError("Invalid rule fields")
         # Preview without mutating the attached row: autoflush would lock the rule too early.
         draft = MailRule.model_validate(previous.model_dump() | values)
+        if previous.account_id is not None or draft.account_id is not None:
+            await user_preference.lock(session)
         if "account_id" in values and values["account_id"] != previous.account_id and (
                 (draft.provider_folder and draft.provider_folder == previous.provider_folder)
                 or (draft.provider_label_id and draft.provider_label_id == previous.provider_label_id)):

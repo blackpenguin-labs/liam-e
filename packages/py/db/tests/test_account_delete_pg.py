@@ -261,3 +261,209 @@ def test_assignments_of_snapshot_only_mail_go_with_the_account(pg_db):
                             MailLabelAssignment.label_id == label.id) == 1
 
     asyncio.run(run())
+
+
+async def _wait_until_blocked(blocker_pid: int, waiting: asyncio.Task) -> None:
+    async with asyncio.timeout(5):
+        while True:
+            assert not waiting.done(), "The overlapping transaction finished without waiting"
+            async with get_session_maker()() as session:
+                blocked = await session.scalar(text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND :blocker = ANY(pg_blocking_pids(pid)))"
+                ), {"blocker": blocker_pid})
+            if blocked:
+                return
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("writer", ["filing", "insight", "action", "credential", "sign_in", "intent", "job", "rule_run"])
+def test_writers_wait_for_delete_and_cannot_recreate_rows(pg_db, monkeypatch, writer):
+    from db.accessors import mail_action, mail_credential, mail_job, mail_oauth_intent, mail_rule, mail_rule_run
+
+    async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        message = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1")
+        folder = await mail_filing.create_destination("Folder", "folder")
+        label = await mail_filing.create_destination("Label", "label")
+        rule = await mail_rule.create(name="Shared")
+        intent = MailOAuthIntent(
+            state_digest="test-only", provider="google", redirect_uri="https://app.example/callback",
+            account_id=account.id, encrypted_verifier="test-only", expires_at=utcnow() + timedelta(minutes=10),
+        )
+        writes = {
+            "filing": lambda: mail_filing.assign([message.id], folder_id=folder.id, add_labels=[label.id]),
+            "insight": lambda: mail_insight.store_if_missing(
+                message.id, points=[], deadline=None, needs_reply=False, followups=[], model="test-only",
+            ),
+            "action": lambda: mail_action.record(message_id=message.id, account_id=account.id,
+                                                kind="archive", previous_json="{}"),
+            "credential": lambda: mail_credential.store_credential(
+                account_id=account.id, kind="imap_password", encrypted_payload="test-only",
+            ),
+            "sign_in": lambda: mail_credential.store_sign_in(
+                account_id=account.id, kind="imap_password", encrypted_payload="test-only",
+            ),
+            "intent": lambda: mail_oauth_intent.add(intent, now=utcnow(), keep=20),
+            "job": lambda: mail_job.enqueue_insights(account.id),
+            "rule_run": lambda: mail_rule_run.create_once(rule.id, rule.version, message.id, account.id),
+        }
+
+        at_commit = asyncio.get_running_loop().create_future()
+        resume = asyncio.Event()
+
+        @asynccontextmanager
+        async def pause_delete():
+            async with get_session_maker()() as session:
+                commit = session.commit
+
+                async def paused_commit():
+                    # Flush the ORM account DELETE as well as the already executed sweeps.
+                    await session.flush()
+                    at_commit.set_result(await session.scalar(text("SELECT pg_backend_pid()")))
+                    await resume.wait()
+                    await commit()
+
+                monkeypatch.setattr(session, "commit", paused_commit)
+                yield session
+
+        monkeypatch.setattr(mail_account, "get_session_maker", lambda: pause_delete)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            deleting = tasks.create_task(mail_account.delete_account(account.id))
+            pid = await at_commit
+
+            async def write():
+                if writer == "job":
+                    assert await writes[writer]() is False
+                elif writer == "insight":
+                    assert await writes[writer]() is None
+                else:
+                    with pytest.raises(LookupError):
+                        await writes[writer]()
+
+            writing = tasks.create_task(write())
+            await _wait_until_blocked(pid, writing)
+            resume.set()
+            assert await deleting
+            await writing
+
+        assert set((await _rows(account.id, message.id)).values()) == {0}
+        assert await mail_rule.get(rule.id) is not None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_delete_removes_filing_committed_while_mail_is_being_removed(pg_db, rebuild):
+    from db.accessors import mail_sync_state
+    async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        message = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1")
+        folder = await mail_filing.create_destination("Folder", "folder")
+        label = await mail_filing.create_destination("Label", "label")
+
+        state = await mail_sync_state.save_state(account_id=account.id, cursor="live")
+
+        async def remove_mail():
+            if rebuild:
+                async with mail_sync_state.sync_transaction(account.id, state, verified=False) as session_state:
+                    assert await mail_message.delete_folder(account.id, "INBOX", session=session_state[0]) == 1
+            return await mail_account.delete_account(account.id)
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            async with get_session_maker().begin() as session:
+                await mail_filing.assign([message.id], folder_id=folder.id, add_labels=[label.id], session=session)
+                pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                deleting = tasks.create_task(remove_mail())
+                await _wait_until_blocked(pid, deleting)
+            assert await deleting
+
+        assert set((await _rows(account.id, message.id)).values()) == {0}
+
+    asyncio.run(run())
+
+
+def test_body_refresh_finishing_after_delete_does_not_queue_an_insight_job(pg_db):
+    from api.mail import sync
+
+    async def run():
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        message = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1", body_text="Old text")
+        fetching, resume = asyncio.Event(), asyncio.Event()
+
+        class Provider:
+            async def fetch_bodies(self, account, messages, *, max_body_chars):
+                assert [row.id for row in messages] == [message.id]
+                fetching.set()
+                await resume.wait()
+                return {"1": {"body_text": "Updated text " * 100, "snippet": "Updated text"}}
+
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            refresh = tasks.create_task(sync.refresh_bodies(account, Provider()))
+            await fetching.wait()
+            assert await mail_account.delete_account(account.id)
+            resume.set()
+            assert await refresh == []
+
+        assert set((await _rows(account.id, message.id)).values()) == {0}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["prepare", "dispatch"])
+def test_rule_job_continues_when_account_delete_removes_a_run(pg_db, monkeypatch, stage):
+    from api.mail import action_capabilities, actions, jobs, rules
+    from db.accessors import mail_rule, mail_rule_run
+
+    async def run():
+        removed = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        kept = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        message = await mail_message.upsert_message(account_id=kept.id, folder="INBOX", provider_uid="1")
+        first = await mail_rule.create(name="First", mark_read=True)
+        second = await mail_rule.create(name="Second", flag=True)
+        dispatched = []
+
+        async def require_action(account, kind):
+            assert account.id == kept.id
+
+        async def apply_action(message_id, kind):
+            assert message_id == message.id
+            dispatched.append(kind)
+
+        async def remove_account():
+            # Re-scoping a shared rule can leave historical runs on other accounts.
+            await mail_rule.update(first.id, first.version, account_id=removed.id)
+            assert await mail_account.delete_account(removed.id)
+
+        if stage == "prepare":
+            prepare = mail_rule_run.prepare
+
+            async def prepare_after_delete(run_id, matcher, *, snapshot):
+                if await _count(MailRuleRun, MailRuleRun.id == run_id, MailRuleRun.rule_id == first.id):
+                    await remove_account()
+                return await prepare(run_id, matcher, snapshot=snapshot)
+
+            monkeypatch.setattr(mail_rule_run, "prepare", prepare_after_delete)
+        else:
+            dispatch = rules.dispatch_rule_run
+
+            async def dispatch_after_delete(run, *, recover):
+                if run.rule_id == first.id:
+                    assert run.status == "local_done"
+                    await remove_account()
+                return await dispatch(run, recover=recover)
+
+            monkeypatch.setattr(rules, "dispatch_rule_run", dispatch_after_delete)
+
+        monkeypatch.setattr(action_capabilities, "require_action", require_action)
+        monkeypatch.setattr(actions, "apply_action", apply_action)
+        payload = {"account_id": kept.id, "message_id": message.id,
+                   "rules": [[first.id, first.version], [second.id, second.version]]}
+        for attempt in (1, 2):
+            await jobs._rules_with_lease(payload, "test-job", attempt)
+        assert dispatched == ["flag"]
+        assert await _count(MailRuleRun, MailRuleRun.rule_id == first.id) == 0
+        assert await _count(MailRuleAction, MailRuleAction.rule_id == first.id) == 0
+        assert await _count(MailRuleRun, MailRuleRun.rule_id == second.id, MailRuleRun.status == "done") == 1
+
+    asyncio.run(run())

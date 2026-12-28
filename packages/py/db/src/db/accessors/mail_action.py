@@ -4,6 +4,7 @@ from datetime import datetime
 
 from sqlalchemy import delete, select, update
 
+from db.accessors.mail_account import lock_for_write
 from db.engine import get_session_maker
 from db.models.mail_action import MailAction
 
@@ -16,6 +17,7 @@ async def record(*, message_id: str, account_id: str, kind: str, previous_json: 
 
 async def save(row: MailAction) -> None:
     async with get_session_maker()() as session:
+        await lock_for_write(session, row.account_id)
         session.add(row)
         await session.commit()
 

@@ -406,10 +406,13 @@ def test_lower_priority_folder_reports_override_but_applies_label(pg_db):
 
 def test_rule_run_is_deduplicated_for_each_version_and_message(pg_db):
     async def run():
-        from db.accessors import mail_rule_run
-        first, created = await mail_rule_run.create_once("rule-a", 1, "mail-a", "account-a")
-        again, duplicate = await mail_rule_run.create_once("rule-a", 1, "mail-a", "account-a")
-        newer, new_version = await mail_rule_run.create_once("rule-a", 2, "mail-a", "account-a")
+        from db.accessors import mail_account, mail_rule, mail_rule_run
+
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        rule = await mail_rule.create(name="Rule")
+        first, created = await mail_rule_run.create_once(rule.id, 1, "mail-a", account.id)
+        again, duplicate = await mail_rule_run.create_once(rule.id, 1, "mail-a", account.id)
+        newer, new_version = await mail_rule_run.create_once(rule.id, 2, "mail-a", account.id)
         assert created and not duplicate and new_version
         assert first.id == again.id
         assert newer.id != first.id
@@ -533,7 +536,7 @@ def test_rule_labels_accumulate_before_provider_archive(pg_db, monkeypatch):
     async def run():
         from api.mail import actions, jobs, sync
         from api.mail.sync_types import SyncChanges
-        from db.accessors import mail_filing, mail_message, mail_rule
+        from db.accessors import mail_account, mail_filing, mail_message, mail_rule, mail_rule_run
         from db.engine import get_session_maker
         from db.models.mail_account import MailAccount
 
@@ -544,6 +547,7 @@ def test_rule_labels_accumulate_before_provider_archive(pg_db, monkeypatch):
         first = await mail_filing.create_destination("One", "label")
         second = await mail_filing.create_destination("Two", "label")
         third = await mail_filing.create_destination("Three", "label")
+        removed = await mail_rule.create(name="Removed", position=0, mark_read=True)
         await mail_rule.create(name="First", position=1, folder_id=folder.id, label_ids=[first.id, second.id], archive=True)
         await mail_rule.create(name="Second", position=2, label_ids=[second.id, third.id])
         async def archive(message_id, kind):
@@ -553,7 +557,12 @@ def test_rule_labels_accumulate_before_provider_archive(pg_db, monkeypatch):
         changes = SyncChanges(cursor="next", upserts=[{"folder": "INBOX", "provider_uid": "uid"}])
         async with get_session_maker().begin() as session:
             ids, _ = await sync._apply_changes(account, changes, session, False, {})
+        # A queued snapshot can mention a rule that was later scoped to a deleted account.
+        other = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        await mail_rule.update(removed.id, removed.version, account_id=other.id)
+        assert await mail_account.delete_account(other.id)
         assert await jobs.run_once()
+        assert await mail_rule_run.list_for_rule(removed.id) == []
         filing = await mail_filing.for_message(ids[0])
         assert filing.folder_id == folder.id
         assert set(filing.label_ids) == {first.id, second.id, third.id}
@@ -718,11 +727,12 @@ def test_rule_skips_paused_verified_gmail_binding_without_retrying_provider(pg_d
 def test_multiple_rule_labels_are_applied_and_deletion_updates_versions(pg_db):
     async def run():
         from api.mail import rules
-        from db.accessors import mail_filing, mail_message, mail_rule
+        from db.accessors import mail_account, mail_filing, mail_message, mail_rule
         first = await mail_filing.create_destination('First', 'label')
         second = await mail_filing.create_destination('Second', 'label')
         folder = await mail_filing.create_destination('Folder', 'folder')
-        message = await mail_message.upsert_message(account_id='synthetic', folder='INBOX', provider_uid='one')
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        message = await mail_message.upsert_message(account_id=account.id, folder='INBOX', provider_uid='one')
         rule = await mail_rule.create(name='Labels', folder_id=folder.id, label_ids=[first.id, second.id, first.id])
         assert rule.label_ids == [first.id, second.id]
         result = await rules.execute_rule_run(rule.id, rule.version, message.id)
