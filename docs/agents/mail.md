@@ -93,8 +93,18 @@ offered once. On Graph the walk for rename and delete asks for hidden folders as
 any folder below one, only protects its ancestors and is never offered itself. Rename and
 delete require a reliable hierarchy. An ambiguous IMAP `LIST` row, invalid Graph folder count,
 incomplete Graph listing or disagreement between a Graph system folder's alias and its
-location in the walk blocks the change. The walk accepts extra rows from a listing that
-includes hidden folders. If a well-known folder is missing from the walk, its parent chain
+location in the walk blocks the change. Graph defines `childFolderCount` as the immediate-child
+count and documents `/me/mailFolders?includeHiddenFolders=true` as listing the root's children,
+including hidden and search folders. The walk refuses fewer rows than the count and accepts
+extra rows. Continuations must stay on the Graph origin and in the same folder collection.
+For a child collection, slash-separated and parenthesized OData keys must match the same
+case-sensitive parent ID. The continuation URL is sent as returned.
+[Folder count](https://learn.microsoft.com/en-us/graph/api/resources/mailfolder?view=graph-rest-1.0)
+[Root listing](https://learn.microsoft.com/en-us/graph/api/user-list-mailfolders?view=graph-rest-1.0)
+[OData key syntax](https://learn.microsoft.com/en-us/odata/webapi-8/fundamentals/entity-routing)
+[Graph pagination](https://learn.microsoft.com/en-us/graph/paging)
+
+If a well-known folder is missing from the walk, its parent chain
 must end outside the walked hierarchy and message root before any change can proceed.
 These restrictions leave
 reading, moving and duplicate checks unchanged. Their shared `LIST` reader (`imap_mailboxes`)

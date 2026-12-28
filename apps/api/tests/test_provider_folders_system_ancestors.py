@@ -306,10 +306,10 @@ def serve_graph(monkeypatch, tree, *, alias_parents=None, page_overrides=None, r
             return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1]} | body)
         if request.method != "GET":
             return httpx.Response(204)
+        page_key = path + request.url.params.get("$skiptoken", "")
+        if page_overrides and page_key in page_overrides:
+            return httpx.Response(200, json=page_overrides[page_key])
         if path == "/me/mailFolders" or path.endswith("/childFolders"):
-            page_key = path + request.url.params.get("$skiptoken", "")
-            if page_overrides and page_key in page_overrides:
-                return httpx.Response(200, json=page_overrides[page_key])
             select = request.url.params["$select"].split(",")
             with_hidden = request.url.params.get("includeHiddenFolders") == "true"
             return httpx.Response(200, json={"value": [
@@ -339,14 +339,48 @@ async def test_graph_ancestors_of_a_well_known_folder_are_not_mutable(monkeypatc
     assert [item.name for item in await graph_folders({})] == ["Top", "Other", "Inbox", "Top/Mid", "Top/Mid/Sent"]
 
 
-async def test_graph_complete_paginated_listing_keeps_safe_folders_mutable(monkeypatch):
+@pytest.mark.parametrize("suffix", ["", "/"])
+async def test_graph_complete_paginated_listing_keeps_safe_folders_mutable(monkeypatch, suffix):
     root_path = "/me/mailFolders"
     folders = NESTED_TREE[root_path]
     serve_graph(monkeypatch, NESTED_TREE, page_overrides={
-        root_path: {"value": folders[:1], "@odata.nextLink": f"{providers.GRAPH_API}{root_path}?$skiptoken=next"},
-        root_path + "next": {"value": folders[1:]},
+        root_path: {"value": folders[:1], "@odata.nextLink": f"{providers.GRAPH_API}{root_path}{suffix}?$skiptoken=next"},
+        root_path + suffix + "next": {"value": folders[1:]},
     })
     assert [item.name for item in await graph_folders({}, mutable_only=True)] == ["Other"]
+
+
+@BOTH_ACTIONS
+@pytest.mark.parametrize("continuation,allowed", [
+    ("/me/mailFolders('top%3D')/childFolders", True),
+    ("/me/mailFolders/top=/childFolders", True),
+    ("/me/mailFolders('other')/childFolders", False),
+    ("/me/mailFolders('Top%3D')/childFolders", False),
+    ("/me/mailFolders/top=/messages", False),
+    ("/users/example/mailFolders('top%3D')/childFolders", False),
+    ("/me/mailFolders", False),
+])
+async def test_graph_confirm_checks_the_collection_of_a_continuation(
+        store, fake_store, monkeypatch, kind, extra, continuation, allowed):
+    root_path = "/me/mailFolders"
+    child_path = "/me/mailFolders/top=/childFolders"
+    tree = {
+        root_path: [graph_folder("top=", "Top", 2), graph_folder("inbox", "Inbox")],
+        child_path: [graph_folder("sent", "Sent"), graph_folder("other", "Other")],
+    }
+    calls = serve_graph(monkeypatch, tree, page_overrides={
+        child_path: {"value": tree[child_path][:1],
+                     "@odata.nextLink": f"{providers.GRAPH_API}{continuation}?$skiptoken=next"},
+        httpx.URL(continuation).path + "next": {"value": tree[child_path][1:]},
+    })
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    confirmed = await confirm_card(row, kind, extra, "Top/Other", "other")
+    if allowed:
+        assert proposals.proposal_view(confirmed).result.done == 1
+        assert changes(calls) == [("PATCH" if kind == "rename" else "DELETE", "other")]
+    else:
+        assert confirmed.proposal_status == "failed"
+        assert not changes(calls)
 
 
 @pytest.mark.parametrize("alias_parents", [
@@ -363,6 +397,7 @@ async def test_graph_system_folder_outside_the_message_root_keeps_safe_folders_m
 @BOTH_ACTIONS
 @pytest.mark.parametrize("problem", ["missing_count", "null_count", "string_count", "bool_count", "negative_count",
                                      "short_child_page", "short_root_page", "missing_value", "bad_next_link",
+                                     "foreign_next_link", "repeated_next_link",
                                      "alias_parent", "missing_system_child", "missing_system_grandchild",
                                      "unreadable_system_ancestor", "cyclic_system_ancestors", "missing_root_branch",
                                      "listed_root_parent"])
@@ -388,6 +423,14 @@ async def test_graph_confirm_with_an_uncertain_listing_sends_nothing(store, fake
         pages["/me/mailFolders/other/childFolders"] = {}
     elif problem == "bad_next_link":
         pages[root_path] = {"value": tree[root_path], "@odata.nextLink": ""}
+    elif problem == "foreign_next_link":
+        pages[root_path] = {"value": tree[root_path][:1],
+                            "@odata.nextLink": f"https://example.org/v1.0{root_path}?$skiptoken=next"}
+        pages[root_path + "next"] = {"value": tree[root_path][1:]}
+    elif problem == "repeated_next_link":
+        continuation = f"{providers.GRAPH_API}{root_path}?$skiptoken=next"
+        pages[root_path] = {"value": tree[root_path], "@odata.nextLink": continuation}
+        pages[root_path + "next"] = {"value": [], "@odata.nextLink": continuation}
     elif problem in {"missing_system_child", "missing_system_grandchild", "unreadable_system_ancestor",
                      "cyclic_system_ancestors", "missing_root_branch", "listed_root_parent"}:
         tree[root_path][0]["childFolderCount"] = 0
