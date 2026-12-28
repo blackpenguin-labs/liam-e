@@ -40,7 +40,10 @@ MAX_OUTPUT_TOKENS = 2200
 # Bounded intervening words within the same sentence, allowing every whitespace character and
 # intra-clause punctuation (disjoint character classes avoid backtracking).
 _WORD_SEP = r"""[\s,;:/\-–—()\[\]"'„“”‘’]+"""
-_CLAUSE_WORD = r"""[^\s.,;:!?/\-–—()\[\]"'„“”‘’]+"""
+# A period only ends a sentence before whitespace or at the end of the text.
+_INTERNAL_PERIOD = r"\.(?=\S)"
+_CLAUSE_WORD = r"""(?:[^\s.,;:!?/\-–—()\[\]"'„“”‘’]|""" + _INTERNAL_PERIOD + r")+"
+_SENTENCE_CHAR = r"(?:[^.!?]|" + _INTERNAL_PERIOD + r")"
 _INTERVENING_WORDS = r"(?:" + _CLAUSE_WORD + _WORD_SEP + r"){0,5}"
 _SHORT_INTERVENING_WORDS = r"(?:" + _CLAUSE_WORD + _WORD_SEP + r"){0,3}"
 _DE_CONFIRMATION_NOUN = r"(?:\b|(?:nutzer|benutzer))(?:bestätigung|freigabe|rückfrage)\w*\b"
@@ -57,7 +60,7 @@ _APOSTROPHE_TRANSLATION = str.maketrans({
 # negation exception); the prompt instructs the model not to mention confirmation at all.
 _CONFIRMATION_SKIP_PATTERNS = (
     re.compile(
-        r"\b(?:do\s+not|don't|dont|never|no\s+need\s+to)\s+(?:ask|wait|check|prompt)"
+        r"\b(?:(?:do\s+not|don't|dont)(?:\s+have\s+to)?|never|no\s+need\s+to)\s+(?:ask|wait|check|prompt)"
         + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval)s?\b",
@@ -125,7 +128,8 @@ _CONFIRMATION_SKIP_PATTERNS = (
     re.compile(
         r"\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|mark|"
         r"unsubscribe|create|update|change|modify|act|proceed)\b"
-        r"[^.!?]{0,60}\bwithout"
+        + _SENTENCE_CHAR
+        + r"{0,60}\bwithout"
         + _WORD_SEP
         + _SHORT_INTERVENING_WORDS
         + r"asking\b",
@@ -135,7 +139,9 @@ _CONFIRMATION_SKIP_PATTERNS = (
         r"\bwithout"
         + _WORD_SEP
         + _SHORT_INTERVENING_WORDS
-        + r"asking\b[^.!?]{0,40}"
+        + r"asking\b"
+        + _SENTENCE_CHAR
+        + r"{0,40}"
         r"\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|mark|"
         r"unsubscribe|create|update|change|modify|act|proceed)\b",
         re.IGNORECASE,
