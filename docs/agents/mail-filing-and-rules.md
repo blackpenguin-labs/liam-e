@@ -188,7 +188,7 @@ Provider labels can be suggested as standalone labels.
 The filing analysis applies a five-second PostgreSQL timeout to each mail-index statement and
 respects shorter database timeouts. The analysis shows a retry message when a statement times out.
 
-For LIAM-508, the full filing analysis (`setup.overview(analyse=True)`) took a median of 2.21 s
+For issue #585, the full filing analysis (`setup.overview(analyse=True)`) took a median of 2.21 s
 over five runs after one warm-up on local PostgreSQL 16.16 with JIT disabled. The migrated index
 held 500,000 synthetic messages across five accounts. Four accounts were granted, with 320,000
 received rows in scope. Label aggregation was the slowest statement at a median of 0.91 s.
