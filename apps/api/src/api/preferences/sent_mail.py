@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from statistics import median
 from typing import Literal
@@ -28,6 +29,10 @@ Use exactly these JSON keys and types:
 Return null for either field without a clear example."""
 
 _QUOTE_LINE = re.compile(r"(?m)^[^\S\n]*>.*$")
+_GERMAN_ADDRESS_LINE = r"(?![^\S\n]*>)[^\n@]*[^\s@]@\w[^\n]*\n"
+_GERMAN_WRAP_LINE = r"(?![^\S\n]*(?:>|$))[^\n]+\n"
+_GERMAN_REPLY_END = r"(?![^\S\n]*>)[ \t]*(?:[^\n:]+ )?schrieb[ \t]*:"
+_BEFORE_QUOTE = r"(?=[^\S\n]*\n\s*>)"
 _REPLY_HEADER = re.compile(
     r"(?im)^[ \t]*(?:On [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)wrote|"
     r"Le [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)a écrit)[^\S\n]*:[^\S\n]*$|"
@@ -38,10 +43,12 @@ _REPLY_HEADER = re.compile(
     r":(?=[^\S\n]*\n\s*>)|"
     r"^[ \t]*Il [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)ha scritto[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
     r"^[ \t]*El [^\n]*(?:\n(?![^\S\n]*>)[^\n]*)??escribió[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
-    # A German attribution can start with the sender address on its own line.
-    r"^(?![^\S\n]*>)[^\n@]*[^\s@]@\w[^\n]*\n"
-    r"(?:(?![^\S\n]*(?:>|$))[^\n]+\n)??"
-    r"(?![^\S\n]*>)[ \t]*(?:[^\n:]+ )?schrieb[ \t]*:(?=[^\S\n]*\n\s*>)|"
+    # The address can be on the second line of a three-line attribution.
+    rf"^{_GERMAN_WRAP_LINE}{_GERMAN_ADDRESS_LINE}{_GERMAN_REPLY_END}{_BEFORE_QUOTE}|"
+    # Skip an unquoted wrap as a unit so its last line cannot match as a standalone header.
+    rf"^(?:{_GERMAN_ADDRESS_LINE}(?:{_GERMAN_WRAP_LINE})??|[ \t]*Am [^\n]*\n)"
+    rf"{_GERMAN_REPLY_END}(?:{_BEFORE_QUOTE}|(?P<unquoted_wrap>[ \t]*$))|"
+    r"^(?![^\S\n]*>)[^\n:]+ schrieb[ \t]*:[ \t]*$|"
     # A bare colon before a marked quote identifies only that line.
     r"^(?![^\S\n]*>)[^\n]*[:：](?=[^\S\n]*\n\s*>)"
 )
@@ -99,6 +106,10 @@ class Sample:
     words: int
 
 
+def _reply_headers(text: str) -> Iterator[re.Match[str]]:
+    return (header for header in _REPLY_HEADER.finditer(text) if header["unquoted_wrap"] is None)
+
+
 def _authored_parts(text: str) -> list[str]:
     """Remove marked quotes and attribution. An unprefixed forwarded tail is ambiguous and stops the scan."""
     forwarded = _FORWARD_HEADER.search(text)
@@ -108,7 +119,7 @@ def _authored_parts(text: str) -> list[str]:
     # (as in some flattened text), only the prefix before the header is safe to use.
     position = 0
     pieces = []
-    for header in _REPLY_HEADER.finditer(text):
+    for header in _reply_headers(text):
         pieces.extend(_QUOTE_LINE.split(text[position:header.start()]))
         position = header.end()
         if not text[position:].lstrip().startswith(">"):
@@ -122,7 +133,9 @@ def _sample(row: mail_message.SetupSentMail) -> Sample | None:
         return None  # The index has no complete HTML quote boundaries.
     text = html_to_text(row.html, omit_quotes=True)[:SCAN_CHARS] if row.html else row.text
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    if row.reply_or_forward and not any(marker.search(text) for marker in (_QUOTE_LINE, _REPLY_HEADER, _FORWARD_HEADER)):
+    if row.reply_or_forward and not (
+        _QUOTE_LINE.search(text) or _FORWARD_HEADER.search(text) or next(_reply_headers(text), None)
+    ):
         return None  # Older indexed text may have lost the original quote markup.
     parts = _authored_parts(text)
     if not parts:
