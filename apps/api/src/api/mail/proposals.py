@@ -1281,7 +1281,7 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
             elif destination.action == "rename":
                 await action_capabilities.require_action(account, "rename_destination")
                 assert destination.new_name is not None
-                if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+                if provider_destinations.name_taken(await provider_destinations.rename_names(account, destination), destination.new_name):
                     raise DestinationExistsError(destination.new_name)
                 renamed = await provider_destinations.rename_destination(account, destination)
                 destination.id = renamed.id  # name stays the original, new_name carries the new one

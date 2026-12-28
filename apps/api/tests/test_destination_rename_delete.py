@@ -9,7 +9,7 @@ import httpx
 import pytest
 from db.models.mail_account import MailAccount
 from db.models.mail_folder import MailFolder
-from db.models.mail_message import MailMessage
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -17,6 +17,7 @@ from api.mail import action_backends, action_capabilities, agent, agent_tools, p
 from api.mail.agent_tools import TurnContext, execute_tool
 from api.mail.provider_folders import imap_wire_name
 from api.routers.api.v1.chat.proposals import router
+from api.routers.api.v1.mail.accounts import list_provider_folders
 from test_chat_proposals import store  # noqa: F401
 from test_provider_destinations import GraphFake, ImapServer, mock_imap, setup
 
@@ -162,13 +163,16 @@ def graph_rw_http(monkeypatch):
     ]
     calls.folders = folders
 
+    def children(parent_id):
+        return [entry for entry in folders if entry.get("parentFolderId", "root") == parent_id]
+
     def handle(request):
         calls.append((request.method, request.url.path, json.loads(request.content) if request.content else None))
         path = "/me/" + request.url.path.split("/me/")[-1]
         if request.method == "GET" and path == "/me/mailFolders":
-            return httpx.Response(200, json={"value": folders})
+            return httpx.Response(200, json={"value": children("root")})
         if request.method == "GET" and path.endswith("/childFolders"):
-            return httpx.Response(200, json={"value": []})
+            return httpx.Response(200, json={"value": children(path.split("/")[-2])})
         if request.method == "GET" and path.startswith("/me/mailFolders/"):
             folder_id = path.rsplit("/", 1)[-1]
             if "totalItemCount" in request.url.params.get("$select", ""):
@@ -183,15 +187,19 @@ def graph_rw_http(monkeypatch):
             if folder_id not in calls.aliases:
                 return httpx.Response(404)
             return httpx.Response(200, json={"id": calls.aliases[folder_id], "parentFolderId": calls.aliases["msgfolderroot"],
-                                            "childFolderCount": len(folders)})
+                                            "childFolderCount": len(children("root"))})
         if request.method == "PATCH" and path.startswith("/me/mailFolders/"):
             folder_id = path.rsplit("/", 1)[-1]
             body = json.loads(request.content)
             folder = next((entry for entry in folders if entry["id"] == folder_id), None)
             if folder is None:
                 return httpx.Response(404, json={"error": {"message": "not found"}})
-            if any(entry["id"] != folder_id and entry["displayName"].casefold() == body["displayName"].casefold() for entry in folders):
-                return httpx.Response(409, json={"error": {"code": "NameInUse", "message": "already exists"}})
+            if collision := getattr(calls, "patch_collision", None):
+                folders.append(collision)
+            siblings = children(folder.get("parentFolderId", "root"))
+            if any(entry["id"] != folder_id and entry["displayName"].casefold() == body["displayName"].casefold()
+                   for entry in siblings):
+                return httpx.Response(getattr(calls, "conflict_status", 409), json={"error": {"code": "NameInUse"}})
             folder["displayName"] = body["displayName"]
             return httpx.Response(200, json=folder)
         if request.method == "DELETE" and path.startswith("/me/mailFolders/"):
@@ -277,8 +285,47 @@ async def test_graph_rename_to_taken_name_is_refused_before_a_card(store, fake_s
     assert not any(call[0] == "PATCH" for call in graph_rw_http)
 
 
+@pytest.mark.parametrize("new_name", ["TAKEN", "CURRENT", "Voll"])
+async def test_graph_nested_rename_checks_only_siblings(store, fake_store, graph_rw_http, new_name):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    graph_rw_http.folders[1]["childFolderCount"] = 2
+    graph_rw_http.folders.extend([
+        {"id": "child", "displayName": "Current", "parentFolderId": "f1", "childFolderCount": 0},
+        {"id": "x" * MAX_FOLDER_KEY_BYTES, "displayName": "Taken", "parentFolderId": "f1", "childFolderCount": 0},
+    ])
+    outcome = await execute_tool("propose_provider_destination_rename", {
+        "account_id": row.id, "name": "Bestehend/Current", "new_name": new_name, "reason": "Rename",
+    }, ctx)
+    if new_name == "Voll":
+        confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+        assert proposals.proposal_view(confirmed).result.done == 1
+    else:
+        assert json.loads(outcome.content)["error"] == "provider_destination_exists"
+        assert outcome.proposal_message is None
+        assert not any(method == "PATCH" for method, *_ in graph_rw_http)
+
+
+@pytest.mark.parametrize("status", [400, 409])
+async def test_graph_rename_conflict_uses_complete_inventory_after_patch(store, fake_store, graph_rw_http, status):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    graph_rw_http.folders[1]["childFolderCount"] = 1
+    graph_rw_http.folders.append(
+        {"id": "child", "displayName": "Current", "parentFolderId": "f1", "childFolderCount": 0})
+    graph_rw_http.patch_collision = {
+        "id": "x" * MAX_FOLDER_KEY_BYTES, "displayName": "Taken", "parentFolderId": "f1", "childFolderCount": 0,
+    }
+    graph_rw_http.conflict_status = status
+    outcome = await execute_tool("propose_provider_destination_rename", {
+        "account_id": row.id, "name": "Bestehend/Current", "new_name": "TAKEN", "reason": "Rename",
+    }, ctx)
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_exists"
+    assert sum(method == "PATCH" for method, *_ in graph_rw_http) == 1
+
+
 async def test_graph_empty_folder_delete_via_confirmed_card(store, fake_store, graph_rw_http):
     row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    fake_store.messages["stale"] = MailMessage(id="stale", account_id=row.id, folder="PROVIDER:f1", provider_uid="1")
     outcome = await execute_tool("propose_provider_destination_delete",
                                  {"account_id": row.id, "name": "Bestehend", "reason": "Weg"}, ctx)
     card = outcome.proposal_message
@@ -294,6 +341,8 @@ async def test_graph_empty_folder_delete_via_confirmed_card(store, fake_store, g
     assert sum(path.endswith("/mailFolders/drafts") for _, path, _ in graph_rw_http) == 2
     assert proposals.proposal_view(confirmed).provider_destination.id is None
     assert {folder["displayName"] for folder in graph_rw_http.folders} == {"Posteingang", "Voll"}
+    assert "stale" not in fake_store.messages
+    assert {folder.key for folder in await list_provider_folders(row.id)} == {"PROVIDER:f2"}
 
 
 async def test_graph_non_empty_folder_delete_is_refused_unless_the_card_states_mail_deletion(store, fake_store, graph_rw_http):
@@ -489,6 +538,8 @@ async def test_imap_non_empty_mailbox_delete_is_refused_unless_the_card_states_m
     server.counts["Voll"] = 3
     mock_imap(monkeypatch, server)
     row, ctx = await setup(fake_store, "imap", "imap_password")
+    fake_store.messages["old"] = MailMessage(id="old", account_id=row.id, folder="PROVIDER:Voll", provider_uid="1")
+    fake_store.messages["kept"] = MailMessage(id="kept", account_id=row.id, folder="INBOX", provider_uid="1")
     outcome = await execute_tool("propose_provider_destination_delete",
                                  {"account_id": row.id, "name": "Voll", "reason": "Weg"}, ctx)
     assert json.loads(outcome.content)["error"] == "folder_not_empty"
@@ -501,12 +552,15 @@ async def test_imap_non_empty_mailbox_delete_is_refused_unless_the_card_states_m
     confirmed = await proposals.confirm(card.id, selected_ids=[])
     assert proposals.proposal_view(confirmed).result.failed[0].code == "folder_not_empty"
     assert server.deleted == []
+    assert "old" in fake_store.messages
     # The card that states the mail is deleted may proceed.
     outcome = await execute_tool("propose_provider_destination_delete",
                                  {"account_id": row.id, "name": "Voll", "deletes_mail": True, "reason": "Weg"}, ctx)
     confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
     assert proposals.proposal_view(confirmed).result.done == 1
     assert server.deleted == ["Voll"] and "Voll" not in server.boxes
+    assert set(fake_store.messages) == {"kept"}
+    assert {folder.key for folder in await list_provider_folders(row.id)} == {"PROVIDER:Bestehend"}
     # An empty mailbox deletes without any statement.
     outcome = await execute_tool("propose_provider_destination_delete",
                                  {"account_id": row.id, "name": "Bestehend", "reason": "Weg"}, ctx)
@@ -799,3 +853,18 @@ async def test_app_destination_rename_conflict_is_409_and_the_card_stays_pending
     assert response.json()["detail"]["code"] == "folder_exists"
     assert card.proposal_status == "pending"
     rename.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("tool", "text"), [
+    ("propose_destination_delete", "Delete the label Projects"),
+    ("propose_provider_destination_delete", "Ordner Projekte löschen"),
+])
+async def test_delete_destination_followup_kept_only_when_tool_is_offered(fake_store, tool, text):
+    _, ctx = await setup(fake_store, "imap", "imap_password")
+    steps = [{"text": text, "tool": tool}]
+    ctx.step_tools = frozenset({tool})
+    reply = await execute_tool("suggest_followups", {"steps": steps}, ctx)
+    assert reply.suggestions == [text]
+    ctx.step_tools = frozenset()
+    reply = await execute_tool("suggest_followups", {"steps": steps}, ctx)
+    assert reply.suggestions == []
