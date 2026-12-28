@@ -118,16 +118,41 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[st
     return {"status": "sent", "via": "smtp"}
 
 
-async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str, str], **kwargs: Any) -> httpx.Response:
-    """Classify ambiguous failures only on the request that submits the message."""
+# Bound on the optional answer body of an accepted send.
+MAX_SEND_ANSWER_BYTES = 64 * 1024
+
+
+async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str, str], **kwargs: Any) -> bytes | None:
+    """Submit the message and classify the outcome by the status line alone.
+
+    The answer is streamed, so the status is known before any of the body is read. A 2xx status
+    is an accepted send whatever happens afterwards: the body is optional, and one that times
+    out, breaks off, is too large or cannot be decoded only makes this return ``None``. Without
+    a status (timeout or broken connection while submitting) or with a 5xx one, the outcome is
+    unknown. Any other status is a refusal and raises ``httpx.HTTPStatusError``.
+    """
+    request = client.build_request("POST", path, headers={**headers, **attachments_module.UNCOMPRESSED}, **kwargs)
     try:
-        response = await client.post(path, headers=headers, **kwargs)
+        response = await client.send(request, stream=True)
     except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.DecodingError):
         raise SendUnconfirmed() from None
-    if response.is_server_error:
-        raise SendUnconfirmed()
-    response.raise_for_status()
-    return response
+    try:
+        if response.is_success:
+            try:
+                return await attachments_module.read_bounded(response, MAX_SEND_ANSWER_BYTES)
+            except Exception:
+                return None
+        if response.is_server_error:
+            raise SendUnconfirmed()
+        # The refusal is settled by the status; its body only serves the caller's error mapping.
+        with suppress(Exception):
+            await response.aread()
+        response.raise_for_status()
+        # Not reachable for a status outside 2xx; falling through would read as accepted.
+        raise httpx.HTTPStatusError("unexpected status", request=request, response=response)
+    finally:
+        with suppress(Exception):
+            await response.aclose()
 
 
 async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
@@ -136,12 +161,12 @@ async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Se
     if reply_to and reply_to.thread_id:
         payload["threadId"] = reply_to.thread_id
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
-        response = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
+        answer = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
         # The message is already accepted here, and the ID is optional: nothing that goes wrong
-        # while reading the answer (invalid JSON, another shape, a RecursionError from deep
-        # nesting) may turn the accepted send into a failure.
+        # while reading the answer (no body, invalid JSON, another shape, a RecursionError from
+        # deep nesting) may turn the accepted send into a failure or an unknown outcome.
         try:
-            sent_id = response.json().get("id")
+            sent_id = json.loads(answer or b"").get("id")
         except Exception:
             sent_id = None
         return {"status": "sent", "via": "gmail", "id": sent_id}
@@ -173,7 +198,9 @@ async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], 
     # deselected: reconcile every page of the draft's attachments against the confirmed set,
     # matched by the provider's stable attachment ID (names can repeat), so exactly the
     # selected files remain on the draft.
-    existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
+    # Only the IDs are needed: without the selection every file would arrive with its content.
+    existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments?$select=id", headers,
+                                                             limit=attachments_module.MAX_LISTING_BYTES)
     # A file the listing names without an ID can be neither matched nor removed: fail rather
     # than leave a possibly deselected file on the draft.
     if not all(item.get("id") for item in existing):

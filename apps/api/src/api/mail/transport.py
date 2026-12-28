@@ -55,6 +55,35 @@ class _PinnedIMAP4_SSL(imaplib.IMAP4_SSL):
         return self.ssl_context.wrap_socket(_dial(self.host, self.port, timeout), server_hostname=self.host)
 
 
+class LiteralTooLargeError(RuntimeError):
+    """The server announced an IMAP literal beyond the connection's literal budget."""
+
+
+class LiteralBudget:
+    """Mixin for an ``imaplib`` class: refuse a server-declared literal beyond the budget unread.
+
+    imaplib reads a literal of whatever size the server announces. ``read`` is its hook for
+    literals only, and the budget is set before the base class connects, so it also covers the
+    greeting and the CAPABILITY answer. Every literal counts against ``literal_budget``; the
+    caller may set a new budget before a command. A refused literal is still on the wire: close
+    the connection with ``shutdown``, never with ``logout``.
+    """
+
+    def __init__(self, *args, literal_budget: int, **kwargs) -> None:
+        self.literal_budget = literal_budget
+        super().__init__(*args, **kwargs)
+
+    def read(self, size: int) -> bytes:
+        if size > self.literal_budget:
+            raise LiteralTooLargeError()
+        self.literal_budget -= size
+        return super().read(size)
+
+
+class _BudgetedIMAP4_SSL(LiteralBudget, _PinnedIMAP4_SSL):
+    pass
+
+
 class _PinnedSMTP(smtplib.SMTP):
     def _get_socket(self, host, port, timeout):
         # STARTTLS later wraps this socket with the host name (``self._host``).
@@ -66,7 +95,10 @@ class _PinnedSMTP_SSL(smtplib.SMTP_SSL):
         return self.context.wrap_socket(_dial(host, port, timeout, self.source_address), server_hostname=self._host)
 
 
-def open_imap(host: str, port: int) -> imaplib.IMAP4_SSL:
+def open_imap(host: str, port: int, *, literal_budget: int | None = None) -> imaplib.IMAP4_SSL:
+    """Open a verified IMAP connection; with ``literal_budget`` it is bounded from the greeting on."""
+    if literal_budget is not None:
+        return _BudgetedIMAP4_SSL(host, port, ssl_context=tls_context(), timeout=30, literal_budget=literal_budget)
     return _PinnedIMAP4_SSL(host, port, ssl_context=tls_context(), timeout=30)
 
 

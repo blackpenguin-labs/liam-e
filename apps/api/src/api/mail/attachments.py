@@ -20,6 +20,7 @@ import logging
 import mimetypes
 import re
 import time
+import zlib
 from dataclasses import dataclass, replace
 from email import policy
 from email.message import EmailMessage
@@ -44,6 +45,9 @@ MAX_FETCH_BYTES = 25 * 1024 * 1024
 # largest attachment plus room for the JSON around it, and a listing that carries metadata only.
 MAX_ENCODED_FETCH_BYTES = MAX_FETCH_BYTES // 3 * 4 + 1024 * 1024
 MAX_LISTING_BYTES = 1024 * 1024
+# Literal budget of an IMAP connection for everything before the body fetch: greeting, CAPABILITY,
+# login, folder listing and locating the mail.
+MAX_IMAP_CONTROL_BYTES = 1024 * 1024
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
 
 
@@ -264,24 +268,58 @@ def graph_next_link_allowed(url: str) -> bool:
             and "@" not in urlsplit(url).netloc)
 
 
+# Ask for an uncompressed body, so the bytes on the wire are the bytes that count.
+UNCOMPRESSED = {"Accept-Encoding": "identity"}
+
+
+async def read_bounded(response: httpx.Response, limit: int) -> bytes:
+    """Read a streamed answer body, refusing more than ``limit`` bytes while it is read.
+
+    The raw stream is read, so httpx never inflates a chunk before the bound applies and a missing
+    ``Content-Length`` changes nothing. A server that compresses although asked not to is still
+    read: gzip and deflate are inflated here, each step capped at what the bound leaves. Any other
+    content encoding is refused.
+    """
+    if response.is_stream_consumed:
+        # A transport that hands over an answer already in memory (the mock transport of the
+        # tests) leaves no stream to bound; a streamed answer off the network never gets here.
+        if len(response.content) > limit:
+            raise AttachmentUnavailableError()
+        return response.content
+    encoding = response.headers.get("content-encoding", "").strip().lower()
+    if encoding in ("", "identity"):
+        inflater = None
+    elif encoding in ("gzip", "deflate"):
+        inflater = zlib.decompressobj(wbits=47)
+    else:
+        raise AttachmentUnavailableError()
+    chunks: list[bytes] = []
+    received = total = 0
+    async for chunk in response.aiter_raw():
+        received += len(chunk)
+        if received > limit:
+            raise AttachmentUnavailableError()
+        if inflater is not None:
+            try:
+                # Never asks for more than one byte beyond the bound, which the check below refuses.
+                chunk = inflater.decompress(chunk, limit - total + 1)
+            except zlib.error:
+                raise AttachmentUnavailableError() from None
+        total += len(chunk)
+        if total > limit:
+            raise AttachmentUnavailableError()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _get_json(client: httpx.AsyncClient, url: str, *, headers: dict[str, str], limit: int,
                     params: dict[str, str] | None = None) -> dict[str, Any]:
-    """GET one JSON object, refusing a body beyond ``limit`` while it is read.
-
-    The bound applies to the decoded stream, so neither a missing ``Content-Length`` nor a
-    compressed body can make the app hold more than ``limit`` bytes of one answer.
-    """
-    chunks: list[bytes] = []
-    total = 0
-    async with client.stream("GET", url, headers=headers, params=params) as response:
+    """GET one JSON object, refusing a body beyond ``limit`` while it is read (:func:`read_bounded`)."""
+    async with client.stream("GET", url, headers={**headers, **UNCOMPRESSED}, params=params) as response:
         response.raise_for_status()
-        async for chunk in response.aiter_bytes():
-            total += len(chunk)
-            if total > limit:
-                raise AttachmentUnavailableError()
-            chunks.append(chunk)
+        body = await read_bounded(response, limit)
     try:
-        parsed = json.loads(b"".join(chunks))
+        parsed = json.loads(body)
     except (ValueError, RecursionError):
         raise AttachmentUnavailableError() from None
     if not isinstance(parsed, dict):
@@ -290,19 +328,15 @@ async def _get_json(client: httpx.AsyncClient, url: str, *, headers: dict[str, s
 
 
 async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: dict[str, str], *,
-                                 limit: int | None = None) -> list[dict[str, Any]]:
+                                 limit: int) -> list[dict[str, Any]]:
     """Read every page of a Graph attachment listing; a partial or unsafe listing raises.
 
-    With ``limit`` each page is refused beyond that many bytes while it is read.
+    Each page is refused beyond ``limit`` bytes while it is read. Callers pass a ``$select`` of
+    metadata fields in ``url``: without one every listed file arrives with its content.
     """
     items: list[dict[str, Any]] = []
     for _ in range(MAX_GRAPH_PAGES):
-        if limit is None:
-            response = await client.get(url, headers=headers)
-            response.raise_for_status()
-            page = response.json()
-        else:
-            page = await _get_json(client, url, headers=headers, limit=limit)
+        page = await _get_json(client, url, headers=headers, limit=limit)
         value = page.get("value") or []
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             raise AttachmentUnavailableError()
@@ -329,30 +363,36 @@ def _gmail_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, gmail: bool) -> dict[str, Any]:
-    """Legacy cards without IDs are safe only if the name identifies a single live file."""
-    matches = []
-    for item in items:
-        if key is not None:
-            # Cards stored before part keys carry the attachmentId key; it still matches while Gmail keeps the ID.
-            live_keys = {gmail_attachment_key(item), gmail_legacy_attachment_key(item)} if gmail else {attachment_key(item.get("id"))}
-            if key not in live_keys:
-                continue
-        if _same_name(item.get("filename" if gmail else "name"), name):
-            matches.append(item)
+def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, gmail: bool, stale_key_ok: bool = False) -> dict[str, Any]:
+    """The one live file a card entry names; no match or more than one raises.
+
+    Cards without IDs are safe only if the name identifies a single live file. With
+    ``stale_key_ok`` the same holds for a Gmail key that no live part carries: index rows stored
+    before part keys put the ``attachmentId`` key on the card, and Gmail does not keep that ID
+    stable. The caller allows it only where the name is also unique in the mail index, so two
+    files of one name are never told apart by a key that no longer says which is which. The
+    caller still checks the file against the size and MIME type stored on the card.
+    """
+    def live_keys(item: dict[str, Any]) -> set[str | None]:
+        return {gmail_attachment_key(item), gmail_legacy_attachment_key(item)} if gmail else {attachment_key(item.get("id"))}
+
+    if key is not None and stale_key_ok and not any(key in live_keys(item) for item in items):
+        key = None
+    matches = [item for item in items
+               if (key is None or key in live_keys(item)) and _same_name(item.get("filename" if gmail else "name"), name)]
     if len(matches) != 1:
         raise AttachmentUnavailableError()
     return matches[0]
 
 
-async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: str) -> ResolvedAttachment:
+async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: str, *, stale_key_ok: bool = False) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         headers = {"Authorization": f"Bearer {token}"}
         full = await _get_json(client, f"/messages/{uid}", params={"format": "full"}, headers=headers, limit=MAX_ENCODED_FETCH_BYTES)
         payload = full.get("payload")
         parts = _gmail_parts(payload if isinstance(payload, dict) else {})
-        part = _original_item(parts, key=key, name=name, gmail=True)
+        part = _original_item(parts, key=key, name=name, gmail=True, stale_key_ok=stale_key_ok)
         body = part.get("body") if isinstance(part.get("body"), dict) else {}
         attachment_id = body.get("attachmentId")
         size = body.get("size")
@@ -428,70 +468,56 @@ def _rfc822_size(data: Any) -> int | None:
     return None
 
 
-class _LiteralBudget:
-    """Refuse a server-declared IMAP literal beyond the budget before imaplib reads it.
-
-    imaplib reads a literal of whatever size the server announces, so a server that ignores the
-    requested window could make the app download any amount before a length check runs. This
-    replaces the connection's ``read``, which imaplib calls only for literals, and counts every
-    literal of the connection against one budget.
-    """
-
-    def __init__(self, connection: Any, limit: int) -> None:
-        self.remaining = limit
-        self.exceeded = False
-        self._read = connection.read
-        connection.read = self
-
-    def __call__(self, size: int) -> bytes:
-        if size > self.remaining:
-            self.exceeded = True
-            raise AttachmentUnavailableError()
-        self.remaining -= size
-        return self._read(size)
-
-
 def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: int, name: str, host: str, port: int, password: str) -> ResolvedAttachment:
     """Blocking IMAP read of one attachment part; runs in a worker thread."""
     from api.mail.action_backends import _folder, _message_uid, _ok, _quoted, imap_locatable
 
     if not imap_locatable(message):
         raise AttachmentUnavailableError()
-    connection = transport.open_imap(host, port)
-    budget = _LiteralBudget(connection, MAX_FETCH_BYTES + 1)
+    # The literal budget is in place before the greeting is read. imaplib reads a literal of
+    # whatever size the server announces, so every answer of this connection counts against it:
+    # a small budget for the commands that locate the mail, then the fetch window.
+    refused = False
     try:
-        _ok(connection.login(account.email_address, password))
-        listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
-        _ok(connection.select(_quoted(_folder(message.folder, listing)), readonly=True))
-        uid = _message_uid(connection, message)
-        if not uid.isdigit():
-            raise AttachmentUnavailableError()
-        # Size first: a message beyond the fetch bound is refused whole, and the full body is then
-        # verified against that size, so a truncated read can never become a partial file.
-        sized = _ok(connection.uid("FETCH", uid, "(RFC822.SIZE)"))
-        size = _rfc822_size(sized)
-        if size is None or size > MAX_FETCH_BYTES:
-            raise AttachmentUnavailableError()
-        # The partial fetch asks for no more than the verified size, even if the message grew
-        # after the size query. One byte beyond the reported size is probed, so a size the server
-        # understates shows up as a longer body instead of passing as a cut one.
-        # The window is only a request: the literal budget refuses a server that announces more,
-        # before any of it is read.
-        window = min(size + 1, MAX_FETCH_BYTES + 1)
-        budget.remaining = window
-        data = _ok(connection.uid("FETCH", uid, f"(BODY.PEEK[]<0.{window}>)"))
-        raw = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
-        if raw is None or len(raw) != size:
-            raise AttachmentUnavailableError()
-    finally:
+        connection = transport.open_imap(host, port, literal_budget=MAX_IMAP_CONTROL_BYTES)
         try:
-            if budget.exceeded:
-                # The refused literal is still on the wire and LOGOUT would read through it.
-                connection.shutdown()
-            else:
-                connection.logout()
-        except (imaplib.IMAP4.error, OSError):
-            pass
+            _ok(connection.login(account.email_address, password))
+            listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
+            _ok(connection.select(_quoted(_folder(message.folder, listing)), readonly=True))
+            uid = _message_uid(connection, message)
+            if not uid.isdigit():
+                raise AttachmentUnavailableError()
+            # Size first: a message beyond the fetch bound is refused whole, and the full body is
+            # then verified against that size, so a truncated read can never become a partial file.
+            sized = _ok(connection.uid("FETCH", uid, "(RFC822.SIZE)"))
+            size = _rfc822_size(sized)
+            if size is None or size > MAX_FETCH_BYTES:
+                raise AttachmentUnavailableError()
+            # The partial fetch asks for no more than the verified size, even if the message grew
+            # after the size query. One byte beyond the reported size is probed, so a size the
+            # server understates shows up as a longer body instead of passing as a cut one.
+            # The window is only a request: the literal budget refuses a server that announces
+            # more, before any of it is read.
+            window = min(size + 1, MAX_FETCH_BYTES + 1)
+            connection.literal_budget = window
+            data = _ok(connection.uid("FETCH", uid, f"(BODY.PEEK[]<0.{window}>)"))
+            raw = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
+            if raw is None or len(raw) != size:
+                raise AttachmentUnavailableError()
+        except transport.LiteralTooLargeError:
+            refused = True
+            raise
+        finally:
+            try:
+                if refused:
+                    # The refused literal is still on the wire and LOGOUT would read through it.
+                    connection.shutdown()
+                else:
+                    connection.logout()
+            except (imaplib.IMAP4.error, OSError, transport.LiteralTooLargeError):
+                pass
+    except transport.LiteralTooLargeError:
+        raise AttachmentUnavailableError() from None
     parsed = BytesParser(policy=policy.default).parsebytes(raw)
     # The sync counts a part as an attachment with or without a file name; retrieval must use the
     # same rule, or unnamed attachments would shift every later index.
@@ -543,7 +569,10 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
     credentials = await service.load_credentials(account)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        return _matches_card(await _fetch_gmail(message, key, name, token), size, content_type)
+        # A key from an index row stored before part keys may name a rotated attachmentId. It may
+        # be dropped only while the name alone identifies the file in the mail index.
+        unique_name = sum(_same_name(entry.get("name"), name) for entry in _attachment_entries(message)) == 1
+        return _matches_card(await _fetch_gmail(message, key, name, token, stale_key_ok=unique_name), size, content_type)
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
         return _matches_card(await _fetch_graph(message, key, name, token), size, content_type)
