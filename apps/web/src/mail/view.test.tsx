@@ -387,6 +387,30 @@ test('an image attachment is shown in a dialog', async () => {
   restore()
 })
 
+test('a PDF that its name did not announce gets a button that opens it', async () => {
+  const restore = urls()
+  const tab = { opener: {} as unknown, location: { href: '' }, close: mock() }
+  const open = spyOn(window, 'open').mockReturnValue(null)
+  attachmentAnswer('application/pdf')
+  setup(); await openAttachment()
+  const dialog = await screen.findByRole('dialog', { name: 'Abrechnung_2025.pdf' })
+  open.mockReturnValue(tab as never)
+  fireEvent.click(within(dialog).getByRole('button', { name: de.mail.attachmentOpenPdf }))
+  expect(tab.location.href).toBe('blob:test-only')
+  restore()
+})
+
+test('a download takes the file name the API answers', async () => {
+  const restore = urls()
+  spyOn(window, 'open').mockReturnValue(null)
+  const click = spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+  spyOn(sdk, 'mailMessageAttachmentGet').mockResolvedValue({ data: new Blob(['x'], { type: 'application/octet-stream' }),
+    response: new Response(null, { headers: { 'content-disposition': "attachment; filename*=UTF-8''Gr%C3%BC%C3%9Fe.eml" } }) } as never)
+  setup(); await openAttachment()
+  expect((click.mock.contexts.at(-1) as HTMLAnchorElement).download).toBe('Grüße.eml')
+  restore()
+})
+
 test('a failed attachment says so and stays clickable', async () => {
   spyOn(window, 'open').mockReturnValue(null)
   spyOn(sdk, 'mailMessageAttachmentGet').mockResolvedValue({ error: { detail: { code: 'provider_failed', message: 'x' } } } as never)

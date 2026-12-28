@@ -320,7 +320,7 @@ async def get_message_attachment(message_id: str, index: Annotated[int, Path(ge=
         raise refuse(409, "attachment_download_unsupported", "Bei dieser Mail lassen sich Anhänge nicht abrufen.")
     name = str(entries[index].get("name") or "")
     try:
-        result = await attachments.fetch_original(account, message, index=index, name=name)
+        result = await attachments.fetch_original(account, message, index=index, name=name, download=True)
     except attachments.AttachmentsUnsupportedError:
         raise refuse(409, "attachment_download_unsupported", "Bei dieser Mail lassen sich Anhänge nicht abrufen.") from None
     except attachments.AttachmentUnavailableError:
@@ -329,7 +329,7 @@ async def get_message_attachment(message_id: str, index: Annotated[int, Path(ge=
         logger.warning("Attachment fetch failed: %s", type(error).__name__)
         raise refuse(502, "provider_failed", "Der Anhang ließ sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.") from None
     return Response(content=result.data, media_type=attachments.viewable_type(result.data), headers={
-        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(attachments.sanitize_name(name), safe='')}",
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(attachments.sanitize_name(result.name), safe='')}",
         "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox", "Cache-Control": "no-store",
     })
 

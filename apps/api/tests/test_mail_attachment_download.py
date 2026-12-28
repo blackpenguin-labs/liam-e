@@ -30,7 +30,7 @@ def mail(monkeypatch):
 
 
 def answer(mail, data, content_type="application/pdf"):
-    mail.fetch.return_value = attachments.ResolvedAttachment(name="x", content_type=content_type, data=data)
+    mail.fetch.return_value = attachments.ResolvedAttachment(name="Angebot März.pdf", content_type=content_type, data=data)
 
 
 @pytest.mark.parametrize(("data", "served"), [
@@ -59,7 +59,7 @@ def test_type_follows_the_content_not_the_declaration(client, mail, data, served
 def test_file_name_is_encoded_for_the_header(client, mail):
     response = client.get(URL.format(0))
     assert response.headers["content-disposition"] == "attachment; filename*=UTF-8''Angebot%20M%C3%A4rz.pdf"
-    mail.fetch.assert_awaited_once_with(mail.account, mail.row, index=0, name="Angebot März.pdf")
+    mail.fetch.assert_awaited_once_with(mail.account, mail.row, index=0, name="Angebot März.pdf", download=True)
 
 
 @pytest.mark.parametrize("index", [1, 99])
