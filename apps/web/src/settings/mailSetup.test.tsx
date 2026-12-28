@@ -37,7 +37,7 @@ const routinesPath = '/api/v1/routines'
 const existing = { id: 'existing', scope: 'one', key: 'signature', value: 'Regards\nAlex\nExample', status: 'active' }
 
 function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unknown>) => Response,
-  initial = [existing], accounts = fixture.accounts) {
+  initial = [existing], accounts = fixture.accounts, analyse = () => Response.json(fixture)) {
   api.setConfig({ baseUrl: 'https://api.example.test' })
   const methods: string[] = []
   const writes: [string, Record<string, unknown>][] = []
@@ -56,7 +56,7 @@ function open(locale: 'de' | 'en', post: (path: string, body: Record<string, unk
       if (url.pathname === '/api/v1/settings') return Response.json({ personalization: {
         recipient: { id: 'mistral', provider: 'mistral' }, use_preferences: false, suggest_preferences: false, version: 1,
       } })
-      return Response.json(url.searchParams.has('analyse') ? fixture : { accounts, destinations: [], rules: [] })
+      return url.searchParams.has('analyse') ? analyse() : Response.json({ accounts, destinations: [], rules: [] })
     }
     const body = await request.json() as Record<string, unknown>
     writes.push([url.pathname, body])
@@ -100,6 +100,28 @@ test.each([['de', de], ['en', en]] as const)('opens read-only and creates exactl
     [folders, { name: 'Projects', kind: 'folder' }],
     [rules, { name: 'File projects', sender_domain: ['example.org'], folder_id: 'new-folder' }],
   ])
+})
+
+test.each([['de', de], ['en', en]] as const)('reports an unavailable filing analysis and allows retry (%s)', async (locale, texts) => {
+  const t = texts.mailSetup
+  let unavailable = false
+  const { writes } = open(locale, () => { throw new Error('unexpected write') }, [], fixture.accounts,
+    () => unavailable ? Response.json({ detail: 'mail_setup_unavailable' }, { status: 503 }) : Response.json(fixture))
+  await screen.findByText(t.member('Work', t.count(7)))
+  fireEvent.click(screen.getByRole('button', { name: t.analyse }))
+  const rule = t.select(t.rule, 'Newsletter')
+  await screen.findByRole('checkbox', { name: rule })
+
+  unavailable = true
+  fireEvent.click(screen.getByRole('button', { name: t.analyse }))
+  await screen.findByText(t.analysisError)
+  expect(screen.queryByRole('checkbox', { name: rule })).toBeNull()
+
+  unavailable = false
+  fireEvent.click(screen.getByRole('button', { name: t.analyse }))
+  await screen.findByRole('checkbox', { name: rule })
+  expect(screen.queryByText(t.analysisError)).toBeNull()
+  expect(writes).toEqual([])
 })
 
 const style = {

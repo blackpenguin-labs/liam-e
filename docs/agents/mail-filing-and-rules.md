@@ -161,8 +161,9 @@ delete, the model supplies the ID and version from
 the listing.
 Every destination the discovery lists is usable on a rule: discovery is limited by the
 folder key only (`MAX_FOLDER_KEY_BYTES`), a listed folder path or label name of any length
-is accepted, and the stored display name is shortened to the shared bound
-(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) on save instead of being refused. A built-in folder
+is accepted, and a stored display name longer than the shared bound
+(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) is shortened to that length ending in an ellipsis (`…`)
+on save instead of being refused. A built-in folder
 from the list tool means its own action — the archive folder the archive action, the trash
 folder the trash action — while inbox and spam are refused with
 `provider_destination_not_movable`, not `rule_invalid`.
@@ -178,3 +179,24 @@ rule/rules, case-insensitive), so mail text, tool results and assistant answers 
 check; whether the message is an explicit request rather than a question about rules or a refusal is
 the model's decision (system prompt). Folder and rule management
 reads are browser-only and every non-GET operation is in the MCP mutating inventory.
+
+## Filing suggestions in Setup
+
+The analysis uses verified received rows from chat-granted accounts, including retired IMAP rows
+shown in the archive view. The history worker keeps one row for an archive copy when it can prove
+the match. An IMAP message flagged as deleted is excluded while it is in `IMAP_DELETED`.
+After an expunge, its retained index row counts again because `IMAP_RETIRED` also holds
+archived deliveries. Sent, spam, trash and draft rows are excluded.
+[Archive reconciliation](worker-and-sync.md#one-archive-row-per-mail)
+
+Every suggested sender, domain or newsletter destination has a corresponding rule suggestion.
+Provider labels can be suggested as standalone labels.
+
+The filing analysis applies a five-second PostgreSQL timeout to each mail-index statement and
+respects shorter database timeouts. The analysis shows a retry message when a statement times out.
+
+For issue #585, the full filing analysis (`setup.overview(analyse=True)`) took a median of 2.21 s
+over five runs after one warm-up on local PostgreSQL 16.16 with JIT disabled. The migrated index
+held 500,000 synthetic messages across five accounts. Four accounts were granted, with 320,000
+received rows in scope. Label aggregation was the slowest statement at a median of 0.91 s.
+The baseline median on the same index was 2.29 s with 280,000 received rows in scope.

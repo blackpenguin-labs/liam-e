@@ -1,5 +1,5 @@
 // i18n-exempt: API error codes, feature keys, query keys and CSS classes.
-import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
+import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import type { ProbeOut, UploadLimitOut } from '../api/generated/types.gen'
 import { apiErrorMessage, errorCode } from '../api/unwrap'
@@ -16,6 +16,9 @@ import {
   audioSettingsQuery,
   disableAudioFeature,
   enableAudioFeature,
+  latestDisabledAudioRevision,
+  mergeAudioSettings,
+  recordDisabledAudioRevision,
   type AudioFeature,
   type AudioSettingsOut,
   type AudioSwitchDisabled,
@@ -25,9 +28,6 @@ import './settings.css'
 type Texts = ReturnType<typeof useI18n>['texts']
 type Locale = ReturnType<typeof useI18n>['locale']
 type Outcome = { tone: 'success' | 'danger'; text: string; reload?: boolean }
-
-/** Revision of the last confirmed turn-off per switch; outlives a remount of the page, like the cache. */
-const disabledAt = new WeakMap<QueryClient, Map<AudioFeature, number>>()
 
 const COPY = { voice_mode: 'voiceMode', dictation: 'dictation', read_aloud: 'readAloud' } as const
 
@@ -119,29 +119,24 @@ export function AudioSettings() {
   const { texts, locale } = useI18n()
   const t = texts.audioSettings
   const client = useQueryClient()
-  const query = useQuery(audioSettingsQuery())
+  const query = useQuery({
+    ...audioSettingsQuery(),
+    // Every read merges against the cached revision and confirmed turn-offs, so a stale read
+    // cannot overwrite a newer state and `settle` does not have to cancel an in-flight read.
+    structuralSharing: (prev, next) =>
+      next === undefined
+        ? next
+        : replaceEqualDeep(prev, mergeAudioSettings(client, prev as AudioSettingsOut | undefined, next as AudioSettingsOut)),
+  })
   // The server never has this query; render its loading state until hydration is done (#223).
   const hydrated = useHydrated()
   const [busy, setBusy] = useState<AudioFeature | 'all' | null>(null)
   const [outcome, setOutcome] = useState<Outcome>()
   const lock = useRef(false)
 
-  const settle = async (next: AudioSettingsOut) => {
+  const settle = (next: AudioSettingsOut) => {
     const { queryKey } = audioSettingsQuery()
-    await client.cancelQueries({ queryKey, exact: true })
-    client.setQueryData<AudioSettingsOut>(queryKey, cached => {
-      if (cached && cached.revision > next.revision) return cached
-      // A response older than a confirmed turn-off must not turn that switch back on.
-      const acknowledged = disabledAt.get(client)
-      if (!acknowledged) return next
-      let result = next
-      for (const feature of AUDIO_FEATURES) {
-        if (result[feature].enabled && (acknowledged.get(feature) ?? -1) > next.revision) {
-          result = { ...result, [feature]: { ...result[feature], enabled: false } }
-        }
-      }
-      return result
-    })
+    client.setQueryData<AudioSettingsOut>(queryKey, cached => mergeAudioSettings(client, cached, next))
   }
 
   const run = async (target: AudioFeature | 'all', action: () => Promise<string>) => {
@@ -162,33 +157,44 @@ export function AudioSettings() {
 
   const label = (feature: AudioFeature) => t[COPY[feature]].label
   // A confirmed turn-off shows as off at once, so a follow-up read that fails cannot leave the stale "on".
-  const markOff = async (feature: AudioFeature, done: AudioSwitchDisabled) => {
+  const markOff = async (feature: AudioFeature, done: AudioSwitchDisabled): Promise<boolean> => {
     const { queryKey } = audioSettingsQuery()
-    await client.cancelQueries({ queryKey, exact: true })
+    const revision = done.revision ?? 0
+    const cached = client.getQueryData<AudioSettingsOut>(queryKey)
+    const stale = (cached !== undefined && cached.revision > revision) || latestDisabledAudioRevision(client) > revision
     // Remember the confirmed turn-off apart from the snapshot revision, so a later, older enable response cannot undo it.
-    const acknowledged = disabledAt.get(client) ?? new Map<AudioFeature, number>()
-    acknowledged.set(feature, Math.max(acknowledged.get(feature) ?? -1, done.revision ?? 0))
-    disabledAt.set(client, acknowledged)
+    recordDisabledAudioRevision(client, feature, revision)
+    // Cancel without reverting so a pending read's older snapshot cannot undo a newer confirmed enable.
+    if (!stale) await client.cancelQueries({ queryKey, exact: true }, { revert: false })
     // A newer cached state (a later enable or a change to another switch) wins over this older
     // acknowledgement. Otherwise only the confirmed switch flips and the revision is never stamped,
     // because the snapshot may miss changes between; the refetch that follows supplies it.
-    client.setQueryData<AudioSettingsOut>(queryKey, cached => {
-      if (!cached || cached.revision > (done.revision ?? 0)) return cached
-      return { ...cached, [feature]: { ...cached[feature], enabled: false } }
+    client.setQueryData<AudioSettingsOut>(queryKey, current => {
+      if (!current || current.revision > revision) return current
+      return { ...current, [feature]: { ...current[feature], enabled: false } }
     })
+    return !stale
   }
   const disable = (feature: AudioFeature) => run(feature, async () => {
-    try { await markOff(feature, await disableAudioFeature(feature)) } finally { await query.refetch() }
+    let cancelRefetch = true
+    try { cancelRefetch = await markOff(feature, await disableAudioFeature(feature)) }
+    finally { await query.refetch({ cancelRefetch }) }
     return t.turnedOff(label(feature))
   })
   const disableAll = () => run('all', async () => {
+    let ran = false
+    let fresh = false
     try {
-      for (const feature of AUDIO_FEATURES) await markOff(feature, await disableAudioFeature(feature))
-    } finally { await query.refetch() }
+      for (const feature of AUDIO_FEATURES) {
+        const current = await markOff(feature, await disableAudioFeature(feature))
+        ran = true
+        fresh = fresh || current
+      }
+    } finally { await query.refetch({ cancelRefetch: !ran || fresh }) }
     return t.turnedOffAll
   })
   const enable = (feature: AudioFeature, revision: number) => run(feature, async () => {
-    await settle(await enableAudioFeature(feature, revision))
+    settle(await enableAudioFeature(feature, revision))
     return t.turnedOn(label(feature))
   })
 

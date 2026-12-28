@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError
 from api.preferences import sent_mail
 from db.accessors import agent_access, chat_settings, mail_message, user_preference
 
@@ -195,6 +196,36 @@ def test_failures_hide_sensitive_details(client, monkeypatch, model, caplog, fai
     assert "example.test" not in response.text and "example.test" not in caplog.text
 
 
+@pytest.mark.parametrize("failure, logged", [
+    (ChatProviderResponseError("Completion finished unsuccessfully"),
+     "ChatProviderResponseError: Completion finished unsuccessfully"),
+    (ChatProviderHTTPError(507), "ChatProviderHTTPError status=507"),
+    (RuntimeError("Private excerpt from sample@example.test"), "RuntimeError"),
+])
+def test_failed_analysis_logs_the_error_kind_without_mail_content(client, model, caplog, failure, logged):
+    model.complete.side_effect = failure
+    assert client.post(PATH, json=BODY).status_code == 503
+    assert f"Setup preference analysis failed: {logged}" in caplog.text
+    assert "example.test" not in caplog.text
+
+
+def test_timed_out_account_is_logged(client, monkeypatch, model, caplog):
+    monkeypatch.setattr(sent_mail, "TIMEOUT_SECONDS", 0.01)
+
+    async def stall(**_):
+        await asyncio.sleep(10)
+
+    model.complete.side_effect = stall
+    assert client.post(PATH, json=BODY).status_code == 504
+    assert caplog.text.count("Setup preference analysis timed out for one account") == 2
+
+
+def test_model_gets_room_for_a_local_model(client, model):
+    assert client.post(PATH, json=BODY).status_code == 200
+    assert model.complete.await_args.kwargs["max_tokens"] == 2_000
+    assert sent_mail.TIMEOUT_SECONDS == 60
+
+
 @pytest.mark.parametrize("enabled, detail", [(False, "agent_access_disabled"), (True, "agent_operation_refused")])
 def test_agent_cannot_run_analysis(client, monkeypatch, model, enabled, detail):
     monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=enabled))
@@ -206,9 +237,7 @@ def test_agent_cannot_run_analysis(client, monkeypatch, model, enabled, detail):
 @pytest.mark.parametrize("text, html, expected", [
     ("Own message\n\nOn Monday, the team\nwrote:\nUnmarked reply text", None, ["Own message"]),
     ("Own message\n\nLe lundi, Sam Exemple\na écrit :\nUnmarked reply text", None, ["Own message"]),
-    ("Thanks.\nRegards\nAlex\nMontag, <sam@example.test>\nSam Beispiel schrieb:\nUnmarked reply text",
-     None, ["Thanks.\nRegards\nAlex"]),
-    ("Own message\n\nSam Beispiel <sam@example.test>\nschrieb:\nUnmarked reply text", None, ["Own message"]),
+    ("Own message\n\nSam Example schrieb:\nUnmarked reply text", None, ["Own message"]),
     ("Own message\n\n-----Original Message-----\nForwarded text", None, ["Own message"]),
     ("Own message\n\nVon: sample@example.test\nForwarded text", None, ["Own message"]),
     ("Flattened copy", '<p>Own message</p><div id="divRplyFwdMsg">From:</div><p>Forwarded text</p>', ["Own message"]),
@@ -224,7 +253,12 @@ def test_unprefixed_quote_tails_are_dropped(text, html, expected):
     ("\n \t\n", "El lunes, Sam Muestra <sam@example.test>\nescribió:", "\n"),
     ("\n", "Il giorno lunedì, Sam Esempio <sam@example.test>\nha scritto:", "\n"),
     ("\n\n", "Montag, <sam@example.test>\nSam Beispiel schrieb:", "\n"),
+    ("\n", "Montag, <sam@example.test>\nSam Beispiel\nschrieb:", "\n\n \t\n"),
+    ("\n", "Sam Beispiel\n<sam@example.test>\nschrieb:", "\n"),
+    ("\n\n", "Montag, 10 Uhr\nSam Beispiel schrieb\n<sam@example.test>:", "\n"),
+    ("\n \t\n", "Montag, 10 Uhr\nSam Beispiel\nschrieb:", "\n"),
     ("\n", "Am Montag schrieb Sam Beispiel\n<sam@example.test>:", "\n"),
+    ("\n", "Am Montag schrieb\nSam Beispiel\n<sam@example.test>:", "\n"),
     ("\n\n", "月曜日にサムさんが書きました：", "\n\n"),
 ])
 def test_localized_reply_attribution_is_dropped_with_quote(separator, attribution, gap):
@@ -238,6 +272,10 @@ def test_localized_reply_attribution_is_dropped_with_quote(separator, attributio
 @pytest.mark.parametrize("attribution", [
     "El lunes, Sam Muestra <sam@example.test> escribió:",
     "El lunes, Sam Muestra\nescribió:",
+    "Sam Beispiel schrieb:",
+    "Sam Beispiel <sam@example.test>\nschrieb:",
+    "Montag, <sam@example.test>\nSam Beispiel schrieb:",
+    "Sam Beispiel schrieb\n<sam@example.test>:",
     "月曜日にサムさんが書きました：",
 ])
 def test_attribution_directly_after_signature_keeps_authored_paragraph(attribution):
@@ -247,8 +285,42 @@ def test_attribution_directly_after_signature_keeps_authored_paragraph(attributi
     assert sample.pieces == [authored]
 
 
+@pytest.mark.parametrize("signature", ["Alex", "Viele Grüße\nAlex", "Montag, 10 Uhr\nAlex"])
+@pytest.mark.parametrize("attribution", [
+    "Sam Beispiel <sam@example.test> schrieb:",
+    "<sam@example.test> schrieb:",
+])
+def test_one_line_attribution_keeps_the_preceding_signature_paragraph(signature, attribution):
+    authored = f"Danke.\n\n{signature}"
+    text = f"{authored}\n{attribution}\n> Quoted text"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
+    assert sample.pieces == [authored]
+
+
+@pytest.mark.parametrize("ending", ["schrieb:", "Sam Beispiel schrieb\n<sam@example.test>:"])
+def test_wrapped_attribution_without_a_date_preserves_ambiguous_line(ending):
+    authored = "Danke.\n\nAlex"
+    text = f"{authored}\n{ending}\n> Quoted text"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
+    assert sample.pieces == [authored]
+
+
 def test_authored_colon_at_end_without_following_quote_is_kept():
     authored = "Hello,\n\nMy answer:"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", authored, None, "absent"))
+    assert sample.pieces == [authored]
+
+
+@pytest.mark.parametrize("attribution_like_text", [
+    "Montag, <sam@example.test>\nSam Beispiel schrieb:",
+    "Sam Beispiel <sam@example.test>\nschrieb:",
+    "Sam Beispiel\n<sam@example.test>\nschrieb:",
+    "Am Montag schrieb Sam Beispiel\n<sam@example.test>:",
+    "Am Montag\nSam Beispiel schrieb:",
+    "Am Montag\nSam Beispiel\nschrieb:",
+])
+def test_german_wrapped_attribution_without_following_quote_is_kept(attribution_like_text):
+    authored = f"Hallo,\n\n{attribution_like_text}\nDer Plan steht.\n\nViele Grüße\nAlex"
     sample = sent_mail._sample(mail_message.SetupSentMail("mail", authored, None, "absent"))
     assert sample.pieces == [authored]
 
@@ -262,10 +334,14 @@ def test_excerpt_caps_and_length_use_authored_text():
     assert sample.words == 403
 
 
-def test_legacy_flattened_reply_without_boundaries_is_not_sent(client, model):
+@pytest.mark.parametrize("text", [
+    "Own message\n\nUnmarked reply text",
+    "Own message\n\nSam Beispiel <sam@example.test>\nschrieb:\nUnmarked reply text",
+])
+def test_legacy_flattened_reply_without_boundaries_is_not_sent(client, model, text):
     mail_message.setup_sent_mail.side_effect = None
     mail_message.setup_sent_mail.return_value = [
-        mail_message.SetupSentMail("flattened", "Own message\n\nUnmarked reply text", None, "pending", True),
+        mail_message.SetupSentMail("flattened", text, None, "pending", True),
     ]
     response = client.post(PATH, json=BODY)
     assert response.status_code == 200 and response.json()["answer_length"] is None

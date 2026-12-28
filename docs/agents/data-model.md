@@ -89,8 +89,24 @@ earlier scope.
 - Kept chat history (`chat_conversation`, `chat_context`, `chat_message`): the history stays and can
   still contain excerpts of the deleted account's mail, because `api/mail/agent.py` stores mail tool
   results in `chat_message.content`, alongside assistant answers, proposal cards (`proposal_json`,
-  legacy `draft_json`) and `extras_json`.
-- Other retained references: `notification` (reads as a neutral entry), the source references of
-  `task_series` (`source_account_id`, `source_message_id`), the saved chat task default in
-  `chat_task_settings` (`task_source_account_id`), and `routine` (`account_ids`,
+  legacy `draft_json`) and `extras_json`. Stored tool-call arguments in
+  `chat_message.tool_payload_json` can also contain mail text, such as a draft subject and body.
+  `chat_conversation.title` can contain an excerpt from the opening prompt. Open send cards
+  retain uploaded attachment names and bytes (`mail_draft_attachment.name` and `content`).
+- Kept task series (`task_series`): `title` and `description` can contain mail text, and
+  `source_account_id` and `source_message_id` retain the source references.
+- Kept rule criteria: rules that apply across accounts can retain mail-derived names, sender
+  addresses and domains, recipients, and subject fragments in `name`, `sender_address`,
+  `sender_domain`, `recipient`, `subject_contains` and the corresponding `except_*` criteria.
+- Mail text copied into independent records also stays, including folder and label names
+  (`mail_folder.name`), prompts (`prompt_template.name`, `prompt_revision.content`,
+  `routine.name` and `prompt`), skills (`skill_revision.name`, `description`, `instructions`
+  and `workflow_steps_json`), and preference values outside the deleted account's scope
+  (`preference_revision.value`, `preference_candidate.value`). This also covers copies in
+  calendar titles (`calendar_event.title`, `calendar_occurrence.title`) and open calendar writes
+  (`calendar_write.request_json`), and copies in Google Tasks export titles, cached tasks and
+  write conflict details (`google_task_export.title`, `google_tasks_connection.snapshot`,
+  `google_task_write.conflict`).
+- Other retained references: `notification` (reads as a neutral entry), the saved chat task default
+  in `chat_task_settings` (`task_source_account_id`), and `routine` (`account_ids`,
   `task_source_account_id`).

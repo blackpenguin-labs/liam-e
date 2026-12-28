@@ -411,20 +411,25 @@ class FakeStore:
 
         monkeypatch.setattr(mail_message, "delete_message", delete_message)
 
-        async def delete_folder(account_id, folder, *, provider_deleted):
+        async def delete_folder(account_id, folder, *, provider_deleted, indexed_before=None, archive_indexed_before=None):
             assert provider_deleted
-            ids = [row.id for row in self.messages.values() if row.account_id == account_id and row.folder == folder]
+            keys = {folder} if isinstance(folder, str) else set(folder)
+            ids = [
+                row.id for row in self.messages.values() if row.account_id == account_id and (
+                    (row.folder in keys and (indexed_before is None or row.created_at <= indexed_before))
+                    or (archive_indexed_before is not None and row.created_at <= archive_indexed_before and self.is_imap_archive_mail(row))
+                )
+            ]
             for message_id in ids:
                 remove_message_rows(message_id)
             return len(ids)
 
         monkeypatch.setattr(mail_message, "delete_folder", delete_folder)
 
-        async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None):
-            """The indexed PROVIDER: keys follow a renamed mailbox."""
+        async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None, include_imap_archive=False):
             changed = 0
             for row in self.messages.values():
-                if row.account_id == account_id and row.folder == old_key:
+                if row.account_id == account_id and (row.folder == old_key or (include_imap_archive and self.is_imap_archive_mail(row))):
                     row.folder = new_key
                     changed += 1
             return changed
@@ -436,7 +441,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "stale_body_texts", self.stale_body_texts)
         monkeypatch.setattr(mail_message, "stale_bodies", self.stale_bodies)
         monkeypatch.setattr(mail_message, "set_body", self.set_body)
-        for name in ("enqueue", "claim_next", "finish", "fail", "defer", "latest_for_account", "delete_for_account", "connector_label_checks"):
+        for name in ("enqueue", "claim_next", "cancel", "finish", "fail", "defer", "latest_for_account", "delete_for_account", "connector_label_checks"):
             monkeypatch.setattr(mail_job, name, getattr(self, "job_" + name))
         async def no_rules(session, account_id, message_ids):
             return None
@@ -604,9 +609,15 @@ class FakeStore:
     async def count_for_account(self, account_id):
         return sum(row.account_id == account_id for row in self.messages.values())
 
-    async def stored_provider_folders(self, account_id, session=None):
-        return sorted({row.folder for row in self.messages.values()
-                       if row.account_id == account_id and row.folder.startswith(PROVIDER_FOLDER)})
+    @staticmethod
+    def is_imap_archive_mail(row):
+        return row.folder == "ARCHIVE" and not row.provider_uid.startswith(("inbox:", "retired:"))
+
+    async def stored_provider_folders(self, account_id, *, archive_indexed_before=None):
+        return sorted({row.folder for row in self.messages.values() if row.account_id == account_id and (
+            row.folder.startswith(PROVIDER_FOLDER)
+            or (archive_indexed_before is not None and row.created_at <= archive_indexed_before and self.is_imap_archive_mail(row))
+        )})
 
     async def count_unread(self, *, folder="INBOX", account_ids=None, chat_only=False):
         return {id: count for id, count in self.unread.items() if account_ids is None or id in account_ids}
@@ -629,6 +640,12 @@ class FakeStore:
         job = min(eligible, key=lambda j: (j.run_after, j.id))
         job.status, job.locked_at, job.attempts = "running", now, job.attempts + 1
         return job
+
+    async def job_cancel(self, job_id):
+        job = self.jobs.get(job_id)
+        if job is not None and job.status in ("queued", "running"):
+            job.status = "cancelled"
+            job.locked_at = None
 
     async def job_finish(self, job_id, attempt):
         job = self.jobs[job_id]

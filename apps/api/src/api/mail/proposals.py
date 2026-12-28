@@ -30,7 +30,7 @@ from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
-from api.mail.provider_folders import ProviderFolder, resolve as resolve_folder
+from api.mail.provider_folders import FolderProtectedError, ProviderFolder, resolve as resolve_folder
 from api.mail import provider_destinations
 from api.mail.actions import DestinationExistsError
 from api.mail.seed_ids import is_seed_account
@@ -1288,10 +1288,12 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
                 destination.id = renamed.id  # name stays the original, new_name carries the new one
             else:
                 await action_capabilities.require_action(account, "delete_destination")
-                await provider_destinations.delete_destination(account, destination)
+                await provider_destinations.delete_destination(account, destination, proposal_id=message.id)
                 destination.id = None
             result.done = 1
             status = "done"
+        except FolderProtectedError:
+            result.failed.append(ItemProblem(id=message.id, code="folder_protected"))
         except LookupError as error:
             if str(error) == "account gone":
                 account_gone = True
@@ -1300,6 +1302,13 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
             result.failed.append(ItemProblem(id=message.id, code="destination_exists"))
         except actions.FolderNotEmptyError:
             result.failed.append(ItemProblem(id=message.id, code="folder_not_empty"))
+        except provider_destinations.FolderCleanupPending:
+            destination.id = None
+            result.done = 1
+            status = "partial"
+            result.failed.append(ItemProblem(id=message.id, code="folder_cleanup_pending"))
+        except actions.ActionDeleteUnconfirmedError:
+            result.failed.append(ItemProblem(id=message.id, code="interrupted"))
         except actions.ActionUnsupportedError:
             result.failed.append(ItemProblem(id=message.id, code="action_unsupported"))
         except write_result.PermissionMissing as error:

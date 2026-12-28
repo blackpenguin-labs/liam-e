@@ -157,15 +157,20 @@ async def _rule_skill_active(ctx: TurnContext) -> bool:
                 and skill.slug == MAIL_RULES_SLUG and skill.status == 'active')
 
 
+def _destination_delete_step(text: str, tool: str) -> bool:
+    return tool in _DESTINATION_DELETE_TOOLS and bool(_DELETE_STEP.search(text) and _DESTINATION_WORDS.search(text))
+
+
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
+    if _destination_delete_step(text, tool):
+        # A destination name can contain words from other domains.
+        return True
     wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
     if _FILING_WRITE.search(text) and not (_CALENDAR_WORDS.search(text) or _TASK_WORDS.search(text)):
         # Archive, delete and spam act on the provider through propose_action; propose_filing only
         # moves mail into app folders and labels.
         writers = {'propose_action'} if _PROVIDER_WRITE.search(text) else {'propose_action', 'propose_filing'}
-        if _DELETE_STEP.search(text) and _DESTINATION_WORDS.search(text):
-            writers.update(_DESTINATION_DELETE_TOOLS)
         if tool not in writers:
             return False
     if _WRITE_STEP.search(text):
@@ -181,6 +186,8 @@ def _step_fits_tool(text: str, tool: str) -> bool:
 def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
     """Whether the conversation's scope lets the step's tool do what its words ask: a mail action
     kind the account supports, and calendars or tasks to read for a briefing step."""
+    if _destination_delete_step(text, tool):
+        return True  # Tool availability already checks the destination's scope.
     if tool == 'propose_action' and ctx.step_action_kinds is not None:
         if any(pattern.search(text) and kind not in ctx.step_action_kinds for pattern, kind in _ACTION_KIND_WORDS):
             return False
@@ -946,14 +953,15 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except HTTPException as error:
             return result({'error': error.detail['code'] if isinstance(error.detail, dict) else action_capabilities.ERROR_CODE})
         try:
-            live = await provider_destinations.live_destinations(account)
+            found = await provider_destinations.resolve(account, arguments['name'])
+        except provider_folders.FolderProtectedError:
+            return result({'error': 'folder_protected', 'name': arguments['name']})
         except actions.ActionUnsupportedError:
             return result({'error': action_capabilities.ERROR_CODE})
         except HTTPException as error:
             return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
         except Exception:
             return result({'error': 'provider_destinations_unavailable'})
-        found = provider_destinations.resolve_destination(live, arguments['name'])
         if found is None:
             return result({'error': 'provider_destination_not_found', 'name': arguments['name']})
         action_kind = 'provider_destination_rename' if name.endswith('rename') else 'provider_destination_delete'

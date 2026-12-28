@@ -1787,6 +1787,19 @@ test('provider folder delete card states the mail loss when the card says the ma
   expect(await screen.findByText('Ordner „Voll“ beim Mailanbieter gelöscht.')).toBeTruthy()
 })
 
+test('a confirmed provider folder deletion reports that local cleanup is pending', async () => {
+  const initial = message('partial')
+  initial.proposal = {
+    kind: 'provider_destination_delete', reason: '', items: [],
+    provider_destination: { account_id: 'a', name: 'Projects', kind: 'folder', action: 'delete' },
+    result: { done: 1, failed: [{ id: 'p', code: 'folder_cleanup_pending' }] },
+  }
+  spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
+  setup(initial)
+  expect(await screen.findByText(de.proposal.providerDestination.deleteCleanupPending)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Löschen' })).toBeNull()
+})
+
 test('provider label delete card states that the mail is kept', async () => {
   const initial = message()
   initial.proposal = { kind: 'provider_destination_delete', reason: 'Weg', items: [], provider_destination: { account_id: 'a', name: 'Alt', kind: 'label', id: 'Label_1', action: 'delete' } }

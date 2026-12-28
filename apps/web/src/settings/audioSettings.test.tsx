@@ -1,5 +1,5 @@
 // i18n-exempt: synthetic API fixtures, model IDs and test labels.
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
@@ -48,7 +48,7 @@ const checked = (over: Partial<AudioSettingsOut> = {}): AudioSettingsOut => off(
   ...over,
 })
 
-type RecordedRequest = { method: string; path: string; body: unknown }
+type RecordedRequest = { method: string; path: string; body: unknown; signal?: AbortSignal }
 let requests: RecordedRequest[]
 
 function setup({ initial = off(), respond, locale = 'de', reuse }: {
@@ -64,7 +64,7 @@ function setup({ initial = off(), respond, locale = 'de', reuse }: {
     const req = input instanceof Request ? input : new Request(input, init)
     const url = new URL(req.url)
     const raw = req.method === 'POST' ? await req.clone().text() : ''
-    const request: RecordedRequest = { method: req.method, path: url.pathname, body: raw ? JSON.parse(raw) as unknown : undefined }
+    const request: RecordedRequest = { method: req.method, path: url.pathname, body: raw ? JSON.parse(raw) as unknown : undefined, signal: req.signal }
     requests.push(request)
     const custom = await respond?.(request)
     if (custom) return custom
@@ -85,7 +85,7 @@ function setup({ initial = off(), respond, locale = 'de', reuse }: {
 
   const client = reuse ?? new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(['audio', 'capabilities'], { stt: null, tts: null })
-  render(
+  const view = render(
     <I18nProvider locale={locale}>
       <QueryClientProvider client={client}>
         <SettingsSaveProvider>
@@ -95,7 +95,7 @@ function setup({ initial = off(), respond, locale = 'de', reuse }: {
       </QueryClientProvider>
     </I18nProvider>,
   )
-  return { client, setState: (next: AudioSettingsOut) => { current = structuredClone(next) } }
+  return { client, unmount: view.unmount, setState: (next: AudioSettingsOut) => { current = structuredClone(next) } }
 }
 
 const refused = (status: number, code: string) => Response.json({ detail: { code, message: 'test-only' } }, { status })
@@ -108,7 +108,7 @@ const isDisabled = (element: HTMLElement) => (element as HTMLButtonElement).disa
 const description = (element: HTMLElement) => (element.getAttribute('aria-describedby') ?? '').split(' ')
   .map(id => document.getElementById(id)?.textContent ?? '').join(' ')
 const stamp = (value: string, locale: 'de' | 'en' = 'de') => formatStamp(new Date(value), new Date(), undefined, locale)
-const posts = () => requests.filter(request => request.method === 'POST')
+const posts = () => requests.filter(request => request.method === 'POST').map(({ method, path, body }) => ({ method, path, body }))
 
 afterEach(() => {
   cleanup()
@@ -245,6 +245,222 @@ test('a delayed enable response after a confirmed turn-off does not turn the swi
   await waitFor(() => expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.read_aloud.enabled).toBe(true))
   // The late response (revision 5) is older than the turn-off (revision 6): dictation stays off.
   expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.dictation.enabled).toBe(false)
+})
+
+test('a delayed enable response does not cancel the follow-up read after a confirmed turn-off', async () => {
+  let releaseEnable: () => void = () => {}
+  const heldEnable = new Promise<void>(resolve => { releaseEnable = resolve })
+  let releaseRead: () => void = () => {}
+  const heldRead = new Promise<void>(resolve => { releaseRead = resolve })
+  let disabled = false
+  let followUpStarted = false
+  let serverState = checked({ revision: 4, dictation: { enabled: true, ready: true } })
+  const respond = (request: RecordedRequest) => {
+    const body = request.body as { feature: Feature; expected_revision?: number } | undefined
+    if (request.path.endsWith('/enable') && body) {
+      if (body.feature === 'read_aloud') {
+        // Server committed revision 5 for read-aloud, but the response arrives late.
+        return heldEnable.then(() => Response.json(checked({ revision: 5, dictation: { enabled: true, ready: true }, read_aloud: { enabled: true, ready: true } })))
+      }
+      if (body.expected_revision !== serverState.revision) return refused(409, 'audio_settings_conflict')
+      serverState = { ...serverState, [body.feature]: { ...serverState[body.feature], enabled: true }, revision: serverState.revision + 1, changed_at: CHECKED }
+      return Response.json(serverState)
+    }
+    if (request.path.endsWith('/disable') && body) {
+      disabled = true
+      serverState = checked({ revision: 6, dictation: { enabled: false, ready: true }, read_aloud: { enabled: true, ready: true } })
+      return Response.json({ feature: body.feature, revision: serverState.revision })
+    }
+    if (disabled && request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+      followUpStarted = true
+      const snapshot = structuredClone(serverState)
+      return heldRead.then(() => Response.json(snapshot))
+    }
+    return Response.json(serverState)
+  }
+  const { client } = setup({ initial: serverState, respond })
+  fireEvent.click(await toggle('read_aloud'))
+  await waitFor(() => expect(posts()).toHaveLength(1))
+  // Remount the page on the same cache while the enable is still pending.
+  cleanup()
+  setup({ initial: serverState, respond, reuse: client })
+  fireEvent.click(await toggle('dictation'))
+  await waitFor(() => expect(followUpStarted).toBe(true))
+  // The delayed enable arrives while the disable's follow-up read is still in flight.
+  releaseEnable()
+  await waitFor(() => expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.read_aloud.enabled).toBe(true))
+  expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.dictation.enabled).toBe(false)
+  // Let the follow-up read finish: it must not have been cancelled and must supply revision 6.
+  releaseRead()
+  expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+  await waitFor(() => expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.revision).toBe(6))
+  // The next enable uses revision 6 instead of getting a 409 conflict with revision 5.
+  fireEvent.click(await toggle('voice_mode'))
+  expect(await screen.findByText(de.audioSettings.turnedOn(de.audioSettings.voiceMode.label))).toBeTruthy()
+  expect(isOn(await toggle('voice_mode'))).toBe(true)
+  expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/audio/enable', body: { feature: 'voice_mode', expected_revision: 6 } })
+})
+
+test('an older settings read finishing after an enable does not discard the newer state', async () => {
+  let releaseRead: () => void = () => {}
+  const heldRead = new Promise<void>(resolve => { releaseRead = resolve })
+  let reads = 0
+  let readFinished = false
+  let readSignal: AbortSignal | undefined
+  const { client } = setup({
+    initial: off({ revision: 1 }),
+    respond: request => {
+      if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+        reads += 1
+        if (reads === 2) {
+          readSignal = request.signal
+          return heldRead.then(() => {
+            readFinished = true
+            return Response.json(off({ revision: 1 }))
+          })
+        }
+      }
+      return undefined
+    },
+  })
+  const voice = await toggle('voice_mode')
+  const refetch = client.refetchQueries({ queryKey: audioSettingsQuery().queryKey })
+  await waitFor(() => expect(reads).toBe(2))
+  fireEvent.click(voice)
+  await waitFor(() => expect(isOn(voice)).toBe(true))
+  expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.revision).toBe(2)
+  expect(readSignal?.aborted).toBe(false)
+  releaseRead()
+  await refetch
+  expect(readFinished).toBe(true)
+  expect(readSignal?.aborted).toBe(false)
+  expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.revision).toBe(2)
+  expect(isOn(await toggle('voice_mode'))).toBe(true)
+})
+
+test('a held read cancelled by a turn-off with a failed follow-up keeps the newer revision and confirmed enable', async () => {
+  let releaseRead: () => void = () => {}
+  const heldRead = new Promise<void>(resolve => { releaseRead = resolve })
+  let reads = 0
+  let readSignal: AbortSignal | undefined
+  let failReads = false
+  let serverState = checked({ revision: 4, dictation: { enabled: true, ready: true } })
+  const { client } = setup({
+    initial: serverState,
+    respond: request => {
+      const body = request.body as { feature: Feature; expected_revision?: number } | undefined
+      if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+        reads += 1
+        if (reads === 2) {
+          readSignal = request.signal
+          const snapshot = structuredClone(serverState)
+          return heldRead.then(() => Response.json(snapshot))
+        }
+        if (failReads) return Response.json({ detail: 'test-only' }, { status: 500 })
+        return Response.json(serverState)
+      }
+      if (request.path.endsWith('/enable') && body) {
+        if (body.expected_revision !== serverState.revision) return refused(409, 'audio_settings_conflict')
+        serverState = { ...serverState, [body.feature]: { ...serverState[body.feature], enabled: true }, revision: serverState.revision + 1, changed_at: CHECKED }
+        return Response.json(serverState)
+      }
+      if (request.path.endsWith('/disable') && body) {
+        failReads = true
+        serverState = { ...serverState, [body.feature]: { ...serverState[body.feature], enabled: false }, revision: serverState.revision + 1 }
+        return Response.json({ feature: body.feature, revision: serverState.revision })
+      }
+      return undefined
+    },
+  })
+  const cancelSpy = spyOn(client, 'cancelQueries')
+  try {
+    await toggle('dictation')
+    const refetch = client.refetchQueries({ queryKey: audioSettingsQuery().queryKey })
+    await waitFor(() => expect(reads).toBe(2))
+    // Confirm an enable (revision 5) while the older read (started at revision 4) is still held.
+    fireEvent.click(await toggle('read_aloud'))
+    await waitFor(() => expect(isOn(screen.getByRole('switch', { name: labels().read_aloud }))).toBe(true))
+    expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.revision).toBe(5)
+    expect(readSignal?.aborted).toBe(false)
+    // A confirmed turn-off cancels the held read without reverting; the follow-up read fails.
+    fireEvent.click(await toggle('dictation'))
+    expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
+    expect(reads).toBe(3)
+    expect(readSignal?.aborted).toBe(false)
+    expect(cancelSpy).toHaveBeenCalledWith({ queryKey: audioSettingsQuery().queryKey, exact: true }, { revert: false })
+    const cached = client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)
+    expect(cached?.revision).toBe(5)
+    expect(cached?.read_aloud.enabled).toBe(true)
+    expect(cached?.dictation.enabled).toBe(false)
+    expect(isOn(await toggle('read_aloud'))).toBe(true)
+    expect(isOn(await toggle('dictation'))).toBe(false)
+    releaseRead()
+    await refetch
+    expect(client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)?.revision).toBe(5)
+    expect(isOn(await toggle('read_aloud'))).toBe(true)
+    expect(isOn(await toggle('dictation'))).toBe(false)
+    // A subsequent enable sends the surviving revision 5 rather than the older snapshot's revision 4.
+    fireEvent.click(await toggle('voice_mode'))
+    await waitFor(() => expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/audio/enable', body: { feature: 'voice_mode', expected_revision: 5 } }))
+  } finally {
+    cancelSpy.mockRestore()
+  }
+})
+
+test('leaving the page while a settings read is held does not roll back a confirmed enable', async () => {
+  let releaseRead: () => void = () => {}
+  const heldRead = new Promise<void>(resolve => { releaseRead = resolve })
+  let reads = 0
+  let readSignal: AbortSignal | undefined
+  let failReads = false
+  let serverState = checked({ revision: 4, dictation: { enabled: true, ready: true } })
+  const respond = (request: RecordedRequest) => {
+    const body = request.body as { feature: Feature; expected_revision?: number } | undefined
+    if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+      reads += 1
+      if (reads === 2) {
+        readSignal = request.signal
+        const snapshot = structuredClone(serverState)
+        return heldRead.then(() => Response.json(snapshot))
+      }
+      if (failReads) return Response.json({ detail: 'test-only' }, { status: 500 })
+      return Response.json(serverState)
+    }
+    if (request.path.endsWith('/enable') && body) {
+      if (body.expected_revision !== serverState.revision) return refused(409, 'audio_settings_conflict')
+      serverState = { ...serverState, [body.feature]: { ...serverState[body.feature], enabled: true }, revision: serverState.revision + 1, changed_at: CHECKED }
+      return Response.json(serverState)
+    }
+    return undefined
+  }
+  const { client, unmount } = setup({ initial: serverState, respond })
+  const key = audioSettingsQuery().queryKey
+  await toggle('dictation')
+  const refetch = client.refetchQueries({ queryKey: key })
+  await waitFor(() => expect(reads).toBe(2))
+  // Confirm an enable (revision 5) while the older read (started at revision 4) is still held.
+  fireEvent.click(await toggle('read_aloud'))
+  await waitFor(() => expect(isOn(screen.getByRole('switch', { name: labels().read_aloud }))).toBe(true))
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(5)
+  // Leaving the page must not cancel-and-revert the held read over the confirmed enable.
+  unmount()
+  expect(readSignal?.aborted).toBe(false)
+  expect(client.getQueryState(key)?.fetchStatus).toBe('fetching')
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(5)
+  expect(client.getQueryData<AudioSettingsOut>(key)?.read_aloud.enabled).toBe(true)
+  // Even after the held older read resolves, revision 5 and the confirmed enable survive.
+  releaseRead()
+  await refetch
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(5)
+  expect(client.getQueryData<AudioSettingsOut>(key)?.read_aloud.enabled).toBe(true)
+  // Returning to the page (even if the remount read fails) keeps the confirmed enable and revision 5.
+  failReads = true
+  setup({ initial: serverState, respond, reuse: client })
+  expect(isOn(await toggle('read_aloud'))).toBe(true)
+  fireEvent.click(await toggle('voice_mode'))
+  expect(await screen.findByText(de.audioSettings.turnedOn(de.audioSettings.voiceMode.label))).toBeTruthy()
+  expect(isOn(await toggle('voice_mode'))).toBe(true)
+  expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/audio/enable', body: { feature: 'voice_mode', expected_revision: 5 } })
 })
 
 test('passed checks show model and stand, and dictation and read-aloud can turn on', async () => {
