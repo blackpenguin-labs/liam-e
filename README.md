@@ -69,8 +69,9 @@ and tests cover and what still needs evidence at the provider.
 ## Why liam-e
 
 - **Confirmation is enforced by the server.** The assistant can search, read and draft on its
-  own, but what it proposes to send or change waits for your confirmation. The model cannot skip
-  that step.
+  own, but what it proposes to send or change waits for your confirmation, unless you have given
+  a standing approval for that kind of change. The model cannot skip that check or grant itself an
+  approval.
 - **One index for all accounts.** Gmail, Outlook and any IMAP account sit in the same inbox and
   the same search, so one question in chat covers all of them.
 - **Your choice of model.** Chat and summaries run on Mistral's models or on any
@@ -80,10 +81,11 @@ and tests cover and what still needs evidence at the provider.
 
 ## Security model
 
-- **Nothing is sent or changed without you.** The assistant may search, read and summarize.
+- **Nothing is sent or changed without your say.** The assistant may search, read and summarize.
   Sending, replying, forwarding and changes proposed in chat run only after you confirm the
-  proposal card; the server enforces this, not the model. Actions you start yourself in the inbox
-  run directly. Mail rules you have saved file new mail on their own.
+  proposal card or, for some kinds of change, under a standing approval you gave. The server
+  enforces this, not the model. Actions you start yourself in the inbox run directly. Mail rules
+  you have saved file new mail on their own.
 - **Standing approvals are opt-in.** You can approve a kind of change once, for example
   archiving, for later proposals in your own chat. Sending, unsubscribing, deletions that cannot
   be undone and changes to rules, preferences, skills and routines always need their own click.
@@ -95,8 +97,9 @@ and tests cover and what still needs evidence at the provider.
   signed in through your OIDC identity provider. In Studio, the deployment and its gateway login
   decide who may open it.
 - **Narrow data paths.** The chat sees only the mail accounts you allow in settings. Mail and
-  calendar text reaches the model labelled as untrusted data. Outgoing HTTPS calls to mail,
-  calendar-feed and push hosts are checked against private destinations.
+  calendar text reaches the model labelled as untrusted data. IMAP and SMTP connections,
+  calendar subscriptions, one-click unsubscribe requests and push messages are checked against
+  private destinations.
 
 The full rules are in [AGENTS.md](AGENTS.md#security). Report suspected vulnerabilities
 privately as described in [SECURITY.md](SECURITY.md).
