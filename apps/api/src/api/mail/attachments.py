@@ -82,6 +82,24 @@ def guess_content_type(name: str, declared: str | None) -> str:
     return guessed or DEFAULT_CONTENT_TYPE
 
 
+# Types the mail view may show, told apart by their leading bytes. HTML and SVG can run scripts
+# and are deliberately absent.
+_VIEWABLE_SIGNATURES = (
+    (b"%PDF-", "application/pdf"),
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+
+
+def viewable_type(data: bytes) -> str:
+    """The content type to serve a received attachment with; unknown content stays opaque."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return next((kind for signature, kind in _VIEWABLE_SIGNATURES if data.startswith(signature)), DEFAULT_CONTENT_TYPE)
+
+
 def mime_parts(content_type: str) -> tuple[str, str]:
     maintype, _, subtype = (content_type or DEFAULT_CONTENT_TYPE).partition("/")
     if not maintype or not subtype:

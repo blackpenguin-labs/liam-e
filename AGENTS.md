@@ -107,6 +107,8 @@ its note; the rules in this file apply everywhere.
   `mail_message_html_get` is browser-only and returns bounded, untrusted stored HTML; it is never
   in the agent read list. Its rendering rules are in
   [docs/agents/mail.md](docs/agents/mail.md#stored-mail-html).
+  `mail_message_attachment_get` is browser-only too: it returns a file a stranger sent and is never
+  in the agent read list.
   `settings_ui_browser_locale_confirm` is browser-only; it stores the latest browser hint for jobs.
   `settings_ui_get` initializes the default assignment in `ui_settings` on first read unless `initialize=false`; it never changes an existing assignment.
   The calendar write routes (`calendar_event_create`, `calendar_event_update`, `calendar_event_delete`, `calendar_write_check`), `chat_proposal_check`, `calendar_occurrence_live` and `calendar_write_get` are deliberately not in this list: they write to Google, resolve a write or read private live event data.

@@ -1563,6 +1563,8 @@ export const en = {
     originalTitle: 'Original email', originalLoading: 'Fetching original …', originalHeaders: 'Headers', originalSource: 'Source',
     originalTruncated: 'This email is large, so you’re seeing the beginning of its source.', originalEmpty: 'The provider returned no source for this email.',
     originalRefused: 'The original is unavailable for this email.', originalError: 'The provider couldn’t fetch the original. Try again in a moment.',
+    attachmentLoading: 'Loading attachment …', attachmentDownload: 'Download file',
+    attachmentGone: 'The attachment can’t be fetched. The provider no longer has it, or it is larger than 25 MB.', attachmentError: 'The provider couldn’t fetch the attachment. Try again in a moment.',
     addressTo: (address, to) => address + ' to ' + to,
     attachment: (name, size) => name + ' · ' + size,
   },
