@@ -385,17 +385,24 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
             if created and not changed and not owned and not overridden:
                 await session.delete(run)
                 continue
-            if created:
-                provider = {kind: 'pending' for kind in owned} | {kind: 'overridden' for kind in overridden}
-                if rule.folder_id and winner and winner.id != rule.id:
+            if created or (run.status != 'queued' and (owned or overridden)):
+                provider = json.loads(run.provider_results_json)
+                # Priority applies to new work. Keep the outcomes and in-flight work
+                # already recorded by this run.
+                for kind in overridden:
+                    provider.setdefault(kind, 'overridden')
+                provider.update(dict.fromkeys(owned, 'pending'))
+                if created and rule.folder_id and winner and winner.id != rule.id:
                     provider['_folder'] = 'overridden'
                 run.provider_results_json = json.dumps(provider)
-                run.status = 'local_done' if owned else 'done'
+                if run.status != 'unknown':
+                    if 'unknown' in provider.values():
+                        run.status = 'unknown'
+                    elif {'pending', 'dispatching'}.intersection(provider.values()):
+                        run.status = 'local_done'
+                    else:
+                        run.status = 'done'
                 run.updated_at = utcnow()
-            elif owned or overridden:
-                provider = json.loads(run.provider_results_json) | {kind: 'pending' for kind in owned} | {kind: 'overridden' for kind in overridden}
-                run.provider_results_json = json.dumps(provider)
-                run.status, run.updated_at = 'local_done', utcnow()
             if owned:
                 payload = {'account_id': message.account_id, 'message_id': message.id,
                            'rules': [[rule.id, rule.version]], 'snapshot': snapshot}

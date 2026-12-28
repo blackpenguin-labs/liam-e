@@ -108,8 +108,8 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             # Resolve the stored destination against the live inventory before anything is sent:
             # a missing folder or label is a proven skip, never an uncertain result.
             try:
-                await actions.resolve_rule_destination(rule, account)
-            except Exception:
+                destination = await actions.resolve_rule_destination(rule, account)
+            except actions.ActionUnsupportedError:
                 run, _ = await mail_rule_run.record_action(run.id, kind, expected="pending", result="skipped_unsupported")
                 continue
         run, claimed = await mail_rule_run.record_action(run.id, kind, expected="pending", result="dispatching")
@@ -117,7 +117,7 @@ async def dispatch_rule_run(run, *, recover: bool = False):
             continue
         try:
             if kind in ("move", "label"):
-                await actions.apply_rule_destination(run.message_id, rule, account, kind)
+                await actions.apply_rule_destination(run.message_id, destination, account)
             else:
                 await actions.apply_action(run.message_id, kind)
         except actions.ActionUnsupportedError:
