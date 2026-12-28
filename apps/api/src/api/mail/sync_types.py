@@ -38,15 +38,10 @@ class SyncChanges:
     restored_members: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     confirmed_inbox: set[str] = field(default_factory=set)
     trashed: set[str] = field(default_factory=set)
-    # Mails the provider lists but whose read gave no answer that can be used. Nothing is known
-    # about them: they are neither stored nor moved, and a rebuild keeps their stored rows.
-    unanswered: set[str] = field(default_factory=set)
-    # The one flag for "this answer is incomplete". A provider sets it where it parses its answer:
-    # an entry was left out because an ID in it cannot be used, a read gave no answer that can be
-    # used, or a rebuild stopped before the end of its listing. The page still says what it saw,
-    # but an entry it left out may have named any stored mail. Every step that removes, moves or
-    # archives a stored mail asks `removals`, which gives none for such a page, and a rebuild
-    # deletes no stored row.
+    # Set where a provider answer is parsed: an entry was left out because its message or thread ID
+    # cannot be put into a request or bound in a query (`usable_id`). The left-out entry may have
+    # named any stored mail, so such a page only adds or updates the mail it could use
+    # (`keep_additions`), and the sync keeps its old scan position.
     incomplete: bool = False
     imap_undeleted: dict[str, str] = field(default_factory=dict)
     # A reversible IMAP flag keeps its physical INBOX identity outside the visible lists.
@@ -57,74 +52,20 @@ class SyncChanges:
     # is the sender's ``Date`` header there, which says nothing about delivery.
     imap_delivered_at: dict[str, datetime] = field(default_factory=dict)
 
-    def drop_unusable(self) -> int:
-        """Leave out every entry whose provider message ID no request or query can carry (`usable_id`).
+    def keep_additions(self) -> None:
+        """Reduce an incomplete page to what it adds or updates.
 
-        Each provider leaves such an entry out where its answer enters the app; this is the same
-        rule for a whole page, applied before a query binds its IDs. Such an ID names no mail the
-        index or the provider could be asked about, so its entry only skips itself: it is neither
-        stored nor treated as moved, trashed or deleted, so no stored row changes folder because
-        of it. The cursor stays as it is. A row with a usable message ID keeps its place whatever
-        its thread ID is: the database refuses that row by itself (``upsert_message``), and a
-        rebuild still knows its mail is in the inbox. Returns how many entries were left out."""
-        usable = usable_id
-        left_out = 0
-        kept = [row for row in self.upserts if usable(row.get("provider_uid"))]
-        left_out += len(self.upserts) - len(kept)
-        self.upserts = kept
-        for name in ("read_updates", "flag_updates", "restored_members", "imap_undeleted", "imap_hidden",
-                     "imap_retired", "imap_delivered_at"):
-            mapping = getattr(self, name)
-            bad = [key for key in mapping if not usable(key)]
-            left_out += len(bad)
-            for key in bad:
-                del mapping[key]
-        for members in self.restored_members.values():
-            bad = [uid for uid in members if not usable(uid)]
-            left_out += len(bad)
-            for uid in bad:
-                del members[uid]
-        for name in ("deleted", "initial_history_uids", "initial_deferred_threads", "unconfirmed_uids",
-                     "confirmed_inbox", "trashed", "unanswered"):
-            values = getattr(self, name)
-            bad = {value for value in values if not usable(value)}
-            left_out += len(bad)
-            values.difference_update(bad)
-        for name in ("moved_out", "deferred_threads"):
-            values = getattr(self, name)
-            kept_values = [value for value in values if usable(value)]
-            left_out += len(values) - len(kept_values)
-            setattr(self, name, kept_values)
-        kept_hidden = [row for row in self.imap_new_hidden if usable(row.get("provider_uid"))]
-        left_out += len(self.imap_new_hidden) - len(kept_hidden)
-        self.imap_new_hidden = kept_hidden
-        return left_out
-
-    def removals(self) -> tuple[set[str], set[str], set[str]]:
-        """The mails this page takes out of the inbox, those of them the provider deleted for good,
-        and those it put into the trash. Every step that removes, moves or archives a stored mail
-        takes them from here, and an incomplete page gives none: no stored row leaves its folder
-        because of an answer that left something out."""
-        if self.incomplete:
-            return set(), set(), set()
-        return set(self.moved_out) - self.confirmed_inbox, set(self.deleted), set(self.trashed)
-
-    def no_answer(self, uids) -> None:
-        """A read of these mails gave no answer that can be used (it names another mail, or an ID
-        the index cannot hold). Nothing is known about them: whatever the page recorded for them is
-        taken back, a rebuild keeps their rows, and the page is incomplete."""
-        uids = set(uids)
-        if not uids:
-            return
-        self.incomplete = True
-        self.unanswered |= uids
-        self.upserts = [row for row in self.upserts if row["provider_uid"] not in uids]
-        self.moved_out = [uid for uid in self.moved_out if uid not in uids]
-        self.confirmed_inbox -= uids
-        self.trashed -= uids
-        for uid in uids:
-            self.read_updates.pop(uid, None)
-            self.flag_updates.pop(uid, None)
+        Nothing leaves its folder because of such a page: it names no mail as moved, trashed,
+        deleted or hidden. A mail the page saw leave the inbox is not stored as inbox mail
+        either; nothing is done for it."""
+        left = set(self.moved_out) - self.confirmed_inbox
+        self.upserts = [row for row in self.upserts if row["provider_uid"] not in left]
+        self.moved_out = []
+        self.deleted = set()
+        self.trashed = set()
+        self.imap_hidden = {}
+        self.imap_new_hidden = []
+        self.imap_retired = {}
 
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)
@@ -190,16 +131,8 @@ def unstorable(value: object) -> bool:
 
 def usable_id(value: object) -> bool:
     """Whether a provider's message or thread ID can be put into a request and bound in a query:
-    text that is not empty and holds no character Postgres refuses. Every provider answer is
-    checked with this where it enters the app, before the ID is used anywhere."""
+    text that is not empty and holds no character Postgres refuses."""
     return isinstance(value, str) and bool(value) and not _UNSTORABLE.search(value)
-
-
-def usable_thread_id(value: object) -> bool:
-    """Whether a provider answer names its mail's thread in a way the index can hold: text without
-    a character Postgres refuses, or no thread at all. Any other value (a number, a list, text
-    with U+0000) makes the answer unusable, whether it is falsey or not."""
-    return value is None or not unstorable(value)
 
 
 def storable(row: dict[str, Any]) -> dict[str, Any]:

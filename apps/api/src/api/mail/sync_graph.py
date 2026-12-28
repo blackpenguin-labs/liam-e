@@ -16,7 +16,7 @@ from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_thread_id
+from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -88,15 +88,6 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
             changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
-            if changes.full_rebuild and (changes.incomplete or changes.initial_pending):
-                # A fresh enumeration that left an entry out, or that stopped at its limit with
-                # pages still to read, says nothing about the stored mails it does not list: the
-                # pages to come may hold any of them, and any entry that cannot be used. Drop
-                # none; the inbox check asks for each stored mail instead, once the round is read.
-                changes.full_rebuild = False
-                listed = {row["provider_uid"] for row in changes.upserts}
-                if changes.incomplete or set(await message_access.known_uids(account.id, "INBOX")) - listed:
-                    pending = _InboxCheck()
         except _ResetRequired:
             if not link:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
@@ -104,14 +95,9 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
             pending = _InboxCheck()
-        if changes.incomplete and pending is None:
-            # An incomplete page removes nothing (`SyncChanges.removals`), and Graph reports a
-            # removal only once. The inbox check finds the mails that left with this page.
-            pending = _InboxCheck()
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
-        # Not with an incomplete page either: what the check found gone would not be applied.
-        if pending is not None and not changes.initial_pending and not changes.incomplete:
+        if pending is not None and not changes.initial_pending:
             pending = await _check_inbox(client, headers, account, changes, pending)
         if pending is not None and changes.cursor:
             changes.cursor = pending.cursor(changes.cursor)
@@ -146,8 +132,7 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
     at the first unanswered mail. A mail Graph refuses with a client error on ``INBOX_CHECK_FAILED_POLLS``
     polls in a row keeps its row, and the check goes on after it; a server error never moves it on.
     """
-    # A mail the round listed without a usable thread ID is in the inbox as well: nothing to ask.
-    settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out) | changes.unanswered
+    settled = {row["provider_uid"] for row in changes.upserts} | set(changes.moved_out)
     waiting = sorted(uid for uid in await message_access.known_uids(account.id, "INBOX") if uid > pending.after and uid not in settled)
     batch = waiting[:INBOX_CHECKS_PER_POLL]
     queue = iter(batch)
@@ -159,11 +144,10 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
                                     headers={"Authorization": headers["Authorization"]}, follow_redirects=False)
         if response.status_code == 404:
             return False
-        # Only the 404 above proves the mail gone. An id Graph cannot read (400) proves nothing, and
-        # neither does an answer that names another mail or none: the stored mail keeps its row.
-        if response.status_code != 400:
-            response.raise_for_status()
-        return True
+        if response.status_code == 400:
+            return True  # An id Graph cannot read proves nothing; keep the stored mail.
+        response.raise_for_status()
+        return response.json().get("id") == uid
 
     async def check_next() -> None:
         # Take the next id until the batch ends or any check fails; checks already sent may still finish.
@@ -210,19 +194,14 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
             raise _ResetRequired()
         response.raise_for_status()
         page = response.json()
-        # Only entries with a Graph message ID: any other one is left out before its ID is used.
-        items = page.get("value", [])
-        listed = _listed(items, "poll")
-        if len(listed) < len(items):
-            changes.incomplete = True
-        for item in listed:
-            # Before anything is done for the entry, a removal included.
-            if not usable_thread_id(item.get("conversationId")):
-                # A thread ID the index cannot hold: the mail is not stored and not taken for removed.
-                changes.unanswered.add(item["id"])
+        for item in page.get("value", []):
+            if not (isinstance(item, dict) and usable_id(item.get("id"))):
+                # An ID that no request or query can carry: the entry is left out before the ID
+                # is asked for, looked up or taken for a removal, and the page is incomplete.
                 changes.incomplete = True
-                logger.warning("Graph poll: entry skipped, no usable thread ID")
-            elif "@removed" in item:
+                logger.warning("Graph poll: listed entry skipped, no usable message ID")
+                continue
+            if "@removed" in item:
                 latest[item["id"]] = None
             else:
                 if item.get("hasAttachments"):
@@ -242,15 +221,10 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
                 raise ValueError("Missing or invalid Graph delta link")
     changes.upserts = [item for item in latest.values() if item is not None]
     changes.moved_out = [uid for uid, item in latest.items() if item is None]
-    # A later entry of the same round that could be used decides for its mail.
-    changes.unanswered.difference_update(latest)
     return changes
 
 
-async def confirm_inbox(account: MailAccount, uids, unanswered: set[str] | None = None) -> set[str]:
-    """Which of these mails Graph holds in the inbox. Only a 404 proves a mail gone from it: one
-    whose answer names another mail or none is added to ``unanswered``, and nothing is known
-    about it."""
+async def confirm_inbox(account: MailAccount, uids) -> set[str]:
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
     confirmed = set()
@@ -260,18 +234,15 @@ async def confirm_inbox(account: MailAccount, uids, unanswered: set[str] | None 
             if response.status_code == 404:
                 continue
             response.raise_for_status()
-            answer = response.json()
-            if isinstance(answer, dict) and answer.get("id") == uid:
+            if response.json().get("id") == uid:
                 confirmed.add(uid)
-            elif unanswered is not None:
-                unanswered.add(uid)
     return confirmed
 
 
 async def fetch_attachments(
     client: httpx.AsyncClient, message_id: str, headers: dict[str, str]
 ) -> list[dict[str, Any]] | None:
-    url = f"/me/messages/{quote(message_id, safe='')}/attachments"
+    url = f"/me/messages/{message_id}/attachments"
     params: dict[str, str] | None = {"$select": "id,name,size,contentType"}
     items: list[dict[str, Any]] = []
     try:
@@ -411,9 +382,8 @@ _HISTORY_CONTENT = {"$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
 _MESSAGE_ID = re.compile(r"[A-Za-z0-9+/_=-]{1,1024}")
 
 
-def _listed(items: list[Any], step: str = "history") -> list[dict[str, Any]]:
-    """The entries of a listing (a history page or sweep, a page of the live delta) that carry a
-    Graph message ID (`_MESSAGE_ID`).
+def _listed(items: list[Any]) -> list[dict[str, Any]]:
+    """The entries of a history listing that carry a Graph message ID (`_MESSAGE_ID`).
 
     Every other entry is left out here, before its ID is bound in a query, put into a URL or
     stored: it only skips itself, and the page goes on with the mail after it.
@@ -421,7 +391,7 @@ def _listed(items: list[Any], step: str = "history") -> list[dict[str, Any]]:
     listed = [item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)
               and _MESSAGE_ID.fullmatch(item["id"])]
     if len(listed) < len(items):
-        logger.warning("Graph %s: listed entries skipped, no valid message ID (%d)", step, len(items) - len(listed))
+        logger.warning("Graph history: listed entries skipped, no valid message ID (%d)", len(items) - len(listed))
     return listed
 
 

@@ -61,80 +61,36 @@ anything for that mail: its stored row stays in its folder, with its labels and 
 were. The second pass refuses nothing, because every refused mail is known by then.
 
 The provider's own ids (message id, thread id) are never cleaned: they are compared with the
-provider's answers and sent back to it, so a changed id would name another mail or none. A row
+provider's answers and sent back to it, so a changed id would name another mail or none. A mail
 whose thread id the index cannot hold is refused with its row as above. Only IMAP has no thread
 id of its own: the `Message-ID` header stands in, and one the index cannot hold is left out, so
 that mail is stored without a thread link.
 
-The live poll leaves out a message or thread id that no request or query can carry
-(`sync_types.usable_id`: no text, empty, or text with U+0000 or half a surrogate pair). Each
-provider does that where its answer enters the app, before the id is compared, put into a
-request, bound in a query or stored. The entry only skips itself: its mail is neither stored nor
-taken for moved, trashed or deleted, so no stored row changes folder because of it, and the
-cursor and the mailbox proof are untouched. A log line counts the entries and names no value.
+The live poll leaves out an entry whose id no request or query can carry (`sync_types.usable_id`:
+no text, empty, or text with U+0000 or half a surrogate pair), at the place where the provider
+answer is parsed and before the id is put into a request, bound in a query or stored:
 
-One rule follows from that: an answer that left an entry out is incomplete, and an incomplete
-answer never removes, moves or archives a stored mail. The left-out entry may have named that
-very mail. One flag carries this, `SyncChanges.incomplete`. A provider sets it where it parses
-its answer: an entry was left out, a read gave no answer that can be used
-(`SyncChanges.no_answer`), or a rebuild stopped before the end of its listing. Every step that
-takes a stored mail out of its folder asks `SyncChanges.removals`, which gives no moved, deleted
-or trashed mail for an incomplete page, and a rebuild deletes no stored row. This holds for the
-whole page, also for a removal the same answer states about another, usable entry: the page
-still stores the mails it lists, and nothing leaves because of it. A mail that really left
-while an answer was incomplete therefore keeps its row until a later, complete answer about
-that mail says so.
+- Gmail: the message id of a history entry and of a line of the rebuild listing
+  (`sync_gmail._usable`).
+- Graph: the message id of a delta entry, a removal included (`sync_graph._delta`).
+- IMAP: a token of the UID search answer that is no UID (`sync_imap._fetch`).
+- Studio connector: the thread id of a listed thread (`_thread_page`), the message id of a member
+  in a thread answer (`_indexed_message`) and of a listed member (`_member_labels`, whose list
+  then counts as unknown).
 
-- Gmail (`sync_gmail.fetch_changes`) passes every listed entry of the history delta and of a
-  rebuild listing through `_listed`: it needs a usable message id and a thread id the index can
-  hold (text, or none at all; a number or a list is neither, falsey or not), for a deletion as
-  for a mail. `_history_entries` reads a history page so that an event or an entry that is
-  null or no object only leaves itself out. A left-out entry does not count toward the page
-  limit, so a rebuild still reads up to the limit of mails. A rebuild that stops at its limit
-  with pages of the listing unread is unfinished and therefore incomplete as well: it stores
-  what it lists, moves the cursor on and deletes no stored row. The answer to the read of one
-  mail must name that mail and a thread id the index can hold before anything is recorded for
-  it (`_answers`); otherwise the mail is unanswered (`SyncChanges.unanswered`): not stored, not
-  moved, and a rebuild keeps its stored row. The label read of a mail that conflicts with the
-  local trash (`current_labels`) passes the same check, and only its 404 counts as gone. Gmail
-  reports a removal only in the history: one held back by an incomplete page stays in the
-  indexed inbox until that mail shows up in a later answer.
-- Graph (`sync_graph._delta`) keeps only the entries of a delta page whose id has the form of a
-  Graph message id (`_listed`, as for a history listing) and puts the id into the attachment
-  request in quoted form. An entry whose thread id cannot be used is unanswered as above, a
-  removal (`@removed`) included: the thread id is checked first. A fresh enumeration (empty
-  cursor) that left an entry out, or that stopped at its limit with pages still to read, drops
-  no stored row: it is handled like a restart after a reset. After any incomplete page the
-  inbox check is owed (the `inbox-check:` cursor), so it finds the removals that page held
-  back; it does not run in a poll whose page is incomplete, because what it found would not be
-  applied. That check takes only a 404 for absence. An answer that names another mail or none
-  keeps the stored mail, like an id Graph cannot read. `confirm_inbox`, the point read for a
-  mail that conflicts with the local trash, follows the same rule: such an answer leaves the
-  mail unanswered.
-- The Studio connector drops an entry without a usable thread id from every thread listing
-  (`sync_connector._thread_page`: no object, or an id that is missing, empty, no text or text
-  the database refuses), an entry without a usable message id from the listed member labels
-  (`_member_labels`; a list that names no usable member says nothing about the thread), and
-  one from a thread answer before it is parsed (`_readable`). The entries beside it still
-  count. Each of the three marks the page it is parsed for as incomplete (`_left_out`), so no
-  caller has to pass that on. A member list that left an entry out stays marked
-  (`_PartialMembers`): the members it names keep their own labels, but a mail is never taken
-  for the only member of its thread from it, so the singleton fallback cannot bring an archived
-  mail back to the inbox. A left-out member of a thread answer is no reason to read the thread
-  again, and the size of the thread is still that of the whole answer. `_thread_page` also
-  says whether its page is complete. In an incomplete recent listing a stored mail whose
-  thread is missing is not taken for moved, in an incomplete unread listing a missing thread
-  is not taken for read, and a deferred inbox probe (`_inbox_evidence`) that does not find its
-  thread in an incomplete listing has no answer, so the thread stays deferred. Deferred
-  threads from the stored state pass the same check before they are read again. The recent
-  listing is read on every poll, so a move it held back is seen again on the next complete
-  one.
+One rule applies to the page such an entry was on (`SyncChanges.incomplete`, applied in
+`sync._sync_account`). The left-out entry may have named any stored mail, so the page only adds
+or updates the mail it could use (`SyncChanges.keep_additions`): it removes, moves, trashes and
+archives nothing, a rebuild deletes no stored row, and the scan position stays where it was
+(the cursor, the connector's progress and deferred threads, the first-import state). A mail
+the page saw leave the inbox is not stored as inbox mail either. The next poll therefore reads
+the same page again, and a removal that page reported is applied once the answer can be used
+whole. While the provider keeps returning the unusable entry, the account takes in the mail of
+that page and nothing after it. The rule also leaves cases open: an unusable thread id on a
+Gmail or Graph mail (its row is refused by the write, as above), an answer of another shape
+than expected, and a rebuild that stops at its limit. #666 tracks what goes beyond this rule.
 
-`SyncChanges.drop_unusable` applies the same rule to a whole page once more, before the queries
-of the page run and before the connector checkpoint takes its snapshot. It decides by the message
-id alone: a row with a usable message id and a thread id the index cannot hold reaches its own
-write and is refused there as above, so a rebuild still knows its mail is in the inbox. The
-history import also leaves out a mail it cannot read or parse
+The history import also leaves out a mail it cannot read or parse
 ([A mail that cannot be read](#a-mail-that-cannot-be-read)).
 
 The store of a history page (`mail_message.insert_history`) goes further. Its lookups over
@@ -145,7 +101,7 @@ holds one, so the lookup misses nothing, and the mail is then refused by its own
 archive row also never remembers a copy whose provider ID it could not hold (`_rememberable`,
 2,048 bytes): that copy takes the ordinary path, where the database stores or refuses it alone.
 
-A Graph listing (a page of the live delta, a round's page or a sweep) keeps only the entries whose ID has the
+A Graph history listing, a round's page or a sweep, keeps only the entries whose ID has the
 form of a Graph message ID (`sync_graph._listed`: Base64 text in either alphabet, at most 1,024
 characters). Any other entry is left out before its ID is looked up in the index
 (`held_uids`), put into a request URL or stored. It only skips itself: the page goes on with
@@ -153,7 +109,7 @@ the mail listed after it, and a log line counts the skipped entries without thei
 ID of that form that Graph then refuses to read is left out as well
 ([A mail that cannot be read](#a-mail-that-cannot-be-read)). A Gmail history listing leaves
 out a listed ID that holds U+0000 or a surrogate before its own lookup (`known_uids`) binds
-the IDs of the page. The lookups of the live poll bind only IDs that passed the check above.
+the IDs of the page. The live poll leaves such an ID out as described above.
 
 Subject and From are stored cleaned and capped, so for such a mail the stored header differs
 from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail
