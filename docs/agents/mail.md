@@ -20,6 +20,14 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
   placeholder alongside longer HTML; otherwise HTML without styles, scripts, comments and invisible padding characters, with paragraphs and
   bullets), `BODY_VERSION` and `reread_http` (rereading via REST, evaluated per mail).
 - `send.py` — sending via SMTP, Gmail, Graph or connector after confirmation.
+- `replies.py` — owner-written replies from the reader. Only the browser gets the reply preview
+  on `mail_message_get`. The click on Send calls `mail_message_reply` with its revision, mode,
+  text, files and a fresh request ID. The server rebuilds the preview from the index and refuses
+  changes before dispatch. The chat grant plays no part. The shared parser in `uploads.py` bounds
+  both card and reply uploads. Files for a direct reply live only for that request.
+  The request ID claims a closed `mail_action` before sending. A repeat with the same input reads
+  the receipt, including an unconfirmed outcome if the first request is still running or was
+  interrupted. A different input with that ID is refused. No reply has an undo action.
 - `drafts.py` — storing a confirmed send card's draft in the provider's drafts folder; never sends ([Drafts at the provider](#drafts-at-the-provider)).
 - `attachments.py` — send-card attachments: originals of a forwarded mail are fetched from the original's provider only at send time, browser uploads live in `mail_draft_attachment` until the card is confirmed or cancelled, and per-transport assembly (SMTP/Gmail MIME, Graph and connector payloads) plus the per-account availability check. Limits come from `MAIL_ATTACHMENT_MAX_BYTES`/`_COUNT`/`_TOTAL_BYTES`; file names and contents never reach the logs. The mail view reads a received attachment through the same `fetch_original`, by the browser-only route `mail_message_attachment_get` and only where `original.available` holds. It passes `download=True`, which also serves empty files and attached mails or calendar items; a send refuses those. An IMAP inbox row is read only under its known UIDVALIDITY. The response takes its content type from the leading bytes (`viewable_type`: PDF, PNG, JPEG, GIF, WebP, everything else opaque), never from the sender, and is served as a sandboxed `attachment`; do not add HTML or SVG to the viewable types, and do not serve it inline.
 - `connectors.py` — access to Mistral Studio connectors and their tools.

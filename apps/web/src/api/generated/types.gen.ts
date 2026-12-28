@@ -3301,6 +3301,7 @@ export type MessageDetailOut = {
      * Needs Reply
      */
     needs_reply: boolean;
+    reply?: ReplyPreview | null;
     /**
      * Sender Address
      */
@@ -4765,6 +4766,48 @@ export type RenameIn = {
      * Name
      */
     name: string;
+};
+
+/**
+ * ReplyPreview
+ */
+export type ReplyPreview = {
+    /**
+     * Cc
+     *
+     * Additional recipients for Reply all only.
+     */
+    cc: Array<string>;
+    /**
+     * Quote
+     */
+    quote: string;
+    /**
+     * Revision
+     */
+    revision: string;
+    /**
+     * Sender
+     */
+    sender: string;
+    /**
+     * Subject
+     */
+    subject: string;
+    /**
+     * To
+     */
+    to: Array<string>;
+};
+
+/**
+ * ReplyResult
+ */
+export type ReplyResult = {
+    /**
+     * Status
+     */
+    status: 'sent' | 'unconfirmed' | 'failed' | 'attachment_unsupported' | 'credentials_invalid' | 'host_not_allowed';
 };
 
 /**
@@ -10665,6 +10708,57 @@ export type MailMessageOriginalResponses = {
 };
 
 export type MailMessageOriginalResponse = MailMessageOriginalResponses[keyof MailMessageOriginalResponses];
+
+export type MailMessageReplyData = {
+    /**
+     * ReplyRequest
+     */
+    body: {
+        /**
+         * Body
+         */
+        body: string;
+        files?: Array<Blob | File>;
+        /**
+         * Mode
+         */
+        mode: 'reply' | 'reply_all';
+        /**
+         * Request Id
+         */
+        request_id: string;
+        /**
+         * Revision
+         */
+        revision: string;
+    };
+    path: {
+        /**
+         * Message Id
+         */
+        message_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/messages/{message_id}/reply';
+};
+
+export type MailMessageReplyErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailMessageReplyError = MailMessageReplyErrors[keyof MailMessageReplyErrors];
+
+export type MailMessageReplyResponses = {
+    /**
+     * Successful Response
+     */
+    200: ReplyResult;
+};
+
+export type MailMessageReplyResponse = MailMessageReplyResponses[keyof MailMessageReplyResponses];
 
 export type MailRulesListData = {
     body?: never;

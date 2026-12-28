@@ -562,13 +562,17 @@ Quoted German labels in this section are UI text.
   selects even outside the mode. With a mouse it shows a checkbox on hover, shift-click selects the
   range. „Alle auswählen“ selects at most 100 loaded mails. Escape ends selection. Swiping and row
   actions are disabled during selection.
-- `desktop`: list (`list-width`) and reading pane side by side. All mail actions are in the top
+- `desktop`: list (`list-width`) and reading pane side by side. The mail tools are in the top
   bar of the reading pane: „Zuordnen“ (`folder`), archive, read/unread, trash and „Weitere
   Aktionen“, with „Im Chat fragen“ and „Antwort entwerfen“ as small buttons (`le-btn--sm`) to the
   right. At 1280 px the bar stays on one line.
 - `tablet` and `mobile`: list only; a mail opens as its own view with back. „Zuordnen“, archive,
   read/unread, trash and „Weitere Aktionen“ are in the top bar; „Im Chat fragen“ and „Antwort
   entwerfen“ are in a bar at the bottom.
+- At every width the reading pane keeps „Antworten“ and, when there are additional recipients,
+  „Allen antworten“ at the bottom. On phones and tablets they share a row below the chat buttons.
+  The reply dialog fills the phone screen. Its header and bottom bar stay in view when the keyboard
+  opens, with room for the safe area. The fields, selected files and quote scroll between them.
 - The opened mail's header shows the sender with the address below it; on `mobile` the account tag
   and the time take that second line, so the name keeps the first. Filing tags follow, and on the
   same line „Schnell zuordnen“ with the suggested destinations.
@@ -939,9 +943,16 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   up to two follow-up suggestions as chips. They come from a fixed list the mail view can carry out
   („Aufgabe anlegen“, „Termin eintragen“, „Newsletter abbestellen“ only with an unsubscribe route,
   „Mails vom Absender“), never free text from the model, and only where the chat can act on them.
-- There is no direct „Antworten“. The primary action is „Antwort entwerfen“: the draft is created
-  in chat and sent only after confirmation (§9.2). Beside it is „Im Chat fragen“, opening chat with
-  this mail as context.
+- „Antworten“ (primary) opens a plain-text editor without the assistant, even for an account
+  excluded from chat. It shows the sending account, recipients, subject and quoted original.
+  „Allen antworten“ adds the other recipients in Cc. The owner's address is excluded. These
+  details stay fixed while writing. The paperclip adds files, each with a name, size and remove
+  button. Only „Senden“ confirms the send. Enter starts a new line. Leaving with text or files
+  asks before discarding them. A refusal keeps both for editing. An unconfirmed send keeps
+  the text for copying and directs the owner to check sent mail without offering another send.
+- Local reference copies, sample accounts and messages without a usable recipient offer no direct
+  reply. „Antwort entwerfen“ still creates a draft in chat for confirmation (§9.2) and „Im Chat
+  fragen“ opens chat with the mail as context. Both need chat access.
 - Mail body appears as text (§9.3), attachments as chips with name and size. Where the original
   mail can be fetched, a chip is a button: a PDF opens in a new tab, an image in a dialog, every
   other file is downloaded.
@@ -1448,7 +1459,7 @@ Quoted German labels in this section are UI text.
 9. **Text catalogue** `apps/web/src/i18n/de.ts` for all UI text (§2.8).
 10. **Screens approved** on the design canvas „liam-e Oberfläche“, page „Screens“ (owner artifact,
     not public): chat start, answer with streaming, confirm proposal, inbox, accounts, plus phone with
-    chat, drawer, inbox and mail. Decisions there: „Kurz gefasst“ above every mail, no direct reply
+    chat, drawer, inbox and mail. Decisions there: „Kurz gefasst“ above every mail, direct replies added later
     (§9.4), immediate individual actions with „Rückgängig“ (§9.2), mobile action bars (§7.4).
 
 ## Decided (2026-11-14, owner)

@@ -5944,6 +5944,16 @@
             "title": "Needs Reply",
             "type": "boolean"
           },
+          "reply": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplyPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "sender_address": {
             "title": "Sender Address",
             "type": "string"
@@ -8667,6 +8677,72 @@
           "name"
         ],
         "title": "RenameIn",
+        "type": "object"
+      },
+      "ReplyPreview": {
+        "properties": {
+          "cc": {
+            "description": "Additional recipients for Reply all only.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Cc",
+            "type": "array"
+          },
+          "quote": {
+            "title": "Quote",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "sender": {
+            "title": "Sender",
+            "type": "string"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "to": {
+            "items": {
+              "type": "string"
+            },
+            "title": "To",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sender",
+          "to",
+          "cc",
+          "subject",
+          "quote",
+          "revision"
+        ],
+        "title": "ReplyPreview",
+        "type": "object"
+      },
+      "ReplyResult": {
+        "properties": {
+          "status": {
+            "enum": [
+              "sent",
+              "unconfirmed",
+              "failed",
+              "attachment_unsupported",
+              "credentials_invalid",
+              "host_not_allowed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "ReplyResult",
         "type": "object"
       },
       "Revision": {
@@ -18999,6 +19075,97 @@
           }
         },
         "summary": "Read the original headers and source of one message"
+      }
+    },
+    "/api/v1/mail/messages/{message_id}/reply": {
+      "post": {
+        "description": "Browser only. A request ID identifies one confirmed send, including all its retries.",
+        "operationId": "mail_message_reply",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "title": "Message Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 100000,
+                    "minLength": 1,
+                    "title": "Body",
+                    "type": "string"
+                  },
+                  "files": {
+                    "items": {
+                      "format": "binary",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "mode": {
+                    "enum": [
+                      "reply",
+                      "reply_all"
+                    ],
+                    "title": "Mode",
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "format": "uuid",
+                    "title": "Request Id",
+                    "type": "string"
+                  },
+                  "revision": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "title": "Revision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "request_id",
+                  "revision",
+                  "mode",
+                  "body"
+                ],
+                "title": "ReplyRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Send an owner-written reply"
       }
     },
     "/api/v1/mail/rules": {

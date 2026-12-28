@@ -1,6 +1,6 @@
 """Send via SMTP, Gmail, Graph or connectors after explicit confirmation.
 
-Proposal confirmation and newsletter unsubscribe call here; the agent never sends itself.
+Proposal confirmation, owner-written replies and newsletter unsubscribe call here.
 """
 
 from __future__ import annotations
@@ -105,7 +105,11 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[st
             # character of the password, so answer like a rejected login without chaining it.
             raise service.CredentialError("SMTP login rejected") from None
         try:
-            server.send_message(message, to_addrs=[*to, *cc])
+            refused = server.send_message(message, to_addrs=[*to, *cc])
+            # SMTP can accept some recipients and refuse others. Repeating the whole
+            # send would duplicate the accepted deliveries. Never log the refusal map.
+            if isinstance(refused, dict) and refused:
+                raise SendUnconfirmed()
         except (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError):
             raise SendUnconfirmed() from None
     finally:

@@ -77,6 +77,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "mail_rule_apply",
         "mail_rules_preview",
         "mail_message_action",
+        "mail_message_reply",
         "mail_messages_bulk_action",
         "mail_sync_all",
         "settings_ui_update",
