@@ -1694,12 +1694,18 @@ test('app destination card disables the action when the destination is gone from
 })
 
 test.each([
-  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'done' },
-  { kind: 'label', inventory: 'provider-labels', button: 'Label anlegen', status: 'done' },
-  { kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'failed' },
-] as const)('creation of a $kind with status $status refreshes only the relevant inventory on success', async ({ kind, inventory, button, status }) => {
+  { action: 'create', proposalKind: 'provider_destination', kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'done' },
+  { action: 'create', proposalKind: 'provider_destination', kind: 'label', inventory: 'provider-labels', button: 'Label anlegen', status: 'done' },
+  { action: 'create', proposalKind: 'provider_destination', kind: 'folder', inventory: 'provider-folders', button: 'Ordner anlegen', status: 'failed' },
+  { action: 'rename', proposalKind: 'provider_destination_rename', kind: 'folder', inventory: 'provider-folders', button: 'Umbenennen', status: 'done' },
+  { action: 'delete', proposalKind: 'provider_destination_delete', kind: 'folder', inventory: 'provider-folders', button: 'Löschen', status: 'done' },
+  { action: 'delete', proposalKind: 'provider_destination_delete', kind: 'folder', inventory: 'provider-folders', button: 'Löschen', status: 'failed' },
+] as const)('$action of a $kind with status $status refreshes only the relevant inventory on success', async ({ action, proposalKind, kind, inventory, button, status }) => {
   const initial = message()
-  initial.proposal = { kind: 'provider_destination', reason: '', items: [], provider_destination: { account_id: 'a', name: 'Projects', kind } }
+  initial.proposal = {
+    kind: proposalKind, reason: '', items: [],
+    provider_destination: { account_id: 'a', name: 'Projects', kind, action, new_name: action === 'rename' ? 'Archive' : undefined },
+  }
   spyOn(sdk, 'mailAccountsList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
     ...initial, proposal_status: status, proposal: { ...initial.proposal, result: { done: status === 'done' ? 1 : 0 } },

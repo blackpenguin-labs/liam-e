@@ -119,6 +119,10 @@ _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re
 _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bfile\b|ablegen|zuordnen', re.IGNORECASE)
 
 
+_DELETE_STEP = re.compile(r'lösch|delete', re.IGNORECASE)
+_DESTINATION_WORDS = re.compile(r'ordner|\bfolders?\b|\blabel', re.IGNORECASE)
+_DESTINATION_DELETE_TOOLS = {'propose_destination_delete', 'propose_provider_destination_delete'}
+
 _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
 
 # A rule proposal needs the owner's own mention of a rule in the current stored user message
@@ -160,6 +164,8 @@ def _step_fits_tool(text: str, tool: str) -> bool:
         # Archive, delete and spam act on the provider through propose_action; propose_filing only
         # moves mail into app folders and labels.
         writers = {'propose_action'} if _PROVIDER_WRITE.search(text) else {'propose_action', 'propose_filing'}
+        if _DELETE_STEP.search(text) and _DESTINATION_WORDS.search(text):
+            writers.update(_DESTINATION_DELETE_TOOLS)
         if tool not in writers:
             return False
     if _WRITE_STEP.search(text):
@@ -961,7 +967,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except ValidationError:
             return result({'error': 'destination_invalid'})
         if destination.action == 'rename':
-            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+            try:
+                existing = await provider_destinations.rename_names(account, destination)
+            except HTTPException as error:
+                return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
+            except Exception:
+                return result({'error': 'provider_destinations_unavailable'})
+            if provider_destinations.name_taken(existing, destination.new_name):
                 return result({'error': 'provider_destination_exists', 'name': destination.new_name})
         else:
             try:

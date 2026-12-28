@@ -404,6 +404,15 @@ class FakeStore:
 
         monkeypatch.setattr(mail_message, "delete_message", delete_message)
 
+        async def delete_folder(account_id, folder, *, provider_deleted):
+            assert provider_deleted
+            ids = [row.id for row in self.messages.values() if row.account_id == account_id and row.folder == folder]
+            for message_id in ids:
+                await delete_message(message_id)
+            return len(ids)
+
+        monkeypatch.setattr(mail_message, "delete_folder", delete_folder)
+
         async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None):
             """The indexed PROVIDER: keys follow a renamed mailbox."""
             changed = 0

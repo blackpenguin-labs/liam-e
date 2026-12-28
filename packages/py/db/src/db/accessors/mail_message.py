@@ -1675,17 +1675,26 @@ async def set_body(message_id: str, *, session: AsyncSession | None = None, body
             await _drop_insight(session, message_id)
 
 
-async def delete_folder(account_id: str, folder: str, *, session: AsyncSession | None = None, exclude_uids: Collection[str] = ()) -> int:
+async def delete_folder(
+    account_id: str, folder: str, *, session: AsyncSession | None = None,
+    exclude_uids: Collection[str] = (), provider_deleted: bool = False,
+) -> int:
     conditions = [MailMessage.account_id == account_id, MailMessage.folder == folder]
     if exclude_uids:
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
     async with _writer(session) as session:
+        if provider_deleted:
+            # Block an in-flight sync from publishing a page fetched before the provider delete.
+            await mail_sync_state.fence_folder_change(session, account_id)
         ids = select(MailMessage.id).where(*conditions)
         # A rebuild can finish just before account deletion. Sweep assignments after any
         # concurrent filing finishes, while the message still identifies its account.
         await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
+        if provider_deleted:
+            await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(ids)))
+            await session.execute(delete(MailAction).where(MailAction.message_id.in_(ids)))
         result = await session.execute(delete(MailMessage).where(*conditions))
         return result.rowcount
 

@@ -14,6 +14,7 @@ card states that the contained mail is deleted (``deletes_mail``). Renaming neve
 import re
 from typing import Annotated, Literal
 
+from db.accessors import mail_message
 from db.models.mail_account import MailAccount
 from db.models.mail_message import PROVIDER_FOLDER
 from pydantic import BaseModel, StringConstraints, model_validator
@@ -89,6 +90,13 @@ async def existing_names(account: MailAccount) -> list[str]:
     if isinstance(backend, action_backends.LabelBackend):
         return await backend.list_label_names()
     return [folder.name for folder in await backend.list_folders(all_keys=True)]
+
+
+async def rename_names(account: MailAccount, destination: ProviderDestination) -> list[str]:
+    """Graph renames a display name within its parent; IMAP and Gmail use full names."""
+    if account.provider == providers.MICROSOFT and destination.id:
+        return await action_backends.GraphBackend(account).sibling_names(destination.id)
+    return await existing_names(account)
 
 
 def name_taken(existing: list[str], name: str) -> bool:
@@ -185,7 +193,6 @@ async def rename_destination(account: MailAccount, destination: ProviderDestinat
 
 async def _reindex_imap_folder(account: MailAccount, old_wire: str, new_wire: str) -> None:
     """After an IMAP rename the indexed ``PROVIDER:`` folder keys follow the new wire name."""
-    from db.accessors import mail_message
     await mail_message.rename_provider_folder_key(account.id, PROVIDER_FOLDER + old_wire, PROVIDER_FOLDER + new_wire)
 
 
@@ -211,6 +218,7 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
         await backend.delete_folder(folder.id, deletes_mail=destination.deletes_mail)
     else:
         await backend.delete_mailbox(folder.id, deletes_mail=destination.deletes_mail)
+    await mail_message.delete_folder(account.id, folder.key, provider_deleted=True)
 
 
 async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:

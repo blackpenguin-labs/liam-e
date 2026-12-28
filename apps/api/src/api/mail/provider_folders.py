@@ -53,7 +53,10 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
     return matches[0] if len(matches) == 1 else None
 
 
-async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
+async def graph_folders(
+    headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False,
+    siblings_of: str | None = None,
+) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
     Only destinations a rule can use are returned: a folder whose own key is above the shared
@@ -63,6 +66,8 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
     bound on save, so no folder is hidden because of its name. ``all_keys`` lifts the key
     limit for callers that need the complete live inventory (e.g. the duplicate check when
     creating a destination), not for the choices offered for moving or viewing.
+
+    ``siblings_of`` selects that folder and its siblings and returns their display names.
 
     ``mutable_only`` answers the folders that may be renamed or deleted: no well-known folder
     and no folder that contains one, because deleting a folder removes the folders below it.
@@ -114,10 +119,8 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
             url, prefix, parent, below_hidden, expected_count = pending.popleft()
             count = 0
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
-            if mutable_only:
-                # Graph leaves hidden folders out by default, yet a well-known folder can be
-                # hidden: without them the walk never reaches the folders above it. isHidden
-                # tells the folders listed only for that from the ones a user sees.
+            if mutable_only or siblings_of is not None:
+                # Hidden folders can reserve sibling names or protect their ancestors from writes.
                 params |= {"includeHiddenFolders": "true", "$select": params["$select"] + ",isHidden"}
             while url:
                 if url in pages or len(pages) >= 500:
@@ -140,7 +143,8 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                     is_hidden = below_hidden or bool(item.get("isHidden"))
                     if is_hidden:
                         hidden.add(uid)
-                    folder = ProviderFolder(id=uid, name=path, special=special.get(uid))
+                    folder = ProviderFolder(id=uid, name=path if siblings_of is None else item["displayName"],
+                                            special=special.get(uid))
                     if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # such a key and discovery hides the folder — but its children may still
@@ -211,6 +215,11 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
             # Hidden folders were walked only to find those ancestors. They are never offered:
             # the default listing does not show them either.
             return [folder for uid, folder in folders.items() if uid not in protected and uid not in hidden]
+        if siblings_of is not None:
+            if siblings_of not in parents:
+                return []
+            parent = parents[siblings_of]
+            return [folder for folder in folders.values() if parents[folder.id] == parent]
         return list(folders.values())
 
 

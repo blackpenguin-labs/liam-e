@@ -333,6 +333,10 @@ def folder_backend(account: MailAccount) -> "GraphBackend | ImapBackend":
     return backend
 
 
+async def _graph_sibling_names(headers: dict[str, str], folder_id: str) -> list[str]:
+    return [folder.name for folder in await graph_folders(headers, all_keys=True, siblings_of=folder_id)]
+
+
 class GraphBackend:
     def __init__(self, account: MailAccount):
         self.account = account
@@ -372,6 +376,9 @@ class GraphBackend:
                 raise RuntimeError("Graph folder creation unconfirmed")
             return ProviderFolder(id=folder_id, name=display)
 
+    async def sibling_names(self, folder_id: str) -> list[str]:
+        return await _graph_sibling_names(await _headers(self.account), folder_id)
+
     async def rename_folder(self, folder_id: str, name: str) -> ProviderFolder:
         """``PATCH /me/mailFolders/{id}``; a taken display name is reported, never duplicated.
 
@@ -382,7 +389,7 @@ class GraphBackend:
             response = await client.patch(f"/me/mailFolders/{quote(folder_id, safe='')}", json={"displayName": name})
             if response.status_code in (400, 409):
                 # As with creation, the live list decides case-insensitively whether the name is taken.
-                if any(folder.name.casefold() == name.casefold() for folder in await graph_folders(headers)):
+                if any(sibling.casefold() == name.casefold() for sibling in await _graph_sibling_names(headers, folder_id)):
                     raise DestinationExistsError(name)
             if response.status_code == 404:
                 raise LookupError("Graph folder not found")
