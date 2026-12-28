@@ -173,6 +173,52 @@ async def test_accepted_send_stays_sent_when_the_answer_body_fails(monkeypatch, 
     assert body.served <= send.MAX_SEND_ANSWER_BYTES + 2048
 
 
+class FailingShutdown(httpx.MockTransport):
+    """A transport that answers and then raises when the client shuts down."""
+
+    closes = 0
+
+    async def aclose(self):
+        self.closes += 1
+        raise RuntimeError("shutdown failed")
+
+
+@pytest.mark.parametrize("provider,route", [("google", "direct"), ("microsoft", "direct"), ("microsoft", "draft")])
+async def test_accepted_send_stays_sent_when_the_client_raises_while_it_shuts_down(monkeypatch, provider, route):
+    """The provider answered 2xx; a client that fails to close afterwards changes nothing about that."""
+    paths = []
+
+    def handle(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft-1"})
+        if request.url.path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": []})
+        return httpx.Response(202 if provider == "microsoft" else 200, json={"id": "sent-id"})
+
+    transport = FailingShutdown(handle)
+    client = httpx.AsyncClient(transport=transport, base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    reply_to = original(id="orig") if route == "draft" else None
+    result = await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                     subject="Hallo", body="Text", credentials={}, reply_to=reply_to)
+    assert result == ({"status": "sent", "via": "gmail", "id": "sent-id"} if provider == "google" else {"status": "sent", "via": "graph"})
+    assert transport.closes == 1
+    assert paths[-1].endswith("/send" if provider == "google" or route == "draft" else "/sendMail")
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_refused_send_still_raises_when_the_client_fails_to_shut_down(monkeypatch, provider):
+    """Without an acceptance a shutdown error is not swallowed, and never reads as sent."""
+    client = httpx.AsyncClient(transport=FailingShutdown(lambda request: httpx.Response(400)), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    with pytest.raises((httpx.HTTPStatusError, RuntimeError)):
+        await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                subject="Hallo", body="Text", credentials={})
+
+
 class StalledBody(httpx.AsyncByteStream):
     """An answer body that starts and then never goes on."""
 

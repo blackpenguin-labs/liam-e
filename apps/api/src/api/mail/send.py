@@ -9,11 +9,11 @@ import asyncio
 import base64
 import json
 import smtplib
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import timezone
 from email.message import EmailMessage
 from email.utils import formatdate
-from typing import Any, Callable, Coroutine, Sequence
+from typing import Any, AsyncIterator, Callable, Coroutine, Sequence
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -211,12 +211,33 @@ async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str,
             await response.aclose()
 
 
+@asynccontextmanager
+async def _send_client(base_url: str, accepted: asyncio.Event) -> AsyncIterator[httpx.AsyncClient]:
+    """The client of one send. Its shutdown cannot undo an acceptance.
+
+    Once ``accepted`` is set the provider holds the message: an error the client raises while
+    it shuts down afterwards is dropped, so the send still returns its result. Without an
+    acceptance the error goes on as before.
+    """
+    client = httpx.AsyncClient(timeout=60, base_url=base_url)
+    await client.__aenter__()
+    try:
+        yield client
+    finally:
+        try:
+            await client.__aexit__(None, None, None)
+        except Exception:
+            if not accepted.is_set():
+                raise
+
+
 async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = (), accepted: asyncio.Event | None = None) -> dict[str, Any]:
     message = _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     payload = {"raw": base64.urlsafe_b64encode(message.as_bytes()).decode().rstrip("=")}
     if reply_to and reply_to.thread_id:
         payload["threadId"] = reply_to.thread_id
-    async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
+    accepted = accepted or asyncio.Event()
+    async with _send_client(providers.GMAIL_API, accepted) as client:
         answer = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"}, accepted=accepted)
         # The message is already accepted here, and the ID is optional: nothing that goes wrong
         # while reading the answer (no body, invalid JSON, another shape, a RecursionError from
@@ -278,7 +299,8 @@ async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], 
 async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, forward_of: MailMessage | None, reply_all: bool, attachments: Sequence[ResolvedAttachment] = (), accepted: asyncio.Event | None = None) -> dict[str, Any]:
     payload = _graph_payload(to=to, cc=cc, subject=subject, body=body)
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
+    accepted = accepted or asyncio.Event()
+    async with _send_client(providers.GRAPH_API, accepted) as client:
         original = reply_to or forward_of
         if original:
             draft_id = await _graph_create_draft(client, headers, original, reply=reply_to is not None, reply_all=reply_all)

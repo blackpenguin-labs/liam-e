@@ -973,7 +973,7 @@ async def test_provider_label_proposal_rejects_unknown_labels_and_checks_bound_n
     write.assert_not_awaited()
 
 
-async def test_confirm_mailto_unknown_send_outcome_is_interrupted_not_failed(store, fake_store, monkeypatch):
+async def test_confirm_mailto_unknown_send_outcome_is_unconfirmed_not_failed(store, fake_store, monkeypatch):
     from api.mail import newsletters
 
     address = "weekly@example.org"
@@ -986,10 +986,12 @@ async def test_confirm_mailto_unknown_send_outcome_is_interrupted_not_failed(sto
     monkeypatch.setattr(newsletters.actions, "apply_action", archive)
     item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
     card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
-    await proposals.confirm(card.id, selected_ids=[sender_id])
+    stored = await proposals.confirm(card.id, selected_ids=[sender_id])
     attempt, = fake_store.attempts.values()
-    result = proposals.proposal_view(card).result
-    assert result.failed[0].code == "interrupted" and attempt.outcome != "failed"
+    # The only item of the card has an unknown outcome: the stored card and its item say so.
+    problem, = proposals.proposal_view(stored).result.failed
+    assert (problem.code, problem.outcome) == ("interrupted", "unconfirmed")
+    assert stored.proposal_status == "partial" and attempt.outcome != "failed"
     archive.assert_not_awaited()
 
 
@@ -1087,8 +1089,10 @@ async def test_one_click_unsubscribe_records_pinned_transport_failure(
                                   method="one_click", target=target, message_id=message.id)
     card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
     await proposals.confirm(card.id, selected_ids=[sender_id])
-    assert card.proposal_status == "failed"
-    assert proposals.proposal_view(card).result.failed[0].code == code
+    # A request that may have reached the server has an unknown outcome, which is not a failure.
+    assert card.proposal_status == ("partial" if receipt == "pending" else "failed")
+    problem = proposals.proposal_view(card).result.failed[0]
+    assert (problem.code, problem.outcome) == (code, "unconfirmed" if receipt == "pending" else None)
     attempt, = fake_store.attempts.values()
     assert attempt.outcome == receipt
     if receipt == "pending":
@@ -1142,7 +1146,8 @@ async def test_unsubscribe_distinguishes_preflight_failure_and_confirmed_deliver
     attempt, = fake_store.attempts.values()
     result = proposals.proposal_view(card).result
     if failure in ("route", "message", "unconfirmed"):
-        assert card.proposal_status == "failed"
+        assert card.proposal_status == ("partial" if failure == "unconfirmed" else "failed")
+        assert result.failed[0].outcome == ("unconfirmed" if failure == "unconfirmed" else None)
         assert attempt.outcome == ("pending" if failure == "unconfirmed" else "failed")
         assert result.failed[0].code == {
             "route": "unsubscribe_failed", "message": "unsubscribe_unverified", "unconfirmed": "interrupted",
