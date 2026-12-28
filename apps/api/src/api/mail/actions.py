@@ -394,13 +394,12 @@ async def resolve_named_rule_destination(account, *, folder_name: str = "", labe
     raise ActionUnsupportedError()
 
 
-async def apply_rule_destination(message_id: str, rule, account, kind: str) -> MailAction:
+async def apply_rule_destination(message_id: str, destination: ProviderFolder | str, account) -> MailAction:
     """Dispatch one destination action of a rule: move to its provider folder or set its Gmail label."""
     message = await message_access.get_message(message_id)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
-    destination = await resolve_rule_destination(rule, account)
-    if kind == "move":
+    if isinstance(destination, ProviderFolder):
         return await apply_provider_move(message, account, destination)
     return await apply_provider_labels(message, "label", add={destination}, remove=set())
 

@@ -350,7 +350,7 @@ function RuleSettingsForm() {
           const reason = status.endsWith('_permission') ? ` ${texts.errors.provider_permission_missing}` : ''
           return [`${label}: ${detail}${reason}`]
         }
-        return label && (status === 'skipped_unsupported' || status === 'unknown' || status === 'overridden')
+        return label && (status === 'skipped_unsupported' || status === 'skipped_inventory' || status === 'unknown' || status === 'overridden')
           ? [`${label}: ${status === 'unknown' ? t.unknown : status === 'overridden' ? t.moveOverridden : t.skipped}`] : []
       })
     } catch { return [] }
@@ -447,7 +447,7 @@ function RuleSettingsForm() {
         {runs.isPending && <p role="status">{t.loading}</p>}
         {runs.isError && <p role="alert">{t.error}</p>}
         {runs.data?.length === 0 && <p>{t.noRuns}</p>}
-        {runs.data?.map(run => <div key={run.id} className="le-filing-summary"><p>{run.status === 'unknown' ? t.unknown : run.status === 'skipped_stale' ? t.stale : run.status === 'skipped_conflict' ? t.conflict : run.status === 'skipped_imap_rebuild' ? `${t.imapRebuild} ${t.account}: ${runAccount(run.account_id)}` : run.status === 'skipped_initial_import' ? `${t.initialImport} ${t.account}: ${runAccount(run.account_id)}` : run.status !== 'done' ? t.pending : overriddenKind(run.provider_results_json) ? (overriddenKind(run.provider_results_json) === 'folder' ? t.folderOverridden : t.moveOverridden) : (run.provider_results_json?.includes('skipped_unsupported') || run.provider_results_json?.includes('skipped_permission')) ? t.skipped : /"(?:reconciled|partial)(?:_permission)?"/u.test(run.provider_results_json ?? '') ? t.providerIncomplete : t.completed}</p>
+        {runs.data?.map(run => <div key={run.id} className="le-filing-summary"><p>{run.status === 'unknown' ? t.unknown : run.status === 'skipped_stale' ? t.stale : run.status === 'skipped_conflict' ? t.conflict : run.status === 'skipped_imap_rebuild' ? `${t.imapRebuild} ${t.account}: ${runAccount(run.account_id)}` : run.status === 'skipped_initial_import' ? `${t.initialImport} ${t.account}: ${runAccount(run.account_id)}` : run.status !== 'done' ? t.pending : overriddenKind(run.provider_results_json) ? (overriddenKind(run.provider_results_json) === 'folder' ? t.folderOverridden : t.moveOverridden) : /"skipped_(?:unsupported|inventory|permission)"/u.test(run.provider_results_json ?? '') ? t.skipped : /"(?:reconciled|partial)(?:_permission)?"/u.test(run.provider_results_json ?? '') ? t.providerIncomplete : t.completed}</p>
           {run.status !== 'done' && overriddenKind(run.provider_results_json) && <small>{overriddenKind(run.provider_results_json) === 'folder' ? t.folderOverridden : t.moveOverridden}</small>}
           {['done', 'local_done', 'unknown'].includes(run.status ?? '') && (!run.provider_results_json?.includes('overridden') || row.label_ids?.length) && <small>{t.localDone}</small>}
           {providerOutcomes(run.provider_results_json, row).map(detail => <small key={detail}>{detail}</small>)}</div>)}
