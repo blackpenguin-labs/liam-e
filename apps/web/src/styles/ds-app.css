@@ -329,6 +329,28 @@
 .le-mail-bottom { display: flex; gap: var(--space-2); border-top: 1px solid var(--line); padding: var(--space-2) var(--space-3) var(--space-3); }
 .le-mail-bottom > .le-tooltip-anchor { flex: 1 1 0; min-width: 0; }
 .le-mail-bottom .le-btn { width: 100%; min-height: var(--control-height-lg); }
+.le-reply-actions, .le-reply-foot, .le-reply-file { display: flex; align-items: center; gap: var(--space-2); }
+.le-reply-actions { flex: none; justify-content: flex-end; padding: var(--space-3) var(--space-5); }
+.le-mail-bottom + .le-reply-actions { padding: 0 var(--space-3) var(--space-3); }
+.le-mail-bottom + .le-reply-actions .le-btn { flex: 1 1 0; min-width: 0; }
+.le-reply-question { position: absolute; }
+.le-reply > .le-dialog-head + .le-reply-scroll { margin-top: 0; }
+.le-reply-scroll { position: relative; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-1); overflow-wrap: anywhere; }
+.le-reply-fields { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-1) var(--space-3); margin-bottom: var(--space-4); }
+.le-reply-fields dt { color: var(--ink-muted); }
+.le-reply-fields dd { min-width: 0; margin: 0; }
+.le-reply .le-input { min-width: 0; width: 100%; resize: vertical; }
+.le-reply .le-confirm-quote blockquote { background: var(--surface-soft); }
+.le-reply-file { justify-content: space-between; margin-top: var(--space-2); }
+.le-reply-file span { min-width: 0; }
+.le-reply-foot { flex: none; }
+@media (pointer: coarse) { .le-reply .le-input { font-size: var(--font-size-heading); } }
+@media (max-width: 639px) {
+  .le-mail-bottom .le-btn, .le-reply-actions .le-btn, .le-reply-foot .le-btn { padding-inline: var(--space-2); white-space: normal; }
+  .le-reply { width: 100%; height: 100%; max-height: 100%; border-radius: 0; gap: var(--space-2);
+    padding: max(var(--space-2), env(safe-area-inset-top)) max(var(--space-3), env(safe-area-inset-right)) max(var(--space-3), env(safe-area-inset-bottom)) max(var(--space-3), env(safe-area-inset-left)); }
+  .le-reply-scroll { flex: 1; }
+}
 .le-mail-error { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); }
 .le-mail-placeholder { max-width: 720px; margin: auto; display: flex; flex-direction: column; gap: var(--space-3); }
 .le-mail-placeholder span { display: block; height: var(--space-4); border-radius: var(--radius-sm); background: var(--surface-soft); }

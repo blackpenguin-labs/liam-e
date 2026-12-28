@@ -13,7 +13,8 @@ import { de } from '../i18n/de'
 
 const originalMatchMedia = window.matchMedia, originalFetch = globalThis.fetch
 const mail = { id: 'm1', account_id: 'a', folder: 'inbox', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
-function setup({ mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, attachments = mail.attachments, folder = mail.folder, calendarDefault = 's' as string | null }: { calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; attachments?: typeof mail.attachments; folder?: string } = {}) {
+const preview = { sender: 'ich@example.com', to: ['team@example.org'], cc: ['anna@example.com'], subject: 'Re: Termin', quote: 'Anna schrieb:\n> Original', revision: 'revision' }
+function setup({ reply = preview, mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, attachments = mail.attachments, folder = mail.folder, calendarDefault = 's' as string | null }: { reply?: typeof preview; calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; attachments?: typeof mail.attachments; folder?: string } = {}) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   let request: Record<string, unknown> | undefined
@@ -25,7 +26,7 @@ function setup({ mobile = false, unread = false, referenceOnly = false, missing 
     return Promise.resolve(new Response(new ReadableStream({ start(controller) { if (stream) controller.enqueue(new TextEncoder().encode('event: start\ndata: {"event":"start","conversation_id":"c1","user_message_id":"u1"}\n\n')) } })))
   }) as typeof fetch
   // The detail returns the folder as a category; a named provider folder is 'named' and its raw key stays private.
-  const base = { ...mail, folder, attachments }
+  const base = { ...mail, folder, attachments, reply }
   const rows = [{ ...base, is_read: !unread }, { ...base, id: 'm2', subject: 'Zweite', is_read: !unread }]
   const getInsight = spyOn(sdk, 'mailMessageInsight').mockImplementation((insight ?? (async () => ({ data: { points: [], deadline: null, followups: [], needs_reply: false, model: '', created_at: '' } }))) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 3, account_ids: ['a'] } } as never)
@@ -128,6 +129,8 @@ test('a task source retained locally opens as read-only and makes no provider re
   const { action, getInsight } = setup({ referenceOnly: true, path: '/mail/earlier' })
   await screen.findByText(de.mail.localReference)
   expect(document.querySelector('.le-mail-text')?.textContent).toBe(mail.body_text)
+  expect(screen.queryByRole('button', { name: de.mail.reply })).toBeNull()
+  expect(screen.queryByRole('button', { name: de.mail.replyAll })).toBeNull()
   expect(screen.queryByRole('button', { name: de.mail.askInChat })).toBeNull()
   expect(screen.queryByRole('button', { name: de.mail.more })).toBeNull()
   fireEvent.keyDown(document, { key: 'e' })
@@ -995,4 +998,101 @@ test('opening unread sent mail keeps it readable without provider actions', asyn
   }
   expect(within(menu).getByRole('menuitem', { name: de.mail.original })).toBeTruthy()
   expect(action).not.toHaveBeenCalled()
+})
+
+test.each([{ mobile: false, all: false }, { mobile: true, all: true }])('manual reply reviews the envelope and sends once outside the chat grant (%o)', async ({ mobile, all }) => {
+  const { requests } = setup({ mobile })
+  spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 4, account_ids: [] } } as never)
+  let accept!: () => void
+  const send = spyOn(sdk, 'mailMessageReply').mockImplementation((() => new Promise(resolve => {
+    accept = () => resolve({ data: { status: 'sent' } })
+  })) as never)
+  const name = all ? de.mail.replyAll : de.mail.reply
+  fireEvent.click(await screen.findByRole('button', { name }))
+  const editor = within(screen.getByRole('dialog', { name }))
+  expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(true)
+  expect(editor.getByText(preview.sender)).toBeTruthy()
+  expect(editor.getByText(preview.to[0]!)).toBeTruthy()
+  expect(Boolean(editor.queryByText(preview.cc[0]!))).toBe(all)
+  expect(editor.getByText(preview.subject)).toBeTruthy()
+  expect(editor.getByRole('blockquote').textContent).toBe(preview.quote)
+  const button = editor.getByRole('button', { name: de.controls.send }) as HTMLButtonElement
+  expect(button.disabled).toBe(true)
+  const field = editor.getByLabelText(de.mail.replyBody)
+  fireEvent.change(field, { target: { value: 'Eine Antwort' } })
+  const file = new File(['abc'], 'Brief.txt')
+  const input = document.querySelector('input[type="file"]')!
+  fireEvent.change(input, { target: { files: [file, new File(['d'], 'Note.txt')] } })
+  fireEvent.click(editor.getByRole('button', { name: de.mail.removeFile('Note.txt') }))
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(send).not.toHaveBeenCalled()
+  fireEvent.click(button)
+  fireEvent.click(button)
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(send.mock.calls[0]?.[0]).toEqual({
+    path: { message_id: mail.id },
+    body: { mode: all ? 'reply_all' : 'reply', body: 'Eine Antwort', files: [file], request_id: expect.any(String), revision: preview.revision },
+  })
+  expect((field as HTMLTextAreaElement).readOnly).toBe(true)
+  expect(requests).toEqual([])
+  await act(async () => accept())
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(await screen.findByText(de.mail.replySent)).toBeTruthy()
+})
+
+test('no extra recipients hides reply all and a refusal keeps text and files through cancel and navigation', async () => {
+  const { router } = setup({ reply: { ...preview, cc: [] } })
+  const send = spyOn(sdk, 'mailMessageReply').mockResolvedValue({ data: { status: 'failed' } } as never)
+  fireEvent.click(await screen.findByRole('button', { name: de.mail.reply }))
+  expect(screen.queryByRole('button', { name: de.mail.replyAll })).toBeNull()
+  const field = screen.getByLabelText(de.mail.replyBody) as HTMLTextAreaElement
+  fireEvent.change(field, { target: { value: 'Noch da' } })
+  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [new File(['abc'], 'Note.txt')] } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  await screen.findByText(de.proposalErrors.send_failed)
+  expect(field.readOnly).toBe(false)
+  fireEvent.keyDown(field, { key: 'Escape' })
+  fireEvent.click(screen.getByRole('button', { name: de.settingsUi.keepEditing }))
+  act(() => { void router.navigate({ to: '/mail' }) })
+  await screen.findByRole('dialog', { name: de.mail.discardReply })
+  expect(router.state.location.pathname).toBe('/mail/m1')
+  fireEvent.keyDown(document, { key: 'Escape' })
+  await settle()
+  expect(field.value).toBe('Noch da')
+  expect(screen.getByRole('button', { name: de.mail.removeFile('Note.txt') })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.controls.cancel }))
+  fireEvent.click(screen.getByRole('button', { name: de.mail.discardConfirm }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+test.each(['unconfirmed', 'network'])('a lost send outcome keeps a copy without offering another send (%s)', async failure => {
+  setup({ mobile: true })
+  const send = spyOn(sdk, 'mailMessageReply')
+  if (failure === 'network') send.mockRejectedValue(new Error())
+  else send.mockResolvedValue({ data: { status: 'unconfirmed' } } as never)
+  fireEvent.click(await screen.findByRole('button', { name: de.mail.reply }))
+  fireEvent.change(screen.getByLabelText(de.mail.replyBody), { target: { value: 'Zum Kopieren' } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  await screen.findByText(de.proposalErrors.send_unconfirmed)
+  expect(screen.getByDisplayValue('Zum Kopieren')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.controls.send })).toBeNull()
+  expect(screen.queryByText(de.proposalErrors.send_failed)).toBeNull()
+  expect(send).toHaveBeenCalledTimes(1)
+})
+
+test('after a rejected upload the owner can remove the file and send the unchanged text', async () => {
+  setup({ mobile: true })
+  const send = spyOn(sdk, 'mailMessageReply')
+    .mockResolvedValueOnce({ response: { status: 413 } } as never)
+    .mockResolvedValueOnce({ data: { status: 'sent' } } as never)
+  fireEvent.click(await screen.findByRole('button', { name: de.mail.reply }))
+  fireEvent.change(screen.getByLabelText(de.mail.replyBody), { target: { value: 'Antwort ohne Datei' } })
+  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [new File(['abc'], 'Note.txt')] } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  await screen.findByText(de.mail.replyFiles)
+  fireEvent.click(screen.getByRole('button', { name: de.mail.removeFile('Note.txt') }))
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  await screen.findByText(de.mail.replySent)
+  expect(send.mock.calls[1]?.[0].body).toMatchObject({ body: 'Antwort ohne Datei', files: [] })
 })

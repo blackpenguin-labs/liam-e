@@ -17,13 +17,15 @@ from db.accessors import mail_reference_snapshot
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from pydantic import ValidationError
 
 from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, replies
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
+from api.mail.uploads import read_uploads
 from api.mcp.exposure import agent_caller, agent_operation_refused
 from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActionOut, BulkMessageActionResult, FolderCategory, InsightOut, MessageActionIn, MessageActionOut, MessageDetailOut, MessageHtmlOut, MessageListItemOut, MessageOriginalOut, MessagePageOut, ProviderRateLimitOut
 
@@ -360,5 +362,24 @@ async def get_message(message_id: str, request: Request = None) -> MessageDetail
         body_text=message.body_text, attachments=json.loads(message.attachments_json),
         thread_id=message.thread_id, can_unsubscribe=await _chat_can_unsubscribe(message, local_reference),
         can_show_original=not local_reference and original.available(account, message), local_reference_only=local_reference,
+        reply=None if local_reference or (request and agent_caller(request)) else replies.preview(message, account),
         chat_reference=not local_reference and not message.unverified_connector,
     )
+
+
+_REPLY_FORM = replies.ReplyRequest.model_json_schema()
+_REPLY_FORM["properties"]["files"] = {"type": "array", "items": {"type": "string", "format": "binary"}}
+
+
+@router.post("/{message_id}/reply", operation_id="mail_message_reply", summary="Send an owner-written reply",
+             openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": _REPLY_FORM}}}})
+async def reply(message_id: str, request: Request) -> replies.ReplyResult:
+    """Browser only. A request ID identifies one confirmed send, including all its retries."""
+    fields, uploads = await read_uploads(request, field_count=4, field_bytes=400_000)
+    try:
+        body = replies.ReplyRequest.model_validate(fields)
+    except ValidationError:
+        raise refuse(422, "reply_invalid", "Prüfe deine Antwort.") from None
+    if not body.body.strip():
+        raise refuse(422, "reply_invalid", "Schreib zuerst eine Antwort.")
+    return await replies.submit(message_id, body, [attachments.ResolvedAttachment(*upload) for upload in uploads])
