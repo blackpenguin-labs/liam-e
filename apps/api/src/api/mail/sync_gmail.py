@@ -13,7 +13,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,19 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
         ids: set[str] = set()
         deleted: set[str] = set()
         rebuild = not cursor
+        skipped = 0
+
+        def listed(ref) -> str | None:
+            """The message ID of one listed entry, or None for an entry without one a request or a
+            query can carry. Such an entry only skips itself: it is not asked for, not taken for a
+            deletion or a move, and does not count toward the page limit."""
+            nonlocal skipped
+            uid = ref.get("id") if isinstance(ref, dict) else None
+            if usable_id(uid):
+                return uid
+            skipped += 1
+            return None
+
         if cursor:
             page_token = ""
             while True:
@@ -43,10 +56,10 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 for event in page.get("history", []):
                     for kind in ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"):
                         for entry in event.get(kind, []):
-                            if entry.get("message", {}).get("id"):
-                                ids.add(entry["message"]["id"])
+                            if (uid := listed(entry.get("message"))) is not None:
+                                ids.add(uid)
                                 if kind == "messagesDeleted":
-                                    deleted.add(entry["message"]["id"])
+                                    deleted.add(uid)
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
@@ -57,6 +70,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
         if rebuild:
             ids.clear()
             deleted.clear()
+            skipped = 0
             changes = SyncChanges(full_rebuild=True)
             profile = await client.get("/profile", headers=headers)
             profile.raise_for_status()
@@ -69,33 +83,43 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response = await client.get("/messages", params=params, headers=headers)
                 response.raise_for_status()
                 page = response.json()
-                ids.update(ref["id"] for ref in page.get("messages", []))
+                ids.update(uid for ref in page.get("messages", []) if (uid := listed(ref)) is not None)
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
+            if skipped and not ids:
+                # A rebuild replaces the indexed inbox by what was listed. A listing without one
+                # usable ID proves no inbox empty: the poll fails and the index stays as it is.
+                raise ValueError("Gmail inbox listing without a usable message ID")
+        if skipped:
+            logger.warning("Gmail poll: listed entries skipped, no usable message ID (%d)", skipped)
         # A deletion is final: asking for those mails would only spend the per-minute quota.
-        # An ID no request or query can carry only skips itself: it is not asked for and not taken
-        # for a deletion or a move.
-        unusable = {uid for uid in ids if not uid or unstorable(uid)}
-        if unusable:
-            logger.warning("Gmail poll: listed entries skipped, no usable message ID (%d)", len(unusable))
-        ids -= unusable
-        deleted -= unusable
         changes.moved_out.extend(deleted)
         changes.deleted = deleted
+        unanswered = 0
         for uid in ids - deleted:
-            response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
+            response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "full"}, headers=headers)
             if response.status_code == 404:
                 changes.moved_out.append(uid)
                 continue
             response.raise_for_status()
             message = response.json()
+            # Before anything is recorded for this mail: the answer has to be the mail asked for,
+            # with a thread ID the index can hold. Any other answer says nothing about it, so the
+            # mail is neither stored nor taken for moved or trashed, and a rebuild keeps its row.
+            if (not isinstance(message, dict) or message.get("id") != uid
+                    or not usable_id(message.get("threadId") or "none")):
+                changes.unanswered.add(uid)
+                unanswered += 1
+                continue
             await _hydrate_html_parts(client, message, headers)
             labels = message.get("labelIds") or []
             if not inbox_labels(labels):
                 changes.moved_from_inbox(uid, labels)
                 continue
             changes.upserts.append(parse_message(message, max_body_chars=max_body_chars))
+        if unanswered:
+            logger.warning("Gmail poll: mails skipped, the answer names another mail or no usable thread ID (%d)", unanswered)
     return changes
 
 

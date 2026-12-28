@@ -19,7 +19,7 @@ from utils.mistral import MistralNotConfiguredError
 
 from api.mail import backfill, connector_mailbox, connector_throttle, connectors, drafts, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
 from api.mail.seed_ids import is_seed_account
-from api.mail.sync_types import BODY_VERSION, HTML_VERSION, SyncResult
+from api.mail.sync_types import BODY_VERSION, HTML_VERSION, SyncResult, usable_id
 
 logger = logging.getLogger(__name__)
 # Bodies re-read per run after the text extraction changed; a backlog drains over the next runs.
@@ -136,6 +136,8 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                             if not (known_deferred or current.restored_members or label_jobs):
                                 return
                             current = deepcopy(current)
+                        # Before the snapshot: an ID that is dropped later must not count as held back.
+                        _drop_unusable(current)
                         moved_out = set(current.moved_out)
                         kept, deferred = await _refine_connector_changes(
                             account, current, known_deferred, options,
@@ -289,7 +291,8 @@ async def _refine_connector_changes(
     pending_labels=None,
 ):
     _drop_unusable(changes)
-    pending = list(dict.fromkeys([*deferred, *changes.restored_members]))
+    # ``deferred`` is stored state and may be older than this filter.
+    pending = [thread for thread in dict.fromkeys([*deferred, *changes.restored_members]) if usable_id(thread)]
     retry_count = 0 if defer_probes else min(5, len(pending))
     initial_threads = set(initial_deferred) | changes.initial_deferred_threads
     if first_import:
@@ -300,6 +303,7 @@ async def _refine_connector_changes(
     if retry_count:
         recovered = await sync_connector.retry_threads(account, pending[:retry_count], options["max_body_chars"],
                                                        restored_members=changes.restored_members)
+        _drop_unusable(recovered)
         changes.initial_history_uids.update(row['provider_uid'] for row in recovered.upserts
             if row.get('thread_id') in initial_threads)
         sync_connector.merge_observations(changes, recovered)
@@ -375,6 +379,8 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
     imap_reset = False
     if changes.full_rebuild:
         retained = changes.confirmed_inbox | moved if label_folders else {uid for uid, (_, present) in native_moves.items() if graph and present}
+        # Listed in the inbox, but read without an answer that can be used: its row stays as it is.
+        retained |= changes.unanswered
         # Keep only IDs proven to identify the same delivery across this rebuild.
         candidates = {row["provider_uid"] for row in upserts}
         if (not connector and account.provider in (providers.GOOGLE, providers.MICROSOFT)) or (connector and verified):

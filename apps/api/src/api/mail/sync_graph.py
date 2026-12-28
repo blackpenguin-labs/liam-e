@@ -16,7 +16,7 @@ from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable
+from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -194,9 +194,14 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
             raise _ResetRequired()
         response.raise_for_status()
         page = response.json()
-        for item in page.get("value", []):
+        # Only entries with a Graph message ID: any other one is left out before its ID is used.
+        for item in _listed(page.get("value", []), "poll"):
             if "@removed" in item:
                 latest[item["id"]] = None
+            elif not usable_id(item.get("conversationId") or "none"):
+                # A thread ID the index cannot hold: the mail is not stored and not taken for removed.
+                changes.unanswered.add(item["id"])
+                logger.warning("Graph poll: mail skipped, no usable thread ID")
             else:
                 if item.get("hasAttachments"):
                     item["attachments"] = await fetch_attachments(client, item["id"], headers)
@@ -215,6 +220,8 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
                 raise ValueError("Missing or invalid Graph delta link")
     changes.upserts = [item for item in latest.values() if item is not None]
     changes.moved_out = [uid for uid, item in latest.items() if item is None]
+    # A later entry of the same round that could be used decides for its mail.
+    changes.unanswered.difference_update(latest)
     return changes
 
 
@@ -236,7 +243,7 @@ async def confirm_inbox(account: MailAccount, uids) -> set[str]:
 async def fetch_attachments(
     client: httpx.AsyncClient, message_id: str, headers: dict[str, str]
 ) -> list[dict[str, Any]] | None:
-    url = f"/me/messages/{message_id}/attachments"
+    url = f"/me/messages/{quote(message_id, safe='')}/attachments"
     params: dict[str, str] | None = {"$select": "id,name,size,contentType"}
     items: list[dict[str, Any]] = []
     try:
@@ -376,8 +383,9 @@ _HISTORY_CONTENT = {"$select": f"{_DELTA_SELECT},sentDateTime,isDraft",
 _MESSAGE_ID = re.compile(r"[A-Za-z0-9+/_=-]{1,1024}")
 
 
-def _listed(items: list[Any]) -> list[dict[str, Any]]:
-    """The entries of a history listing that carry a Graph message ID (`_MESSAGE_ID`).
+def _listed(items: list[Any], step: str = "history") -> list[dict[str, Any]]:
+    """The entries of a listing (a history page or sweep, a page of the live delta) that carry a
+    Graph message ID (`_MESSAGE_ID`).
 
     Every other entry is left out here, before its ID is bound in a query, put into a URL or
     stored: it only skips itself, and the page goes on with the mail after it.
@@ -385,7 +393,7 @@ def _listed(items: list[Any]) -> list[dict[str, Any]]:
     listed = [item for item in items if isinstance(item, dict) and isinstance(item.get("id"), str)
               and _MESSAGE_ID.fullmatch(item["id"])]
     if len(listed) < len(items):
-        logger.warning("Graph history: listed entries skipped, no valid message ID (%d)", len(items) - len(listed))
+        logger.warning("Graph %s: listed entries skipped, no valid message ID (%d)", step, len(items) - len(listed))
     return listed
 
 

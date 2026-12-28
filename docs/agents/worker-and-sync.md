@@ -61,18 +61,41 @@ anything for that mail: its stored row stays in its folder, with its labels and 
 were. The second pass refuses nothing, because every refused mail is known by then.
 
 The provider's own ids (message id, thread id) are never cleaned: they are compared with the
-provider's answers and sent back to it, so a changed id would name another mail or none. A mail
+provider's answers and sent back to it, so a changed id would name another mail or none. A row
 whose thread id the index cannot hold is refused with its row as above. Only IMAP has no thread
 id of its own: the `Message-ID` header stands in, and one the index cannot hold is left out, so
 that mail is stored without a thread link.
 
-The live poll also leaves out a message or thread id that no request or query can carry (U+0000
-or half a surrogate pair, or an empty id): `SyncChanges.drop_unusable` removes every entry that
-names one, right after the provider's changes are read and before any query binds the ids of the
-page (and Gmail leaves such a listed id out before it asks for the mail). The entry only skips
-itself: its mail is neither stored nor taken for moved, trashed or deleted, so no stored row
-changes folder because of it, and the cursor and the mailbox proof are untouched. A log line
-counts the entries. The history import also leaves out a mail it cannot read or parse
+The live poll leaves out a message or thread id that no request or query can carry
+(`sync_types.usable_id`: no text, empty, or text with U+0000 or half a surrogate pair). Each
+provider does that where its answer enters the app, before the id is compared, put into a
+request, bound in a query or stored. The entry only skips itself: its mail is neither stored nor
+taken for moved, trashed or deleted, so no stored row changes folder because of it, and the
+cursor and the mailbox proof are untouched. A log line counts the entries and names no value.
+
+- Gmail (`sync_gmail.fetch_changes`) checks every listed id of the history delta and of a
+  rebuild listing. A left-out entry does not count toward the page limit, so a rebuild still
+  reads up to the limit of mails. A rebuild listing without one usable id proves no inbox
+  empty: the poll fails and the index stays as it is. The answer to the read of one mail must
+  name that mail and a thread id the index can hold before anything is recorded for it;
+  otherwise the mail is unanswered (`SyncChanges.unanswered`): not stored, not moved, and a
+  rebuild keeps its stored row.
+- Graph (`sync_graph._delta`) keeps only the entries of a delta page whose id has the form of a
+  Graph message id (`_listed`, as for a history listing), for a removal as for a mail, and puts
+  the id into the attachment request in quoted form. A mail whose thread id cannot be used is
+  unanswered as above.
+- The Studio connector drops a thread without a usable id from every thread listing
+  (`sync_connector._thread_page`), a listed member without one from the member labels
+  (`_member_labels`; a list that names no other member says nothing about the thread), and a
+  member of a thread answer without one before it is parsed (`_readable`). Such a member is no
+  reason to read the thread again, and the size of the thread is still that of the whole answer.
+  Deferred threads from the stored state pass the same check before they are read again.
+
+`SyncChanges.drop_unusable` applies the same rule to a whole page once more, before the queries
+of the page run and before the connector checkpoint takes its snapshot. It decides by the message
+id alone: a row with a usable message id and a thread id the index cannot hold reaches its own
+write and is refused there as above, so a rebuild still knows its mail is in the inbox. The
+history import also leaves out a mail it cannot read or parse
 ([A mail that cannot be read](#a-mail-that-cannot-be-read)).
 
 The store of a history page (`mail_message.insert_history`) goes further. Its lookups over
@@ -83,7 +106,7 @@ holds one, so the lookup misses nothing, and the mail is then refused by its own
 archive row also never remembers a copy whose provider ID it could not hold (`_rememberable`,
 2,048 bytes): that copy takes the ordinary path, where the database stores or refuses it alone.
 
-A Graph history listing, a round's page or a sweep, keeps only the entries whose ID has the
+A Graph listing (a page of the live delta, a round's page or a sweep) keeps only the entries whose ID has the
 form of a Graph message ID (`sync_graph._listed`: Base64 text in either alphabet, at most 1,024
 characters). Any other entry is left out before its ID is looked up in the index
 (`held_uids`), put into a request URL or stored. It only skips itself: the page goes on with
@@ -91,7 +114,7 @@ the mail listed after it, and a log line counts the skipped entries without thei
 ID of that form that Graph then refuses to read is left out as well
 ([A mail that cannot be read](#a-mail-that-cannot-be-read)). A Gmail history listing leaves
 out a listed ID that holds U+0000 or a surrogate before its own lookup (`known_uids`) binds
-the IDs of the page. The lookups of the live poll are not covered.
+the IDs of the page. The lookups of the live poll bind only IDs that passed the check above.
 
 Subject and From are stored cleaned and capped, so for such a mail the stored header differs
 from the one the provider returns. `connector_mailbox.bound_inbox_message`, which proves a mail

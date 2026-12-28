@@ -1689,9 +1689,187 @@ def test_unusable_provider_ids_skip_themselves_without_moving_anything():
     changes = sync_types.SyncChanges(
         cursor="9", upserts=[{"provider_uid": bad}, {"provider_uid": "t", "thread_id": "a\x00b"}, {"provider_uid": good}],
         moved_out=[bad, "gone", ""], deleted={bad, "gone"}, trashed={bad}, read_updates={bad: True, good: True},
-        deferred_threads=[bad, "thread"], restored_members={bad: {}})
-    assert changes.drop_unusable() == 9
-    assert [row["provider_uid"] for row in changes.upserts] == [good]
+        deferred_threads=[bad, "thread"], restored_members={bad: {}, "thread": {bad: ["INBOX"], good: ["INBOX"]}},
+        unanswered={bad, good})
+    assert changes.drop_unusable() == 10
+    # A usable message ID keeps its row whatever its thread ID is: the database refuses that row by
+    # itself, and a rebuild still counts its mail as present.
+    assert [row["provider_uid"] for row in changes.upserts] == ["t", good]
     assert changes.moved_out == ["gone"] and changes.deleted == {"gone"} and not changes.trashed
-    assert changes.read_updates == {good: True} and changes.deferred_threads == ["thread"] and not changes.restored_members
+    assert changes.read_updates == {good: True} and changes.deferred_threads == ["thread"]
+    assert changes.restored_members == {"thread": {good: ["INBOX"]}} and changes.unanswered == {good}
     assert changes.cursor == "9"
+
+
+NUL_ID, HALF_ID = "bad\x00id", "bad\ud83did"
+
+
+def as_sent(body):
+    """A provider answer as it arrives: JSON escapes half a surrogate pair, which UTF-8 cannot hold."""
+    return httpx.Response(200, content=json.dumps(body), headers={"content-type": "application/json"})
+
+
+def gmail_message(uid, *, labels=("INBOX",), **fields):
+    return {"id": uid, "threadId": f"t-{uid}", "labelIds": list(labels), "payload": {"headers": []}, **fields}
+
+
+@pytest.mark.anyio
+async def test_gmail_rebuild_does_not_count_unusable_ids_against_its_limit(monkeypatch, caplog):
+    """Unusable IDs used to fill the limit: the rebuild came back empty and the indexed inbox was deleted."""
+    await token_setup(monkeypatch, sync_gmail)
+    read = []
+    def gmail(request):
+        path = request.url.path
+        if path.endswith("/profile"):
+            return httpx.Response(200, json={"historyId": "42"})
+        if path.endswith("/messages"):
+            if "pageToken" not in request.url.params:
+                return httpx.Response(200, json={"messages": [{"id": NUL_ID}, {"id": ""}, {}, {"id": 7}], "nextPageToken": "next"})
+            return httpx.Response(200, json={"messages": [{"id": "m1"}, {"id": "m2"}]})
+        read.append(path.rsplit("/", 1)[1])
+        return httpx.Response(200, json=gmail_message(read[-1]))
+    mock_client(monkeypatch, sync_gmail, gmail)
+    changes = await sync_gmail.fetch_changes(account("google", "oauth2"), cursor="", folders=["INBOX"], limit=2, max_body_chars=100)
+    assert changes.full_rebuild and changes.cursor == "42"
+    assert sorted(row["provider_uid"] for row in changes.upserts) == ["m1", "m2"] == sorted(read)
+    assert not changes.moved_out and not changes.deleted
+    assert "listed entries skipped, no usable message ID (4)" in caplog.text and "bad" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_gmail_rebuild_without_one_usable_id_fails_and_keeps_the_inbox(monkeypatch, fake_store):
+    await token_setup(monkeypatch, sync_gmail)
+    def gmail(request):
+        if request.url.path.endswith("/profile"):
+            return httpx.Response(200, json={"historyId": "42"})
+        assert request.url.path.endswith("/messages")
+        return as_sent({"messages": [{"id": HALF_ID}, {"id": NUL_ID}]})
+    mock_client(monkeypatch, sync_gmail, gmail)
+    with pytest.raises(ValueError, match="without a usable message ID"):
+        await sync_gmail.fetch_changes(account("google", "oauth2"), cursor="", folders=["INBOX"], limit=10, max_body_chars=100)
+    fake_store.accounts["a"] = account("google", "oauth2")
+    fake_store.messages["kept"] = stored("kept", "m1")
+    delete_folder = AsyncMock(return_value=0)
+    monkeypatch.setattr(sync.message_access, "delete_folder", delete_folder)
+    result = await sync.sync_account("a")
+    assert (result.status, result.error_code) == ("error", "provider_error")
+    delete_folder.assert_not_awaited()
+    assert fake_store.messages["kept"].folder == "INBOX"
+
+
+@pytest.mark.anyio
+async def test_gmail_poll_skips_unusable_ids_and_answers_that_name_another_mail(monkeypatch):
+    """Nothing is recorded for a mail before its answer is checked: no move, no trash, no row."""
+    await token_setup(monkeypatch, sync_gmail)
+    read = []
+    answers = {
+        "other": gmail_message("someone-else", labels=["TRASH"]),
+        "thread": gmail_message("thread", labels=["TRASH"], threadId=NUL_ID),
+        "trashed": gmail_message("trashed", labels=["TRASH"]),
+        "ok": gmail_message("ok"),
+    }
+    def gmail(request):
+        if request.url.path.endswith("/history"):
+            return as_sent({"historyId": "9", "history": [
+                {"messagesAdded": [{"message": {"id": uid}} for uid in (*answers, NUL_ID, HALF_ID)] + [{"message": "no object"}]},
+                {"messagesDeleted": [{"message": {"id": HALF_ID}}, {"message": {"id": "gone"}}]},
+            ]})
+        read.append(request.url.path.rsplit("/", 1)[1])
+        return as_sent(answers[read[-1]])
+    mock_client(monkeypatch, sync_gmail, gmail)
+    changes = await sync_gmail.fetch_changes(account("google", "oauth2"), cursor="7", folders=["INBOX"], limit=10, max_body_chars=100)
+    assert sorted(read) == sorted(answers) and changes.cursor == "9"
+    assert [row["provider_uid"] for row in changes.upserts] == ["ok"]
+    # Negative case: a real move to the trash and a real deletion are still recorded.
+    assert sorted(changes.moved_out) == ["gone", "trashed"] and changes.trashed == {"trashed"} and changes.deleted == {"gone"}
+    assert changes.unanswered == {"other", "thread"}
+
+
+@pytest.mark.anyio
+async def test_a_rebuild_keeps_the_stored_row_of_a_mail_whose_read_gave_no_usable_answer(monkeypatch, fake_store):
+    fake_store.accounts["a"] = account("google", "oauth2")
+    for uid in ("unanswered", "left"):
+        fake_store.messages[uid] = stored(uid, uid)
+    page = sync_types.SyncChanges(full_rebuild=True, cursor="42", unanswered={"unanswered"})
+    monkeypatch.setattr(sync_gmail, "fetch_changes", AsyncMock(return_value=page))
+    monkeypatch.setattr(sync_gmail, "fetch_bodies", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync.backfill.env, "mail_backfill_days", 0)
+    monkeypatch.setattr(sync.message_access, "reconcile_label_folders", AsyncMock(return_value=(set(), {})))
+    delete_folder = AsyncMock(return_value=1)
+    monkeypatch.setattr(sync.message_access, "delete_folder", delete_folder)
+    assert (await sync.sync_account("a")).status == "ok"
+    assert delete_folder.await_args.kwargs["exclude_uids"] == {"unanswered"}
+
+
+@pytest.mark.anyio
+async def test_graph_delta_skips_entries_without_a_usable_id_before_any_request(monkeypatch, caplog):
+    """An unhashable ID used to abort the page, and a raw ID went into the attachment request."""
+    await token_setup(monkeypatch, sync_graph)
+    requests = []
+    def graph(request):
+        requests.append(request.url.raw_path.decode())
+        if "/attachments" in request.url.path:
+            return httpx.Response(200, json={"value": []})
+        return as_sent({"@odata.deltaLink": "https://graph.microsoft.com/v1.0/next", "value": [
+            {"id": ["no", "text"], "hasAttachments": True}, {"id": NUL_ID, "hasAttachments": True},
+            {"id": "a/../b?c", "hasAttachments": True}, "no object", {"id": {"x": 1}, "@removed": {"reason": "deleted"}},
+            {"id": HALF_ID, "@removed": {"reason": "deleted"}},
+            {"id": "thread", "conversationId": NUL_ID, "hasAttachments": True},
+            {"id": "ok+/=", "conversationId": "c", "hasAttachments": True}, {"id": "old", "@removed": {"reason": "deleted"}},
+        ]})
+    mock_client(monkeypatch, sync_graph, graph)
+    changes = await sync_graph.fetch_changes(account("microsoft", "oauth2"), cursor="https://graph.microsoft.com/v1.0/delta", folders=["INBOX"], limit=10, max_body_chars=100)
+    assert [row["provider_uid"] for row in changes.upserts] == ["ok+/="]
+    assert changes.moved_out == ["old"] and changes.unanswered == {"thread"}
+    assert [path for path in requests if "attachments" in path] == ["/v1.0/me/messages/ok%2B%2F%3D/attachments?%24select=id%2Cname%2Csize%2CcontentType"]
+    assert "Graph poll: listed entries skipped, no valid message ID (6)" in caplog.text and "bad" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_connector_poll_skips_unusable_thread_and_member_ids_where_they_enter(monkeypatch):
+    """The recent listing handed raw member and thread IDs to a query, and the scan read a thread by its raw ID."""
+    stamp = "2026-01-20T10:00:00+00:00"
+    read = []
+    async def provider(_, tool, args):
+        if tool == "get_thread":
+            read.append(args["threadId"])
+            return {"id": "t", "messages": [{"id": "new", "date": stamp, "labelIds": ["INBOX"]},
+                                             {"id": HALF_ID, "date": stamp, "labelIds": ["INBOX"]},
+                                             {"id": NUL_ID, "date": stamp, "labelIds": ["TRASH"]}, {"id": 7, "date": stamp}]}
+        if "newer_than" in args["query"]:
+            return {"threads": [{"id": NUL_ID}, {"id": "t", "messages": [{"id": "new", "labelIds": ["INBOX"]}, {"id": HALF_ID, "labelIds": ["INBOX"]}]},
+                                {"id": "only-bad", "messages": [{"id": NUL_ID, "labelIds": ["INBOX"]}]}, {"id": "bare"}]}
+        return {"threads": [{"id": HALF_ID}, {"id": "t"}]}
+    members = AsyncMock(return_value=[])
+    monkeypatch.setattr(sync_connector.connectors, "call_read_tool_json", provider)
+    monkeypatch.setattr(sync_connector.message_access, "known_uids", AsyncMock(return_value={}))
+    monkeypatch.setattr(sync_connector.message_access, "archived_connector_members", members)
+    changes = await sync_connector.fetch_changes(account("gmail", "connector"), cursor="15", folders=["INBOX"], limit=10, max_body_chars=100)
+    assert read == ["t"]
+    assert [row["provider_uid"] for row in changes.upserts] == ["new"]
+    # The unusable members skip themselves: nothing moved, nothing trashed, and no reason to read the thread again.
+    assert not changes.moved_out and not changes.trashed and not changes.deferred_threads and not changes.unconfirmed_uids
+    # A thread whose listed members are all unusable is no thread without members.
+    assert members.await_args.args[1:3] == ([], ["bare"])
+    assert changes.drop_unusable() == 0
+
+
+@pytest.mark.anyio
+async def test_deferred_connector_reads_leave_out_unusable_ids(monkeypatch):
+    """Stored deferred threads and the answers of their reads passed the filter by."""
+    stamp = "2026-01-20T10:00:00+00:00"
+    read = []
+    async def provider(_, tool, args):
+        if tool == "get_thread":
+            read.append(args["threadId"])
+            return {"id": "later", "messages": [{"id": "new", "date": stamp, "labelIds": ["INBOX"]},
+                                                 {"id": NUL_ID, "date": stamp, "labelIds": ["INBOX"]},
+                                                 {"id": HALF_ID, "date": stamp, "labelIds": ["TRASH"]}]}
+        return {"threads": []}
+    monkeypatch.setattr(sync_connector.connectors, "call_read_tool_json", provider)
+    monkeypatch.setattr(sync_connector.message_access, "known_uids", AsyncMock(return_value={}))
+    options = {"folders": ["INBOX"], "limit": 10, "max_body_chars": 100}
+    changes, pending = await sync._connector_changes(account("gmail", "connector"), "15", [NUL_ID, "later"], options)
+    assert read == ["later"] and pending == []
+    assert [row["provider_uid"] for row in changes.upserts] == ["new"]
+    assert not changes.moved_out and not changes.trashed and changes.drop_unusable() == 0

@@ -23,7 +23,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
 
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,12 @@ async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
         token = ""
     if not isinstance(token, str):
         raise ValueError("Invalid connector page token")
-    return threads, token
+    # Every thread listing enters here. A thread whose ID no request or query can carry only skips
+    # itself, before it is read, compared or stored; no stored mail belongs to such a thread.
+    usable = [row for row in threads if usable_id(row["id"])]
+    if len(usable) < len(threads):
+        logger.warning("Connector listing: threads skipped, no usable thread ID (%d)", len(threads) - len(usable))
+    return usable, token
 
 
 async def _search(provider: str, query: str) -> list[dict[str, Any]]:
@@ -339,7 +344,7 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
                     continue
                 thread_latest = None
                 members = _member_labels(thread)
-                for message in messages:
+                for message in _readable(messages):
                     parsed = _indexed_message(message, thread_id, max_body_chars)
                     if parsed is None:
                         if thread_id not in changes.deferred_threads:
@@ -450,7 +455,23 @@ def _member_labels(thread: dict) -> dict[str, Any] | None:
         return {}
     if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in rows):
         return None
-    return {row["id"]: row.get("labelIds") for row in rows}
+    # Every listed member enters here. One whose ID no request or query can carry only skips
+    # itself. A list that names no other member says nothing about the thread (not "no members").
+    members = {row["id"]: row.get("labelIds") for row in rows if usable_id(row["id"])}
+    return members if members or not rows else None
+
+
+def _readable(messages: list) -> list:
+    """The members of a thread answer, without those whose ID no request or query can carry.
+
+    Such a member names no mail the index could hold, so it only skips itself: it is not stored,
+    not taken for moved and not a reason to read the thread again. A member without any ID stays
+    in: its thread is read again later, as before. The size of a thread is still that of the
+    whole answer."""
+    kept = [row for row in messages if not (isinstance(row, dict) and row.get("id") and not usable_id(row["id"]))]
+    if len(kept) < len(messages):
+        logger.warning("Connector thread: members skipped, no usable message ID (%d)", len(messages) - len(kept))
+    return kept
 
 
 def _label_fields(labels: list) -> dict[str, Any]:
@@ -524,7 +545,7 @@ async def retry_threads(account: MailAccount, thread_ids: list[str], max_body_ch
         pending = messages is None
         evidence = {}
         restored = (restored_members or {}).get(thread_id, {})
-        for row in messages or []:
+        for row in _readable(messages or []):
             parsed = _indexed_message(row, thread_id, max_body_chars)
             if parsed is None:
                 pending = True
@@ -584,7 +605,7 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
             continue
         except httpx.HTTPError:
             break  # connector unreachable or refusing: the rest waits for the next run
-        items = {item.get("id"): item for item in full.get("messages", []) if isinstance(item, dict)} if isinstance(full, dict) else {}
+        items = {item["id"]: item for item in full.get("messages", []) if isinstance(item, dict) and usable_id(item.get("id"))} if isinstance(full, dict) else {}
         for uid in uids:
             found[uid] = parse_message({"htmlBody": None, **items[uid]}, thread_id=thread_id, folder="INBOX", max_body_chars=max_body_chars) if uid in items else None
     return found
@@ -658,8 +679,9 @@ async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[st
 
 def _member_id(item) -> str:
     """The ID of one entry of a thread's member list. Raises for an entry that has none a mail
-    could be found by: the entry is no object, or its ID is missing, empty or no text."""
-    if not isinstance(item["id"], str) or not item["id"]:
+    could be found by: the entry is no object, or its ID is missing, empty, no text or text no
+    request or query can carry."""
+    if not usable_id(item["id"]):
         raise ValueError("Connector message without an ID")
     return item["id"]
 

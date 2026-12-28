@@ -38,6 +38,9 @@ class SyncChanges:
     restored_members: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     confirmed_inbox: set[str] = field(default_factory=set)
     trashed: set[str] = field(default_factory=set)
+    # Mails the provider lists but whose read gave no answer that can be used. Nothing is known
+    # about them: they are neither stored nor moved, and a rebuild keeps their stored rows.
+    unanswered: set[str] = field(default_factory=set)
     imap_undeleted: dict[str, str] = field(default_factory=dict)
     # A reversible IMAP flag keeps its physical INBOX identity outside the visible lists.
     imap_hidden: dict[str, str] = field(default_factory=dict)
@@ -48,17 +51,18 @@ class SyncChanges:
     imap_delivered_at: dict[str, datetime] = field(default_factory=dict)
 
     def drop_unusable(self) -> int:
-        """Leave out every entry whose provider message or thread ID no request or query can carry.
+        """Leave out every entry whose provider message ID no request or query can carry (`usable_id`).
 
-        Such an ID names no mail the index or the provider could be asked about, so its entry only
-        skips itself: it is neither stored nor treated as moved, trashed or deleted, so no stored
-        row changes folder because of it. The cursor stays as it is. Returns how many entries were
-        left out."""
-        def usable(value: object) -> bool:
-            return isinstance(value, str) and bool(value) and not unstorable(value)
-
+        Each provider leaves such an entry out where its answer enters the app; this is the same
+        rule for a whole page, applied before a query binds its IDs. Such an ID names no mail the
+        index or the provider could be asked about, so its entry only skips itself: it is neither
+        stored nor treated as moved, trashed or deleted, so no stored row changes folder because
+        of it. The cursor stays as it is. A row with a usable message ID keeps its place whatever
+        its thread ID is: the database refuses that row by itself (``upsert_message``), and a
+        rebuild still knows its mail is in the inbox. Returns how many entries were left out."""
+        usable = usable_id
         left_out = 0
-        kept = [row for row in self.upserts if usable(row.get("provider_uid")) and usable(row.get("thread_id") or "x")]
+        kept = [row for row in self.upserts if usable(row.get("provider_uid"))]
         left_out += len(self.upserts) - len(kept)
         self.upserts = kept
         for name in ("read_updates", "flag_updates", "restored_members", "imap_undeleted", "imap_hidden",
@@ -68,8 +72,13 @@ class SyncChanges:
             left_out += len(bad)
             for key in bad:
                 del mapping[key]
+        for members in self.restored_members.values():
+            bad = [uid for uid in members if not usable(uid)]
+            left_out += len(bad)
+            for uid in bad:
+                del members[uid]
         for name in ("deleted", "initial_history_uids", "initial_deferred_threads", "unconfirmed_uids",
-                     "confirmed_inbox", "trashed"):
+                     "confirmed_inbox", "trashed", "unanswered"):
             values = getattr(self, name)
             bad = {value for value in values if not usable(value)}
             left_out += len(bad)
@@ -144,6 +153,13 @@ _STATED_IDS = ("rfc_message_id", "references")
 def unstorable(value: object) -> bool:
     """Whether the value is no text, or holds a character no Postgres text value takes."""
     return not isinstance(value, str) or bool(_UNSTORABLE.search(value))
+
+
+def usable_id(value: object) -> bool:
+    """Whether a provider's message or thread ID can be put into a request and bound in a query:
+    text that is not empty and holds no character Postgres refuses. Every provider answer is
+    checked with this where it enters the app, before the ID is used anywhere."""
+    return isinstance(value, str) and bool(value) and not _UNSTORABLE.search(value)
 
 
 def storable(row: dict[str, Any]) -> dict[str, Any]:
