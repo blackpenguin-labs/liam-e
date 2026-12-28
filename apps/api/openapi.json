@@ -11467,6 +11467,39 @@
         "title": "SetupDestination",
         "type": "object"
       },
+      "SetupRoutineSuggestion": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "title": "Rrule",
+            "type": "string"
+          },
+          "start_local": {
+            "title": "Start Local",
+            "type": "string"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "start_local",
+          "timezone",
+          "rrule"
+        ],
+        "title": "SetupRoutineSuggestion",
+        "type": "object"
+      },
       "SetupRule": {
         "properties": {
           "condition": {
@@ -11502,6 +11535,112 @@
           "target"
         ],
         "title": "SetupRule",
+        "type": "object"
+      },
+      "SetupSkillSuggestion": {
+        "properties": {
+          "allowed_tools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Tools",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "workflow_steps": {
+            "items": {
+              "$ref": "#/components/schemas/SkillWorkflowStep"
+            },
+            "title": "Workflow Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "slug",
+          "name",
+          "description",
+          "instructions",
+          "workflow_steps",
+          "allowed_tools"
+        ],
+        "title": "SetupSkillSuggestion",
+        "type": "object"
+      },
+      "SetupSuggestions": {
+        "properties": {
+          "routines": {
+            "items": {
+              "$ref": "#/components/schemas/SetupRoutineSuggestion"
+            },
+            "title": "Routines",
+            "type": "array"
+          },
+          "skills": {
+            "items": {
+              "$ref": "#/components/schemas/SetupSkillSuggestion"
+            },
+            "title": "Skills",
+            "type": "array"
+          }
+        },
+        "required": [
+          "skills",
+          "routines"
+        ],
+        "title": "SetupSuggestions",
+        "type": "object"
+      },
+      "SetupSuggestionsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "de",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
+          },
+          "recipient": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Recipient",
+            "type": "string"
+          },
+          "timezone": {
+            "default": "UTC",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient"
+        ],
+        "title": "SetupSuggestionsIn",
         "type": "object"
       },
       "SetupTarget": {
@@ -20981,6 +21120,45 @@
           }
         },
         "summary": "Mail Setup Preferences"
+      }
+    },
+    "/api/v1/settings/setup/skills-routines": {
+      "post": {
+        "description": "Propose custom skills and read-only routines from a bounded summary of indexed mail.",
+        "operationId": "mail_setup_skills_routines",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupSuggestionsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupSuggestions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup Skills Routines"
       }
     },
     "/api/v1/settings/ui": {

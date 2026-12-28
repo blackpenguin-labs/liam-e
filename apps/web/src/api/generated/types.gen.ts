@@ -6185,6 +6185,32 @@ export type SetupDestination = {
 };
 
 /**
+ * SetupRoutineSuggestion
+ */
+export type SetupRoutineSuggestion = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
  * SetupRule
  */
 export type SetupRule = {
@@ -6205,6 +6231,68 @@ export type SetupRule = {
      * Value
      */
     value: string;
+};
+
+/**
+ * SetupSkillSuggestion
+ */
+export type SetupSkillSuggestion = {
+    /**
+     * Allowed Tools
+     */
+    allowed_tools: Array<string>;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Slug
+     */
+    slug: string;
+    /**
+     * Workflow Steps
+     */
+    workflow_steps: Array<SkillWorkflowStep>;
+};
+
+/**
+ * SetupSuggestions
+ */
+export type SetupSuggestions = {
+    /**
+     * Routines
+     */
+    routines: Array<SetupRoutineSuggestion>;
+    /**
+     * Skills
+     */
+    skills: Array<SetupSkillSuggestion>;
+};
+
+/**
+ * SetupSuggestionsIn
+ */
+export type SetupSuggestionsIn = {
+    /**
+     * Locale
+     */
+    locale?: 'de' | 'en' | null;
+    /**
+     * Recipient
+     */
+    recipient: string;
+    /**
+     * Timezone
+     */
+    timezone?: string;
 };
 
 /**
@@ -12261,6 +12349,31 @@ export type MailSetupPreferencesResponses = {
 };
 
 export type MailSetupPreferencesResponse = MailSetupPreferencesResponses[keyof MailSetupPreferencesResponses];
+
+export type MailSetupSkillsRoutinesData = {
+    body: SetupSuggestionsIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/setup/skills-routines';
+};
+
+export type MailSetupSkillsRoutinesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupSkillsRoutinesError = MailSetupSkillsRoutinesErrors[keyof MailSetupSkillsRoutinesErrors];
+
+export type MailSetupSkillsRoutinesResponses = {
+    /**
+     * Successful Response
+     */
+    200: SetupSuggestions;
+};
+
+export type MailSetupSkillsRoutinesResponse = MailSetupSkillsRoutinesResponses[keyof MailSetupSkillsRoutinesResponses];
 
 export type SettingsUiGetData = {
     body?: never;

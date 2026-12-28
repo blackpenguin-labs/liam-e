@@ -409,6 +409,22 @@ async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
         )
 
 
+async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_chars: int = 120) -> list[str]:
+    """Bounded sample of distinct recent received subjects in chat-granted accounts."""
+    if not account_ids or limit <= 0 or max_chars <= 0:
+        return []
+    subject = func.left(func.btrim(MailMessage.subject), max_chars)
+    stmt = (
+        select(subject)
+        .where(*_setup_scope(account_ids), subject != "")
+        .group_by(subject)
+        .order_by(func.max(MailMessage.internal_date).desc().nulls_last(), subject)
+        .limit(limit)
+    )
+    async with get_session_maker()() as session:
+        return list((await session.scalars(stmt)).all())
+
+
 async def stored_provider_folders(account_id: str) -> list[str]:
     """Distinct named provider folder keys that hold indexed mail of the account, however long.
 
