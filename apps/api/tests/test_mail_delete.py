@@ -14,7 +14,7 @@ import threading
 from contextlib import suppress
 from datetime import date
 from time import time
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import DEFAULT, AsyncMock, Mock, call
 
 import httpx
 import pytest
@@ -24,7 +24,7 @@ from db.models.mail_message import MailMessage
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from api.mail import action_backends as backends, action_capabilities, connectors, crypto, proposals, provider_folders, providers, service, transport
+from api.mail import action_backends as backends, action_capabilities, connectors, crypto, netguard, proposals, provider_folders, providers, service, transport
 from api.mail.actions import ActionDeleteUnconfirmedError, ActionFailedError, ActionUnsupportedError, apply_delete
 from api.mail.seed_ids import seed_id
 from api.routers.api.v1.chat.proposals import router
@@ -1244,6 +1244,38 @@ async def test_delete_card_reconciles_imap_before_reporting_result(
         with pytest.raises(proposals.ProposalStateError):
             await proposals.confirm(row.id, selected_ids=["m"], acknowledge="empty_trash")
         assert server.destructive().count("UID EXPUNGE 12") == 1
+
+
+@pytest.mark.parametrize("lost_command", ["STORE", "EXPUNGE"])
+@pytest.mark.parametrize("reconnect_error", [
+    netguard.ResolutionFailedError,
+    netguard.BlockedAddressError,
+    transport.MailHostNotAllowedError,
+])
+async def test_delete_card_keeps_imap_outcome_unconfirmed_when_reconnect_fails(
+    store, fake_store, fake_imap, monkeypatch, lost_command, reconnect_error,  # noqa: F811
+):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], lose_store_reply=lost_command == "STORE",
+                       lose_expunge_reply=lost_command == "EXPUNGE")
+    open_imap = Mock(wraps=transport.open_imap, side_effect=[DEFAULT, reconnect_error()])
+    monkeypatch.setattr(transport, "open_imap", open_imap)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+    row = await proposals.create_proposal("chat", delete_proposal("m"))
+
+    confirmed = await proposals.confirm(row.id, selected_ids=["m"], acknowledge="delete")
+
+    assert confirmed.proposal_status == "partial"
+    result = proposals.proposal_view(confirmed).result
+    assert result.done == 0 and "m" in fake_store.messages
+    assert [(problem.code, problem.outcome) for problem in result.failed] == [
+        ("delete_unconfirmed", "unconfirmed"),
+    ]
+    assert open_imap.call_count == 2
+    expected = [r"UID STORE 12 +FLAGS (\Deleted)"]
+    if lost_command == "EXPUNGE":
+        expected.append("UID EXPUNGE 12")
+    assert server.destructive() == expected
 
 
 async def test_new_delete_card_reports_gone_after_an_unconfirmed_imap_expunge(store, fake_store, fake_imap):  # noqa: F811

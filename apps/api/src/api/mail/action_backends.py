@@ -13,7 +13,7 @@ from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount, gmail_studio
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
-from api.mail import action_capabilities, connectors, providers, service, transport
+from api.mail import action_capabilities, connectors, netguard, providers, service, transport
 from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionDeleteUnconfirmedError, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
@@ -1039,7 +1039,7 @@ class ImapBackend:
                         return
         except _ImapDeleteFailed:
             raise
-        except (imaplib.IMAP4.error, OSError, RuntimeError):
+        except (imaplib.IMAP4.error, OSError, RuntimeError, netguard.BlockedAddressError, transport.MailHostNotAllowedError):
             pass
         raise ActionDeleteUnconfirmedError()
 
