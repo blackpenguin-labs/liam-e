@@ -142,6 +142,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'destination_exists_app': return texts.proposalErrors.destination_exists_app
     case 'destination_not_found': return texts.proposalErrors.destination_not_found
     case 'destination_gone': return texts.proposalErrors.destination_gone
+    case 'folder_protected': return texts.proposalErrors.folder_protected
     case 'folder_not_empty': return texts.proposalErrors.folder_not_empty
     case 'folder_not_found': return texts.proposalErrors.folder_not_found
     case 'folder_exists': return texts.proposalErrors.folder_exists

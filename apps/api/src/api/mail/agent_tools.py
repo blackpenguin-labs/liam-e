@@ -953,14 +953,15 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except HTTPException as error:
             return result({'error': error.detail['code'] if isinstance(error.detail, dict) else action_capabilities.ERROR_CODE})
         try:
-            live = await provider_destinations.live_destinations(account)
+            found = await provider_destinations.resolve(account, arguments['name'])
+        except provider_folders.FolderProtectedError:
+            return result({'error': 'folder_protected', 'name': arguments['name']})
         except actions.ActionUnsupportedError:
             return result({'error': action_capabilities.ERROR_CODE})
         except HTTPException as error:
             return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
         except Exception:
             return result({'error': 'provider_destinations_unavailable'})
-        found = provider_destinations.resolve_destination(live, arguments['name'])
         if found is None:
             return result({'error': 'provider_destination_not_found', 'name': arguments['name']})
         action_kind = 'provider_destination_rename' if name.endswith('rename') else 'provider_destination_delete'

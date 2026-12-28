@@ -1433,6 +1433,7 @@ export const en = {
     destination_exists_app: 'That name already exists in liam-e. Nothing was changed.',
     destination_not_found: 'This folder or label is gone.',
     destination_gone: 'The folder or label is gone at the provider. Nothing was changed.',
+    folder_protected: 'This folder is protected.',
     folder_not_empty: 'The folder still holds emails and was not deleted, because the card did not state that the emails are deleted.',
     folder_not_found: 'The folder or label is gone.',
     folder_exists: 'That name already exists.',

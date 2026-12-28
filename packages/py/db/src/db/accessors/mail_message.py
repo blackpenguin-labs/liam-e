@@ -442,17 +442,23 @@ async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_
         return list((await session.scalars(stmt)).all())
 
 
-async def stored_provider_folders(account_id: str) -> list[str]:
+async def stored_provider_folders(
+    account_id: str, *, archive_indexed_before: datetime | None = None,
+) -> list[str]:
     """Distinct named provider folder keys that hold indexed mail of the account, however long.
 
     The shared byte limit (MAX_FOLDER_KEY_BYTES) guards new moves and discovery, not reading: a
     key above it that was indexed before the limit stays listed, so the mail in it stays
-    reachable through the browser's folder choices.
+    reachable through the browser's folder choices. A delete receipt can also ask whether
+    its archive alias still has any rows eligible for cleanup.
     """
+    folder_match = MailMessage.folder.startswith(PROVIDER_FOLDER)
+    if archive_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
     async with get_session_maker()() as session:
         rows = await session.execute(
             select(MailMessage.folder)
-            .where(MailMessage.account_id == account_id, MailMessage.folder.startswith(PROVIDER_FOLDER))
+            .where(MailMessage.account_id == account_id, folder_match)
             .distinct()
         )
         return sorted(rows.scalars().all())
@@ -1140,10 +1146,23 @@ async def publish_flag(message: MailMessage, updates: dict) -> None:
         await set_state(message.id, session=session, **updates)
 
 
-async def rename_provider_folder_key(account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None) -> int:
-    """After a provider rename: the indexed ``PROVIDER:`` folder keys follow the destination's new id."""
+def _imap_archive_mail():
+    # Inbox disappearance markers belong to the local archive view and have no archive mailbox.
+    return and_(MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.startswith("inbox:"),
+                ~MailMessage.provider_uid.startswith("retired:"))
+
+
+async def rename_provider_folder_key(
+    account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None,
+    include_imap_archive: bool = False,
+) -> int:
+    """Move the indexed keys for a renamed mailbox, including its archive alias when used."""
+    folder_match = MailMessage.folder == old_key
+    if include_imap_archive:
+        folder_match = or_(folder_match, _imap_archive_mail())
     async with _writer(session) as session:
-        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, MailMessage.folder == old_key)
+        await mail_sync_state.fence_folder_change(session, account_id)
+        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, folder_match)
                                       .values(folder=new_key))).rowcount
 
 
@@ -1711,17 +1730,20 @@ async def set_body(message_id: str, *, session: AsyncSession | None = None, body
 async def delete_folder(
     account_id: str, folder: str | Collection[str], *, session: AsyncSession | None = None,
     exclude_uids: Collection[str] = (), provider_deleted: bool = False, indexed_before: datetime | None = None,
+    archive_indexed_before: datetime | None = None,
 ) -> int:
     """Drop the indexed rows, atomically across all keys of a confirmed provider deletion."""
     if isinstance(folder, str):
         folder_match = MailMessage.folder == folder
     else:
         folder_match = MailMessage.folder == any_(bindparam("folders", list(folder), type_=ARRAY(String)))
+    if indexed_before is not None:
+        folder_match = and_(folder_match, MailMessage.created_at <= indexed_before)
+    if archive_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
     conditions = [MailMessage.account_id == account_id, folder_match]
     if exclude_uids:
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
-    if indexed_before is not None:
-        conditions.append(MailMessage.created_at <= indexed_before)
     async with _writer(session) as session:
         if provider_deleted:
             # Block an in-flight sync from publishing a page fetched before the provider delete.
