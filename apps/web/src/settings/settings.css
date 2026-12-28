@@ -16,7 +16,7 @@
 .le-chat-account-list label { display: flex; align-items: center; gap: var(--space-3); min-height: var(--control-height-lg); overflow-wrap: anywhere; }
 .le-chat-account-list small { display: block; color: var(--ink-muted); font-size: var(--font-size-small); }
 /* Settings layout (#215): grouped list with drill-down below 1024 px, column and pane from 1024 px. */
-.le-settings--split { max-width: calc(15rem + 45rem + var(--space-6) + 2 * var(--space-5)); margin: 0; display: grid; grid-template-columns: 15rem minmax(0, 45rem); column-gap: var(--space-6); align-items: start; }
+.le-settings.le-settings--split { padding-inline: var(--space-5); justify-content: center; display: grid; grid-template-columns: 15rem minmax(0, 45rem); column-gap: var(--space-6); align-items: start; }
 .le-settings-nav { position: sticky; top: 0; display: grid; gap: var(--space-4); min-width: 0; }
 .le-settings-nav .title { margin: 0 0 var(--space-1); }
 .le-settings-nav-group { display: grid; gap: var(--space-1); }

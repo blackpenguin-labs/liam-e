@@ -479,7 +479,9 @@ Quoted German labels in this section are UI text.
 
 - `wide` has no separate rule: only the main surface grows, content retains its maximum width.
   Chat and composer have `chat-width` (780 px), mail text 720 px, both centered; accounts are
-  at most 1180 px wide and left-aligned; the mail list remains `list-width`.
+  at most 1180 px wide and left-aligned; the mail list remains `list-width`. A scroll area is
+  never narrowed to the content width, and it is positioned (`position: relative`) so that hidden
+  or absolute children cannot make the page itself scroll.
 - This table is the source of the boundaries. In code they appear in three places that must
   agree: `shell/useBreakpoint.tsx` (640, 1024 and 1440 px), media queries in `ds.css` and
   `ds-app.css` (`max-width: 639px` and `1023px`, `min-width: 640px`) and Tailwind names `tablet`,
@@ -1145,7 +1147,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   (§7.3), on tablets the page starts with a ghost „Zurück“ and the name as title. Editors go back to
   their area.
 - From 1024 px the main surface holds a settings column (15 rem: „Einstellungen“, the group captions
-  and one pill per area) beside the area's pane (at most 45 rem). The current area, editors included,
+  and one pill per area) beside the area's pane (at most 45 rem). The two are centered together,
+  and the scroll area spans the whole main surface, so the scrollbar sits at its right edge. The current area, editors included,
   carries `accent-soft` with `accent` text and is never filled, so the filled sidebar entry stays the
   only fill and no entry looks like a primary button. `/settings` opens Sprache.
 - Direct settings sections (`/settings/chat`, `/settings/calendar`, `/settings/controls`,

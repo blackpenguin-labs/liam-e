@@ -49,8 +49,6 @@ const EXCEPTIONS: Exception[] = [
   { kind: 'spacing', file: 'styles/ds-app.css', text: '100dvh', count: 1, reason: viewportCap },
   { kind: 'spacing', file: 'styles/ds-app.css', text: '100vw', count: 2, reason: viewportCap },
   { kind: 'spacing', file: 'chat/composer-skills.css', text: '100vw', count: 2, reason: viewportCap },
-  { kind: 'spacing', file: 'settings/settings.css', text: '15rem', count: 1, reason: 'the settings page width adds the two column measures to the token gaps; the column measures have no token' },
-  { kind: 'spacing', file: 'settings/settings.css', text: '45rem', count: 1, reason: 'the settings page width adds the two column measures to the token gaps; the column measures have no token' },
   { kind: 'tailwind', file: 'not-found.tsx', text: 'gap-2', count: 1, reason: fallback },
   { kind: 'tailwind', file: 'not-found.tsx', text: 'p-8', count: 1, reason: fallback },
   { kind: 'tailwind', file: 'route-error.tsx', text: 'gap-2', count: 1, reason: fallback },
