@@ -136,8 +136,10 @@ The local cleanup retires the deleted folder keys and their indexed mail, insigh
 filings and label assignments for that account. It checks Graph descendants by ID so a folder
 moved out of the tree is kept. The confirmation queues the exact keys before contacting the
 provider. A lost reply triggers a read-back, and the worker retries incomplete index cleanup
-after verifying absence. An unavailable provider or database defers the job. The worker never
-issues another delete. If the provider confirmed the delete but index cleanup failed, the card
+after verifying absence. A definite refusal cancels the queued cleanup. Temporary lookup or
+database errors get up to three attempts in all. A permanent error or an original folder that
+still exists ends recovery, with a recorded error code and a log without mail data. The worker
+never issues another delete. If the provider confirmed the delete but index cleanup failed, the card
 reports that the folder was deleted and the picker may still show it until cleanup finishes.
 Recovery uses the recorded folder IDs and the pre-delete cutoff for rows under a deleted
 IMAP mailbox's `ARCHIVE` alias. Local inbox disappearance markers stay in the archive view.

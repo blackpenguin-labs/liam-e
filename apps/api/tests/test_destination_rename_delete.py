@@ -1,5 +1,6 @@
 """Renaming and deleting destinations: app folders/labels via confirmed chat cards, provider folders/labels via confirmed cards only."""
 
+import imaplib
 import json
 from datetime import date, datetime
 from types import SimpleNamespace
@@ -212,6 +213,8 @@ def graph_rw_http(monkeypatch):
                 return httpx.Response(404, json={"error": {"message": "not found"}})
             if getattr(calls, "delete_refused", False):
                 raise httpx.ReadTimeout("Delete unconfirmed", request=request)
+            if status := getattr(calls, "delete_status", None):
+                return httpx.Response(status)
             if moved := getattr(calls, "move_before_delete", None):
                 moved["parentFolderId"] = "root"
             pending = [folder]
@@ -394,7 +397,8 @@ async def test_graph_parent_delete_retires_only_its_subtree(store, fake_store, g
         # A failed recovery read neither deletes rows nor dispatches the provider action.
         graph_rw_http.lookups_unavailable = True
         assert await jobs.run_once(job.run_after)
-        assert job.status == "queued" and job.attempts == 0
+        assert job.status == "queued" and job.attempts == 1
+        assert job.last_error == "folder_delete_cleanup_failed"
         assert {"f1", "child", long_id} <= fake_store.messages.keys()
         graph_rw_http.lookups_unavailable = False
         assert await jobs.run_once(job.run_after)
@@ -438,8 +442,28 @@ async def test_graph_lost_reply_keeps_the_index_if_the_folder_still_exists(store
     graph_rw_http.folders[1]["displayName"] = "April"
     job, = fake_store.jobs.values()
     assert await jobs.run_once(job.run_after)
-    assert job.status == "queued"
+    assert job.status == "failed" and job.last_error == "folder_delete_unconfirmed"
     assert "stale" in fake_store.messages
+    assert sum(method == "DELETE" for method, *_ in graph_rw_http) == 1
+
+
+@pytest.mark.parametrize("status,job_status,code", [
+    (403, "cancelled", "provider_failed"),
+    (408, "queued", "interrupted"),
+])
+async def test_graph_delete_response_controls_cleanup(store, fake_store, graph_rw_http, status, job_status, code):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    fake_store.messages["kept"] = MailMessage(id="kept", account_id=row.id, folder="PROVIDER:f1", provider_uid="1")
+    outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
+    graph_rw_http.delete_status = status
+
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == code
+    job, = fake_store.jobs.values()
+    assert job.status == job_status
+    if job_status == "cancelled":
+        assert not await jobs.run_once(job.run_after)
+    assert "kept" in fake_store.messages
     assert sum(method == "DELETE" for method, *_ in graph_rw_http) == 1
 
 
@@ -584,6 +608,34 @@ class FilingImapServer(ImapServer):
             return "NO", [b"Mailbox does not exist"]
         self.boxes.discard(wire)
         return "OK", []
+
+
+@pytest.mark.parametrize("reply", ["NO", "BAD"])
+async def test_imap_delete_refusal_cancels_cleanup_even_when_listing_fails(store, fake_store, monkeypatch, reply):
+    class RefusingServer(FilingImapServer):
+        def list(self, *args):
+            if self.deleted:
+                raise TimeoutError("Listing unavailable")
+            return super().list(*args)
+
+        def delete(self, name):
+            self.deleted.append(name.strip('"'))
+            if reply == "BAD":
+                raise imaplib.IMAP4.error("DELETE command error: BAD")
+            return reply, []
+
+    server = RefusingServer()
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    fake_store.messages["kept"] = MailMessage(id="kept", account_id=row.id, folder="PROVIDER:Bestehend", provider_uid="1")
+    outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
+
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "provider_failed"
+    job, = fake_store.jobs.values()
+    assert job.status == "cancelled"
+    assert not await jobs.run_once(job.run_after)
+    assert "kept" in fake_store.messages and server.deleted == ["Bestehend"]
 
 
 @pytest.mark.parametrize("ambiguous_listing", [False, True])

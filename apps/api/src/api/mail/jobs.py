@@ -1,16 +1,20 @@
 """Durable mail jobs and periodic account polling."""
 
 import asyncio
+import errno
+import imaplib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
+import httpx
 from db.accessors import mail_account, mail_job, mail_sync_state
 from env.mail import env as mail_env
+from sqlalchemy.exc import DBAPIError, TimeoutError as DatabaseTimeout
 
 from api.locales import resolve_locale
-from api.mail import insights, provider_destinations, sync
+from api.mail import insights, netguard, provider_destinations, sync
 from api.notifications import push, triggers
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -201,6 +205,23 @@ async def _push(payload: dict[str, Any]) -> None:
         raise JobDeferred(datetime.now(timezone.utc) + push.RETRY_AFTER, again)
 
 
+def _temporary_folder_cleanup_error(error: Exception) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        return status in (408, 429) or 500 <= status < 600
+    if isinstance(error, DBAPIError):
+        state = getattr(error.orig, "sqlstate", "") or ""
+        return (error.connection_invalidated or state.startswith("08")
+                or state in {"40001", "40P01", "55P03", "53300", "57P01", "57P02", "57P03"})
+    if isinstance(error, OSError):
+        return (isinstance(error, (ConnectionError, TimeoutError))
+                or error.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH})
+    return isinstance(error, (
+        imaplib.IMAP4.abort, httpx.NetworkError, httpx.TimeoutException,
+        httpx.RemoteProtocolError, netguard.ResolutionFailedError, DatabaseTimeout,
+    ))
+
+
 async def _folder_delete_cleanup(payload: dict[str, Any]) -> None:
     try:
         archive_cutoff = payload.get("archive_indexed_before")
@@ -209,10 +230,11 @@ async def _folder_delete_cleanup(payload: dict[str, Any]) -> None:
             archive_indexed_before=datetime.fromisoformat(archive_cutoff) if archive_cutoff else None,
         )
     except Exception as error:
-        # A failed read or transaction gives no verdict. Keep the receipt through an outage.
-        raise JobDeferred(datetime.now(timezone.utc) + timedelta(minutes=5)) from error
+        _logger.warning("Folder delete cleanup failed (%s)", type(error).__name__)
+        raise JobFailed("folder_delete_cleanup_failed", retry=_temporary_folder_cleanup_error(error)) from error
     if not cleaned:
-        raise JobFailed("folder_delete_unconfirmed", retry=True)
+        _logger.warning("Folder delete remains unconfirmed")
+        raise JobFailed("folder_delete_unconfirmed", retry=False)
 
 
 register_claim_handler("sync", _sync_with_lease)
