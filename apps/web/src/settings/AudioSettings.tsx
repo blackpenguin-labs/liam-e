@@ -1,6 +1,6 @@
 // i18n-exempt: API error codes, feature keys, query keys and CSS classes.
 import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ProbeOut, UploadLimitOut } from '../api/generated/types.gen'
 import { apiErrorMessage, errorCode } from '../api/unwrap'
 import { Button, Notice, Switch, Tooltip } from '../ds'
@@ -12,6 +12,7 @@ import { providerText } from '../audio/provider-text'
 import { useAudioCapabilities } from '../chat/audio-capabilities'
 import {
   AUDIO_FEATURES,
+  AUDIO_SETTINGS_READ_TIMEOUT_MS,
   AudioSettingsError,
   audioSettingsQuery,
   disableAudioFeature,
@@ -114,13 +115,13 @@ function mapError(cause: unknown, texts: Texts): Outcome {
  * dictation, read-aloud and voice mode on own servers, needs the device check's stored results for
  * the configured model.
  */
-export function AudioSettings() {
+export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }: { readTimeoutMs?: number } = {}) {
   const provider = useAudioCapabilities()?.provider
   const { texts, locale } = useI18n()
   const t = texts.audioSettings
   const client = useQueryClient()
   const query = useQuery({
-    ...audioSettingsQuery(),
+    ...audioSettingsQuery(readTimeoutMs),
     // Every read merges against the cached revision and confirmed turn-offs, so a stale read
     // cannot overwrite a newer state and `settle` does not have to cancel an in-flight read.
     structuralSharing: (prev, next) =>
@@ -133,6 +134,11 @@ export function AudioSettings() {
   const [busy, setBusy] = useState<AudioFeature | 'all' | null>(null)
   const [outcome, setOutcome] = useState<Outcome>()
   const lock = useRef(false)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   const settle = (next: AudioSettingsOut) => {
     const { queryKey } = audioSettingsQuery()
@@ -143,13 +149,17 @@ export function AudioSettings() {
     if (lock.current) return
     lock.current = true; setBusy(target); setOutcome(undefined)
     try {
-      setOutcome({ tone: 'success', text: await action() })
+      const text = await action()
+      if (mounted.current) setOutcome({ tone: 'success', text })
     } catch (cause) {
-      setOutcome(mapError(cause, texts))
-      // The checks changed under the page: show where they stand now.
-      if (errorCode(cause) === 'audio_check_required') void query.refetch()
+      if (mounted.current) {
+        setOutcome(mapError(cause, texts))
+        // The checks changed under the page: show where they stand now.
+        if (errorCode(cause) === 'audio_check_required') void query.refetch()
+      }
     } finally {
-      lock.current = false; setBusy(null)
+      lock.current = false
+      if (mounted.current) setBusy(null)
       // The composer reads what is available from the capabilities, not from this page.
       void client.invalidateQueries({ queryKey: ['audio', 'capabilities'] })
     }
@@ -164,8 +174,9 @@ export function AudioSettings() {
     const stale = (cached !== undefined && cached.revision > revision) || latestDisabledAudioRevision(client) > revision
     // Remember the confirmed turn-off apart from the snapshot revision, so a later, older enable response cannot undo it.
     recordDisabledAudioRevision(client, feature, revision)
-    // Cancel without reverting so a pending read's older snapshot cannot undo a newer confirmed enable.
-    if (!stale) await client.cancelQueries({ queryKey, exact: true }, { revert: false })
+    // Cancel without reverting so a pending read's older snapshot cannot undo a newer confirmed enable,
+    // but only while this view is still mounted and will follow up with its own read.
+    if (mounted.current && !stale) await client.cancelQueries({ queryKey, exact: true }, { revert: false })
     // A newer cached state (a later enable or a change to another switch) wins over this older
     // acknowledgement. Otherwise only the confirmed switch flips and the revision is never stamped,
     // because the snapshot may miss changes between; the refetch that follows supplies it.
@@ -178,7 +189,7 @@ export function AudioSettings() {
   const disable = (feature: AudioFeature) => run(feature, async () => {
     let cancelRefetch = true
     try { cancelRefetch = await markOff(feature, await disableAudioFeature(feature)) }
-    finally { await query.refetch({ cancelRefetch }) }
+    finally { if (mounted.current) await query.refetch({ cancelRefetch }) }
     return t.turnedOff(label(feature))
   })
   const disableAll = () => run('all', async () => {
@@ -190,7 +201,7 @@ export function AudioSettings() {
         ran = true
         fresh = fresh || current
       }
-    } finally { await query.refetch({ cancelRefetch: !ran || fresh }) }
+    } finally { if (mounted.current) await query.refetch({ cancelRefetch: !ran || fresh }) }
     return t.turnedOffAll
   })
   const enable = (feature: AudioFeature, revision: number) => run(feature, async () => {
