@@ -10,14 +10,16 @@
 [![License: Apache-2.0](https://img.shields.io/github/license/blackpenguin-labs/liam-e)](LICENSE)
 
 liam-e brings several mail accounts into one inbox and adds an assistant you talk to in chat.
-The assistant searches your mail, reads and summarizes messages and drafts replies, but it sends
-or changes nothing until you confirm its proposal. liam-e is a single-user app for
-[Mistral Studio](https://docs.mistral.ai/studio/apps/deploy): each installation belongs to one
-person, and the Studio deployment decides who can open it. The interface is in German and
-English.
+The assistant searches your mail, reads and summarizes messages and drafts replies, and it sends
+or changes nothing until you confirm its proposal, unless you have given a standing approval for
+that kind of change. liam-e is a single-user app: you run it
+[on your own server](docs/self-hosting.md) with your own sign-in and an open chat model, or as an
+app in [Mistral Studio](https://docs.mistral.ai/studio/apps/deploy). The interface is in German
+and English.
 
-liam-e is under active development. Issues and pull requests are welcome; see
-[Contributing](#contributing).
+liam-e is under active development; the
+[releases](https://github.com/blackpenguin-labs/liam-e/releases) list what has shipped. Issues and
+pull requests are welcome; see [Contributing](#contributing).
 
 **[Documentation](#further-documentation) · [Start locally](#start-locally) · [Deploy](#deploy) ·
 [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) ·
@@ -49,45 +51,52 @@ All screenshots use the synthetic sample data from `api.mail.dev_seed`.
 
 | Area | What it does |
 | --- | --- |
-| **Inbox and accounts** | One inbox for Gmail, Outlook, iCloud, Yahoo and other IMAP/SMTP providers. Search, filter and read mail; archive, trash and mark it read with undo and configurable swipe gestures. Summaries and detected deadlines appear on the mail, and newsletters can be unsubscribed. [Provider matrix](docs/providers-and-operations.md) |
-| **Chat** | Ask about the accounts you have allowed in chat, add a mail as context, pick the Mistral model and read streamed answers. New mail, replies and forwards, and changes to mail, calendar and tasks, arrive as proposal cards that you confirm or cancel. [Chat and confirmation flow](docs/architecture.md#from-mail-sync-to-confirmation) |
-| **Calendar** | Month, week, day and list views over Google calendars (through the Studio connector) and ICS subscriptions. Single events without other guests in your own Google calendars can be created, changed and deleted. |
-| **Tasks** | One-off and recurring tasks with due dates, created by hand or proposed in chat. |
-| **Personal settings** | Templates for your own instructions, preferences such as answer length or signature (off until you turn them on), skills such as a daily briefing, swipe actions and app language. |
-| **Voice** | Dictation into the chat and read-aloud of answers through Mistral's audio models, once a deployment enables them. |
+| **Inbox and accounts** | One inbox for Gmail, Outlook, iCloud, Yahoo and other IMAP/SMTP providers. Read mail and archive, trash or mark it with undo and configurable swipe gestures. Summaries and detected deadlines appear on the mail, and newsletters can be unsubscribed. [Provider matrix](docs/providers-and-operations.md) |
+| **Search and history** | Search covers subject, sender, recipients, attachment names and mail text, including parts of words. Older, archived and sent mail is imported in the background, one year back by default, adjustable per account. |
+| **Folders and rules** | App folders and labels across all accounts, folders and labels at Gmail, Outlook and IMAP providers where the account supports it, and rules that file new mail automatically. |
+| **Chat** | Ask about the accounts you have allowed in chat, add a mail as context, pick the model and read streamed answers. New mail, replies, forwards and changes to mail, folders, rules, calendar and tasks arrive as proposal cards. Permanent deletion is available here only, for mail that is already in the trash. [Chat and confirmation flow](docs/architecture.md#from-mail-sync-to-confirmation) |
+| **Routines and notifications** | Scheduled chat runs that only read, notifications in the app for events such as expired sign-ins, important mail and due tasks, and optional Web Push to your devices. |
+| **Calendar** | Month, week, day and list views over Google calendars and ICS subscriptions. Single events without other guests in your own Google calendars can be created, changed and deleted. |
+| **Tasks** | One-off and recurring tasks with due dates, created by hand or proposed in chat. With Mistral Studio you can also connect Google Tasks; the self-hosted Compose stack does not pass those settings yet. |
+| **Setup and settings** | A setup page suggests folders, rules, preferences, skills and routines from the mail you already have; nothing is created until you choose it. Settings hold your templates, preferences such as answer length or signature, built-in and own skills, swipe actions and app language. |
+| **Voice** | Dictation, read-aloud and a live voice mode, off until you turn them on. They use Mistral's audio models in Studio or your own speech servers when self-hosted. |
 
-Gmail and Outlook connect through Mistral Studio connectors or your own OAuth2 client. iCloud,
-Yahoo and other providers connect through IMAP/SMTP with an app password. Not every path has
-been tested live: the [provider guide](docs/providers-and-operations.md) shows what code and
-tests cover and what still needs evidence at the provider. Chat answers need server-side
-Mistral access.
+iCloud, Yahoo and other providers connect through IMAP/SMTP with an app password. Gmail and
+Outlook connect through your own OAuth2 client, or in Studio through its connectors. Not every
+path has been tested live: the [provider guide](docs/providers-and-operations.md) shows what code
+and tests cover and what still needs evidence at the provider.
 
 ## Why liam-e
 
 - **Confirmation is enforced by the server.** The assistant can search, read and draft on its
-  own, but sending and every change it proposes wait for your confirmation. The model cannot
-  skip that step.
+  own, but what it proposes to send or change waits for your confirmation. The model cannot skip
+  that step.
 - **One index for all accounts.** Gmail, Outlook and any IMAP account sit in the same inbox and
   the same search, so one question in chat covers all of them.
-- **Built on Mistral.** Chat, summaries and voice use Mistral's models, and the app runs in
-  Mistral Studio.
+- **Your choice of model.** Chat and summaries run on Mistral's models or on any
+  OpenAI-compatible server, including one in your own network.
 - **One person, one installation.** The mail index, the chat history and the encrypted
-  credentials or references to them live in the database of your own Studio app.
+  credentials live in your own database.
 
 ## Security model
 
 - **Nothing is sent or changed without you.** The assistant may search, read and summarize.
-  Sending, replying, forwarding, mail changes and calendar or task changes from chat run only
-  after you confirm the proposal card; the server enforces this, not the model. Actions you
-  start yourself in the inbox run directly.
-- **Credentials are encrypted.** OAuth tokens and IMAP secret references are encrypted with
-  Fernet before they are stored; the key is a Studio workspace secret. IMAP app passwords stay
-  in Studio's workspace secrets, and liam-e stores only the secret's name.
-- **One user, access from the deployment.** liam-e has no user management. The Studio
-  deployment and its gateway login decide who may open it.
+  Sending, replying, forwarding and changes proposed in chat run only after you confirm the
+  proposal card; the server enforces this, not the model. Actions you start yourself in the inbox
+  run directly. Mail rules you have saved file new mail on their own.
+- **Standing approvals are opt-in.** You can approve a kind of change once, for example
+  archiving, for later proposals in your own chat. Sending, unsubscribing, deletions that cannot
+  be undone and changes to rules, preferences, skills and routines always need their own click.
+- **Credentials are encrypted.** OAuth tokens and IMAP app passwords are encrypted with Fernet
+  before they are stored; the key is a secret of your deployment. Instead of entering an app
+  password in the app, an operator can provide it as a secret, and liam-e then stores only its
+  name.
+- **One user.** liam-e has no user management. Self-hosted, only the owner you configure gets in,
+  signed in through your OIDC identity provider. In Studio, the deployment and its gateway login
+  decide who may open it.
 - **Narrow data paths.** The chat sees only the mail accounts you allow in settings. Mail and
-  calendar text reaches the model labelled as untrusted data. Outgoing HTTPS calls are checked
-  against private destinations and DNS rebinding.
+  calendar text reaches the model labelled as untrusted data. Outgoing HTTPS calls to mail,
+  calendar-feed and push hosts are checked against private destinations.
 
 The full rules are in [AGENTS.md](AGENTS.md#security). Report suspected vulnerabilities
 privately as described in [SECURITY.md](SECURITY.md).
@@ -98,8 +107,9 @@ privately as described in [SECURITY.md](SECURITY.md).
 | --- | --- |
 | Look around with sample data | Bun, Node.js, uv and Postgres with pgvector on your machine. No mail account and no Mistral access. |
 | New chat answers locally | A Mistral API key as well ([steps](docs/local-development.md#chat-with-a-mistral-api-key)). |
-| Your own mailboxes | Access at your mail provider: a Studio connector, your own OAuth2 client or an IMAP app password ([provider guide](docs/providers-and-operations.md)). |
-| Deploy | A Mistral Studio organization whose plan includes Apps ([Mistral's Apps overview](https://docs.mistral.ai/studio/apps/overview)). |
+| Your own mailboxes | Access at your mail provider: an IMAP app password, your own OAuth2 client or, in Studio, a connector ([provider guide](docs/providers-and-operations.md)). |
+| Run it self-hosted | A Linux server with Docker Compose, a DNS name, an OIDC identity provider and an OpenAI-compatible chat model server ([requirements](docs/self-hosting.md#requirements)). |
+| Run it in Studio | A Mistral Studio organization whose plan includes Apps ([Mistral's Apps overview](https://docs.mistral.ai/studio/apps/overview)). |
 
 ## Start locally
 
@@ -132,11 +142,23 @@ proxy. The [health check](http://127.0.0.1:3000/api/health) is also available di
 
 ## Deploy
 
-liam-e runs as an app in Mistral Studio. [`mistral.json`](mistral.json) describes the web module,
-the API module and a managed Postgres database, and carries no Studio IDs. In your own checkout,
-`mistral deploy` therefore creates a new app in your workspace; configure its runtime values and
-secrets in Studio as the [deployment guide](docs/providers-and-operations.md#deployment-in-mistral-studio)
-describes.
+### Self-hosted
+
+[`compose.selfhost.yaml`](compose.selfhost.yaml) runs the app with Postgres, TLS through Caddy and
+sign-in through oauth2-proxy; no Mistral account is needed. After you have registered the OIDC
+client, created the secret files and filled in `deploy/selfhost/.env` as the
+[self-hosting guide](docs/self-hosting.md) describes, start it with:
+
+```bash
+docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml up --build --detach --wait
+```
+
+### Mistral Studio
+
+[`mistral.json`](mistral.json) describes the web module, the API module and a managed Postgres
+database, and carries no Studio IDs. In your own checkout, `mistral deploy` therefore creates a
+new app in your workspace; configure its runtime values and secrets in Studio as the
+[deployment guide](docs/providers-and-operations.md#deployment-in-mistral-studio) describes.
 
 Keep the app's IDs out of the repository: the hygiene test rejects a `deployment` block in
 `mistral.json`. Put them into the git-ignored `mistral.deployment.json` instead and deploy later
@@ -177,6 +199,7 @@ The repository is set up so that coding agents can contribute under the same rul
 
 ## Further documentation
 
+- [Self-hosting](docs/self-hosting.md)
 - [Architecture and domains](docs/architecture.md)
 - [Providers, synchronization and Studio deployment](docs/providers-and-operations.md)
 - [Local development and checks](docs/local-development.md)
