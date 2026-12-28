@@ -1383,6 +1383,10 @@ def test_manual_apply_skips_account_deleted_after_candidate_scan(pg_db, monkeypa
         assert (await router.apply_rule(rule.id, body))['provider_queued'] == 1
         assert [row.message_id for row in await mail_rule_run.list_for_rule(rule.id)] == [message.id]
 
+        other_account = await mail_account.create_account(
+            provider='imap', auth_type='imap_password', email_address='other@example.org')
+        other_message = await mail_message.upsert_message(
+            account_id=other_account.id, folder='INBOX', provider_uid='test', sender_address='person@example.org')
         original = router.matching_messages
 
         async def delete_after_scan(current):
@@ -1395,10 +1399,11 @@ def test_manual_apply_skips_account_deleted_after_candidate_scan(pg_db, monkeypa
         monkeypatch.setattr(mail_rule_run, '_create_once', reserve_run)
 
         assert await router.apply_rule(rule.id, body) == {
-            'matched': 0, 'app_changed': 0, 'provider_skipped': 0, 'provider_queued': 0, 'conflicts': 1,
+            'matched': 1, 'app_changed': 0, 'provider_skipped': 0, 'provider_queued': 1, 'conflicts': 1,
         }
-        reserve_run.assert_not_awaited()
-        assert await mail_rule_run.list_for_rule(rule.id) == []
+        reserve_run.assert_awaited_once()
+        assert reserve_run.await_args.args[1:] == (rule.id, rule.version, other_message.id, other_account.id)
+        assert [row.message_id for row in await mail_rule_run.list_for_rule(rule.id)] == [other_message.id]
 
     asyncio.run(run())
 
