@@ -288,8 +288,10 @@ IFS= read -rsp 'Google Tasks client secret: ' tasks_secret &&
   printf '%s' "$tasks_secret" > secrets/optional/google_tasks_oauth_client_secret
 printf '\n'
 unset tasks_secret
-python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode(), end="")' \
-  > secrets/optional/google_tasks_token_encryption_key
+# Keeps an existing key: a new one would make a stored grant unreadable.
+[ -s secrets/optional/google_tasks_token_encryption_key ] ||
+  python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode(), end="")' \
+    > secrets/optional/google_tasks_token_encryption_key
 chmod 0444 secrets/optional/google_tasks_*
 ```
 
@@ -301,8 +303,10 @@ Then set in `deploy/selfhost/.env` and start the stack again:
 
 Connect under „Einstellungen → Aufgaben“ and choose the lists. Back up the key with the other
 secrets: without it you have to connect again. Disconnecting removes the local grant and the cached
-lists only; to revoke it at Google, remove the app's access in your Google account. This path has not
-been tested live against Google with a self-hosted installation.
+lists only. To revoke it at Google, remove the app under "Third-party apps" in your Google account.
+That revokes the grant of the whole OAuth client: if you reuse the Gmail client, Gmail and Google
+Calendar access ends too. This path has not been tested live against Google with a self-hosted
+installation.
 
 ## What is different from Studio
 
