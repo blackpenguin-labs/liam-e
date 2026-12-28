@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
+from itertools import product
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -261,11 +262,14 @@ MAX_GRAPH_PAGES = 100
 
 def graph_next_link_allowed(url: str) -> bool:
     """A Graph next link must stay on the Graph host over https, without credentials in it."""
-    parsed = httpx.URL(url)
     base = httpx.URL(providers.GRAPH_API)
-    return (parsed.scheme == "https" and parsed.host == base.host
-            and (parsed.port or 443) == (base.port or 443)
-            and "@" not in urlsplit(url).netloc)
+    try:
+        parsed = httpx.URL(url)
+        return (parsed.scheme == "https" and parsed.host == base.host
+                and (parsed.port or 443) == (base.port or 443)
+                and "@" not in urlsplit(url).netloc)
+    except (httpx.InvalidURL, ValueError):
+        return False
 
 
 # Ask for an uncompressed body, so the bytes on the wire are the bytes that count.
@@ -338,7 +342,9 @@ async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: d
     Each page is refused beyond ``limit`` bytes while it is read. Callers pass a ``$select`` of
     metadata fields in ``url``: without one every listed file arrives with its content. Every page
     must carry its ``value`` list: a successful answer without one (missing, null, another type)
-    is a malformed listing, never "no attachments".
+    is a malformed listing, never "no attachments". Only a page without the ``@odata.nextLink``
+    field ends the listing: a field that is there but holds no allowed link (``false``, null, an
+    empty string, another type) may stand for further pages and is refused as well.
     """
     items: list[dict[str, Any]] = []
     for _ in range(MAX_GRAPH_PAGES):
@@ -347,10 +353,10 @@ async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: d
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             raise AttachmentUnavailableError()
         items.extend(value)
-        url = page.get("@odata.nextLink")
-        if not url:
+        if "@odata.nextLink" not in page:
             return items
-        if not graph_next_link_allowed(str(url)):
+        url = page["@odata.nextLink"]
+        if not isinstance(url, str) or not url or not graph_next_link_allowed(url):
             raise AttachmentUnavailableError()
     raise AttachmentUnavailableError()
 
@@ -369,21 +375,47 @@ def _gmail_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
+# The ``partId`` values checked when a Gmail key matches no live part: per nesting depth, how many
+# positions each level covers. Gmail numbers the parts of a message by position ("1", "0.2",
+# "1.0.3"), so this covers up to 1000 parts side by side, and fewer per level the deeper they nest.
+_GMAIL_PART_ID_SPACE = ((1000,), (100, 100), (20, 20, 20), (6, 6, 6, 6))
+
+
+def _is_gmail_part_key(key: str, parts: list[dict[str, Any]]) -> bool:
+    """Whether ``key`` is the stable key of a Gmail ``partId``, as opposed to a legacy ``attachmentId`` key.
+
+    Both kinds are hashes of one shape, so the key itself does not say which it is, and a legacy
+    key cannot be recognised at all once Gmail has rotated the ID it was made of. A part key can:
+    it is the hash of a position in the message. Checked are the ``partId`` values of the live
+    parts and every position in ``_GMAIL_PART_ID_SPACE`` (about 20,000 hashes, and only for a
+    key that matches no live part).
+    """
+    live = (part.get("partId") for part in parts)
+    if any(isinstance(part_id, str) and attachment_key("part:" + part_id) == key for part_id in live):
+        return True
+    return any(attachment_key("part:" + ".".join(map(str, position))) == key
+               for widths in _GMAIL_PART_ID_SPACE for position in product(*map(range, widths)))
+
+
 def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, gmail: bool, stale_key_ok: bool = False) -> dict[str, Any]:
     """The one live file a card entry names; no match or more than one raises.
 
     Cards without IDs are safe only if the name identifies a single live file. With
-    ``stale_key_ok`` the same holds for a Gmail key that no live part carries: index rows stored
-    before part keys put the ``attachmentId`` key on the card, and Gmail does not keep that ID
-    stable. The caller allows it only where the name is also unique in the mail index and among
+    ``stale_key_ok`` the same holds for a legacy Gmail key that no live part carries: index rows
+    stored before part keys put the ``attachmentId`` key on the card, and Gmail does not keep that
+    ID stable. The caller allows it only where the name is also unique in the mail index and among
     the files recorded on the card, so two files of one name are never told apart by a key that
     no longer says which is which. The caller still checks the file against the size and MIME
     type stored on the card.
+
+    A stable ``partId`` key is never dropped: one that no live part carries means the selected
+    part is gone, and another part of the same name, size and type must not take its place.
     """
     def live_keys(item: dict[str, Any]) -> set[str | None]:
         return {gmail_attachment_key(item), gmail_legacy_attachment_key(item)} if gmail else {attachment_key(item.get("id"))}
 
-    if key is not None and stale_key_ok and not any(key in live_keys(item) for item in items):
+    if (key is not None and gmail and stale_key_ok and not any(key in live_keys(item) for item in items)
+            and not _is_gmail_part_key(key, items)):
         key = None
     matches = [item for item in items
                if (key is None or key in live_keys(item)) and _same_name(item.get("filename" if gmail else "name"), name)]
@@ -578,7 +610,8 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
     credentials = await service.load_credentials(account)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        # A key from an index row stored before part keys may name a rotated attachmentId. It may
+        # A key from an index row stored before part keys may name a rotated attachmentId. Such a
+        # legacy key (never a stable part key, see ``_original_item``) may
         # be dropped only while the name alone identifies the file, in the mail index and among
         # the files the card recorded: the index may have lost a duplicate the card still holds,
         # and the name would then pick the sibling of the selected file.

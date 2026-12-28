@@ -1,5 +1,6 @@
 """Attachments on confirmed sends: MIME assembly per transport and forward fetch with fake providers."""
 
+import asyncio
 import base64
 import imaplib
 import json
@@ -178,6 +179,82 @@ async def test_accepted_send_stays_sent_when_the_answer_body_fails(monkeypatch, 
     assert body.served <= send.MAX_SEND_ANSWER_BYTES + 2048
 
 
+class StalledBody(httpx.AsyncByteStream):
+    """An answer body that starts and then never goes on."""
+
+    def __init__(self):
+        self.started = asyncio.Event()
+
+    async def __aiter__(self):
+        yield b'{"id": "'
+        self.started.set()
+        await asyncio.Event().wait()
+
+
+def _stalled_answer(monkeypatch, provider):
+    body = StalledBody()
+    def handle(request):
+        return httpx.Response(200 if provider == "google" else 202, stream=body)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    # The stop waits for the send to return, so the optional body gets only a moment here.
+    monkeypatch.setattr(send, "MAX_SEND_ANSWER_SECONDS", 0.05)
+    return body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_accepted_send_stays_sent_when_the_caller_is_cancelled_while_the_body_is_read(monkeypatch, provider):
+    """The 2xx status is known, so a stop during the optional body must not lose the acceptance."""
+    body = _stalled_answer(monkeypatch, provider)
+    recorded = []
+
+    async def confirm():
+        # Like the confirmation paths: the result is recorded before anything else is awaited.
+        recorded.append(await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                                subject="Hallo", body="Text", credentials={}))
+
+    task = asyncio.ensure_future(confirm())
+    await body.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert recorded == [{"status": "sent", "via": "gmail", "id": None} if provider == "google" else {"status": "sent", "via": "graph"}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_send_cancelled_before_any_status_returns_no_result(monkeypatch, provider):
+    """Without a status the stop ends the send as before; the caller records the unknown outcome."""
+    submitted = asyncio.Event()
+    left = []
+
+    async def handle(request):
+        submitted.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            left.append(request.url.path)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    recorded = []
+
+    async def confirm():
+        recorded.append(await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                                subject="Hallo", body="Text", credentials={}))
+
+    task = asyncio.ensure_future(confirm())
+    await submitted.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The request was stopped, not left running in the background.
+    assert recorded == [] and len(left) == 1
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("provider", ["google", "microsoft"])
 @pytest.mark.parametrize("failure", [httpx.ReadTimeout("no status line"), httpx.RemoteProtocolError("peer closed"), 503])
@@ -295,9 +372,16 @@ async def test_graph_forward_lists_the_draft_attachments_bounded_and_without_con
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("page", [{}, {"value": None}, {"value": {}}, {"value": ""}, {"value": 0}, {"@odata.context": "listing"}])
+@pytest.mark.parametrize("page", [
+    {}, {"value": None}, {"value": {}}, {"value": ""}, {"value": 0}, {"@odata.context": "listing"},
+    # A continuation field that holds no link may stand for further pages.
+    {"value": [], "@odata.nextLink": False}, {"value": [], "@odata.nextLink": None}, {"value": [], "@odata.nextLink": ""},
+    {"value": [], "@odata.nextLink": 0}, {"value": [], "@odata.nextLink": ["https://graph.microsoft.com/v1.0/me"]},
+    {"value": [], "@odata.nextLink": "no link"},
+])
 async def test_graph_forward_with_a_malformed_draft_listing_stops_before_dispatch(monkeypatch, page):
-    """A 2xx listing without its ``value`` list is not "no attachments": the deselected file may still be on the draft."""
+    """A 2xx listing without its ``value`` list, or with an invalid continuation, is not "no attachments":
+    the deselected file may still be on the draft."""
     requests = []
     def handle(request):
         requests.append(request)
@@ -580,6 +664,37 @@ async def test_gmail_forward_survives_a_rotated_attachment_id(monkeypatch):
 async def test_gmail_forward_fails_when_the_part_is_gone(monkeypatch):
     with pytest.raises(attachments.AttachmentUnavailableError):
         await _fetch_second_after_rotation(monkeypatch, live_parts=_gmail_parts(["new-1", "new-2"])[:1])
+
+
+@pytest.mark.parametrize("stored_part_id", ["2", "0.1", "1.0.3"])
+async def test_gmail_forward_never_replaces_a_missing_stable_part_by_name(monkeypatch, stored_part_id):
+    """A ``partId`` key that no live part carries means the selected part is gone.
+
+    The name is unique in the index and in the live mail, and the live part has the same size and
+    type. Only a legacy ``attachmentId`` key may fall back to the name; a stable key never does.
+    """
+    part = {"partId": stored_part_id, "mimeType": "text/plain", "filename": "report.txt", "body": {"size": 3, "attachmentId": "old"}}
+    stored = sync_gmail.parse_message({"id": "provider-id", "payload": {"parts": [part]}}, max_body_chars=100)
+    message = original(attachments_json=stored["attachments_json"])
+    entry, = attachments.draft_attachments_of_original(message)
+    assert entry["id"] == sync_gmail.gmail_attachment_key(part)
+    live = [{**part, "partId": "7", "body": {"size": 3, "attachmentId": "new"}}]
+    requested = []
+
+    def handle(request):
+        requested.append(request.url.path)
+        if request.url.path.endswith("/attachments/new"):
+            return httpx.Response(200, json={"data": base64.urlsafe_b64encode(b"two").decode().rstrip("=")})
+        return httpx.Response(200, json={"payload": {"parts": live}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), message, index=0, name="report.txt",
+                                         draft_id=entry["id"], size=3, content_type="text/plain")
+    assert not any(path.endswith("/attachments/new") for path in requested)
 
 
 async def _fetch_with_a_legacy_key(monkeypatch, *, names, live_ids, index=1):
@@ -1411,6 +1526,22 @@ async def test_confirmed_forward_sends_only_selected_originals(store, fake_store
     sent.assert_awaited_once()
     assert [a.name for a in sent.call_args.kwargs["attachments"]] == ["Abrechnung_2025.pdf"]
     assert sent.call_args.kwargs["forward_of"].id == "orig"
+
+
+@pytest.mark.anyio
+async def test_card_ends_as_sent_when_the_stop_arrives_while_the_answer_body_is_read(store, fake_store, original_message, monkeypatch):
+    """Gmail accepted the mail, then the request was stopped: the card records the send, not an unknown outcome."""
+    body = _stalled_answer(monkeypatch, "google")
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    row = await proposals.create_proposal("chat", forward_draft(store))
+    task = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], attachment_ids=[]))
+    await body.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    ended = fake_store.rows[row.id]
+    result = proposals.proposal_view(ended).result
+    assert (ended.proposal_status, result.done, result.failed) == ("done", 1, [])
 
 
 @pytest.mark.parametrize("provider", ["microsoft", "google", "inline"])
