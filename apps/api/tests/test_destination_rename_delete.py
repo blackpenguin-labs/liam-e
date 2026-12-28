@@ -629,26 +629,34 @@ async def test_imap_lost_delete_reply_recovers_only_with_a_reliable_listing(
     assert set(fake_store.messages) == {"Bestehend/April"}
 
 
-async def test_imap_protects_every_special_use_mailbox_and_localized_fallback(store, fake_store, monkeypatch):
+async def test_imap_special_use_protects_marked_folders_and_allows_owner_names(store, fake_store, monkeypatch):
     server = FilingImapServer()
     for flag in ("Sent", "Drafts", "Junk", "Trash", "Archive", "All", "Flagged", "Important", "sEnT"):
         server.flags[f"Other/{flag}"] = rf"\HasNoChildren \{flag}"
     server.boxes.update(server.flags)
-    server.boxes.update(imap_wire_name(name) for name in (
-        "Sent", "Sent Items", "Gesendet", "Gesendete Elemente", "Drafts", "Entwürfe", "INBOX.Drafts",
-        "Junk", "Junk-E-Mail", "Trash", "Papierkorb", "Gelöschte Elemente", "Archive", "Archiv",
-        "All Mail", "Alle Nachrichten", "[Gmail]/Alle E-Mails", "Flagged", "Markiert", "Starred",
-    ))
-    server.boxes.add("Projects/Sent")
+    owner_names = {"Important", "Wichtig", "All", "Bulk", "Markiert", "Archive", "INBOX/Important"}
+    server.boxes.update(owner_names)
     mock_imap(monkeypatch, server)
     row, ctx = await setup(fake_store, "imap", "imap_password")
-    assert {folder.name for folder in await provider_destinations.live_destinations(row)} == {"Bestehend", "Projects/Sent"}
-    assert "Entwürfe" in await provider_destinations.existing_names(row)
-    for action, name, args in (("rename", "Entwürfe", {"new_name": "Neu"}), ("delete", "Other/Sent", {"deletes_mail": True})):
-        outcome = await execute_tool(f"propose_provider_destination_{action}", {"account_id": row.id, "name": name, **args}, ctx)
+    assert {folder.name for folder in await provider_destinations.live_destinations(row)} == {"Bestehend"} | owner_names
+    for action, args in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
+        outcome = await execute_tool(f"propose_provider_destination_{action}", {
+            "account_id": row.id, "name": "Other/Sent", **args,
+        }, ctx)
         assert outcome.proposal_message is None
-        assert json.loads(outcome.content)["error"] == "provider_destination_not_found"
+        assert json.loads(outcome.content)["error"] == "folder_protected"
     assert not server.renamed and not server.deleted
+
+    for action, name, args in (("rename", "Important", {"new_name": "Neu"}),
+                               ("delete", "INBOX/Important", {"deletes_mail": True})):
+        outcome = await execute_tool(f"propose_provider_destination_{action}", {
+            "account_id": row.id, "name": name, **args,
+        }, ctx)
+        assert outcome.proposal_message is not None, outcome.content
+        confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+        assert proposals.proposal_view(confirmed).result.done == 1
+    assert server.renamed == [("Important", "Neu")]
+    assert server.deleted == ["INBOX/Important"]
 
 
 @pytest.mark.parametrize("action,args", [("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})])
@@ -661,7 +669,7 @@ async def test_imap_confirm_rechecks_special_use_before_writing(store, fake_stor
     server.flags["Bestehend"] = r"\Drafts"
     confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
     assert confirmed.proposal_status == "failed"
-    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "folder_protected"
     assert not server.renamed and not server.deleted
 
 

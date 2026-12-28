@@ -80,10 +80,12 @@ Renaming and deleting a provider destination are the same kind of confirmed-only
 destination by name (exact, then case-insensitive) and need the capability flags
 `rename_destination` / `delete_destination`, which the same accounts have as `create_destination`.
 Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
-Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
-attributes and common German and English names after decoding the wire name, including on the
-last `LIST` before the write; these lookups ask for the roles explicitly (`LIST … RETURN
-(SPECIAL-USE)` or `XLIST`), because a plain `LIST` may omit them. A folder that contains a system
+Graph resolves well-known folder IDs independently of display names. IMAP protects INBOX and
+checks special-use attributes, including on the last `LIST` before the write. These lookups ask
+for the roles explicitly (`LIST … RETURN (SPECIAL-USE)` or `XLIST`), because a plain `LIST` may
+omit them. Only a listing with no special-use attributes falls back to common localized names
+at the root or directly under a known namespace, using the delimiter from each mailbox's row.
+An IMAP system folder or its ancestor is reported as `folder_protected`. A folder that contains a system
 folder is excluded too, because renaming or deleting it also changes the folders below it. On
 IMAP what lies above a system mailbox follows the hierarchy delimiter of that mailbox's own
 `LIST` row (`NIL`, in any case, is a flat namespace without parents). When a server lists one

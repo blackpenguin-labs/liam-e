@@ -8,7 +8,7 @@ import pytest
 
 from api.mail import action_backends, proposals, provider_destinations, providers
 from api.mail.agent_tools import execute_tool
-from api.mail.provider_folders import graph_folders, imap_mailboxes
+from api.mail.provider_folders import FolderProtectedError, graph_folders, imap_mailboxes, imap_wire_name
 from test_chat_proposals import store  # noqa: F401
 from test_destination_rename_delete import FilingImapServer
 from test_mail_delete import fake_imap  # noqa: F401
@@ -32,11 +32,40 @@ async def confirm_card(row, kind, extra, name, folder_id):
     return await proposals.confirm(card.id, selected_ids=[])
 
 
-def refused(confirmed):
-    return confirmed.proposal_status == "failed" and proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+def refused(confirmed, code="destination_gone"):
+    return confirmed.proposal_status == "failed" and proposals.proposal_view(confirmed).result.failed[0].code == code
 
 
 # ---------------------------------------------------------------- IMAP
+
+def test_imap_localized_fallback_uses_each_list_delimiter():
+    rows = [
+        ('"/"', "Archives"),
+        ('"/"', "Deleted"),
+        ('"/"', "Spamverdacht"),
+        ('"/"', "Unerwünscht"),
+        ('"."', "INBOX.Entwürfe"),
+        ('":"', "INBOX:Corbeille"),
+        ('":"', "[Gmail]:Papelera"),
+        ('":"', "[Gmail]"),
+        ('"/"', "Posta inviata"),
+        ('"/"', "INBOX"),
+        ('"/"', "Projects/Sent"),
+        ('":"', "INBOX/Archives"),
+        ('NIL', "INBOX.Deleted"),
+    ]
+    listing = [f'() {delimiter} "{imap_wire_name(name)}"'.encode() for delimiter, name in rows]
+    assert mutable(listing) == ["Projects/Sent", "INBOX/Archives", "INBOX.Deleted"]
+
+
+def test_imap_special_use_on_nonselectable_row_disables_name_fallback():
+    listing = [
+        rb'(\Noselect \All) "/" "Virtual"',
+        b'() "/" "Archive"',
+        b'() "/" "Inbox"',
+    ]
+    assert mutable(listing) == ["Archive"]
+
 
 def test_imap_parent_of_a_special_use_mailbox_is_not_mutable():
     listing = [
@@ -143,7 +172,7 @@ async def test_imap_confirm_with_an_uncertain_listing_sends_nothing(store, fake_
     server.list = server._untagged_response = lambda *args: ("OK", [b'() "/" "Mail"', bad_row])
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
-    assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"))
+    assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"), "provider_failed")
     assert not server.renamed and not server.deleted
 
 
@@ -164,7 +193,7 @@ async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store,
     server.list = server._untagged_response = mixed_list
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
-    assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"))
+    assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"), "folder_protected")
     assert not server.renamed and not server.deleted
     assert {"Mail", "Mail.Sent"} <= server.boxes
 
@@ -177,12 +206,12 @@ async def test_imap_rename_and_delete_use_the_role_aware_listing_when_plain_list
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
     for kind, extra in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
-        assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"))
+        assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"), "folder_protected")
     # The last check before the command reads the listing the same way.
     backend = action_backends.ImapBackend(row)
-    with pytest.raises(LookupError):
+    with pytest.raises(FolderProtectedError):
         await backend.rename_mailbox("Mail", "Neu")
-    with pytest.raises(LookupError):
+    with pytest.raises(FolderProtectedError):
         await backend.delete_mailbox("Mail", deletes_mail=True)
     assert not server.renamed and not server.deleted
     assert {"Mail", "Mail/Sent"} <= server.boxes
@@ -203,7 +232,7 @@ async def test_imap_confirm_of_a_mailbox_any_row_marks_as_a_system_mailbox_sends
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
     for kind, extra in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
-        assert refused(await confirm_card(row, kind, extra, "Ablage", "Ablage"))
+        assert refused(await confirm_card(row, kind, extra, "Ablage", "Ablage"), "folder_protected")
     assert not server.renamed and not server.deleted and "Ablage" in server.boxes
 
 

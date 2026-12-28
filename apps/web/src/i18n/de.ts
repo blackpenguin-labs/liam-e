@@ -1427,6 +1427,7 @@ export const de = {
     destination_exists_app: 'Diesen Namen gibt es in liam-e schon. Es wurde nichts geändert.',
     destination_not_found: 'Dieser Ordner oder dieses Label ist nicht mehr da.',
     destination_gone: 'Der Ordner oder das Label ist beim Anbieter nicht mehr da. Es wurde nichts geändert.',
+    folder_protected: 'Dieser Ordner ist geschützt.',
     folder_not_empty: 'Der Ordner enthält noch Mails und wurde nicht gelöscht, weil die Karte nicht angegeben hat, dass die Mails gelöscht werden.',
     folder_not_found: 'Der Ordner oder das Label ist nicht mehr da.',
     folder_exists: 'Diesen Namen gibt es schon.',

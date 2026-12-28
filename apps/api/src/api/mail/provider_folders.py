@@ -26,15 +26,20 @@ _IMAP_SPECIAL_USE = {
     r"\inbox", r"\allmail", r"\spam", r"\starred",
 }
 _IMAP_SYSTEM_NAMES = {
-    "inbox", "posteingang", "archive", "archiv", "outbox", "postausgang",
+    "posteingang", "archive", "archives", "archiv", "outbox", "postausgang",
     "sent", "sent items", "sent mail", "sent messages", "gesendet", "gesendete elemente",
     "gesendete nachrichten", "gesendete e-mails", "gesendete mails", "gesendete objekte",
     "draft", "drafts", "entwurf", "entwürfe", "entwuerfe",
-    "trash", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
+    "trash", "deleted", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
     "gelöschte nachrichten", "gelöschte e-mails", "gelöschte objekte",
     "junk", "junk mail", "junk email", "junk e-mail", "junk-e-mail", "junk-e-mails", "spam", "bulk", "bulk mail",
+    "spamverdacht", "unerwünscht",
     "all", "all mail", "all messages", "alle nachrichten", "alle e-mails", "alle mails",
     "flagged", "starred", "markiert", "mit stern markiert", "gekennzeichnet", "important", "wichtig",
+    # Common French, Spanish and Italian mailbox names.
+    "boîte de réception", "envoyés", "brouillons", "corbeille", "indésirables",
+    "bandeja de entrada", "enviados", "borradores", "papelera", "correo no deseado", "archivo",
+    "posta in arrivo", "posta inviata", "bozze", "cestino", "posta indesiderata", "archivio",
 }
 
 
@@ -359,26 +364,37 @@ def _list_extension(raw: bytes) -> bool:
     return False
 
 
-def imap_mailboxes(listing: list, *, mutable_only: bool = False, strict: bool = False) -> list[tuple[list[str], str]]:
+class FolderProtectedError(LookupError):
+    """The provider folder or a descendant is a system mailbox."""
+
+
+def imap_mailboxes(
+    listing: list, *, mutable_only: bool = False, strict: bool = False, protected_ids: set[str] | None = None,
+) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals.
 
     ``mutable_only`` answers the mailboxes that may be renamed or deleted, each once: no system
     mailbox and no mailbox that contains one, because RENAME and DELETE also change the
     mailboxes below. A role on any row of a mailbox counts, and what lies above a system
-    mailbox follows the hierarchy delimiter of its own row.
+    mailbox follows the hierarchy delimiter of its own row. When supplied, ``protected_ids``
+    receives the selectable mailboxes excluded by this check.
     ``strict`` raises for an ambiguous answer when a caller needs to prove a mailbox is absent.
     """
     try:
-        return _parse_imap_mailboxes(listing, mutable_only=mutable_only, strict=strict or mutable_only)
+        return _parse_imap_mailboxes(
+            listing, mutable_only=mutable_only, strict=strict or mutable_only, protected_ids=protected_ids,
+        )
     except ValueError:
-        if strict or not mutable_only:
+        if strict or not mutable_only or protected_ids is not None:
             raise
         return []
 
 
-def _parse_imap_mailboxes(listing: list, *, mutable_only: bool, strict: bool) -> list[tuple[list[str], str]]:
+def _parse_imap_mailboxes(
+    listing: list, *, mutable_only: bool, strict: bool, protected_ids: set[str] | None,
+) -> list[tuple[list[str], str]]:
     parsed = []
-    protected = set()
+    role_rows = []
     literal_trailer = False
     for line in listing:
         if strict:
@@ -436,19 +452,25 @@ def _parse_imap_mailboxes(listing: list, *, mutable_only: bool, strict: bool) ->
             continue
         wire = raw.decode("ascii")
         if mutable_only:
-            # Match decoded names only at the root or in common provider namespaces.
-            # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
-            name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
-            if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
-                # The system mailbox and every mailbox above it. NIL is a flat namespace: nothing lies above.
-                delimiter = re.sub(rb'\\(.)', rb'\1', match[2] or b"").decode("ascii", "replace")
-                parts = wire.split(delimiter) if delimiter else [wire]
-                protected.update(delimiter.join(parts[:end]) for end in range(1, len(parts) + 1))
+            delimiter = re.sub(rb'\\(.)', rb'\1', match[2] or b"").decode("ascii")
+            role_rows.append((wire, delimiter, bool(_IMAP_SPECIAL_USE.intersection(flags))))
         if not {"\\noselect", "\\nonexistent"}.intersection(flags):
             parsed.append((flags, wire))
     if mutable_only:
-        # A server may list one mailbox in several rows. Every row was read above, so a role on
-        # any of them counts, and the mailbox is answered once.
+        use_fallback = not any(has_role for _, _, has_role in role_rows)
+        protected = set()
+        for wire, delimiter, has_role in role_rows:
+            parts = wire.split(delimiter) if delimiter else [wire]
+            is_system = has_role or wire.upper() == "INBOX"
+            if use_fallback and not is_system:
+                # Match names only at the root or directly under a known namespace.
+                if len(parts) == 1 or (len(parts) == 2 and parts[0].casefold() in {"inbox", "[gmail]", "[google mail]"}):
+                    is_system = imap_display_name(parts[-1]).casefold() in _IMAP_SYSTEM_NAMES
+            if is_system:
+                protected.update(delimiter.join(parts[:end]) for end in range(1, len(parts) + 1))
+        if protected_ids is not None:
+            protected_ids.update(wire for _, wire in parsed if wire in protected)
+        # Duplicate rows can supply a role even when the other row does not carry it.
         return list({wire: (flags, wire) for flags, wire in parsed if wire not in protected}.values())
     return parsed
 

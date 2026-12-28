@@ -22,7 +22,7 @@ from pydantic import BaseModel, StringConstraints, model_validator
 
 from api.mail import action_backends, providers
 from api.mail.actions import ActionDeleteUnconfirmedError, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError
-from api.mail.provider_folders import ProviderFolder
+from api.mail.provider_folders import FolderProtectedError, ProviderFolder, imap_display_name
 
 NAME_MAX = 120
 FOLDER_DELETE_CLEANUP = "provider_folder_delete_cleanup"
@@ -110,7 +110,7 @@ def name_taken(existing: list[str], name: str) -> bool:
     return any(entry.casefold() == name.casefold() for entry in existing)
 
 
-async def live_destinations(account: MailAccount) -> list[ProviderFolder] | dict[str, str]:
+async def live_destinations(account: MailAccount, *, protected_ids: set[str] | None = None) -> list[ProviderFolder] | dict[str, str]:
     """The provider's live destinations that may be renamed or deleted.
 
     Gmail answers its user labels as ``{id: name}``; Graph and IMAP answer folders as
@@ -119,6 +119,8 @@ async def live_destinations(account: MailAccount) -> list[ProviderFolder] | dict
     backend = _backend(account)
     if isinstance(backend, action_backends.LabelBackend):
         return await backend.list_user_labels()
+    if isinstance(backend, action_backends.ImapBackend):
+        return await backend.list_folders(mutable_only=True, protected_ids=protected_ids)
     return await backend.list_folders(mutable_only=True)
 
 
@@ -148,9 +150,15 @@ def resolve_destination(live, name: str) -> ProviderDestination | None:
 
 
 async def resolve(account: MailAccount, name: str) -> ProviderDestination | None:
-    """Resolve a name against the provider's live destinations; None when absent or ambiguous."""
-    found = resolve_destination(await live_destinations(account), name)
+    """Resolve one live destination, distinguishing protected folders from missing ones."""
+    protected_ids: set[str] = set()
+    live = await live_destinations(account, protected_ids=protected_ids)
+    if isinstance(live, list):
+        live.extend(ProviderFolder(id=wire, name=imap_display_name(wire)) for wire in protected_ids)
+    found = resolve_destination(live, name)
     if found is not None:
+        if found.id in protected_ids:
+            raise FolderProtectedError()
         found.account_id = account.id
     return found
 
@@ -319,7 +327,14 @@ async def _resolve_folder(backend: action_backends.GraphBackend | action_backend
     A confirmed id that no longer carries the stored name is gone (renamed meanwhile); falling
     back to another folder that happens to carry the name would act on the wrong one.
     """
-    for folder in await backend.list_folders(mutable_only=True):
+    protected_ids: set[str] = set()
+    if isinstance(backend, action_backends.ImapBackend):
+        folders = await backend.list_folders(mutable_only=True, protected_ids=protected_ids)
+        if destination.id in protected_ids and imap_display_name(destination.id) == destination.name:
+            raise FolderProtectedError()
+    else:
+        folders = await backend.list_folders(mutable_only=True)
+    for folder in folders:
         if folder.id == destination.id and folder.name == destination.name:
             return folder
     raise LookupError("Provider folder not found")

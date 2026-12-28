@@ -30,7 +30,7 @@ from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy.exc import IntegrityError
 
 from api.mail import action_capabilities
-from api.mail.provider_folders import ProviderFolder, resolve as resolve_folder
+from api.mail.provider_folders import FolderProtectedError, ProviderFolder, resolve as resolve_folder
 from api.mail import provider_destinations
 from api.mail.actions import DestinationExistsError
 from api.mail.seed_ids import is_seed_account
@@ -1291,6 +1291,8 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
                 destination.id = None
             result.done = 1
             status = "done"
+        except FolderProtectedError:
+            result.failed.append(ItemProblem(id=message.id, code="folder_protected"))
         except LookupError as error:
             if str(error) == "account gone":
                 account_gone = True
