@@ -1073,15 +1073,15 @@ class ImapBackend:
 
         try:
             with self._connection(host, port, password) as connection:
-                # After a lost STORE reply, this call never sent EXPUNGE. Reopen for flag
-                # cleanup only, and revalidate the trash role before any recovery write.
-                if not expunge_attempted:
+                # Only restore a flag we may have added when EXPUNGE did not run.
+                restore_flag = not already_deleted and (not expunge_attempted or expunge_refused)
+                if restore_flag:
                     capabilities = _capabilities_after_login(connection)
                     if _trash_mailbox(_role_aware_list(connection, capabilities), capabilities) != trash:
                         raise ActionUnsupportedError()
-                _ok(connection.select(_quoted(trash), readonly=expunge_attempted))
+                _ok(connection.select(_quoted(trash), readonly=not restore_flag))
                 if _uidvalidity(connection) == generation:
-                    if not expunge_attempted:
+                    if restore_flag:
                         if _imap_uid_present(connection, uid, *identity, "DELETED"):
                             _ok(connection.uid("STORE", uid, "-FLAGS", "(\\Deleted)"))
                         if _imap_uid_present(connection, uid, *identity, "UNDELETED"):

@@ -224,6 +224,9 @@ def test_unprefixed_quote_tails_are_dropped(text, html, expected):
     ("\n\n", "Montag, <sam@example.test>\nSam Beispiel schrieb:", "\n"),
     ("\n", "Montag, <sam@example.test>\nSam Beispiel\nschrieb:", "\n\n \t\n"),
     ("\n", "Sam Beispiel\n<sam@example.test>\nschrieb:", "\n"),
+    ("\n\n", "Montag, 10 Uhr\nSam Beispiel\n<sam@example.test> schrieb:", "\n"),
+    ("\n\n", "Montag, 10 Uhr\nSam Beispiel schrieb\n<sam@example.test>:", "\n"),
+    ("\n \t\n", "Montag, 10 Uhr\nSam Beispiel\nschrieb:", "\n"),
     ("\n", "Am Montag schrieb Sam Beispiel\n<sam@example.test>:", "\n"),
     ("\n", "Am Montag schrieb\nSam Beispiel\n<sam@example.test>:", "\n"),
     ("\n\n", "月曜日にサムさんが書きました：", "\n\n"),
@@ -240,6 +243,10 @@ def test_localized_reply_attribution_is_dropped_with_quote(separator, attributio
     "El lunes, Sam Muestra <sam@example.test> escribió:",
     "El lunes, Sam Muestra\nescribió:",
     "Sam Beispiel schrieb:",
+    "Sam Beispiel <sam@example.test>\nschrieb:",
+    "Montag, <sam@example.test>\nSam Beispiel schrieb:",
+    "Sam Beispiel schrieb\n<sam@example.test>:",
+    "Sam Beispiel\n<sam@example.test> schrieb:",
     "月曜日にサムさんが書きました：",
 ])
 def test_attribution_directly_after_signature_keeps_authored_paragraph(attribution):
@@ -261,6 +268,7 @@ def test_authored_colon_at_end_without_following_quote_is_kept():
     "Sam Beispiel\n<sam@example.test>\nschrieb:",
     "Am Montag schrieb Sam Beispiel\n<sam@example.test>:",
     "Am Montag\nSam Beispiel schrieb:",
+    "Am Montag\nSam Beispiel\nschrieb:",
 ])
 def test_german_wrapped_attribution_without_following_quote_is_kept(attribution_like_text):
     authored = f"Hallo,\n\n{attribution_like_text}\nDer Plan steht.\n\nViele Grüße\nAlex"
