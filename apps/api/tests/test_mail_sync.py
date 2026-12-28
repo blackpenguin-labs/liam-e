@@ -919,7 +919,7 @@ async def test_connector_whole_thread_frontier_preserves_backlog(monkeypatch, li
     async def get(_): return None
     async def call(provider, tool, args):
         if tool == "get_thread":
-            return {"messages": [{"id": uid, "date": datetime.fromtimestamp(ts, UTC).isoformat(), "labelIds": ["INBOX"]} for uid, ts in threads[args["threadId"]]]}
+            return {"id": args["threadId"], "messages": [{"id": uid, "date": datetime.fromtimestamp(ts, UTC).isoformat(), "labelIds": ["INBOX"]} for uid, ts in threads[args["threadId"]]]}
         query = args["query"]
         if "newer_than" in query:
             return {"threads": []}
@@ -953,7 +953,7 @@ async def test_connector_gap_skips_messages_outside_window_without_budget(monkey
     async def call(provider, tool, args):
         if tool == "get_thread":
             stamps = [("above", 3000), ("inside", 1500)] if args["threadId"] == "x" else [("other", 1400)]
-            return {"messages": [{"id": uid, "date": datetime.fromtimestamp(ts, UTC).isoformat(), "labelIds": ["INBOX"]} for uid, ts in stamps]}
+            return {"id": args["threadId"], "messages": [{"id": uid, "date": datetime.fromtimestamp(ts, UTC).isoformat(), "labelIds": ["INBOX"]} for uid, ts in stamps]}
         query = args["query"]
         if "before:" in query:
             return {"threads": [{"id": "x"}, {"id": "y"}]}
@@ -976,7 +976,7 @@ async def test_connector_one_second_gap_is_kept(monkeypatch):
     async def get(_): return None
     async def call(provider, tool, args):
         if tool == "get_thread":
-            return {"messages": [{"id": uid, "date": datetime.fromtimestamp(ts, UTC).isoformat(), "labelIds": ["INBOX"]} for uid, ts in threads[args["threadId"]]]}
+            return {"id": args["threadId"], "messages": [{"id": uid, "date": datetime.fromtimestamp(ts, UTC).isoformat(), "labelIds": ["INBOX"]} for uid, ts in threads[args["threadId"]]]}
         query = args["query"]
         if "newer_than" in query:
             return {"threads": []}
@@ -1990,6 +1990,48 @@ async def test_connector_page_with_an_unusable_id_only_adds(monkeypatch, fake_st
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("named", [{}, {"id": ""}, {"id": 5}, {"id": NUL_ID}, {"id": "t-odd"}],
+                         ids=["missing", "empty", "no-text", "nul", "usable"])
+async def test_connector_thread_answer_without_a_usable_thread_id_makes_the_poll_incomplete(monkeypatch, fake_store, named):
+    """The full answer for a listed thread does not say which thread it holds. Its members are
+    not stored, and the poll is incomplete: it stores the mail of the other thread, takes no
+    stored mail out of the inbox and keeps the scan position."""
+    from api.mail import connector_mailbox
+    owner = await fake_store.create_account(provider="gmail", auth_type="mistral_connector", email_address="me@example.test")
+    await fake_store.save_state(account_id=owner.id, cursor="15", connector_cursor="15")
+    # Stored in the inbox; its thread is in no listing any more.
+    fake_store.messages["local-old"] = stored("local-old", "old", thread="t-old")
+    fake_store.messages["local-old"].account_id = owner.id
+    stamp = "2026-01-20T10:00:00+00:00"
+    async def provider(_, tool, args):
+        if tool == "get_thread" and args["threadId"] == "t-odd":
+            return {**named, "messages": [{"id": "odd", "date": stamp, "labelIds": ["INBOX"]}]}
+        if tool == "get_thread":
+            return {"id": "t", "messages": [{"id": "new", "date": stamp, "labelIds": ["INBOX"]}]}
+        return {"threads": [{"id": "t-odd"}, {"id": "t"}]}
+    monkeypatch.setattr(sync_connector.connectors, "call_read_tool_json", provider)
+    monkeypatch.setattr(connector_mailbox, "inbox_only", lambda account: True)
+    monkeypatch.setattr(sync, "refresh_bodies", AsyncMock(return_value=[]))
+    monkeypatch.setattr(sync, "refresh_html_bodies", AsyncMock())
+    monkeypatch.setattr(sync.message_access, "held_uids", held_anywhere(fake_store))
+    reconcile = AsyncMock(return_value=(set(), {}))
+    monkeypatch.setattr(sync.message_access, "reconcile_label_folders", reconcile)
+    upsert = AsyncMock(return_value=SimpleNamespace(id="local-new"))
+    monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
+    assert (await sync.sync_account(owner.id)).status == "ok"
+    state = fake_store.states[owner.id]
+    written = [call.kwargs["provider_uid"] for call in upsert.await_args_list]
+    if named != {"id": "t-odd"}:
+        assert written == ["new"]
+        assert (state.cursor, state.connector_cursor, state.connector_deferred_threads) == ("15", "15", [])
+        reconcile.assert_not_awaited()
+    else:
+        # Negative case: the answer names its thread, and the page is applied whole.
+        assert written == ["odd", "new"] and reconcile.await_args.args[2:4] == ({"odd", "new"}, {"old"})
+        assert state.cursor == state.connector_cursor == str(int(datetime.fromisoformat(stamp).timestamp()))
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("unusable", [True, False], ids=["unusable-member", "all-usable"])
 async def test_verified_connector_checkpoint_is_not_published_whole_after_an_unusable_id(monkeypatch, fake_store, unusable):
     """A verified poll checkpoints its clean delta, then reads a deferred thread, and the final
@@ -2015,7 +2057,8 @@ async def test_verified_connector_checkpoint_is_not_published_whole_after_an_unu
 
     async def provider(_, tool, args):
         if tool == "get_thread" and args["threadId"] == "t-deferred":
-            return {"id": "t-deferred", "messages": [{"id": NUL_ID if unusable else "late", "date": stamp, "labelIds": ["INBOX"]}]}
+            return {"id": "t-deferred", "messages": [*([{"id": NUL_ID, "date": stamp, "labelIds": ["INBOX"]}] if unusable else []),
+                                                     {"id": "late", "date": stamp, "labelIds": ["INBOX"]}]}
         if tool == "get_thread":
             return {"id": "t", "messages": [{"id": "new", "date": stamp, "labelIds": ["INBOX"]}]}
         return {"threads": [{"id": "t"}]}
@@ -2032,8 +2075,9 @@ async def test_verified_connector_checkpoint_is_not_published_whole_after_an_unu
     monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
     assert (await sync.sync_account(owner.id)).status == "ok"
     state = fake_store.states[owner.id]
-    # The mail of the checkpoint is stored either way.
-    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new"]
+    # The mail of the checkpoint is stored either way. An incomplete poll also stores the usable
+    # mail it read after the checkpoint, beside the unusable member; the next poll may not see it.
+    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new", *(["late"] if unusable else [])]
     if unusable:
         assert (state.cursor, state.connector_cursor) == ("15", connector_mailbox.encode(binding, "15"))
         assert state.connector_deferred_threads == ["t-deferred"]
@@ -2090,7 +2134,8 @@ async def test_inbox_only_connector_import_stays_incomplete_after_an_expired_con
     """A resumed import reads a page with an unusable thread ID, and the continuation of that page
     is refused. 400 and 410 start the historical scan over, 500 defers it. Either way the poll
     stays incomplete: it stores its usable mail, takes no stored mail out of the inbox and keeps
-    both cursors."""
+    both cursors. The usable mail includes "only", which the refused page alone listed: the scan
+    that starts over does not return it."""
     from api.mail import connector_mailbox
     resumed = "initial:" + json.dumps([15, "tok"])
     owner = await fake_store.create_account(provider="gmail", auth_type="mistral_connector", email_address="me@example.test")
@@ -2102,10 +2147,11 @@ async def test_inbox_only_connector_import_stays_incomplete_after_an_expired_con
     tokens = []
     async def provider(_, tool, args):
         if tool == "get_thread":
-            return {"id": "t", "messages": [{"id": "new", "date": stamp, "labelIds": ["INBOX"]}]}
+            uid = "only" if args["threadId"] == "t-only" else "new"
+            return {"id": args["threadId"], "messages": [{"id": uid, "date": stamp, "labelIds": ["INBOX"]}]}
         tokens.append(args.get("pageToken", ""))
         if tokens[-1] == "tok":
-            return {"threads": [*([{"id": NUL_ID}] if unusable else []), {"id": "t"}], "nextPageToken": "tok2"}
+            return {"threads": [*([{"id": NUL_ID}] if unusable else []), {"id": "t"}, {"id": "t-only"}], "nextPageToken": "tok2"}
         if tokens[-1] == "tok2":
             raise httpx.HTTPStatusError("test-only", request=httpx.Request("POST", "https://connector.test"), response=httpx.Response(failure))
         return {"threads": [{"id": "t"}]}
@@ -2122,7 +2168,8 @@ async def test_inbox_only_connector_import_stays_incomplete_after_an_expired_con
     state = fake_store.states[owner.id]
     # The historical scan read its page, was refused the continuation and, after 400 or 410, started over.
     assert tokens[-3 if failure != 500 else -2:] == ["tok", "tok2", ""][:3 if failure != 500 else 2]
-    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new"]
+    # Without an unusable entry the refused page is dropped whole, as it always was.
+    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new", *(["only"] if unusable else [])]
     if unusable:
         assert (state.cursor, state.connector_cursor) == ("15", resumed)
         assert fake_store.messages["local-old"].folder == "INBOX"
@@ -2139,7 +2186,9 @@ async def test_inbox_only_connector_import_stays_incomplete_after_an_expired_con
 @pytest.mark.parametrize("unusable", [True, False], ids=["unusable-id", "all-usable"])
 async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monkeypatch, fake_store, unusable):
     """A history page holds an unusable ID, and the next page answers 404. The rebuild that
-    follows is incomplete as well: it stores what it lists, deletes nothing and keeps the cursor."""
+    follows is incomplete as well: it stores what it lists, deletes nothing and keeps the cursor.
+    It also stores "only", which the history page named beside the unusable ID and the rebuild
+    listing does not return."""
     await token_setup(monkeypatch, sync_gmail)
     def gmail(request):
         path = request.url.path
@@ -2147,7 +2196,7 @@ async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monke
             if "pageToken" in request.url.params:
                 return httpx.Response(404)
             return as_sent({"historyId": "9", "nextPageToken": "p2", "history": [
-                {"messagesAdded": [{"message": {"id": NUL_ID if unusable else "new"}}]}]})
+                {"messagesAdded": [{"message": {"id": NUL_ID if unusable else "new"}}, {"message": {"id": "only"}}]}]})
         if path.endswith("/profile"):
             return httpx.Response(200, json={"historyId": "42"})
         if path.endswith("/messages"):
@@ -2160,11 +2209,12 @@ async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monke
     written = sorted(call.kwargs["provider_uid"] for call in calls.upsert_message.await_args_list)
     if unusable:
         assert fake_store.states["a"].cursor == "7" == result.cursor
-        assert written == ["new"]
+        assert written == ["new", "only"]
         calls.delete_folder.assert_not_awaited()
         calls.reconcile_label_folders.assert_not_awaited()
     else:
-        # Negative case: after usable history entries only, the rebuild deletes what it did not list.
+        # Negative case: after usable history entries only, the rebuild deletes what it did not
+        # list, and stores only what it lists.
         assert fake_store.states["a"].cursor == "42"
         assert written == ["back", "new"]
         calls.delete_folder.assert_awaited_once()
@@ -2175,11 +2225,12 @@ async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monke
 async def test_graph_reset_after_an_unusable_delta_id_stays_incomplete(monkeypatch, fake_store, unusable):
     """A delta page holds an unusable ID, and its next link answers with a reset request. The
     round that starts over is incomplete as well: the mail its inbox check finds gone keeps its
-    row, and the cursor stays."""
+    row, and the cursor stays. It also stores "only", which the first page held beside the
+    unusable ID and the round that starts over does not return."""
     owner = await graph_owner_after_reset(fake_store, monkeypatch)
     def graph(request):
         if str(request.url) == STORED_LINK:
-            return as_sent({"@odata.nextLink": NEXT_LINK, "value": [{"id": NUL_ID} if unusable else {"id": "a", "subject": "A"}]})
+            return as_sent({"@odata.nextLink": NEXT_LINK, "value": [{"id": NUL_ID} if unusable else {"id": "a", "subject": "A"}, {"id": "only", "subject": "O"}]})
         if str(request.url) == NEXT_LINK:
             return httpx.Response(410)
         if (uid := checked_id(request)) is not None:
@@ -2192,9 +2243,10 @@ async def test_graph_reset_after_an_unusable_delta_id_stays_incomplete(monkeypat
     delete_folder.assert_not_awaited()
     if unusable:
         assert fake_store.states[owner.id].cursor == STORED_LINK
-        assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "INBOX", "new": "INBOX"}
+        assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "INBOX", "new": "INBOX", "only": "INBOX"}
     else:
         # Negative case: after usable entries only, the reset moves the cursor and the inbox
-        # check takes the mail Graph no longer has out of the inbox.
+        # check takes the mail Graph no longer has out of the inbox. The first round is dropped
+        # whole, as it always was.
         assert fake_store.states[owner.id].cursor == FRESH_LINK
         assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "ARCHIVE", "new": "INBOX"}

@@ -19,7 +19,7 @@ from utils.mistral import MistralNotConfiguredError
 
 from api.mail import backfill, connector_mailbox, connector_throttle, connectors, drafts, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
 from api.mail.seed_ids import is_seed_account
-from api.mail.sync_types import BODY_VERSION, HTML_VERSION, SyncResult
+from api.mail.sync_types import BODY_VERSION, HTML_VERSION, PollRecord, SyncResult
 
 logger = logging.getLogger(__name__)
 # Bodies re-read per run after the text extraction changed; a backlog drains over the next runs.
@@ -120,11 +120,11 @@ async def _sync_account(account: MailAccount) -> SyncResult:
             generation = previous.connector_generation if previous else 0
             checkpoint = None
             known_deferred = previous.connector_deferred_threads if previous.connector_verified else []
-            # Filled when a connector answer of this poll leaves an entry out, also by a read that
-            # then fails and returns no page.
-            left_out: list[bool] = []
+            # What the connector answers of this poll gave: whether one left an entry out, and the
+            # inbox mail read, also by a read that then fails and returns no page.
+            poll = PollRecord()
             try:
-                with sync_connector.noting_left_out(left_out):
+                with sync_connector.recording(poll):
                     async with connector_mailbox.bound_mailbox(account, cursor=verified_cursor, generation=generation, observed=previous, bootstrap=True, check_after=True) as (binding, progress):
                         first_import = not progress
                         tracked = set() if first_import else initial_deferred
@@ -161,10 +161,15 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 # The independently verified delta does not depend on the throttled probes.
                 changes, deferred, deferred_label_uids = checkpoint
                 checks = []
-            if left_out:
-                # An answer of this poll left an entry out, possibly after the checkpoint was
+                # An answer of this poll may have left an entry out after the checkpoint was
                 # taken. The checkpoint is then no complete result either: it is published as the
-                # incomplete page it belongs to.
+                # incomplete page it belongs to, with the inbox mail the poll read after it. That
+                # mail passes the same checks as the checkpoint's own, without a point read.
+                if poll.settle(changes, skip=pending_labels.protected_uids if pending_labels is not None else ()):
+                    changes, deferred = await _refine_connector_changes(
+                        account, changes, known_deferred, options,
+                        initial_deferred=tracked, defer_probes=True, pending_labels=pending_labels)
+            if poll.incomplete:
                 changes.incomplete = True
             stored_progress = connector_mailbox.encode(binding, changes.cursor)
         elif is_connector:

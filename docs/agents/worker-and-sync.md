@@ -76,8 +76,10 @@ request, bound in a query or stored:
 - Graph: the message id of a delta entry, a removal included (`sync_graph._delta`).
 - IMAP: a token of the UID search answer that is no UID (`sync_imap._fetch`).
 - Studio connector: the thread id of a listed thread and the message id of a listed member, both
-  before the thread is read in full (`_thread_page`; the member list then counts as unknown), and
-  the message id of a member in a thread answer (`_indexed_message`).
+  before the thread is read in full (`_thread_page`; the member list then counts as unknown), the
+  thread id of a full thread answer (`_thread_messages`: an answer that does not name its thread
+  by a usable id, a missing one included, gives no members), and the message id of a member in a
+  thread answer (`_indexed_message`).
 
 One rule applies to the page such an entry was on (`SyncChanges.incomplete`, applied in
 `sync._sync_account` and `sync._apply_page`). The left-out entry may have named any stored mail,
@@ -102,15 +104,29 @@ Two connector cases follow from the same rule. A search for unread threads that 
 marks no stored mail read: it names its unread threads and proves nothing about the others. And a
 verified poll that falls back to its checkpoint after a throttled read publishes that checkpoint
 as an incomplete page when any answer of the poll left an entry out, also an answer read after
-the checkpoint was taken (`sync_connector.noting_left_out`).
+the checkpoint was taken.
 
-The flag also outlives a restart inside one poll. A Gmail history page or a Graph delta page that
-left an entry out, followed by a 404 or a reset request, keeps the rebuild that starts over
-incomplete: it deletes nothing and the cursor stays. And an incomplete first poll of an inbox-only
-connector saves no scan position at all, so the next poll is a first import again. The same holds
-for the historical scan of a connector import: when it left an entry out and its continuation is
-then refused, the scan that starts over (400, 410) or is deferred (any other failure) leaves the
-poll incomplete (`sync_connector.fetch_changes`).
+A poll can drop the page it was building and build another, and the page built last then knows
+neither the entry an earlier answer left out nor the mail that answer held. One record per poll
+(`sync_types.PollRecord`) therefore holds both, the flag and the usable mail already read, and
+hands them to the page that is published (`PollRecord.settle`): that page is incomplete, and it
+also stores the mail an earlier answer held, even when the restarted read does not return it. The
+page's own row wins, and a mail it saw leave the inbox stays out. A poll without a left-out entry
+is not changed by the record: a page built after a restart stands for itself. The record is
+carried through every such step:
+
+- Gmail: a history page followed by a 404. The rebuild that starts over deletes nothing, keeps
+  the cursor, and also reads the mail the history pages named.
+- Graph: a delta page followed by a reset request. The round that starts over keeps the cursor,
+  moves nothing out, and also stores the mail the first round read.
+- Studio connector: the historical scan of an import whose continuation is refused, whether it
+  starts over (400, 410) or is deferred (any other failure, `sync_connector.fetch_changes`), and
+  the fallback of a verified poll to its checkpoint (`sync._sync_account`, where the mail read
+  after the checkpoint passes the checkpoint's own checks again, without a point read).
+- IMAP: one search answer builds one page, with no restart or fallback in between.
+
+An incomplete first poll of an inbox-only connector saves no scan position at all, so the next
+poll is a first import again.
 
 One unusable entry never discards what the answer says about usable ones. A connector listing
 that names a member without a usable ID still gives the labels of its other members, each for

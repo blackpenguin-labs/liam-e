@@ -25,7 +25,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollRecord, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
 
 
 logger = logging.getLogger(__name__)
@@ -46,34 +46,42 @@ def _parsing_for(changes: SyncChanges):
         _page.reset(token)
 
 
-# Whether any answer of the running poll left an entry out (`noting_left_out`). Unlike the page,
-# this outlives a read that fails after the entry was seen.
-_poll: ContextVar[list[bool] | None] = ContextVar("connector_sync_poll", default=None)
+# The record of the running poll (`recording`): whether an answer left an entry out, and the
+# inbox mail already read. Unlike the page, it outlives a read that fails or starts over after
+# the entry was seen.
+_poll: ContextVar[PollRecord | None] = ContextVar("connector_sync_poll", default=None)
 
 
 @contextmanager
-def noting_left_out(seen: list[bool]):
-    """Collect in ``seen`` whether a connector answer parsed inside left an entry out, also when
-    the read that parsed it fails afterwards and returns no page. It stays empty until one does.
-    Inside another such block, the outer one learns of the entry as well."""
+def recording(record: PollRecord):
+    """Collect in ``record`` what the connector answers parsed inside give, also when the read
+    that parsed them fails afterwards, or starts over, and returns no page with them. Inside
+    another such block, the outer record takes over what this one collected."""
     outer = _poll.get()
-    token = _poll.set(seen)
+    token = _poll.set(record)
     try:
-        yield seen
+        yield record
     finally:
         _poll.reset(token)
-        if seen and outer is not None:
-            outer.append(True)
+        if outer is not None:
+            outer.absorb(record)
 
 
 def _left_out() -> None:
     """An entry of the answer being parsed was left out because its ID cannot be used: the page it
-    is parsed for is incomplete (`SyncChanges.incomplete`)."""
+    is parsed for is incomplete (`SyncChanges.incomplete`), and so is the poll."""
     if (changes := _page.get()) is not None:
         changes.incomplete = True
-    if (seen := _poll.get()) is not None:
-        seen.append(True)
+    if (record := _poll.get()) is not None:
+        record.left_out()
     logger.warning("Connector answer: entry skipped, no usable provider ID")
+
+
+def _inbox_mail(changes: SyncChanges, parsed: dict) -> None:
+    """A mail an answer places in the inbox: on the page being built and in the poll's record."""
+    changes.upserts.append(parsed)
+    if (record := _poll.get()) is not None:
+        record.read(parsed)
 
 
 async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
@@ -154,15 +162,16 @@ async def fetch_changes(
         checkpoint.cursor = "initial:" + json.dumps([current.cursor, previous_token])
         await before_history(checkpoint)
     # The historical read may start over after an expired continuation, or fail and be deferred.
-    # An entry it left out before that keeps the poll incomplete either way.
-    left_out: list[bool] = []
+    # Its record keeps what it read before that: an entry it left out keeps the poll incomplete
+    # either way, and the inbox mail it read is stored with this page.
+    scanned = PollRecord()
     try:
-        with noting_left_out(left_out):
+        with recording(scanned):
             history = await _history_page(account, cursor, limit, max_body_chars)
     except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
         if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
             raise
-        current.incomplete = current.incomplete or bool(left_out)
+        current.initial_history_uids.update(scanned.settle(current))
         # Keep this exact historical page for retry. The caller still verifies the mailbox
         # identity after this return and fences publication of the independent delta.
         logger.warning("Connector history page deferred: %s", type(error).__name__)
@@ -173,7 +182,7 @@ async def fetch_changes(
     current.initial_deferred_threads.update(history.deferred_threads)
     current.initial_deferred_threads.update(history.restored_members)
     merge_observations(current, history)
-    current.incomplete = current.incomplete or bool(left_out)
+    current.initial_history_uids.update(scanned.settle(current))
     if history.cursor.startswith("initial:"):
         _, token = json.loads(history.cursor.removeprefix("initial:"))
         current.cursor = "initial:" + json.dumps([current.cursor, token])
@@ -224,7 +233,15 @@ async def _thread_messages(provider: str, thread_id: str):
         return [] if error.response.status_code == 404 else None
     except (ValueError, TypeError, httpx.TransportError):
         return None
-    if not isinstance(thread, dict) or thread.get("id", thread_id) != thread_id:
+    if not isinstance(thread, dict):
+        return None
+    if not usable_id(thread.get("id")):
+        # The answer does not say which thread it holds (no ID, an empty one, no text, or text
+        # the database refuses): its members are not taken for those of the thread asked for,
+        # and the poll is incomplete.
+        _left_out()
+        return None
+    if thread["id"] != thread_id:
         return None
     messages = thread.get("messages")
     return messages if isinstance(messages, list) else None
@@ -430,7 +447,7 @@ async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str,
                         changes.deferred_threads.append(thread_id)
                         changes.unconfirmed_uids.add(uid)
                     elif belongs and uid not in seen:
-                        changes.upserts.append(parsed)
+                        _inbox_mail(changes, parsed)
                         seen.add(uid)
                     elif not belongs:
                         changes.moved_from_inbox(uid, json.loads(parsed["labels_json"] or "[]"))
@@ -642,7 +659,7 @@ async def _retry_threads(account: MailAccount, recovered: SyncChanges, thread_id
                 recovered.unconfirmed_uids.add(uid)
                 pending = True
             elif in_inbox:
-                recovered.upserts.append(parsed)
+                _inbox_mail(recovered, parsed)
             else:
                 recovered.moved_from_inbox(uid, json.loads(parsed["labels_json"] or "[]"))
         if pending:
@@ -667,7 +684,7 @@ async def _retry_threads(account: MailAccount, recovered: SyncChanges, thread_id
                 recovered.deferred_threads.append(thread_id)
             elif inbox_labels(labels):
                 parsed.update(_label_fields(labels))
-                recovered.upserts.append(parsed)
+                _inbox_mail(recovered, parsed)
             else:
                 recovered.moved_from_inbox(uid, labels)
 

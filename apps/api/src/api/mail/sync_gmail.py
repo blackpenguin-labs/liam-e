@@ -13,7 +13,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollRecord, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +23,10 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}"}
     changes = SyncChanges(cursor=cursor)
+    # One record for the whole poll: it outlives the history pages a rebuild starts over from.
+    poll = PollRecord()
     async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:
-        ids: set[str] = set()
+        ids = poll.named
         deleted: set[str] = set()
         rebuild = not cursor
         if cursor:
@@ -42,11 +44,11 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 changes.cursor = page.get("historyId", changes.cursor)
                 for event in page.get("history") or []:
                     if not isinstance(event, dict):
-                        _usable(None, changes)
+                        _usable(None, poll)
                         continue
                     for kind in ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"):
                         for entry in event.get(kind) or []:
-                            if _usable(uid := _field(entry, "message", "id"), changes):
+                            if _usable(uid := _field(entry, "message", "id"), poll):
                                 ids.add(uid)
                                 if kind == "messagesDeleted":
                                     deleted.add(uid)
@@ -58,11 +60,13 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                     changes.cursor = str(history[-1]["id"])
                     break
         if rebuild:
+            # An entry a history page left out keeps the rebuild incomplete: its listing proves no
+            # stored mail gone, and the cursor stays. The mail those pages named is still read
+            # below, also when the listing does not reach it.
+            earlier = ids - deleted if poll.incomplete else set()
             ids.clear()
             deleted.clear()
-            # An entry a history page left out keeps the rebuild incomplete: its listing proves no
-            # stored mail gone, and the cursor stays.
-            changes = SyncChanges(full_rebuild=True, incomplete=changes.incomplete)
+            changes = SyncChanges(full_rebuild=True)
             profile = await client.get("/profile", headers=headers)
             profile.raise_for_status()
             changes.cursor = profile.json().get("historyId", "")
@@ -74,10 +78,11 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 response = await client.get("/messages", params=params, headers=headers)
                 response.raise_for_status()
                 page = response.json()
-                ids.update(uid for ref in page.get("messages") or [] if _usable(uid := _field(ref, "id"), changes))
+                ids.update(uid for ref in page.get("messages") or [] if _usable(uid := _field(ref, "id"), poll))
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
+            ids.update(earlier)
         # A deletion is final: asking for those mails would only spend the per-minute quota.
         changes.moved_out.extend(deleted)
         changes.deleted = deleted
@@ -88,7 +93,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 continue
             response.raise_for_status()
             message = response.json()
-            if not _usable(_field(message, "id"), changes):
+            if not _usable(_field(message, "id"), poll):
                 # The answer names its mail by an ID no request or row can carry: nothing is asked
                 # for under it, and its labels move no stored mail.
                 continue
@@ -98,6 +103,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 changes.moved_from_inbox(uid, labels)
                 continue
             changes.upserts.append(parse_message(message, max_body_chars=max_body_chars))
+    poll.settle(changes)
     return changes
 
 
@@ -108,16 +114,16 @@ def _field(entry: object, *path: str) -> object:
     return entry
 
 
-def _usable(uid: object, changes: SyncChanges) -> bool:
+def _usable(uid: object, poll: PollRecord) -> bool:
     """Whether the message ID of an entry (of a history page, of the inbox listing, or the full
     message answer) can be put into a request and bound in a query (`usable_id`).
 
     An entry without such an ID (missing, empty, no text, or text the database refuses) is left
-    out here, before the ID is asked for, looked up or taken for a deletion, and makes the page
-    incomplete (`SyncChanges.incomplete`)."""
+    out here, before the ID is asked for, looked up or taken for a deletion, and makes the poll
+    incomplete (`PollRecord`)."""
     if usable_id(uid):
         return True
-    changes.incomplete = True
+    poll.left_out()
     logger.warning("Gmail poll: entry skipped, no usable message ID")
     return False
 

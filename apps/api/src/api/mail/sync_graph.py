@@ -16,7 +16,7 @@ from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
+from api.mail.sync_types import HistoryPage, HistoryRequest, PollRecord, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -65,14 +65,7 @@ class _InboxCheck:
 
 
 class _ResetRequired(Exception):
-    """Graph asks for a full synchronization: the stored link cannot be continued.
-
-    ``incomplete`` says whether a page read before the request left an entry out; the round that
-    starts over is then incomplete as well (`SyncChanges.incomplete`)."""
-
-    def __init__(self, incomplete: bool = False) -> None:
-        super().__init__()
-        self.incomplete = incomplete
+    """Graph asks for a full synchronization: the stored link cannot be continued."""
 
 
 def _reset_requested(response: httpx.Response) -> bool:
@@ -92,17 +85,20 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}", "Prefer": f"odata.maxpagesize={max(1, limit)}"}
     pending, link = _split_cursor(cursor)
+    # One record for the whole poll: it outlives the round a reset request ends, so the round
+    # that starts over keeps an entry the first one left out and the mail the first one read.
+    poll = PollRecord()
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
-            changes = await _delta(client, headers, link, limit=limit, max_body_chars=max_body_chars)
-        except _ResetRequired as reset:
+            changes = await _delta(client, headers, link, poll, limit=limit, max_body_chars=max_body_chars)
+        except _ResetRequired:
             if not link:
                 raise ValueError("Graph refused a fresh delta enumeration") from None
             # Start over without dropping stored mail; the inbox check below finds what already left.
-            changes = await _delta(client, headers, "", limit=limit, max_body_chars=max_body_chars)
+            changes = await _delta(client, headers, "", poll, limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
-            changes.incomplete = changes.incomplete or reset.incomplete
             pending = _InboxCheck()
+        poll.settle(changes)
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
         if pending is not None and not changes.initial_pending:
@@ -189,7 +185,7 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
     return _InboxCheck(stuck) if any(uid not in answers for uid in batch[first + 1:]) else done
 
 
-async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, *, limit: int, max_body_chars: int) -> SyncChanges:
+async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, poll: PollRecord, *, limit: int, max_body_chars: int) -> SyncChanges:
     changes = SyncChanges(cursor=cursor, full_rebuild=not cursor)
     url = cursor or _DELTA_START
     params = None if cursor else {"$top": str(limit), "$select": _DELTA_SELECT}
@@ -199,22 +195,24 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
             raise ValueError("Invalid Graph delta URL")
         response = await client.get(url, params=params, headers=headers, follow_redirects=False)
         if _reset_requested(response):
-            raise _ResetRequired(changes.incomplete)
+            raise _ResetRequired()
         response.raise_for_status()
         page = response.json()
         for item in page.get("value", []):
             if not (isinstance(item, dict) and usable_id(item.get("id"))):
                 # An ID that no request or query can carry: the entry is left out before the ID
-                # is asked for, looked up or taken for a removal, and the page is incomplete.
-                changes.incomplete = True
+                # is asked for, looked up or taken for a removal, and the poll is incomplete.
+                poll.left_out()
                 logger.warning("Graph poll: listed entry skipped, no usable message ID")
                 continue
             if "@removed" in item:
                 latest[item["id"]] = None
+                poll.gone(item["id"])
             else:
                 if item.get("hasAttachments"):
                     item["attachments"] = await fetch_attachments(client, item["id"], headers)
                 latest[item["id"]] = parse_message(item, folder="INBOX", max_body_chars=max_body_chars)
+                poll.read(latest[item["id"]])
         url = page.get("@odata.nextLink", "")
         params = None
         if url and len(latest) >= limit:
