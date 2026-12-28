@@ -67,6 +67,17 @@ JSON_SCHEMA_FORMAT = {"type": "json_schema", "json_schema": {"name": "json_objec
 _JSON_SCHEMA_ONLY: set[tuple[str, str]] = set()
 
 
+def _schema_shape(schema: dict[str, Any]) -> dict[str, Any]:
+    """Keep the object and array structure for servers with a limited schema grammar."""
+    shape = {key: schema[key] for key in ("type", "required", "$ref") if key in schema}
+    for key in ("properties", "$defs"):
+        if key in schema:
+            shape[key] = {name: _schema_shape(child) for name, child in schema[key].items()}
+    if "items" in schema:
+        shape["items"] = _schema_shape(schema["items"])
+    return shape
+
+
 # Loggers of the HTTP stack whose records can carry headers. A filter on a parent logger does not
 # see its children's records, so each one gets its own.
 _TRANSPORT_LOGGERS = ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy",
@@ -222,10 +233,11 @@ class OpenAICompatibleProvider:
                        max_tokens: int | None = None,
                        resend_allowed: Callable[[], Awaitable[bool]] | None = None,
                        json_schema: dict[str, Any] | None = None, thinking_budget: int | None = None) -> Any:
-        """One completion. With ``json_object``, a 400 for the JSON format sends the same request once
-        more in the other format, but only when ``resend_allowed`` is given and still returns True:
-        the request carries the caller's data (a mail, a message), so the caller re-checks its grant
-        before it leaves a second time. Without it, the 400 is raised."""
+        """Try each supported JSON format at most once after a format rejection.
+
+        Strict requests try the constrained schema before ordinary format negotiation.
+        The caller must recheck the grant before every resend of the caller's data.
+        """
         body: dict[str, Any] = {"model": model, "messages": messages}
         if max_tokens is not None:
             body[self.token_limit_field] = max_tokens
@@ -239,11 +251,13 @@ class OpenAICompatibleProvider:
             raise ChatProviderHTTPError(response.status_code)
         try:
             choice = response.json()["choices"][0]
-            content, finish_reason = choice["message"]["content"], choice.get("finish_reason")
+            # Reasoning can exhaust the output budget before the server creates any content.
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "length":
+                raise ChatCompletionTruncated("Completion finished unsuccessfully")
+            content = choice["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise ChatProviderResponseError("Unreadable chat completion") from None
-        if finish_reason == "length":
-            raise ChatCompletionTruncated("Completion finished unsuccessfully")
         if finish_reason not in SUCCESSFUL_FINISH_REASONS:
             raise ChatProviderResponseError("Completion finished unsuccessfully")
         return content
@@ -256,23 +270,26 @@ class OpenAICompatibleProvider:
                 return await client.post(self.url, json=body, headers=headers)
             schema_format = {"type": "json_schema", "json_schema": json_schema} if json_schema else JSON_SCHEMA_FORMAT
             key = (self.url, model)
-            # A bounded, strict generation should not depend on format negotiation by an
-            # unrelated call to this model. Never teach the shared cache from this override.
-            if json_schema and json_schema.get("strict"):
+            # A strict request goes first regardless of the cache. Fall back to the usual
+            # two formats without teaching other callers from this request's override.
+            strict = bool(json_schema and json_schema.get("strict"))
+            rejected = (400, 422) if strict else (400,)
+            if strict and json_schema:
                 body["response_format"] = schema_format
                 response = await client.post(self.url, json=body, headers=headers)
-                if response.status_code in (400, 422) and resend_allowed is not None and await resend_allowed():
-                    body.pop("thinking_budget", None)
-                    body["response_format"] = JSON_OBJECT_FORMAT
-                    response = await client.post(self.url, json=body, headers=headers)
-                return response
+                if response.status_code not in rejected or resend_allowed is None or not await resend_allowed():
+                    return response
+                body.pop("thinking_budget", None)
+                relaxed = {"name": json_schema["name"], "schema": _schema_shape(json_schema["schema"])}
+                schema_format = {"type": "json_schema", "json_schema": relaxed}
+
             schema_first = key in _JSON_SCHEMA_ONLY
             body["response_format"] = schema_format if schema_first else JSON_OBJECT_FORMAT
             response = await client.post(self.url, json=body, headers=headers)
-            if response.status_code == 400 and resend_allowed is not None and await resend_allowed():
+            if response.status_code in rejected and resend_allowed is not None and await resend_allowed():
                 body["response_format"] = JSON_OBJECT_FORMAT if schema_first else schema_format
                 response = await client.post(self.url, json=body, headers=headers)
-                if response.status_code < 400:
+                if not strict and response.status_code < 400:
                     if schema_first:
                         _JSON_SCHEMA_ONLY.discard(key)
                     else:

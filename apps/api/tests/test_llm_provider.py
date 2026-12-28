@@ -3569,3 +3569,58 @@ async def test_truncated_mistral_completion_keeps_the_native_request_format(reas
     client.chat.complete_async.assert_awaited_once_with(
         model='test', messages=[], max_tokens=2200, response_format={'type': 'json_object'},
     )
+
+
+@pytest.mark.parametrize('message', [{'role': 'assistant'}, None])
+async def test_truncation_precedes_missing_content(server, message):
+    from api.llm.base import ChatCompletionTruncated
+
+    answer = completion('{}')
+    answer['choices'][0].update(message=message, finish_reason='length')
+    server.answers.append(answer)
+    with pytest.raises(ChatCompletionTruncated):
+        await provider().complete(model='auto', messages=[])
+
+
+@pytest.mark.parametrize('known', [False, True])
+async def test_strict_fallback_preserves_shape_on_schema_only_servers(server, fresh_json_mode, known):
+    from api.llm import openai_compatible
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    p = provider()
+    key = (p.url, 'auto')
+    if known:
+        openai_compatible._JSON_SCHEMA_ONLY.add(key)
+    server.answers.extend([422, completion('{}')] if known else [400, 422, completion('{}')])
+    guard = AsyncMock(return_value=True)
+    strict = _suggestions_schema()
+    assert await p.complete(model='auto', messages=[], json_object=True, json_schema=strict,
+                            thinking_budget=128, max_tokens=2200, resend_allowed=guard) == '{}'
+    assert guard.await_count == (1 if known else 2)
+    assert len(server.requests) == guard.await_count + 1
+    assert server.bodies[0]['response_format']['json_schema'] == strict == _suggestions_schema()
+    if not known:
+        assert server.bodies[1]['response_format'] == {'type': 'json_object'}
+    last = server.bodies[-1]['response_format']
+    assert last['type'] == 'json_schema' and 'strict' not in last['json_schema']
+    schema = last['json_schema']['schema']
+    assert set(schema['required']) == {'skills', 'routines'}
+    assert 'allowed_tools' in schema['$defs']['_SchemaSkill']['properties']
+    assert 'pattern' not in json.dumps(schema) and 'maxItems' not in json.dumps(schema)
+    assert all(b['max_tokens'] == 2200 and 'thinking_budget' not in b for b in server.bodies[1:])
+    assert (key in openai_compatible._JSON_SCHEMA_ONLY) is known
+
+
+@pytest.mark.parametrize(('second', 'granted', 'requests'), [(422, False, 2), (403, True, 2), (400, True, 3)])
+async def test_strict_fallback_stops_on_revocation_access_error_or_exhaustion(
+    server, fresh_json_mode, second, granted, requests,
+):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    server.answers.extend([400, second, 400])
+    guard = AsyncMock(side_effect=[True, granted])
+    with pytest.raises(ChatProviderHTTPError):
+        await provider().complete(model='auto', messages=[], json_object=True, json_schema=_suggestions_schema(),
+                                  thinking_budget=128, max_tokens=2200, resend_allowed=guard)
+    assert len(server.requests) == requests
+    assert guard.await_count == (1 if second == 403 else 2)

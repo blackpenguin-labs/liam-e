@@ -673,6 +673,8 @@ def test_success_logs_only_suggestion_counts_by_drop_reason(client, model, caplo
         assert response.status_code == 200
         assert len(response.json()["skills"]) == setup_suggestions.MAX_SKILLS
         assert len(response.json()["routines"]) == setup_suggestions.MAX_ROUTINES
+        assert response.json()["skipped_skills"] == 4
+        assert response.json()["skipped_routines"] == 5
 
     assert [message for name, _, message in caplog.record_tuples if name == setup_suggestions.__name__] == [
         "Setup skills and routines analysis completed: "

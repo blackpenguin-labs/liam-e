@@ -278,7 +278,7 @@ class _SchemaRoutine(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(max_length=routine_service.MAX_NAME)
     prompt: str = Field(max_length=480)
-    time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    time: str = Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
     rrule: str = Field(max_length=200)
 
 

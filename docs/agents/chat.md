@@ -169,8 +169,10 @@ output tokens and 30 seconds. On the OpenAI-compatible path it requests a strict
 The optional `thinking_budget` of 128 is specific to this request. It is omitted with explicit
 thinking-off settings or the `max_completion_tokens` dialect. The native Mistral request continues
 to use JSON object mode. If the server refuses the strict request (400 or 422), the adapter may
-retry once with JSON object mode and without the budget, after rechecking the recipient and chat
-grant. This negotiation leaves the normal JSON format cache alone.
+try JSON object mode and a simplified schema once each without the budget. A known schema-only
+server gets the simplified schema first. Only a further 400 or 422 permits the other format.
+Each retry requires a fresh check of the recipient and chat grant. All attempts share the
+30-second deadline and leave the normal JSON format cache unchanged.
 
 The prompt and schema list each skill's tools before the workflow step. The server still checks
 every tool and rejects any step that references a tool outside the skill's selection. Tool lists

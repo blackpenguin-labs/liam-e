@@ -74,6 +74,6 @@ class ChatProvider(Protocol):
         A strict schema requests schema-first JSON. ``thinking_budget`` limits reasoning on servers
         supporting that extension. Neither option changes the defaults of other completions.
 
-        ``resend_allowed`` re-checks the caller's grant before a provider sends the same data a second
-        time (the OpenAI-compatible JSON-format fallback); a provider that never resends ignores it."""
+        ``resend_allowed`` re-checks the caller's grant before every JSON-format retry.
+        A provider that never resends ignores it."""
         ...
