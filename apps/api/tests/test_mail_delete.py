@@ -14,7 +14,7 @@ import threading
 from contextlib import suppress
 from datetime import date
 from time import time
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import DEFAULT, AsyncMock, Mock, call
 
 import httpx
 import pytest
@@ -24,8 +24,8 @@ from db.models.mail_message import MailMessage
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from api.mail import action_backends as backends, connectors, crypto, proposals, provider_folders, providers, service, transport
-from api.mail.actions import ActionFailedError, ActionUnsupportedError, apply_delete
+from api.mail import action_backends as backends, action_capabilities, connectors, crypto, netguard, proposals, provider_folders, providers, service, transport
+from api.mail.actions import ActionDeleteUnconfirmedError, ActionFailedError, ActionUnsupportedError, apply_delete
 from api.mail.seed_ids import seed_id
 from api.routers.api.v1.chat.proposals import router
 from test_chat_proposals import store  # noqa: F401
@@ -68,7 +68,8 @@ def imap(monkeypatch):
     return connection
 
 
-def http_router(monkeypatch, *, message_json=None, trash_folder_id="trash-folder-id", status=200, delete_status=204):
+def http_router(monkeypatch, *, message_json=None, trash_folder_id="trash-folder-id", status=200,
+                delete_status=204, graph_delete_status=204, connect_error=False):
     """A provider fake that answers the live trash read as configured and records every call."""
     calls = []
 
@@ -84,7 +85,15 @@ def http_router(monkeypatch, *, message_json=None, trash_folder_id="trash-folder
         if request.method == "GET" and request.url.path.endswith("/mailFolders/deleteditems"):
             return httpx.Response(200, json={"id": trash_folder_id})
         if request.method == "DELETE":
+            if connect_error:
+                raise httpx.ConnectError("Connection refused", request=request)
+            if delete_status is None:
+                raise httpx.ReadError("Response lost", request=request)
             return httpx.Response(delete_status)
+        if request.method == "POST" and request.url.path.endswith("/permanentDelete"):
+            if graph_delete_status is None:
+                raise httpx.ReadError("Response lost", request=request)
+            return httpx.Response(graph_delete_status)
         return httpx.Response(status, json={})
 
     client = httpx.AsyncClient
@@ -177,7 +186,7 @@ def _trash_search(confirm=b""):
             return ("OK", [])
         if "HEADER" in args:
             return ("OK", [b"12"])
-        return ("OK", [confirm])
+        return ("OK", [b"" if "DELETED" in args else confirm])
     return uid_command
 
 
@@ -220,7 +229,7 @@ async def test_imap_delete_permanently_refuses_a_changed_uidvalidity(imap):
 
 async def test_imap_delete_permanently_requires_the_confirm_search(imap):
     imap.uid.side_effect = _trash_search(confirm=b"12")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ActionDeleteUnconfirmedError):
         await backends.backend_for(account()).delete_permanently(message(folder="TRASH", provider_uid="7:12"))
 
 
@@ -407,7 +416,10 @@ class FakeImapServer:
 
     def __init__(self, *, preauth_caps="IMAP4rev1", login_caps="IMAP4rev1 UIDPLUS",
                  caps="IMAP4rev1 UIDPLUS", list_lines=(), return_lines=None, xlist_lines=None,
-                 capability_refused=False, capability_silent=False, return_refused=False, xlist_refused=False):
+                 capability_refused=False, capability_silent=False, return_refused=False, xlist_refused=False,
+                 expunge_refusal=None, refuse_rollback=False, lost_searches=0, already_deleted=False,
+                 lose_expunge_reply=False, recheck_generation=7, store_refusal=None,
+                 lose_store_reply=False, message_id_matches=True, lose_rollback=None):
         self.preauth_caps = preauth_caps.encode()
         self.login_caps = login_caps.encode()
         self.caps = caps.encode()
@@ -419,6 +431,18 @@ class FakeImapServer:
         self.return_refused = return_refused
         self.xlist_refused = xlist_refused
         self.authed = False
+        self.store_refusal = store_refusal
+        self.expunge_refusal = expunge_refusal
+        self.refuse_rollback = refuse_rollback
+        self.lose_rollback = lose_rollback
+        self.lost_searches = lost_searches
+        self.lose_expunge_reply = lose_expunge_reply
+        self.lose_store_reply = lose_store_reply
+        self.message_id_matches = message_id_matches
+        self.recheck_generation = recheck_generation
+        self.selected_once = False
+        self.deleted_flag = already_deleted
+        self.present = True
         self.commands = []
         self._socket = socket.socket()
         self._socket.bind(("127.0.0.1", 0))
@@ -428,11 +452,18 @@ class FakeImapServer:
         self._thread.start()
 
     def _serve(self):
-        connection, _ = self._socket.accept()
+        while True:
+            try:
+                connection, _ = self._socket.accept()
+            except OSError:
+                return
+            self.authed = False
+            self._serve_connection(connection)
+
+    def _serve_connection(self, connection):
         try:
             connection.sendall(b"* OK [CAPABILITY " + self.preauth_caps + b"] fake IMAP4rev1 ready\r\n")
-            reader = connection.makefile("rb")
-            for raw in reader:
+            for raw in connection.makefile("rb"):
                 line = raw.decode("ascii", "replace").rstrip("\r\n")
                 if line:
                     self.commands.append(line)
@@ -472,19 +503,48 @@ class FakeImapServer:
             if self.xlist_refused:
                 return [tagged + b" NO XLIST is not supported"]
             return [b"* XLIST " + line for line in self.xlist_lines] + [tagged + b" OK XLIST completed"]
-        if name == "SELECT":
+        if name in {"SELECT", "EXAMINE"}:
+            generation = self.recheck_generation if self.selected_once else 7
+            self.selected_once = True
+            mode = b"READ-ONLY" if name == "EXAMINE" else b"READ-WRITE"
             return [b"* 1 EXISTS", b"* 0 RECENT", b"* FLAGS (\\Answered \\Deleted)",
-                    b"* OK [UIDVALIDITY 7] uidvalidity", b"* OK [PERMANENTFLAGS (\\Deleted)] flags",
-                    tagged + b" OK [READ-WRITE] SELECT completed"]
+                    b"* OK [UIDVALIDITY %d] uidvalidity" % generation,
+                    b"* OK [PERMANENTFLAGS (\\Deleted)] flags",
+                    tagged + b" OK [" + mode + b"] completed"]
         if name == "UID":
             subcommand = argument.split(" ", 1)[0].upper()
             if subcommand == "SEARCH":
-                if "HEADER" in argument.upper():
-                    return [b"* SEARCH 12", tagged + b" OK SEARCH completed"]
-                return [b"* SEARCH", tagged + b" OK SEARCH completed"]
+                if not self.present and self.lost_searches:
+                    self.lost_searches -= 1
+                    return [b"* BYE verification connection lost"]
+                criteria = argument.upper().split()
+                matches = (
+                    self.present
+                    and ("DELETED" not in criteria or self.deleted_flag)
+                    and ("UNDELETED" not in criteria or not self.deleted_flag)
+                    and ("HEADER" not in criteria or self.message_id_matches)
+                )
+                return [b"* SEARCH 12" if matches else b"* SEARCH", tagged + b" OK SEARCH completed"]
             if subcommand == "STORE":
-                return [b"* 1 FETCH (FLAGS (\\Deleted))", tagged + b" OK STORE completed"]
+                if self.store_refusal and "+FLAGS" in argument:
+                    return [tagged + b" " + self.store_refusal.encode() + b" STORE refused"]
+                if self.refuse_rollback and "-FLAGS" in argument:
+                    return [tagged + b" NO STORE refused"]
+                if "-FLAGS" in argument and self.lose_rollback:
+                    if self.lose_rollback == "reply":
+                        self.deleted_flag = False
+                    self.lose_rollback = None
+                    return [b"* BYE rollback connection lost"]
+                self.deleted_flag = "+FLAGS" in argument
+                if self.deleted_flag and self.lose_store_reply:
+                    return [b"* BYE store connection lost"]
+                return [tagged + b" OK STORE completed"]
             if subcommand == "EXPUNGE":
+                if self.expunge_refusal:
+                    return [tagged + b" " + self.expunge_refusal.encode() + b" EXPUNGE refused"]
+                self.present = False
+                if self.lose_expunge_reply:
+                    return [b"* BYE expunge connection lost"]
                 return [b"* 1 EXPUNGE", tagged + b" OK EXPUNGE completed"]
             return [tagged + b" OK UID completed"]
         if name == "LOGOUT":
@@ -493,7 +553,9 @@ class FakeImapServer:
 
     def close(self):
         with suppress(OSError):
-            self._socket.close()
+            self._socket.shutdown(socket.SHUT_RDWR)
+        self._socket.close()
+        self._thread.join(timeout=1)
 
     def rests(self):
         """The command lines without their tag."""
@@ -604,6 +666,11 @@ async def test_imap_delete_live_refuses_a_failed_capability_refresh(fake_imap, f
     # the benignly named second mailbox.
     [r'(\Trash \HasNoChildren "/" "Trash"', r'(\HasNoChildren) "/" "Papierkorb"'],
     [r'(\Trash) "Trash"', r'(\HasNoChildren) "/" "Papierkorb"'],
+    [r'(Trash) "/" "Bin"', r'(\HasNoChildren) "/" "Papierkorb"'],
+    ['(\\Trash\t\\HasNoChildren) "/" "Bin"'],
+    [r'(\Trash  \HasNoChildren) "/" "Bin"'],
+    [r'( \Trash) "/" "Bin"'],
+    [r'(\Trash ) "/" "Bin"'],
 ])
 async def test_imap_delete_live_refuses_a_malformed_trash_designation(fake_imap, fake_store, via_empty_trash, listing):
     server = fake_imap(caps="IMAP4rev1 UIDPLUS", list_lines=listing)
@@ -863,7 +930,10 @@ async def test_delete_card_confirm_removes_index_rows_end_to_end(store, fake_sto
 
 
 @pytest.mark.parametrize("kind", ["delete", "empty_trash"])
-@pytest.mark.parametrize("outcome", ["deleted", "untrashed", "provider_failure", "unconfirmed", "scope_lost", "scope_lost_on_refresh"])
+@pytest.mark.parametrize("outcome", [
+    "deleted", "untrashed", "read_failure", "delete_refused", "lost_reply", "server_error",
+    "accepted", "timeout_response", "connect_error", "scope_lost", "scope_lost_on_refresh",
+])
 async def test_gmail_trash_proposal_rechecks_grant_and_live_trash_before_removing_index(
     store, fake_store, gmail, monkeypatch, kind, outcome,  # noqa: F811
 ):
@@ -876,7 +946,10 @@ async def test_gmail_trash_proposal_rechecks_grant_and_live_trash_before_removin
     fake_store.messages.update({row.id: row for row in rows})
     monkeypatch.setattr(mail_message, "list_page", AsyncMock(return_value=rows))
     calls = http_router(monkeypatch, message_json={"labelIds": ["INBOX" if outcome == "untrashed" else "TRASH"]},
-                        delete_status={"provider_failure": 500, "unconfirmed": 202}.get(outcome, 204))
+                        status=503 if outcome == "read_failure" else 200,
+                        delete_status={"delete_refused": 403, "lost_reply": None, "server_error": 500,
+                                       "accepted": 202, "timeout_response": 408}.get(outcome, 204),
+                        connect_error=outcome == "connect_error")
     ctx = TurnContext("chat", None, date.today(), account_ids=[gmail.id])
     tool, arguments = (
         ("propose_action", {"kind": "delete", "message_ids": [mail.id]})
@@ -906,16 +979,25 @@ async def test_gmail_trash_proposal_rechecks_grant_and_live_trash_before_removin
         assert calls == [(method, f"/gmail/v1/users/me/messages/{mail.provider_uid}", None)
                          for mail in rows for method in ("GET", "DELETE")]
     else:
-        assert confirmed.proposal_status == "failed" and result.done == 0
+        unconfirmed = outcome in ("lost_reply", "server_error", "accepted", "timeout_response")
+        assert confirmed.proposal_status == ("partial" if unconfirmed else "failed")
+        assert result.done == 0
         assert mail.id in fake_store.messages
         code, methods = {
             "untrashed": ("action_unsupported", ["GET"]),
-            "provider_failure": ("action_failed", ["GET", "DELETE"]),
-            "unconfirmed": ("action_failed", ["GET", "DELETE"]),
+            "read_failure": ("action_failed", ["GET"]),
+            "delete_refused": ("action_failed", ["GET", "DELETE"]),
+            "lost_reply": ("delete_unconfirmed", ["GET", "DELETE"]),
+            "server_error": ("delete_unconfirmed", ["GET", "DELETE"]),
+            "accepted": ("delete_unconfirmed", ["GET", "DELETE"]),
+            "timeout_response": ("delete_unconfirmed", ["GET", "DELETE"]),
+            "connect_error": ("action_failed", ["GET", "DELETE"]),
             "scope_lost": ("provider_action_unsupported", []),
             "scope_lost_on_refresh": ("provider_action_unsupported", []),
         }[outcome]
-        assert [problem.code for problem in result.failed] == [code]
+        assert [(problem.code, problem.outcome) for problem in result.failed] == [
+            (code, "unconfirmed" if unconfirmed else None),
+        ]
         assert calls == [(method, path, None) for method in methods]
 
 
@@ -1064,3 +1146,257 @@ async def test_delete_tools_are_offered_only_where_the_account_supports_delete(s
     assert await offered(gmail.id) == (True, True)
     outlook = await fake_store.create_account(provider="microsoft", auth_type="oauth2", email_address="out@example.org")
     assert await offered(store.id, limited.id, outlook.id) == (True, True)
+
+
+@pytest.mark.parametrize("status", [None, 500, 503], ids=["lost-reply", "500", "503"])
+async def test_graph_delete_card_reports_uncertain_post(store, fake_store, graph, monkeypatch, status):  # noqa: F811
+    calls = http_router(monkeypatch, graph_delete_status=status)
+    fake_store.messages["m"] = message(folder="TRASH")
+    row = await proposals.create_proposal("chat", delete_proposal("m"))
+
+    confirmed = await proposals.confirm(row.id, selected_ids=["m"], acknowledge="delete")
+
+    assert confirmed.proposal_status == "partial"
+    result = proposals.proposal_view(confirmed).result
+    assert result.done == 0
+    assert [(problem.code, problem.outcome) for problem in result.failed] == [
+        ("delete_unconfirmed", "unconfirmed"),
+    ]
+    assert "m" in fake_store.messages
+    assert calls == [("GET", "/v1.0/me/messages/12", None), ("POST", "/v1.0/me/messages/12/permanentDelete", None)]
+
+
+@pytest.mark.parametrize("refusal", ["NO", "BAD"])
+async def test_imap_refused_store_does_not_attempt_expunge(fake_imap, fake_store, refusal):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], store_refusal=refusal)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+
+    with pytest.raises(ActionFailedError) as error:
+        await apply_delete("m")
+
+    assert type(error.value) is ActionFailedError
+    assert "m" in fake_store.messages
+    assert server.present and not server.deleted_flag
+    assert server.destructive() == [r"UID STORE 12 +FLAGS (\Deleted)"]
+
+
+@pytest.mark.parametrize("server_options,restored", [
+    ({}, True),
+    ({"recheck_generation": 8}, False),
+    ({"refuse_rollback": True}, False),
+])
+async def test_imap_rechecks_and_clears_its_flag_after_a_lost_store_reply(
+    fake_imap, fake_store, server_options, restored,
+):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], lose_store_reply=True, **server_options)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+
+    with pytest.raises(ActionFailedError) as error:
+        await apply_delete("m")
+
+    assert type(error.value) is (ActionFailedError if restored else ActionDeleteUnconfirmedError)
+    assert "m" in fake_store.messages
+    assert server.present and server.deleted_flag is (not restored)
+    assert server.rests().count('SELECT "Bin"') == 2
+    expected = [r"UID STORE 12 +FLAGS (\Deleted)"]
+    if "recheck_generation" not in server_options:
+        expected.append(r"UID STORE 12 -FLAGS (\Deleted)")
+    assert server.destructive() == expected
+
+
+@pytest.mark.parametrize("lost, generation, restored, retry", [
+    ("command", 7, True, True),
+    ("reply", 7, True, False),
+    ("command", 8, False, False),
+])
+async def test_imap_recovers_lost_rollback_after_refused_expunge(
+    fake_imap, fake_store, lost, generation, restored, retry,
+):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], expunge_refusal="NO",
+                       lose_rollback=lost, recheck_generation=generation)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+
+    with pytest.raises(ActionFailedError) as error:
+        await apply_delete("m")
+
+    assert type(error.value) is (ActionFailedError if restored else ActionDeleteUnconfirmedError)
+    assert "m" in fake_store.messages
+    assert server.present and server.deleted_flag is (not restored)
+    rollback = r"UID STORE 12 -FLAGS (\Deleted)"
+    assert server.destructive() == [
+        r"UID STORE 12 +FLAGS (\Deleted)", "UID EXPUNGE 12", *([rollback] * (1 + retry)),
+    ]
+
+
+@pytest.mark.parametrize("already_deleted", [False, True])
+@pytest.mark.parametrize("refusal", ["NO", "BAD"])
+async def test_imap_refused_expunge_preserves_original_flag(fake_imap, fake_store, already_deleted, refusal):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], expunge_refusal=refusal, already_deleted=already_deleted)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+
+    with pytest.raises(ActionFailedError) as error:
+        await apply_delete("m")
+
+    assert type(error.value) is ActionFailedError
+    assert "m" in fake_store.messages
+    assert server.present and server.deleted_flag == already_deleted
+    assert server.destructive() == (["UID EXPUNGE 12"] if already_deleted else [
+        r"UID STORE 12 +FLAGS (\Deleted)", "UID EXPUNGE 12", r"UID STORE 12 -FLAGS (\Deleted)",
+    ])
+
+
+@pytest.mark.parametrize("server_options,expected", [
+    ({"lost_searches": 1}, "done"),
+    ({"lose_expunge_reply": True}, "done"),
+    ({"lost_searches": 2}, "partial"),
+    ({"lost_searches": 1, "recheck_generation": 8}, "partial"),
+    ({"expunge_refusal": "NO", "refuse_rollback": True}, "partial"),
+])
+async def test_delete_card_reconciles_imap_before_reporting_result(
+    store, fake_store, fake_imap, server_options, expected,  # noqa: F811
+):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], **server_options)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+    row = await proposals.create_proposal("chat", delete_proposal("m", kind="empty_trash"))
+
+    confirmed = await proposals.confirm(row.id, selected_ids=["m"], acknowledge="empty_trash")
+
+    assert confirmed.proposal_status == expected
+    if server_options.get("refuse_rollback"):
+        assert server.rests().count('SELECT "Bin"') == 2
+        assert server.destructive().count(r"UID STORE 12 -FLAGS (\Deleted)") == 2
+    else:
+        assert 'EXAMINE "Bin"' in server.rests()
+    assert server.destructive().count("UID EXPUNGE 12") == 1
+    result = proposals.proposal_view(confirmed).result
+    if expected == "done":
+        assert result.done == 1 and not result.failed and "m" not in fake_store.messages
+    else:
+        assert result.done == 0 and "m" in fake_store.messages
+        assert [(problem.code, problem.outcome) for problem in result.failed] == [
+            ("delete_unconfirmed", "unconfirmed"),
+        ]
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(row.id, selected_ids=["m"], acknowledge="empty_trash")
+        assert server.destructive().count("UID EXPUNGE 12") == 1
+
+
+@pytest.mark.parametrize("lost_command", ["STORE", "EXPUNGE"])
+@pytest.mark.parametrize("reconnect_error", [
+    netguard.ResolutionFailedError,
+    netguard.BlockedAddressError,
+    transport.MailHostNotAllowedError,
+])
+async def test_delete_card_keeps_imap_outcome_unconfirmed_when_reconnect_fails(
+    store, fake_store, fake_imap, monkeypatch, lost_command, reconnect_error,  # noqa: F811
+):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], lose_store_reply=lost_command == "STORE",
+                       lose_expunge_reply=lost_command == "EXPUNGE")
+    open_imap = Mock(wraps=transport.open_imap, side_effect=[DEFAULT, reconnect_error()])
+    monkeypatch.setattr(transport, "open_imap", open_imap)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+    row = await proposals.create_proposal("chat", delete_proposal("m"))
+
+    confirmed = await proposals.confirm(row.id, selected_ids=["m"], acknowledge="delete")
+
+    assert confirmed.proposal_status == "partial"
+    result = proposals.proposal_view(confirmed).result
+    assert result.done == 0 and "m" in fake_store.messages
+    assert [(problem.code, problem.outcome) for problem in result.failed] == [
+        ("delete_unconfirmed", "unconfirmed"),
+    ]
+    assert open_imap.call_count == 2
+    expected = [r"UID STORE 12 +FLAGS (\Deleted)"]
+    if lost_command == "EXPUNGE":
+        expected.append("UID EXPUNGE 12")
+    assert server.destructive() == expected
+
+
+async def test_new_delete_card_reports_gone_after_an_unconfirmed_imap_expunge(store, fake_store, fake_imap):  # noqa: F811
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], lost_searches=2)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+    row = await proposals.create_proposal("chat", delete_proposal("m"))
+    first = await proposals.confirm(row.id, selected_ids=["m"], acknowledge="delete")
+    assert proposals.proposal_view(first).result.failed[0].code == "delete_unconfirmed"
+    assert "m" in fake_store.messages and not server.present
+    writes = server.destructive()
+    recheck_start = len(server.rests())
+
+    row = await proposals.create_proposal("chat", delete_proposal("m"))
+    second = await proposals.confirm(row.id, selected_ids=["m"], acknowledge="delete")
+
+    result = proposals.proposal_view(second).result
+    assert result.done == 0 and [problem.code for problem in result.failed] == ["item_gone"]
+    assert "UID SEARCH UID 12" in server.rests()[recheck_start:]
+    assert server.destructive() == writes
+
+
+async def test_imap_refuses_a_present_uid_with_a_different_message_id(fake_imap, fake_store):
+    server = fake_imap(list_lines=[r'(\Trash) "/" "Bin"'], message_id_matches=False)
+    fake_store.accounts["a"] = account()
+    fake_store.messages["m"] = message(folder="TRASH", provider_uid="7:12")
+
+    with pytest.raises(ActionFailedError) as error:
+        await apply_delete("m")
+
+    assert type(error.value) is ActionFailedError
+    assert "m" in fake_store.messages and server.present
+    assert server.destructive() == []
+
+
+async def test_delete_keeps_a_concurrently_restored_index_row(fake_store, graph, monkeypatch):
+    original = message(folder="TRASH")
+    restored = original.model_copy(update={"folder": "INBOX", "provider_uid": "restored"})
+    fake_store.messages["m"] = original
+
+    async def delete(self, row):
+        assert row.id == original.id and row.folder == "TRASH"
+        fake_store.messages["m"] = restored
+
+    monkeypatch.setattr(backends.GraphBackend, "delete_permanently", delete)
+    await apply_delete("m")
+    assert fake_store.messages["m"] == restored
+
+
+async def test_old_gmail_delete_card_returns_conflict(store, fake_store, gmail, http, monkeypatch):  # noqa: F811
+    fake_store.messages["m"] = message(folder="TRASH")
+    row = await proposals.create_proposal("chat", delete_proposal("m"))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+
+    response = TestClient(app).post(f"/proposals/{row.id}/confirm",
+                                    json={"selected_ids": ["m"], "acknowledge": "delete"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "provider_action_unsupported"
+    assert "m" in fake_store.messages and not http
+
+
+async def test_gmail_grant_hint_is_cached_and_db_failure_keeps_other_capabilities(monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    monkeypatch.setattr(action_capabilities, "_gmail_grant_hints", action_capabilities.OrderedDict())
+    load = AsyncMock(side_effect=SQLAlchemyError)
+    monkeypatch.setattr(service, "load_credentials", load)
+    gmail_account = account("google", "oauth2")
+
+    capabilities = await action_capabilities.for_account(gmail_account)
+    assert capabilities.move and not capabilities.delete
+    load.side_effect = None
+    load.return_value = {"scope": providers.GMAIL_FULL_MAIL_SCOPE}
+    assert (await action_capabilities.for_account(gmail_account)).delete
+    assert (await action_capabilities.for_account(gmail_account)).delete
+    assert load.await_count == 2
+
+    load.return_value = {}
+    with pytest.raises(HTTPException) as error:
+        await action_capabilities.require_action(gmail_account, "delete")
+    assert error.value.status_code == 409

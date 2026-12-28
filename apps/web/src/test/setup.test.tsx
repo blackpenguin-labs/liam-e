@@ -7,6 +7,18 @@ import { render } from "@testing-library/react";
 describe("test setup", () => {
   const realFetch = globalThis.fetch;
 
+  test("deleting a matchMedia override restores the desktop default", () => {
+    const query = "(min-width: 1440px)";
+    const desktop = window.matchMedia(query);
+    window.matchMedia = () => ({ ...desktop, matches: false });
+    const overridden = window.matchMedia(query).matches;
+    Reflect.deleteProperty(window, "matchMedia");
+
+    expect(overridden).toBe(false);
+    expect(window.matchMedia(query).matches).toBe(true);
+    expect(window.matchMedia("(pointer: coarse)").matches).toBe(false);
+  });
+
   test("a test may stub fetch and leave a tree mounted", () => {
     spyOn(globalThis, "fetch").mockResolvedValue(new Response("stub"));
     render(<p>left mounted</p>);

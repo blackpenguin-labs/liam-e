@@ -80,20 +80,35 @@ Renaming and deleting a provider destination are the same kind of confirmed-only
 destination by name (exact, then case-insensitive) and need the capability flags
 `rename_destination` / `delete_destination`, which the same accounts have as `create_destination`.
 Proposal and confirmation both exclude system folders, even when the card allows deleting mail.
-Graph resolves well-known folder IDs independently of display names. IMAP checks special-use
-attributes and common German and English names after decoding the wire name, including on the
-last `LIST` before the write; these lookups ask for the roles explicitly (`LIST … RETURN
-(SPECIAL-USE)` or `XLIST`), because a plain `LIST` may omit them. A folder that contains a system
+Graph resolves well-known folder IDs independently of display names. IMAP protects INBOX and
+checks special-use attributes, including on the last `LIST` before the write. These lookups ask
+for the roles explicitly (`LIST … RETURN (SPECIAL-USE)` or `XLIST`), because a plain `LIST` may
+omit them. Only a listing with no special-use attributes falls back to common localized names
+at the root or directly under a known namespace, using the delimiter from each mailbox's row.
+An IMAP system folder or its ancestor is reported as `folder_protected`. A folder that contains a system
 folder is excluded too, because renaming or deleting it also changes the folders below it. On
 IMAP what lies above a system mailbox follows the hierarchy delimiter of that mailbox's own
 `LIST` row (`NIL`, in any case, is a flat namespace without parents). When a server lists one
 mailbox in several rows, a role on any of them makes it a system folder, and an ordinary one is
 offered once. On Graph the walk for rename and delete asks for hidden folders as well
 (`includeHiddenFolders=true`), because a well-known folder can be hidden. A hidden folder, and
-any folder below one, only protects its ancestors and is never offered itself. All of this
-assumes well-formed provider answers; answers that leave a folder's place open (a `LIST` row
-that cannot be read with certainty, a missing Graph `childFolderCount`, a well-known folder the
-walk places elsewhere than its own answer) are not refused yet (#587). These restrictions leave
+any folder below one, only protects its ancestors and is never offered itself. Rename and
+delete require a reliable hierarchy. An ambiguous IMAP `LIST` row, invalid Graph folder count,
+incomplete Graph listing or disagreement between a Graph system folder's alias and its
+location in the walk blocks the change. Graph defines `childFolderCount` as the immediate-child
+count and documents `/me/mailFolders?includeHiddenFolders=true` as listing the root's children,
+including hidden and search folders. The walk refuses fewer rows than the count and accepts
+extra rows. Continuations must stay on the Graph origin and in the same folder collection.
+For a child collection, slash-separated and parenthesized OData keys must match the same
+case-sensitive parent ID. The continuation URL is sent as returned.
+[Folder count](https://learn.microsoft.com/en-us/graph/api/resources/mailfolder?view=graph-rest-1.0)
+[Root listing](https://learn.microsoft.com/en-us/graph/api/user-list-mailfolders?view=graph-rest-1.0)
+[OData key syntax](https://learn.microsoft.com/en-us/odata/webapi-8/fundamentals/entity-routing)
+[Graph pagination](https://learn.microsoft.com/en-us/graph/paging)
+
+If a well-known folder is missing from the walk, its parent chain
+must end outside the walked hierarchy and message root before any change can proceed.
+These restrictions leave
 reading, moving and duplicate checks unchanged. Their shared `LIST` reader (`imap_mailboxes`)
 now reads `NIL` in any case and keeps parenthesized extension data out of a mailbox name, so
 the checks before and after `RENAME` and `DELETE` read the same names. Permanent deletion and
@@ -105,15 +120,32 @@ keeps the original name in `name`. An existing destination may be nested (`Proje
 current name is matched as it is, while a new name (`name` on create, `new_name` on rename) stays
 one level, without a hierarchy separator. At confirmation the card's original provider id and name
 must both match the live folder; when the id is gone there is no fallback to another folder that
-happens to carry the name. Renaming never touches the mail inside (Gmail `users.labels.patch`,
+happens to carry the name. IMAP and Graph use `folder_protected` for a matched protected
+folder. Renaming never touches the mail inside (Gmail `users.labels.patch`,
 Graph `PATCH displayName`, IMAP `RENAME`); after an IMAP `RENAME` the indexed `PROVIDER:` folder
-keys are rewritten to the new wire name. Deleting a Gmail label removes only the label and keeps
-the mail; deleting a Graph or IMAP folder is refused while it is not empty (`folder_not_empty` at
+keys are rewritten to the new wire name. If ordinary IMAP LIST mapped the mailbox to the
+app's `ARCHIVE` key, its archive rows also follow the rename. Deleting a Gmail label removes
+only the label and keeps the mail; deleting a Graph or IMAP folder is refused while it is
+not empty (`folder_not_empty` at
 proposal and again at confirmation) unless the card states `deletes_mail: true`, which makes the
 card irreversible. Emptiness must be positively established: an incomplete Graph count answer or an
 IMAP `OK [None]` (no EXISTS count) refuses the deletion as well. IMAP otherwise counts the messages
-with a readonly `SELECT ... EXISTS`. Like creation, rename and delete have deliberately no REST
-route and are never covered by a standing approval.
+with a readonly `SELECT ... EXISTS`. A confirmed Graph deletion removes the folder tree, including
+subfolders and their contents. An IMAP delete targets the selected mailbox and its contents.
+The local cleanup retires the deleted folder keys and their indexed mail, insights, undo records,
+filings and label assignments for that account. It checks Graph descendants by ID so a folder
+moved out of the tree is kept. The confirmation queues the exact keys before contacting the
+provider. A lost reply triggers a read-back, and the worker retries incomplete index cleanup
+after verifying absence. A definite refusal cancels the queued cleanup. Temporary lookup or
+database errors get up to three attempts in all. A permanent error or an original folder that
+still exists ends recovery, with a recorded error code and a log without mail data. The worker
+never issues another delete. If the provider confirmed the delete but index cleanup failed, the card
+reports that the folder was deleted and the picker may still show it until cleanup finishes.
+Recovery uses the recorded folder IDs and the pre-delete cutoff for rows under a deleted
+IMAP mailbox's `ARCHIVE` alias. Local inbox disappearance markers stay in the archive view.
+A missing entry in ordinary folder discovery alone does not establish a delete. Like creation,
+rename and delete have deliberately no REST route
+and are never covered by a standing approval.
 
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 
@@ -212,14 +244,24 @@ message deletable. At confirmation
 `actions.apply_delete` asks the provider (Gmail own-OAuth `DELETE users.messages/{id}`, Graph
 `permanentDelete`, IMAP `\Deleted` plus `UID EXPUNGE`) and only after the provider confirms
 does `mail_message.delete_message` remove the index row with its insight, undo, filing and label
-rows under the same sync fence. Deletion records no `MailAction`, so no undo toast can appear.
+rows under the same sync fence. The index removal matches both the trash folder and provider UID
+under a row lock, so a concurrent restore that changed the indexed identity is preserved.
+Deletion records no `MailAction`, so no undo toast can appear. An empty-trash card covers up to
+10,000 indexed messages. It reports the confirmed count and may leave mail in the provider trash.
+If the Graph deletion POST loses its response or returns a 5xx, the card reports the deletion as
+unconfirmed and keeps the index row. Gmail reports the same outcome if the DELETE loses its
+response, returns 408 or 5xx, or returns an acceptance without confirmation such as 202. A later
+confirmed card first reads the live message. A Gmail 404 reports it as gone without sending DELETE.
 
 Gmail OAuth requests the full mailbox scope (`https://mail.google.com/`). The `delete` capability
 requires that exact scope in the encrypted OAuth grant. Existing accounts can grant it through
 “Sign in again” on the account page. Without the scope, the account keeps its other capabilities,
 the destructive tools offer no card for that account, and a pending card refuses the affected
-items with `provider_action_unsupported`. The backend also checks the scope on the token it will
-use, after any refresh. The Studio connector reports `delete` as unsupported.
+items with `provider_action_unsupported`. If every selected deletion was refused for that reason,
+the confirmation endpoint returns 409 and the result remains in chat history. Capability reads
+cache the Gmail grant verdict for 30 seconds and discard it after a successful sign-in.
+A database error on a cache miss hides only permanent deletion. The backend also checks the scope on
+the token it will use, after any refresh. The Studio connector reports `delete` as unsupported.
 
 IMAP refuses permanent deletion without UIDPLUS — a
 mailbox-wide `EXPUNGE` could also remove another client's deletions — and also refuses a stored
@@ -242,7 +284,20 @@ known trash name is used only on a plain LIST server and only if that mailbox ca
 but non-role attributes (`\HasChildren`, `\HasNoChildren`, `\Marked`, `\Unmarked`,
 `\Noinferiors`, `\Subscribed`): when the server offers SPECIAL-USE or XLIST and marks no
 `\Trash`, the designation may have been removed, and the deletion is refused; any other flag
-refuses too. The move paths keep their own, weaker name fallback.
+refuses too. Attributes need a backslash and a single ASCII space between entries. The move paths
+keep their own, weaker name fallback. If the server refuses the initial `STORE +FLAGS`, deletion
+fails before expunge. If its reply is lost, a fresh session verifies the trash mailbox, its
+UIDVALIDITY and the message identity before clearing the flag this attempt may have added.
+If the message is verified present and unflagged, the action is reported as failed. Otherwise
+its outcome stays unconfirmed. This recovery never issues an expunge. If UID EXPUNGE is refused,
+IMAP removes a deletion flag added by this attempt and verifies the previous flag state.
+When an expunge result cannot be verified in the session, a new read-only session checks the
+same mailbox and UIDVALIDITY. A positive absence check settles the deletion when expunge did not return a
+definitive refusal. If the result still cannot be established, the card reports it as unconfirmed
+and keeps the index row. It does not retry the expunge. If a later confirmed card proves that the
+exact UID is absent in the current trash mailbox with the stored UIDVALIDITY, it reports the mail
+as gone without counting it as a new deletion. A UID that still exists but whose Message-ID does
+not match blocks deletion.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action

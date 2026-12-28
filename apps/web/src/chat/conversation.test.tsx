@@ -101,6 +101,14 @@ test.each([null, 'binding'])('the composer leaves Google Tasks off when unavaila
   expect(requestBody.google_tasks_enabled).toBe(false)
 })
 
+test('a failed Google Tasks status request keeps the saved default on for the first turn', async () => {
+  taskDefault = { ...noTasks, google_tasks_enabled: true }
+  setup()
+  spyOn(sdk, 'googleTasksGet').mockRejectedValue({ detail: { code: 'settings_unavailable' } } as never)
+  await send()
+  expect(requestBody.google_tasks_enabled).toBe(true)
+})
+
 test('a new conversation without a saved default sends no tasks and no Google Tasks', async () => {
   setup()
   await send()

@@ -29,12 +29,15 @@ def test_browser_route_shortens_a_provider_folder_name_above_the_shared_bound(mo
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from db.models.mail_rule import MailRule
+    from api.mail import action_backends, action_capabilities
+    from api.mail.provider_folders import ProviderFolder
+    from api.routers.api.v1.mail import accounts, rules
     from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS
-    from api.routers.api.v1.mail import rules as rules_router
+    from db.models.mail_rule import MailRule
 
     app = FastAPI()
-    app.include_router(rules_router.router, prefix="/rules")
+    app.include_router(rules.router, prefix="/rules")
+    app.include_router(accounts.router, prefix="/accounts")
     client = TestClient(app)
     saved = {}
 
@@ -42,11 +45,23 @@ def test_browser_route_shortens_a_provider_folder_name_above_the_shared_bound(mo
         saved.update(values)
         return MailRule(**values)
 
-    monkeypatch.setattr(rules_router, "_resolve_destination_names", AsyncMock())
-    monkeypatch.setattr(rules_router.mail_rule, "create", fake_create)
-    body = {"name": "Example", "sender_domain": "example.org", "account_id": "a", "provider_folder": "PROVIDER:abc"}
-    too_long = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
-    response = client.post("/rules", json=body | {"provider_folder_name": too_long})
+    long_name = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
+    account = SimpleNamespace(provider="microsoft")
+    backend = SimpleNamespace(list_folders=AsyncMock(return_value=[ProviderFolder(id="abc", name=long_name)]))
+    monkeypatch.setattr(rules.mail_account, "get_account", AsyncMock(return_value=account))
+    monkeypatch.setattr(action_capabilities, "require_action", AsyncMock())
+    monkeypatch.setattr(action_backends, "folder_backend", lambda account: backend)
+    monkeypatch.setattr(accounts.message_access, "stored_provider_folders", AsyncMock(return_value=[]))
+    monkeypatch.setattr(rules.mail_rule, "create", fake_create)
+
+    listing = client.get("/accounts/a/provider-folders")
+    assert listing.status_code == 200
+    [folder] = listing.json()
+    assert folder["name"] == long_name
+    response = client.post("/rules", json={
+        "name": "Example", "sender_domain": "example.org", "account_id": "a",
+        "provider_folder": folder["key"], "provider_folder_name": folder["name"],
+    })
     assert response.status_code == 200
-    assert saved["provider_folder_name"] == "x" * MAX_PROVIDER_DESTINATION_NAME_CHARS
-    assert response.json()["provider_folder_name"] == "x" * MAX_PROVIDER_DESTINATION_NAME_CHARS
+    expected = long_name[:MAX_PROVIDER_DESTINATION_NAME_CHARS - 1] + "…"
+    assert saved["provider_folder_name"] == response.json()["provider_folder_name"] == expected

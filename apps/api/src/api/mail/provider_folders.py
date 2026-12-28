@@ -5,7 +5,7 @@ import base64
 import re
 from collections import deque
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
@@ -26,15 +26,20 @@ _IMAP_SPECIAL_USE = {
     r"\inbox", r"\allmail", r"\spam", r"\starred",
 }
 _IMAP_SYSTEM_NAMES = {
-    "inbox", "posteingang", "archive", "archiv", "outbox", "postausgang",
+    "posteingang", "archive", "archives", "archiv", "outbox", "postausgang",
     "sent", "sent items", "sent mail", "sent messages", "gesendet", "gesendete elemente",
     "gesendete nachrichten", "gesendete e-mails", "gesendete mails", "gesendete objekte",
     "draft", "drafts", "entwurf", "entwürfe", "entwuerfe",
-    "trash", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
+    "trash", "deleted", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
     "gelöschte nachrichten", "gelöschte e-mails", "gelöschte objekte",
     "junk", "junk mail", "junk email", "junk e-mail", "junk-e-mail", "junk-e-mails", "spam", "bulk", "bulk mail",
+    "spamverdacht", "unerwünscht",
     "all", "all mail", "all messages", "alle nachrichten", "alle e-mails", "alle mails",
     "flagged", "starred", "markiert", "mit stern markiert", "gekennzeichnet", "important", "wichtig",
+    # Common French, Spanish and Italian mailbox names.
+    "boîte de réception", "envoyés", "brouillons", "corbeille", "indésirables",
+    "bandeja de entrada", "enviados", "borradores", "papelera", "correo no deseado", "archivo",
+    "posta in arrivo", "posta inviata", "bozze", "cestino", "posta indesiderata", "archivio",
 }
 
 
@@ -53,7 +58,29 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
     return matches[0] if len(matches) == 1 else None
 
 
-async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
+def _graph_folder_page_matches(url: str, parent: str | None) -> bool:
+    """Match the original collection while keeping the continuation URL opaque on the wire."""
+    collection = httpx.URL(providers.GRAPH_API).path + "/me/mailFolders"
+    path = httpx.URL(url).raw_path.partition(b"?")[0].decode("ascii").removesuffix("/")
+    if parent is None:
+        return path == collection
+    if not path.startswith(collection) or not path.endswith("/childFolders"):
+        return False
+    key = path[len(collection):-len("/childFolders")]
+    # Split the path before decoding so encoded separators stay inside the folder ID.
+    if key.startswith("/") and "/" not in key[1:]:
+        return unquote(key[1:], errors="strict") == parent
+    if "/" in key:
+        return False
+    quoted = re.fullmatch(r"\('((?:[^']|'')+)'\)", unquote(key, errors="strict"))
+    return quoted is not None and quoted[1].replace("''", "'") == parent
+
+
+async def graph_folders(
+    headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False,
+    siblings_of: str | None = None, delete_target: tuple[str, str] | None = None,
+    protected_folders: list[ProviderFolder] | None = None,
+) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
     Only destinations a rule can use are returned: a folder whose own key is above the shared
@@ -64,45 +91,64 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
     limit for callers that need the complete live inventory (e.g. the duplicate check when
     creating a destination), not for the choices offered for moving or viewing.
 
+    ``siblings_of`` selects that folder and its siblings and returns their display names.
+
     ``mutable_only`` answers the folders that may be renamed or deleted: no well-known folder
     and no folder that contains one, because deleting a folder removes the folders below it.
     A well-known folder can be hidden, so this walk asks for hidden folders too. They only
     protect the folders above them: a hidden folder, or a folder below one, is never answered.
+    For a ``delete_target`` (id, name), return the eligible target and all its descendants,
+    including hidden folders and keys that only older index rows can have.
     """
     from api.mail.sync_graph import _safe_delta_url
 
+    if delete_target is not None:
+        mutable_only = all_keys = True
     async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
                                  limits=httpx.Limits(max_connections=4)) as client:
-        async def special_id(alias: str) -> str | None:
-            response = await client.get(f"/me/mailFolders/{alias}", params={"$select": "id"})
-            if response.status_code == 404 and alias != "inbox":
-                return None
+        root_count = None
+
+        async def special_folder(alias: str) -> tuple[str | None, str | None]:
+            nonlocal root_count
+            select = "id,parentFolderId" if mutable_only else "id"
+            if alias == "msgfolderroot":
+                select += ",childFolderCount"
+            response = await client.get(f"/me/mailFolders/{alias}", params={"$select": select})
+            if response.status_code == 404 and alias not in ("inbox", "msgfolderroot"):
+                return None, None
             response.raise_for_status()
-            uid = response.json().get("id")
+            data = response.json()
+            uid = data.get("id")
             if not isinstance(uid, str) or not uid:
                 raise ValueError("Invalid Graph system folder")
-            return uid
+            parent = data.get("parentFolderId")
+            if mutable_only and alias != "msgfolderroot" and (not isinstance(parent, str) or not parent):
+                raise ValueError("Invalid Graph system folder parent")
+            if alias == "msgfolderroot":
+                root_count = data.get("childFolderCount")
+                if type(root_count) is not int or root_count < 0:
+                    raise ValueError("Invalid Graph root folder count")
+            return uid, parent
 
         # Only rename/delete need the extra lookups. A system folder can have user-created children.
         aliases = list(GRAPH_FOLDERS.values())
         if mutable_only:
             aliases.extend(_GRAPH_OTHER_SYSTEM_FOLDERS)
-        ids = await asyncio.gather(*(special_id(alias) for alias in aliases))
-        by_alias = dict(zip(aliases, ids, strict=True))
+        systems = dict(zip(aliases, await asyncio.gather(*(special_folder(alias) for alias in aliases)), strict=True))
+        by_alias = {alias: uid for alias, (uid, _) in systems.items()}
         special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
-        pending = deque([("/me/mailFolders", "", None, False)])
+        pending = deque([("/me/mailFolders", "", None, False, root_count)])
         folders = {}
         parents: dict[str, str | None] = {}
         hidden = set()
         pages = set()
         seen_ids = set()
         while pending:
-            url, prefix, parent, below_hidden = pending.popleft()
+            url, prefix, parent, below_hidden, expected_count = pending.popleft()
+            count = 0
             params = {"$top": "100", "$select": "id,displayName,childFolderCount"}
-            if mutable_only:
-                # Graph leaves hidden folders out by default, yet a well-known folder can be
-                # hidden: without them the walk never reaches the folders above it. isHidden
-                # tells the folders listed only for that from the ones a user sees.
+            if mutable_only or siblings_of is not None:
+                # Hidden folders can reserve sibling names or protect their ancestors from writes.
                 params |= {"includeHiddenFolders": "true", "$select": params["$select"] + ",isHidden"}
             while url:
                 if url in pages or len(pages) >= 500:
@@ -111,7 +157,10 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                 response = await client.get(url, params=params)
                 response.raise_for_status()
                 page = response.json()
-                for item in page["value"]:
+                items = page["value"]
+                if mutable_only and (response.status_code != 200 or not isinstance(items, list)):
+                    raise ValueError("Incomplete Graph folder page")
+                for item in items:
                     uid = item["id"]
                     if not uid or uid in seen_ids or uid in (".", "..") or not item["displayName"]:
                         raise ValueError("Invalid Graph folder")
@@ -122,31 +171,99 @@ async def graph_folders(headers: dict[str, str], *, all_keys: bool = False, muta
                     is_hidden = below_hidden or bool(item.get("isHidden"))
                     if is_hidden:
                         hidden.add(uid)
-                    folder = ProviderFolder(id=uid, name=path, special=special.get(uid))
+                    folder = ProviderFolder(id=uid, name=path if siblings_of is None else item["displayName"],
+                                            special=special.get(uid))
                     if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # such a key and discovery hides the folder — but its children may still
                         # fit. The display path has no limit here: a rule shortens a longer name
                         # when it stores it.
                         folders[uid] = folder
-                    if item.get("childFolderCount"):
-                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid, is_hidden))
+                    children = item.get("childFolderCount")
+                    if mutable_only and (type(children) is not int or children < 0):
+                        raise ValueError("Invalid Graph child folder count")
+                    if children:
+                        pending.append((f"/me/mailFolders/{quote(uid, safe='')}/childFolders", path + "/", uid,
+                                        is_hidden, children if mutable_only else None))
+                    count += 1
                 url = page.get("@odata.nextLink")
+                if mutable_only and "@odata.nextLink" in page and (
+                    not isinstance(url, str) or not url or not _graph_folder_page_matches(url, parent)
+                ):
+                    raise ValueError("Invalid Graph folder continuation")
                 if url and not _safe_delta_url(url):
                     raise ValueError("Invalid Graph folder page")
                 params = None
+            # The listing explicitly includes hidden folders. Extra rows are safe to
+            # inspect; fewer rows than advertised leave the traversal incomplete.
+            if expected_count is not None and count < expected_count:
+                raise ValueError("Incomplete Graph child folder listing")
         if mutable_only:
             # Deleting a folder removes the folders below it, so an ancestor of a system folder is
             # as protected as the system folder itself.
-            protected = {uid for uid in ids if uid}
+            root, root_parent = systems["msgfolderroot"]
+            outside_parents: dict[str, str | None] = {}
+            for alias, (uid, parent) in systems.items():
+                if uid is None or alias == "msgfolderroot":
+                    continue
+                if uid in parents:
+                    if (parents[uid] or root) != parent:
+                        raise ValueError("Inconsistent Graph system folder parent")
+                    continue
+                # An unlisted system folder may live outside the message root. Follow its
+                # ancestry to the parent of the message root or a confirmed end of the chain.
+                seen = {uid}
+                while parent is not None:
+                    if parent == root or parent in parents or parent in seen or parent in (".", ".."):
+                        raise ValueError("Inconsistent Graph system folder parent")
+                    if parent == root_parent:
+                        break
+                    seen.add(parent)
+                    if parent not in outside_parents:
+                        if len(outside_parents) >= 500:
+                            raise ValueError("Invalid Graph system folder ancestry")
+                        response = await client.get(
+                            f"/me/mailFolders/{quote(parent, safe='')}", params={"$select": "id,parentFolderId"},
+                        )
+                        response.raise_for_status()
+                        data = response.json()
+                        if response.status_code != 200 or not isinstance(data, dict) or data.get("id") != parent:
+                            raise ValueError("Invalid Graph system folder ancestor")
+                        ancestor = data["parentFolderId"]
+                        if ancestor is not None and (not isinstance(ancestor, str) or not ancestor):
+                            raise ValueError("Invalid Graph system folder ancestry")
+                        outside_parents[parent] = ancestor
+                    parent = outside_parents[parent]
+            protected = {uid for uid in by_alias.values() if uid}
             for uid in list(protected):
                 parent = parents.get(uid)
                 while parent is not None and parent not in protected:
                     protected.add(parent)
                     parent = parents.get(parent)
+            if protected_folders is not None:
+                protected_folders.extend(folder for uid, folder in folders.items() if uid in protected and uid not in hidden)
+            if delete_target is not None:
+                target_id, name = delete_target
+                target = folders.get(target_id)
+                if target is not None and target.name == name and target_id in protected and target_id not in hidden:
+                    raise FolderProtectedError()
+                if (target is None or target.name != name or target_id in hidden
+                        or not folder_key_within_limit(target.key)):
+                    return []
+                subtree = {target_id: target}
+                # The traversal records each parent before its children, regardless of display names.
+                for uid, parent in parents.items():
+                    if parent in subtree:
+                        subtree[uid] = folders[uid]
+                return list(subtree.values())
             # Hidden folders were walked only to find those ancestors. They are never offered:
             # the default listing does not show them either.
             return [folder for uid, folder in folders.items() if uid not in protected and uid not in hidden]
+        if siblings_of is not None:
+            if siblings_of not in parents:
+                return []
+            parent = parents[siblings_of]
+            return [folder for folder in folders.values() if parents[folder.id] == parent]
         return list(folders.values())
 
 
@@ -172,10 +289,10 @@ def imap_hierarchy_delimiter(listing: list) -> str | None:
     return None
 
 
-# A LIST attribute must be one flag atom: an optional backslash followed by atom characters
+# A LIST attribute must be one flag atom: a backslash followed by atom characters
 # (RFC 3501 atom-specials, controls and non-ASCII excluded). Two flags merged into a single
 # token, as in ``\Trash\HasNoChildren``, fail this and mark the entry as malformed.
-_FLAG_ATOM = re.compile(rb"\\?[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
+_FLAG_ATOM = re.compile(rb"\\[^\x00-\x20(){}%\"*\\\]\x7f-\xff]+")
 
 
 def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str | None, bool]]:
@@ -207,8 +324,8 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
         flags_match = re.match(rb"\(([^)]*)\)", line)
         raw_flags = flags_match[1] if flags_match else None
         flags = raw_flags.decode("ascii", "replace").lower().split() if raw_flags is not None else []
-        well_formed = raw_flags is not None and all(
-            _FLAG_ATOM.fullmatch(token) for token in raw_flags.split())
+        well_formed = raw_flags is not None and (not raw_flags or all(
+            _FLAG_ATOM.fullmatch(token) for token in raw_flags.split(b" ")))
         if not head:
             entries.append((flags, None, None, False))
             continue
@@ -230,49 +347,135 @@ def imap_listing_entries(listing: list) -> list[tuple[list[str], str | None, str
     return entries
 
 
-def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
+_LIST_QUOTED = rb'"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\["\\])*"'
+_LIST_NAME = re.compile(_LIST_QUOTED + rb'|[^\x00-\x20(){%"*\\\x7f-\xff]+')
+_LIST_EXTENSION_TOKEN = re.compile(_LIST_QUOTED + rb'|[()]| +|[^\x00-\x20(){"\x7f-\xff]+')
+
+
+def _list_extension(raw: bytes) -> bool:
+    """Validate extension framing without interpreting the extension's values."""
+    if not raw.startswith(b" ("):
+        return False
+    depth = 0
+    offset = 1
+    while token := _LIST_EXTENSION_TOKEN.match(raw, offset):
+        offset = token.end()
+        if token[0] == b"(":
+            depth += 1
+        elif token[0] == b")":
+            depth -= 1
+            if depth == 0:
+                return offset == len(raw)
+    return False
+
+
+class FolderProtectedError(LookupError):
+    """The provider folder or a descendant is a system mailbox."""
+
+
+def imap_mailboxes(
+    listing: list, *, mutable_only: bool = False, strict: bool = False, protected_ids: set[str] | None = None,
+) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals.
 
     ``mutable_only`` answers the mailboxes that may be renamed or deleted, each once: no system
     mailbox and no mailbox that contains one, because RENAME and DELETE also change the
     mailboxes below. A role on any row of a mailbox counts, and what lies above a system
-    mailbox follows the hierarchy delimiter of its own row.
+    mailbox follows the hierarchy delimiter of its own row. When supplied, ``protected_ids``
+    receives the selectable mailboxes excluded by this check.
+    ``strict`` raises for an ambiguous answer when a caller needs to prove a mailbox is absent.
     """
+    try:
+        return _parse_imap_mailboxes(
+            listing, mutable_only=mutable_only, strict=strict or mutable_only, protected_ids=protected_ids,
+        )
+    except ValueError:
+        if strict or not mutable_only or protected_ids is not None:
+            raise
+        return []
+
+
+def _parse_imap_mailboxes(
+    listing: list, *, mutable_only: bool, strict: bool, protected_ids: set[str] | None,
+) -> list[tuple[list[str], str]]:
     parsed = []
-    protected = set()
+    role_rows = []
+    literal_trailer = False
     for line in listing:
+        if strict:
+            if literal_trailer and isinstance(line, bytes) and (not line or line.startswith(b" ")):
+                if line and not _list_extension(line):
+                    raise ValueError("Invalid IMAP LIST extension")
+                literal_trailer = False
+                continue
+            literal_trailer = isinstance(line, tuple)
         literal = None
         if isinstance(line, tuple):
+            if strict and (len(line) != 2 or not isinstance(line[1], bytes)):
+                raise ValueError("Invalid IMAP LIST literal")
             line, literal = line
         if not isinstance(line, bytes):
+            if strict and listing != [None]:
+                raise ValueError("Invalid IMAP LIST row")
             continue
-        match = re.fullmatch(rb'\(([^)]*)\)\s+(?:"((?:[^"\\]|\\.)*)"|(?i:NIL))\s+(.+)', line)
+        spacing = rb" " if strict else rb"\s+"
+        match = re.fullmatch(rb'\(([^)]*)\)' + spacing + rb'(?:"((?:[^"\\]|\\.)*)"|(?i:NIL))' + spacing + rb'(.+)', line)
         if not match:
+            if strict:
+                raise ValueError("Invalid IMAP LIST row")
             continue
-        flags = match[1].decode("ascii").lower().split()
         raw = literal if literal is not None else match[3]
-        if literal is None and (extended := re.fullmatch(rb'("(?:[^"\\]|\\.)*"|[^\s"]+)\s+\(.*\)', raw)):
+        if strict:
+            if match[1] and not all(_FLAG_ATOM.fullmatch(token) for token in match[1].split(b" ")):
+                raise ValueError("Invalid IMAP LIST flags")
+            if match[2] is not None and (
+                not re.fullmatch(_LIST_QUOTED, b'"' + match[2] + b'"')
+                or len(re.sub(rb'\\(.)', rb'\1', match[2])) != 1
+            ):
+                raise ValueError("Invalid IMAP LIST delimiter")
+            if literal is not None:
+                marker = re.fullmatch(rb"\{([0-9]+)\}", match[3])
+                if not marker or (marker[1].lstrip(b"0") or b"0") != str(len(literal)).encode():
+                    raise ValueError("Invalid IMAP LIST literal")
+            else:
+                name_token = _LIST_NAME.match(match[3])
+                if not name_token:
+                    raise ValueError("Invalid IMAP LIST name")
+                extension = match[3][name_token.end():]
+                if extension and not _list_extension(extension):
+                    raise ValueError("Invalid IMAP LIST extension")
+                raw = name_token[0]
+        flags = match[1].decode("ascii").lower().split()
+        if not strict and literal is None and (extended := re.fullmatch(rb'("(?:[^"\\]|\\.)*"|[^\s"]+)\s+\(.*\)', raw)):
             # Parenthesized extension data (RFC 5258) may follow the name and is not part of it.
             raw = extended[1]
         if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
             raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
         if not raw or any(c < 32 or c >= 127 for c in raw):
+            if strict:
+                raise ValueError("Invalid IMAP LIST name")
             continue
         wire = raw.decode("ascii")
         if mutable_only:
-            # Match decoded names only at the root or in common provider namespaces.
-            # A user folder like Projects/Sent is still mutable unless LIST assigns it a role.
-            name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", imap_display_name(wire).casefold())
-            if _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
-                # The system mailbox and every mailbox above it. NIL is a flat namespace: nothing lies above.
-                delimiter = re.sub(rb'\\(.)', rb'\1', match[2] or b"").decode("ascii", "replace")
-                parts = wire.split(delimiter) if delimiter else [wire]
-                protected.update(delimiter.join(parts[:end]) for end in range(1, len(parts) + 1))
+            delimiter = re.sub(rb'\\(.)', rb'\1', match[2] or b"").decode("ascii")
+            role_rows.append((wire, delimiter, bool(_IMAP_SPECIAL_USE.intersection(flags))))
         if not {"\\noselect", "\\nonexistent"}.intersection(flags):
             parsed.append((flags, wire))
     if mutable_only:
-        # A server may list one mailbox in several rows. Every row was read above, so a role on
-        # any of them counts, and the mailbox is answered once.
+        use_fallback = not any(has_role for _, _, has_role in role_rows)
+        protected = set()
+        for wire, delimiter, has_role in role_rows:
+            parts = wire.split(delimiter) if delimiter else [wire]
+            is_system = has_role or wire.upper() == "INBOX"
+            if use_fallback and not is_system:
+                # Match names only at the root or directly under a known namespace.
+                if len(parts) == 1 or (len(parts) == 2 and parts[0].casefold() in {"inbox", "[gmail]", "[google mail]"}):
+                    is_system = imap_display_name(parts[-1]).casefold() in _IMAP_SYSTEM_NAMES
+            if is_system:
+                protected.update(delimiter.join(parts[:end]) for end in range(1, len(parts) + 1))
+        if protected_ids is not None:
+            protected_ids.update(wire for _, wire in parsed if wire in protected)
+        # Duplicate rows can supply a role even when the other row does not carry it.
         return list({wire: (flags, wire) for flags, wire in parsed if wire not in protected}.values())
     return parsed
 

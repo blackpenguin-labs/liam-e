@@ -1,16 +1,20 @@
 """Durable mail jobs and periodic account polling."""
 
 import asyncio
+import errno
+import imaplib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
+import httpx
 from db.accessors import mail_account, mail_job, mail_sync_state
 from env.mail import env as mail_env
+from sqlalchemy.exc import DBAPIError, TimeoutError as DatabaseTimeout
 
 from api.locales import resolve_locale
-from api.mail import insights, sync
+from api.mail import insights, netguard, provider_destinations, sync
 from api.notifications import push, triggers
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -164,11 +168,16 @@ async def _rules_with_lease(payload: dict, job_id: str, attempt: int) -> None:
                 prepared.append(await rules.prepare_rule_run(rule_id, version, payload["message_id"], snapshot=snapshot))
             except (AccountGone, RuleGone):
                 continue
+        lookup_failed = False
         for run in prepared:
             try:
-                await rules.dispatch_rule_run(run, recover=attempt > 1)
+                await rules.dispatch_rule_run(run, recover=attempt > 1, final_attempt=attempt >= _MAX_ATTEMPTS)
+            except rules.DestinationLookupFailed:
+                lookup_failed = True
             except (AccountGone, RuleGone):
                 continue
+        if lookup_failed:
+            raise JobFailed("rule_inventory_lookup_failed", retry=True)
 
     async def heartbeat():
         interval = max(0.01, min(60.0, mail_env.mail_sync_stale_minutes * 20.0))
@@ -196,11 +205,44 @@ async def _push(payload: dict[str, Any]) -> None:
         raise JobDeferred(datetime.now(timezone.utc) + push.RETRY_AFTER, again)
 
 
+def _temporary_folder_cleanup_error(error: Exception) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        return status in (408, 429) or 500 <= status < 600
+    if isinstance(error, DBAPIError):
+        state = getattr(error.orig, "sqlstate", "") or ""
+        return (error.connection_invalidated or state.startswith("08")
+                or state in {"40001", "40P01", "55P03", "53300", "57P01", "57P02", "57P03"})
+    if isinstance(error, OSError):
+        return (isinstance(error, (ConnectionError, TimeoutError))
+                or error.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH})
+    return isinstance(error, (
+        imaplib.IMAP4.abort, httpx.NetworkError, httpx.TimeoutException,
+        httpx.RemoteProtocolError, netguard.ResolutionFailedError, DatabaseTimeout,
+    ))
+
+
+async def _folder_delete_cleanup(payload: dict[str, Any]) -> None:
+    try:
+        archive_cutoff = payload.get("archive_indexed_before")
+        cleaned = await provider_destinations.reconcile_folder_delete(
+            payload["account_id"], payload["folder_ids"],
+            archive_indexed_before=datetime.fromisoformat(archive_cutoff) if archive_cutoff else None,
+        )
+    except Exception as error:
+        _logger.warning("Folder delete cleanup failed (%s)", type(error).__name__)
+        raise JobFailed("folder_delete_cleanup_failed", retry=_temporary_folder_cleanup_error(error)) from error
+    if not cleaned:
+        _logger.warning("Folder delete remains unconfirmed")
+        raise JobFailed("folder_delete_unconfirmed", retry=False)
+
+
 register_claim_handler("sync", _sync_with_lease)
 register_claim_handler("mail_rule_apply", _rules_with_lease)
 register_handler(mail_job.VERIFIED_INSIGHTS, _insights)
 register_handler("insights", _insights)
 register_handler(push.JOB_KIND, _push)
+register_handler(provider_destinations.FOLDER_DELETE_CLEANUP, _folder_delete_cleanup)
 
 
 def _retry_at(claimed_at: datetime, attempt: int) -> datetime:

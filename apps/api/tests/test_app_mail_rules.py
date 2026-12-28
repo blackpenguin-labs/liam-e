@@ -76,7 +76,7 @@ def test_existing_rule_proposal_keeps_its_label():
 
 
 def test_a_listed_folder_path_of_any_length_is_stored_shortened_to_the_shared_bound():
-    from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS, stored_provider_destination_name
+    from db.models.mail_message import MAX_PROVIDER_DESTINATION_NAME_CHARS
     long_path = "Archive/" + "p" * 300
     assert len(long_path) > 255
     rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
@@ -87,11 +87,12 @@ def test_a_listed_folder_path_of_any_length_is_stored_shortened_to_the_shared_bo
     too_long = "x" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 1)
     rule = RuleIn(name="Move", sender_domain="example.test", account_id="a",
                   provider_folder="PROVIDER:abc", provider_folder_name=too_long)
-    assert rule.provider_folder_name == stored_provider_destination_name(too_long)
+    assert rule.provider_folder_name == too_long[:MAX_PROVIDER_DESTINATION_NAME_CHARS - 1] + "…"
     assert len(rule.provider_folder_name) == MAX_PROVIDER_DESTINATION_NAME_CHARS
     rule = RuleIn(name="Label", sender_domain="example.test", account_id="a",
                   provider_label_id="Label_1", provider_label_name=too_long)
-    assert rule.provider_label_name == stored_provider_destination_name(too_long)
+    assert rule.provider_label_name == too_long[:MAX_PROVIDER_DESTINATION_NAME_CHARS - 1] + "…"
+    assert len(rule.provider_label_name) == MAX_PROVIDER_DESTINATION_NAME_CHARS
 
 
 @pytest.mark.parametrize("provider", ["gmail", "outlook", "imap"])

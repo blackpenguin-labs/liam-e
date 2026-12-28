@@ -7,13 +7,16 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from api.routers.api.v1.mail import folders, rules
 from api.routers.api.v1.settings import setup
 from db.accessors import chat_settings, mail_filing, mail_message, mail_rule, mail_rule_run
-from db.engine import get_session_maker
+from db.engine import get_engine, get_session_maker
 from db.models.mail_account import MailAccount
-from db.models.mail_message import PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
 
@@ -80,13 +83,22 @@ def test_setup_aggregates_only_granted_verified_index_rows_and_deduplicates_afte
 
 def test_setup_counts_and_suggestions_use_only_received_folders(pg_db):
     async def run():
+        archived = dict(
+            sender_address="news@letters.example", labels_json='["Travel"]',
+            list_unsubscribe="<https://letters.example/stop>", rfc_message_id="<sample@letters.example>",
+            subject="Archived delivery", body_text="Full body", body_complete=True, html_status="absent",
+        )
         async with get_session_maker().begin() as session:
+            session.add(MailAccount(id="granted", provider="imap", auth_type="imap_password",
+                                    email_address="granted@example.test"))
             session.add_all([
-                MailMessage(account_id="granted", provider_uid="1", folder=folder,
+                MailMessage(account_id="granted", provider_uid=uid, folder=folder,
                             sender_address="news@letters.example", labels_json='["Travel"]',
                             list_unsubscribe="<https://letters.example/stop>")
-                for folder in ("INBOX", "ARCHIVE", f"{PROVIDER_FOLDER}Projects")
+                for folder, uid in (("INBOX", "1"), ("ARCHIVE", "7:1"), (f"{PROVIDER_FOLDER}Projects", "8:1"))
             ])
+            session.add(MailMessage(account_id="granted", provider_uid="inbox:4:2", folder=IMAP_RETIRED,
+                                    body_version=1, **archived))
             session.add_all([
                 MailMessage(account_id="granted", provider_uid=str(uid), folder=folder,
                             sender_address=f"mail@{folder.lower()}.example", labels_json=f'["{folder} mail"]',
@@ -94,14 +106,93 @@ def test_setup_counts_and_suggestions_use_only_received_folders(pg_db):
                 for folder in ("SENT", "SPAM", "TRASH", "DRAFTS", "IMAP_DELETED") for uid in range(2)
             ])
 
+        # Repeated history scans keep the retired row as the index entry for this exact copy.
+        for _ in range(2):
+            async with mail_message.writing(account_id="granted") as session:
+                await mail_message.insert_history(
+                    session, "granted", [dict(archived, folder="ARCHIVE", provider_uid="7:2")], imap=True, body_version=1,
+                )
+        archive = await mail_message.list_page(folder="ARCHIVE", account_ids=["granted"])
+        assert {(row.folder, row.provider_uid) for row in archive} == {
+            ("ARCHIVE", "7:1"), (IMAP_RETIRED, mail_message.SEEN_IN_ARCHIVE + "7:2"),
+        }
         assert await mail_message.setup_mail_stats(["granted"]) == mail_message.SetupMailStats(
-            senders=[("news@letters.example", 3)],
-            domains=[("letters.example", 3)],
-            provider_labels=[("Travel", 3)],
-            newsletters=3,
+            senders=[("news@letters.example", 4)],
+            domains=[("letters.example", 4)],
+            provider_labels=[("Travel", 4)],
+            newsletters=4,
         )
-        assert await mail_message.setup_counts(["granted"]) == {"granted": 3}
+        assert await mail_message.setup_counts(["granted"]) == {"granted": 4}
 
+    asyncio.run(run())
+
+
+def test_setup_counts_deleted_imap_mail_only_after_it_is_retired(pg_db):
+    async def run():
+        account_ids = ["granted"]
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id="granted", provider="imap", auth_type="imap_password",
+                                    email_address="granted@example.test"))
+            session.add(MailMessage(
+                id="deleted", account_id="granted", provider_uid="1",
+                sender_address="news@letters.example", list_unsubscribe="<https://letters.example/stop>",
+            ))
+        async with mail_message.writing(account_id="granted") as session:
+            await mail_message.apply_imap_hidden(session, "granted", "7", {"1": "deleted"}, {})
+        assert await mail_message.setup_counts(account_ids) == {}
+        assert (await mail_message.setup_mail_stats(account_ids)).newsletters == 0
+
+        for _ in range(2):
+            async with mail_message.writing(account_id="granted") as session:
+                await mail_message.apply_imap_hidden(session, "granted", "7", {}, {"7:1": "deleted"})
+            assert await mail_message.setup_counts(account_ids) == {"granted": 1}
+            assert (await mail_message.setup_mail_stats(account_ids)).newsletters == 1
+
+    asyncio.run(run())
+
+
+def test_setup_statement_timeout_returns_retryable_error_and_releases_session(pg_db, monkeypatch):
+    async def run():
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id="granted", provider="imap", auth_type="imap_password",
+                                    email_address="granted@example.test"))
+            session.add(MailMessage(account_id="granted", provider_uid="1"))
+        await chat_settings.update(1, ["granted"])
+
+        app = FastAPI()
+        app.include_router(setup.router, prefix="/setup")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://example.test") as client:
+            with monkeypatch.context() as patch:
+                async with get_engine().connect() as connection:
+                    # Keep the same backend checked out while each setup session ends its transaction.
+                    patch.setattr(mail_message, "get_session_maker", lambda: async_sessionmaker(connection))
+                    await connection.execute(text("SET statement_timeout = 0"))
+                    await connection.commit()
+                    async with get_session_maker().begin() as lock:
+                        await lock.execute(text("LOCK TABLE mail_message IN ACCESS EXCLUSIVE MODE"))
+                        async with asyncio.timeout(3):
+                            response = await client.get("/setup", params={"analyse": "true"})
+                            assert response.status_code == 503
+                            assert response.json() == {"detail": "mail_setup_unavailable"}
+                            assert response.headers["Cache-Control"] == "no-store"
+                            with pytest.raises(DBAPIError) as error:
+                                await mail_message.setup_mail_stats(["granted"])
+                            assert error.value.orig.sqlstate == "57014"
+                        async with connection.begin():
+                            assert await connection.scalar(text("SHOW statement_timeout")) == "0"
+
+                    # Rollback also clears a session-level SET. Commit to detect that regression.
+                    async with mail_message._setup_read_session() as session:
+                        assert await session.scalar(text("SHOW statement_timeout")) == "100ms"
+                        await session.commit()
+                    async with connection.begin():
+                        assert await connection.scalar(text("SHOW statement_timeout")) == "0"
+
+            response = await client.get("/setup", params={"analyse": "true"})
+            assert response.status_code == 200
+            assert response.json()["accounts"][0]["count"] == 1
+
+    monkeypatch.setattr(mail_message, "_SETUP_STATEMENT_TIMEOUT_MS", 100)
     asyncio.run(run())
 
 
@@ -150,5 +241,36 @@ def test_setup_sent_samples_require_own_verified_sent_rows_and_bound_the_read(pg
             ("sample-0", "sample", "<p>"), ("sample-1", "sample", "<p>"),
         ]
         assert await mail_message.setup_sent_mail("empty", limit=2, text_chars=6, html_chars=3) == []
+
+    asyncio.run(run())
+
+
+def test_setup_recent_subjects_bounds_and_scopes_to_received_granted_mail(pg_db):
+    async def run():
+        now = datetime.now(UTC)
+        async with get_session_maker().begin() as session:
+            session.add_all([
+                MailMessage(id="recent-1", account_id="granted", provider_uid="1", folder="INBOX",
+                            subject="  First subject  ", internal_date=now),
+                MailMessage(id="recent-dup", account_id="granted", provider_uid="2", folder="ARCHIVE",
+                            subject="First subject", internal_date=now - timedelta(hours=1)),
+                MailMessage(id="recent-2", account_id="granted", provider_uid="3", folder=f"{PROVIDER_FOLDER}Work",
+                            subject="Long subject " + "x" * 40, internal_date=now - timedelta(hours=2)),
+                MailMessage(id="recent-3", account_id="granted", provider_uid="4", folder="INBOX",
+                            subject="Third subject", internal_date=now - timedelta(hours=3)),
+                MailMessage(id="blank", account_id="granted", provider_uid="5", folder="INBOX",
+                            subject="   ", internal_date=now),
+                MailMessage(id="unverified", account_id="granted", provider_uid="6", folder="INBOX",
+                            subject="Hidden unverified", unverified_connector=True, internal_date=now),
+                MailMessage(id="sent", account_id="granted", provider_uid="7", folder="SENT",
+                            subject="Hidden sent", internal_date=now),
+                MailMessage(id="trash", account_id="granted", provider_uid="8", folder="TRASH",
+                            subject="Hidden trash", internal_date=now),
+                MailMessage(id="private", account_id="private", provider_uid="9", folder="INBOX",
+                            subject="Hidden private", internal_date=now),
+            ])
+        subjects = await mail_message.setup_recent_subjects(["granted"], limit=2, max_chars=20)
+        assert subjects == ["First subject", "Long subject xxxxxxx"]
+        assert await mail_message.setup_recent_subjects([]) == []
 
     asyncio.run(run())

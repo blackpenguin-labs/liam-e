@@ -10,7 +10,7 @@ from itertools import accumulate, batched
 
 from sqlalchemy import (
     Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
-    literal_column, not_, or_, select, table, tuple_, update,
+    literal_column, not_, or_, select, table, text, tuple_, update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, insert
 from sqlalchemy.exc import DBAPIError
@@ -311,11 +311,28 @@ class SetupMailStats:
     newsletters: int
 
 
+_SETUP_STATEMENT_TIMEOUT_MS = 5_000
+
+
+@asynccontextmanager
+async def _setup_read_session():
+    async with get_session_maker()() as session:
+        # Bound each scan for this transaction only, keeping any stricter database timeout.
+        # pg_settings reports the value in milliseconds and uses zero for no timeout.
+        await session.execute(text("""
+            SELECT set_config('statement_timeout',
+                              CAST(LEAST(NULLIF(setting::integer, 0), :timeout_ms) AS text), true)
+            FROM pg_settings WHERE name = 'statement_timeout'
+        """), {"timeout_ms": _SETUP_STATEMENT_TIMEOUT_MS})
+        yield session
+
+
 def _setup_scope(account_ids: list[str]):
+    # Match the archive view. History keeps the retired row when it recognizes its archive copy.
     return (
         MailMessage.account_id.in_(account_ids),
         MailMessage.unverified_connector.is_(False),
-        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE")), MailMessage.folder.startswith(PROVIDER_FOLDER)),
+        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED)), MailMessage.folder.startswith(PROVIDER_FOLDER)),
     )
 
 
@@ -323,7 +340,7 @@ async def setup_counts(account_ids: list[str]) -> dict[str, int]:
     if not account_ids:
         return {}
     stmt = select(MailMessage.account_id, func.count()).where(*_setup_scope(account_ids)).group_by(MailMessage.account_id)
-    async with get_session_maker()() as session:
+    async with _setup_read_session() as session:
         return {account_id: count for account_id, count in await session.execute(stmt)}
 
 
@@ -349,7 +366,7 @@ async def setup_sent_accounts(account_ids: list[str]) -> set[str]:
     stmt = select(MailAccount.id).where(
         MailAccount.id.in_(account_ids), exists(select(MailMessage.id).where(*_setup_sent_scope())),
     )
-    async with get_session_maker()() as session:
+    async with _setup_read_session() as session:
         return set((await session.scalars(stmt)).all())
 
 
@@ -397,7 +414,7 @@ async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
     total = func.count()
     newsletters = (select(total).select_from(MailMessage)
                    .where(*scope, MailMessage.list_unsubscribe.op("~")("[^[:space:]]")))
-    async with get_session_maker()() as session:
+    async with _setup_read_session() as session:
         return SetupMailStats(
             await _top_setup_values(session, sender, total, scope, valid_sender, func.length(sender) <= 120, minimum=2),
             await _top_setup_values(session, domain, total, scope, valid_sender, func.length(domain) <= 120, minimum=2),
@@ -409,17 +426,39 @@ async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
         )
 
 
-async def stored_provider_folders(account_id: str) -> list[str]:
+async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_chars: int = 120) -> list[str]:
+    """Bounded sample of distinct recent received subjects in chat-granted accounts."""
+    if not account_ids or limit <= 0 or max_chars <= 0:
+        return []
+    subject = func.left(func.btrim(MailMessage.subject), max_chars)
+    stmt = (
+        select(subject)
+        .where(*_setup_scope(account_ids), subject != "")
+        .group_by(subject)
+        .order_by(func.max(MailMessage.internal_date).desc().nulls_last(), subject)
+        .limit(limit)
+    )
+    async with _setup_read_session() as session:
+        return list((await session.scalars(stmt)).all())
+
+
+async def stored_provider_folders(
+    account_id: str, *, archive_indexed_before: datetime | None = None,
+) -> list[str]:
     """Distinct named provider folder keys that hold indexed mail of the account, however long.
 
     The shared byte limit (MAX_FOLDER_KEY_BYTES) guards new moves and discovery, not reading: a
     key above it that was indexed before the limit stays listed, so the mail in it stays
-    reachable through the browser's folder choices.
+    reachable through the browser's folder choices. A delete receipt can also ask whether
+    its archive alias still has any rows eligible for cleanup.
     """
+    folder_match = MailMessage.folder.startswith(PROVIDER_FOLDER)
+    if archive_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
     async with get_session_maker()() as session:
         rows = await session.execute(
             select(MailMessage.folder)
-            .where(MailMessage.account_id == account_id, MailMessage.folder.startswith(PROVIDER_FOLDER))
+            .where(MailMessage.account_id == account_id, folder_match)
             .distinct()
         )
         return sorted(rows.scalars().all())
@@ -1107,10 +1146,23 @@ async def publish_flag(message: MailMessage, updates: dict) -> None:
         await set_state(message.id, session=session, **updates)
 
 
-async def rename_provider_folder_key(account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None) -> int:
-    """After a provider rename: the indexed ``PROVIDER:`` folder keys follow the destination's new id."""
+def _imap_archive_mail():
+    # Inbox disappearance markers belong to the local archive view and have no archive mailbox.
+    return and_(MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.startswith("inbox:"),
+                ~MailMessage.provider_uid.startswith("retired:"))
+
+
+async def rename_provider_folder_key(
+    account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None,
+    include_imap_archive: bool = False,
+) -> int:
+    """Move the indexed keys for a renamed mailbox, including its archive alias when used."""
+    folder_match = MailMessage.folder == old_key
+    if include_imap_archive:
+        folder_match = or_(folder_match, _imap_archive_mail())
     async with _writer(session) as session:
-        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, MailMessage.folder == old_key)
+        await mail_sync_state.fence_folder_change(session, account_id)
+        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, folder_match)
                                       .values(folder=new_key))).rowcount
 
 
@@ -1675,17 +1727,36 @@ async def set_body(message_id: str, *, session: AsyncSession | None = None, body
             await _drop_insight(session, message_id)
 
 
-async def delete_folder(account_id: str, folder: str, *, session: AsyncSession | None = None, exclude_uids: Collection[str] = ()) -> int:
-    conditions = [MailMessage.account_id == account_id, MailMessage.folder == folder]
+async def delete_folder(
+    account_id: str, folder: str | Collection[str], *, session: AsyncSession | None = None,
+    exclude_uids: Collection[str] = (), provider_deleted: bool = False, indexed_before: datetime | None = None,
+    archive_indexed_before: datetime | None = None,
+) -> int:
+    """Drop the indexed rows, atomically across all keys of a confirmed provider deletion."""
+    if isinstance(folder, str):
+        folder_match = MailMessage.folder == folder
+    else:
+        folder_match = MailMessage.folder == any_(bindparam("folders", list(folder), type_=ARRAY(String)))
+    if indexed_before is not None:
+        folder_match = and_(folder_match, MailMessage.created_at <= indexed_before)
+    if archive_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
+    conditions = [MailMessage.account_id == account_id, folder_match]
     if exclude_uids:
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
     async with _writer(session) as session:
+        if provider_deleted:
+            # Block an in-flight sync from publishing a page fetched before the provider delete.
+            await mail_sync_state.fence_folder_change(session, account_id)
         ids = select(MailMessage.id).where(*conditions)
         # A rebuild can finish just before account deletion. Sweep assignments after any
         # concurrent filing finishes, while the message still identifies its account.
         await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
+        if provider_deleted:
+            await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(ids)))
+            await session.execute(delete(MailAction).where(MailAction.message_id.in_(ids)))
         result = await session.execute(delete(MailMessage).where(*conditions))
         return result.rowcount
 
@@ -1695,23 +1766,18 @@ async def find_by_rfc_message_id(account_id: str, rfc_message_id: str) -> MailMe
         return (await session.execute(select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.rfc_message_id == rfc_message_id).limit(1))).scalar_one_or_none()
 
 
-async def delete_message(message_id: str) -> bool:
-    """Remove one indexed message and its per-message rows after the provider confirmed its deletion.
-
-    The sync fence runs in the same commit, so a fetched but unpublished batch cannot re-add the
-    row. There is no undo: the deletion is irreversible and only runs through a confirmed proposal.
-    """
+async def delete_message(message: MailMessage) -> bool:
+    """Remove only the trash identity the provider confirmed, together with its dependent rows."""
     async with _writer(None) as session:
-        row = await get_message(message_id, session)
+        # Acquire locks in the same order as the folder writers and fence unpublished sync batches.
+        await mail_sync_state.fence_folder_change(session, message.account_id)
+        row = (await session.execute(select(MailMessage.id).where(
+            MailMessage.id == message.id, MailMessage.account_id == message.account_id,
+            MailMessage.folder == "TRASH", MailMessage.provider_uid == message.provider_uid,
+        ).with_for_update())).scalar_one_or_none()
         if row is None:
             return False
-        await mail_sync_state.fence_folder_change(session, row.account_id)
-        await session.execute(select(MailMessage.id).where(MailMessage.id == message_id).with_for_update())
-        await session.execute(delete(MailInsight).where(MailInsight.message_id == message_id))
-        await session.execute(delete(MailAction).where(MailAction.message_id == message_id))
-        await session.execute(delete(MailFiling).where(MailFiling.message_id == message_id))
-        await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == message_id))
-        await session.execute(delete(MailMessage).where(MailMessage.id == message_id))
+        await _delete_rows(session, [row])
         return True
 
 

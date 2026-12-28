@@ -95,12 +95,14 @@ function isProviderDestinationKind(kind: Proposal['kind']): kind is ProviderDest
 function refreshProviderDestination(client: QueryClient, result: ChatMessageOut) {
   const proposal = result.proposal
   const destination = proposal?.provider_destination
-  if (result.proposal_status !== 'done' || !proposal || !isProviderDestinationKind(proposal.kind) || !destination) return
+  if (!proposal || !isProviderDestinationKind(proposal.kind) || !destination) return
+  const cleanupPending = proposal.result?.failed?.some(item => item.code === 'folder_cleanup_pending')
+  if (result.proposal_status !== 'done' && !cleanupPending) return
   const saved = cardState(client, result.id)
   if (saved.refreshedDestination) return
   saved.refreshedDestination = true
   const inventory = destination.kind === 'folder' ? providerFoldersQuery : providerLabelsQuery
-  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true })
+  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true, refetchType: cleanupPending ? 'none' : 'active' })
 }
 
 function safeLink(value: string | null): string | null {
@@ -140,6 +142,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'destination_exists_app': return texts.proposalErrors.destination_exists_app
     case 'destination_not_found': return texts.proposalErrors.destination_not_found
     case 'destination_gone': return texts.proposalErrors.destination_gone
+    case 'folder_protected': return texts.proposalErrors.folder_protected
     case 'folder_not_empty': return texts.proposalErrors.folder_not_empty
     case 'folder_not_found': return texts.proposalErrors.folder_not_found
     case 'folder_exists': return texts.proposalErrors.folder_exists
@@ -280,6 +283,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     const action = destination?.action ?? 'create'
     if (message.proposal_status === 'failed' || failed.length) {
       const code = failed[0]?.code
+      if (code === 'folder_cleanup_pending') return <Notice tone="info">{t.deleteCleanupPending}</Notice>
       // A refused provider call gets a folder- or label-specific error, not the generic provider one.
       const refused = code === 'provider_failed' || code === 'action_failed'
       if (refused && destination) {
@@ -308,8 +312,10 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   if (searchProgress?.total === 0 && message.proposal_status === 'done') return <Notice tone="info">{texts.proposal.search.empty}</Notice>
   const entirelyFailed = message.proposal_status === 'failed'
   const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing') : undefined
+  const deleteKind = proposal.kind === 'delete' || proposal.kind === 'empty_trash'
   const text = entirelyFailed
     ? otherFailure && failureText(otherFailure.code, proposal.kind, texts)
+    : deleteKind && !result?.done ? texts.proposal.noDeletionConfirmed
     : undone ? texts.proposal.undone
     : proposal.kind === 'unsubscribe' ? !result?.done && result?.manual?.some(entry => entry.attempt_id)
       ? texts.proposal.manualPending : texts.proposal.results.unsubscribe(result?.done ?? 0, archived.length)
@@ -322,7 +328,8 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const changed = failed.filter(item => item.code === 'item_changed').length
   const reconciled = failed.filter(item => item.outcome === 'reconciled').length
   const partlyChanged = failed.filter(item => item.outcome === 'partial').length
-  const other = failed.length - gone - changed - reconciled - partlyChanged
+  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed').length
+  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed
   const partial = texts.proposal.partial
   const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
   const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
@@ -330,6 +337,8 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && goneText(gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && failureCount(other)}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
+      {unconfirmed > 0 && <> {texts.proposal.deleteUnconfirmed(unconfirmed)}</>}
+      {proposal.kind === 'empty_trash' && <> {texts.proposal.trashMayContainMail}</>}
       {skipped > 0 && <> {texts.proposal.search.skipped(skipped)}</>}</span>
   </Notice>{result?.manual?.map(entry => {
     const href = safeLink(entry.link)
@@ -554,7 +563,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
         void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       }
       if ((proposal?.kind === 'google_task' || proposal?.kind === 'unsubscribe') && code === 'proposal_not_pending') setUpdated(null)
-      if (code === 'proposal_not_pending') void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
+      if (code === 'proposal_not_pending' || (code === 'provider_action_unsupported'
+        && (proposal?.kind === 'delete' || proposal?.kind === 'empty_trash'))) void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
     } finally {
       if (proposal?.kind === 'google_task') {
         void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
@@ -620,7 +630,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {
       const failures = proposal.result?.failed ?? []
       const failure = failures.find(item => item.code === 'provider_permission_missing') ?? failures[0]
-      return settled(<Notice tone="danger">{failureText(failure?.code, proposal.kind, texts)}</Notice>)
+      return settled(<Notice tone="danger">
+        <span>{failureText(failure?.code, proposal.kind, texts)}</span>
+        {proposal.kind === 'empty_trash' && <> {texts.proposal.noDeletionConfirmed} {texts.proposal.trashMayContainMail}</>}
+      </Notice>)
     }
     if (current.proposal_status === 'done' || current.proposal_status === 'partial' || current.proposal_status === 'failed') return settled(<>
       <Result key={current.id + (proposal.result?.done ?? 0)} message={current} proposal={proposal} clock={clock} onUndone={() => outcome.current?.focus()} composer={composer}

@@ -35,17 +35,6 @@ const SW_UPDATE_WAIT_MS = 15000;
 const SW_CONTROLLER_WAIT_MS = 15000;
 const SYNC_RESPONSE_WAIT_MS = 10000;
 
-function describeWorker(worker, timeoutMs = 500) {
-  if (!worker) return Promise.resolve(null);
-  return new Promise(resolve => {
-    const channel = new MessageChannel();
-    const finish = ver => { clearTimeout(timer); channel.port1.close(); resolve(`${worker.state}/${ver}`); };
-    const timer = setTimeout(() => finish("unknown"), timeoutMs);
-    channel.port1.onmessage = e => finish(e.data === "v1" || e.data === "v2" ? e.data : "unknown");
-    try { worker.postMessage("matrix-version", [channel.port2]); } catch { finish("unknown"); }
-  });
-}
-
 function formatControllerChangeFailure(tab1Change, workers1, tab2Change, workers2, v2RequestsAtWaitEnd) {
   const changeDetail = (tab, name, workers) =>
     `${name}: ${tab.changed ? "controller changed" : tab.updateFailure || (tab.candidateRedundant ? "candidate became redundant" : `no controllerchange within ${tab.waited} ms`)} (registration workers ${JSON.stringify(workers)})`;
@@ -1111,7 +1100,7 @@ async function run() {
   }
 }
 
-module.exports = { describeWorker, formatControllerChangeFailure };
+module.exports = { describeTabWorkers, formatControllerChangeFailure };
 
 if (require.main === module) {
   run().then(() => process.exit(0)).catch(err => {

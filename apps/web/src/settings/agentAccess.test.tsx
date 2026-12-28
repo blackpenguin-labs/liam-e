@@ -492,3 +492,39 @@ test('„Zugriff von außen“ shows the switch first and the MCP accounts below
   expect(screen.getByRole('region', { name: de.agentAccess.title })).toBeTruthy()
   expect(screen.queryByRole('heading', { name: de.agentAccess.title })).toBeNull()
 })
+
+test('a failed background poll keeps the MCP account panel mounted', async () => {
+  const { AccessSettings } = await import('./AgentAccess')
+  requests = []
+  let failing = false
+  api.setConfig({ baseUrl: 'https://api.example.test' })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    const url = new URL(req.url)
+    const raw = req.method === 'GET' ? '' : await req.clone().text()
+    requests.push({ method: req.method, path: url.pathname, body: raw ? (JSON.parse(raw) as unknown) : undefined })
+    if (url.pathname.endsWith('/mail/accounts')) return Response.json([{ id: 'work', display_name: 'Work', email_address: 'work@example.test', is_active: true, chat_eligibility: 'eligible' }])
+    if (url.pathname.endsWith('/settings/mcp')) return Response.json({ account_ids: [], version: 1 })
+    if (failing) return Response.json({ detail: 'test-only' }, { status: 500 })
+    return Response.json(defaultState())
+  }) as typeof fetch
+  const { createMemoryHistory, createRootRoute, createRouter, RouterProvider } = await import('@tanstack/react-router')
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const root = createRootRoute({ component: () => <I18nProvider locale="de"><QueryClientProvider client={queryClient}><SettingsSaveProvider><AccessSettings /><SettingsSaveBar /></SettingsSaveProvider></QueryClientProvider></I18nProvider> })
+  render(<RouterProvider router={createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ['/settings/access'] }) })} />)
+  const heading = await screen.findByRole('heading', { name: de.mcpAccounts.title })
+  const box = await screen.findByRole('checkbox', { name: /Work/u })
+  fireEvent.click(box)
+  expect((box as HTMLInputElement).checked).toBe(true)
+  expect(screen.getByRole('region', { name: de.settingsUi.unsaved })).toBeTruthy()
+  failing = true
+  await act(async () => { await queryClient.refetchQueries({ queryKey: agentAccessQuery().queryKey }) })
+  expect(queryClient.getQueryState(agentAccessQuery().queryKey)?.status).toBe('error')
+  // The unsaved selection and save bar survive the failed poll, and nothing was written.
+  expect((screen.getByRole('checkbox', { name: /Work/u }) as HTMLInputElement).checked).toBe(true)
+  const saveBar = screen.getByRole('region', { name: de.settingsUi.unsaved })
+  expect((within(saveBar).getByRole('button', { name: de.settingsUi.save }) as HTMLButtonElement).disabled).toBe(false)
+  expect(requests.filter(request => request.method !== 'GET')).toEqual([])
+  // The same node survives: the panel was not unmounted, so its local state is not discarded.
+  expect(screen.getByRole('heading', { name: de.mcpAccounts.title })).toBe(heading)
+})

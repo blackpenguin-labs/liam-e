@@ -483,6 +483,7 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
     try:
         async with token_gate(account.id):
             await credential_access.store_sign_in(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
+            action_capabilities.invalidate_gmail_grant_hint(account.id)
     except account_access.AccountGone:
         return redirect("error", "oauth_state_invalid")
     await jobs.enqueue_sync(account.id)

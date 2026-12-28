@@ -18,10 +18,14 @@ class BuiltinSkillSpec:
 
     slug: str
     name: str
+    name_en: str
     description: str
     instructions: str
     workflow_steps: tuple[SkillWorkflowStep, ...]
     allowed_tools: tuple[str, ...]
+
+    def all_names(self) -> tuple[str, str]:
+        return (self.name, self.name_en)
 
     def to_sync_record(self) -> dict[str, str]:
         tools = TOOL_REGISTRY.validate_for_definition(self.allowed_tools, builtin=True)
@@ -47,6 +51,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug="daily_briefing",
         name="Tagesüberblick",
+        name_en="Daily overview",
         description="Führt freigegebene Termine, fällige Aufgaben und bekannte Mailfristen für einen Tag strukturiert zusammen.",
         instructions=(
             "Führe den Tagesüberblick in klaren Schritten aus:\n"
@@ -94,6 +99,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug=SKILL_CREATOR_SLUG,
         name="Skill erstellen",
+        name_en="Create a skill",
         description="Entwirft im Gespräch einen eigenen Skill und legt ihn erst nach deiner Bestätigung an.",
         instructions=(
             "Du hilfst dem Nutzer, einen eigenen Skill zu entwerfen. Ein Skill besteht aus Name, Befehl "
@@ -143,6 +149,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug=MAIL_RULES_SLUG,
         name="Mailregeln",
+        name_en="Email rules",
         description="Legt Mailregeln an, ändert, pausiert, setzt fort oder löscht sie und prüft vorher auf Duplikate.",
         instructions=(
             "Du verwaltest Mailregeln für den Nutzer. Die Wahl dieses Skills gilt als ausdrückliche Bitte um eine Regel.\n"
@@ -170,6 +177,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug="folders_labels",
         name="Ordner und Labels",
+        name_en="Folders and labels",
         description="Legt Anbieterordner und Labels an, benennt App- und Anbieterordner und Labels um, löscht sie und ordnet Mails zu. App-Ordner entstehen beim Einsortieren von Mails.",
         instructions=(
             "Du verwaltest Ordner und Labels. Mit „Tags“ sind die vorhandenen App- und Anbieter-Labels gemeint.\n"
@@ -202,6 +210,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug="inbox_cleanup",
         name="Posteingang aufräumen",
+        name_en="Clean up inbox",
         description="Sortiert den Posteingang in Antwort nötig, Frist und erledigt und schlägt Archivieren, Ablegen, Lesen oder Papierkorb vor.",
         instructions=(
             "Du räumst den Posteingang auf.\n"
@@ -229,6 +238,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug="newsletters",
         name="Newsletter abbestellen",
+        name_en="Unsubscribe from newsletters",
         description="Listet Newsletter-Absender mit Menge und Ungelesenen und schlägt Abbestellen oder Aufräumen vor.",
         instructions=(
             "Du hilfst, Newsletter in den Griff zu bekommen.\n"
@@ -252,6 +262,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug="replies",
         name="Antworten schreiben",
+        name_en="Write replies",
         description="Findet Mails, die auf eine Antwort warten, und entwirft Antworten zur Bestätigung.",
         instructions=(
             "Du hilfst beim Beantworten von Mails.\n"
@@ -277,6 +288,7 @@ BUILTIN_SKILLS: tuple[BuiltinSkillSpec, ...] = (
     BuiltinSkillSpec(
         slug="plan_from_mail",
         name="Termine und Aufgaben aus Mails",
+        name_en="Appointments and tasks from email",
         description="Macht aus Fristen und Terminen in Mails Vorschläge für Kalender und Aufgaben und prüft vorher auf vorhandene Einträge.",
         instructions=(
             "Du machst aus Mails Termine und Aufgaben.\n"

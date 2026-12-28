@@ -44,6 +44,10 @@
 .le-setup-entry { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-3); background: var(--surface-soft); border-radius: var(--radius-md); }
 .le-setup-entry p { margin: 0; }
 .le-setup-entry .le-input { min-width: 0; }
+.le-setup-meta { display: grid; gap: var(--space-1); min-width: 0; }
+.le-setup-tools { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); list-style: none; margin: 0; padding: 0; }
+.le-setup-tools li { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; }
+.le-setup-steps { margin: 0; padding-inline-start: var(--space-5); display: grid; gap: var(--space-1); }
 
 /* The save bar appears only while a collect-then-save view has changes. On phones it is fixed above
    the safe area and the page keeps room for it; elsewhere it sticks to the bottom of the pane. */

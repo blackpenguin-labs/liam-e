@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from api.mail import action_backends, proposals, provider_destinations
+from api.mail import action_backends, proposals, provider_destinations, providers
 from api.mail.agent_tools import execute_tool
-from api.mail.provider_folders import graph_folders, imap_mailboxes
+from api.mail.provider_folders import FolderProtectedError, graph_folders, imap_mailboxes, imap_wire_name
 from test_chat_proposals import store  # noqa: F401
 from test_destination_rename_delete import FilingImapServer
 from test_mail_delete import fake_imap  # noqa: F401
@@ -32,11 +32,40 @@ async def confirm_card(row, kind, extra, name, folder_id):
     return await proposals.confirm(card.id, selected_ids=[])
 
 
-def refused(confirmed):
-    return confirmed.proposal_status == "failed" and proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+def refused(confirmed, code="destination_gone"):
+    return confirmed.proposal_status == "failed" and proposals.proposal_view(confirmed).result.failed[0].code == code
 
 
 # ---------------------------------------------------------------- IMAP
+
+def test_imap_localized_fallback_uses_each_list_delimiter():
+    rows = [
+        ('"/"', "Archives"),
+        ('"/"', "Deleted"),
+        ('"/"', "Spamverdacht"),
+        ('"/"', "Unerwünscht"),
+        ('"."', "INBOX.Entwürfe"),
+        ('":"', "INBOX:Corbeille"),
+        ('":"', "[Gmail]:Papelera"),
+        ('":"', "[Gmail]"),
+        ('"/"', "Posta inviata"),
+        ('"/"', "INBOX"),
+        ('"/"', "Projects/Sent"),
+        ('":"', "INBOX/Archives"),
+        ('NIL', "INBOX.Deleted"),
+    ]
+    listing = [f'() {delimiter} "{imap_wire_name(name)}"'.encode() for delimiter, name in rows]
+    assert mutable(listing) == ["Projects/Sent", "INBOX/Archives", "INBOX.Deleted"]
+
+
+def test_imap_special_use_on_nonselectable_row_disables_name_fallback():
+    listing = [
+        rb'(\Noselect \All) "/" "Virtual"',
+        b'() "/" "Archive"',
+        b'() "/" "Inbox"',
+    ]
+    assert mutable(listing) == ["Archive"]
+
 
 def test_imap_parent_of_a_special_use_mailbox_is_not_mutable():
     listing = [
@@ -126,6 +155,28 @@ def test_imap_mailbox_listed_in_several_rows_is_answered_once_and_never_with_a_r
 
 
 @BOTH_ACTIONS
+@pytest.mark.parametrize("bad_row", [
+    rb'(\Sent) "/" Mail/Sent*',
+    rb'(\Sent) "/" Mail/Sent (broken',
+    rb'(\Sent) "/" "Mail\/Sent"',
+    rb'(\Sent) "//" "Mail/Sent"',
+    rb'(\Sent) "" "Mail/Sent"',
+    rb'(\Sent) "\/" "Mail/Sent"',
+    (rb'(\Sent) {1}', b"/"),
+    (rb'(\Sent) "/" "Other" ("DATA" {9}', b"Mail/Sent"),
+    (rb'(\Sent) "/" {8}', b"Mail/Sent"),
+])
+async def test_imap_confirm_with_an_uncertain_listing_sends_nothing(store, fake_store, monkeypatch, kind, extra, bad_row):
+    server = FilingImapServer()
+    server.boxes.add("Mail")
+    server.list = server._untagged_response = lambda *args: ("OK", [b'() "/" "Mail"', bad_row])
+    mock_imap(monkeypatch, server)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"), "provider_failed")
+    assert not server.renamed and not server.deleted
+
+
+@BOTH_ACTIONS
 async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store, fake_store, monkeypatch, kind, extra):
     server = FilingImapServer()
     server.boxes.update({"Zebra", "Mail", "Mail.Sent"})
@@ -142,7 +193,7 @@ async def test_imap_confirm_of_a_parent_of_a_system_mailbox_sends_nothing(store,
     server.list = server._untagged_response = mixed_list
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
-    assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"))
+    assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"), "folder_protected")
     assert not server.renamed and not server.deleted
     assert {"Mail", "Mail.Sent"} <= server.boxes
 
@@ -155,12 +206,12 @@ async def test_imap_rename_and_delete_use_the_role_aware_listing_when_plain_list
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
     for kind, extra in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
-        assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"))
+        assert refused(await confirm_card(row, kind, extra, "Mail", "Mail"), "folder_protected")
     # The last check before the command reads the listing the same way.
     backend = action_backends.ImapBackend(row)
-    with pytest.raises(LookupError):
+    with pytest.raises(FolderProtectedError):
         await backend.rename_mailbox("Mail", "Neu")
-    with pytest.raises(LookupError):
+    with pytest.raises(FolderProtectedError):
         await backend.delete_mailbox("Mail", deletes_mail=True)
     assert not server.renamed and not server.deleted
     assert {"Mail", "Mail/Sent"} <= server.boxes
@@ -181,7 +232,7 @@ async def test_imap_confirm_of_a_mailbox_any_row_marks_as_a_system_mailbox_sends
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
     for kind, extra in (("rename", {"new_name": "Neu"}), ("delete", {"deletes_mail": True})):
-        assert refused(await confirm_card(row, kind, extra, "Ablage", "Ablage"))
+        assert refused(await confirm_card(row, kind, extra, "Ablage", "Ablage"), "folder_protected")
     assert not server.renamed and not server.deleted and "Ablage" in server.boxes
 
 
@@ -262,16 +313,19 @@ HIDDEN_TREE = {
     # Not hidden itself, but reached only through a hidden folder.
     "/me/mailFolders/cache/childFolders": [graph_folder("below", "Below")],
 }
-WELL_KNOWN = {"inbox": "inbox", "sentitems": "sent"}
+WELL_KNOWN = {"inbox": "inbox", "sentitems": "sent", "msgfolderroot": "root"}
 
 
-def serve_graph(monkeypatch, tree):
+def serve_graph(monkeypatch, tree, *, alias_parents=None, page_overrides=None, root_count=None):
     """A fake Graph: a folder tree by listing path and the well-known names in ``WELL_KNOWN``.
 
     It lists hidden folders only when asked for them, answers only the selected properties and
     accepts every change, so a test sees each one that gets through.
     """
     calls = GraphFake()
+    parents = {item["id"]: path.split("/")[-2] if path.endswith("/childFolders") else "root"
+               for path, items in tree.items() for item in items}
+    parents.update(alias_parents or {})
 
     def handle(request):
         body = json.loads(request.content) if request.content else None
@@ -281,6 +335,9 @@ def serve_graph(monkeypatch, tree):
             return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1]} | body)
         if request.method != "GET":
             return httpx.Response(204)
+        page_key = path + request.url.params.get("$skiptoken", "")
+        if page_overrides and page_key in page_overrides:
+            return httpx.Response(200, json=page_overrides[page_key])
         if path == "/me/mailFolders" or path.endswith("/childFolders"):
             select = request.url.params["$select"].split(",")
             with_hidden = request.url.params.get("includeHiddenFolders") == "true"
@@ -288,7 +345,11 @@ def serve_graph(monkeypatch, tree):
                 {key: value for key, value in item.items() if key in select}
                 for item in tree.get(path, []) if with_hidden or not item["isHidden"]]})
         alias = path.rsplit("/", 1)[-1]
-        return httpx.Response(200, json={"id": WELL_KNOWN[alias]}) if alias in WELL_KNOWN else httpx.Response(404)
+        uid = WELL_KNOWN.get(alias, alias)
+        if alias not in WELL_KNOWN and uid not in parents:
+            return httpx.Response(404)
+        return httpx.Response(200, json={"id": uid, "parentFolderId": parents.get(uid),
+                                        "childFolderCount": len(tree["/me/mailFolders"]) if root_count is None else root_count})
 
     client = httpx.AsyncClient
     monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
@@ -307,13 +368,130 @@ async def test_graph_ancestors_of_a_well_known_folder_are_not_mutable(monkeypatc
     assert [item.name for item in await graph_folders({})] == ["Top", "Other", "Inbox", "Top/Mid", "Top/Mid/Sent"]
 
 
+@pytest.mark.parametrize("suffix", ["", "/"])
+async def test_graph_complete_paginated_listing_keeps_safe_folders_mutable(monkeypatch, suffix):
+    root_path = "/me/mailFolders"
+    folders = NESTED_TREE[root_path]
+    serve_graph(monkeypatch, NESTED_TREE, page_overrides={
+        root_path: {"value": folders[:1], "@odata.nextLink": f"{providers.GRAPH_API}{root_path}{suffix}?$skiptoken=next"},
+        root_path + suffix + "next": {"value": folders[1:]},
+    })
+    assert [item.name for item in await graph_folders({}, mutable_only=True)] == ["Other"]
+
+
+@BOTH_ACTIONS
+@pytest.mark.parametrize("continuation,allowed", [
+    ("/me/mailFolders('top%3D')/childFolders", True),
+    ("/me/mailFolders/top=/childFolders", True),
+    ("/me/mailFolders('other')/childFolders", False),
+    ("/me/mailFolders('Top%3D')/childFolders", False),
+    ("/me/mailFolders/top=/messages", False),
+    ("/users/example/mailFolders('top%3D')/childFolders", False),
+    ("/me/mailFolders", False),
+])
+async def test_graph_confirm_checks_the_collection_of_a_continuation(
+        store, fake_store, monkeypatch, kind, extra, continuation, allowed):
+    root_path = "/me/mailFolders"
+    child_path = "/me/mailFolders/top=/childFolders"
+    tree = {
+        root_path: [graph_folder("top=", "Top", 2), graph_folder("inbox", "Inbox")],
+        child_path: [graph_folder("sent", "Sent"), graph_folder("other", "Other")],
+    }
+    calls = serve_graph(monkeypatch, tree, page_overrides={
+        child_path: {"value": tree[child_path][:1],
+                     "@odata.nextLink": f"{providers.GRAPH_API}{continuation}?$skiptoken=next"},
+        httpx.URL(continuation).path + "next": {"value": tree[child_path][1:]},
+    })
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    confirmed = await confirm_card(row, kind, extra, "Top/Other", "other")
+    if allowed:
+        assert proposals.proposal_view(confirmed).result.done == 1
+        assert changes(calls) == [("PATCH" if kind == "rename" else "DELETE", "other")]
+    else:
+        assert confirmed.proposal_status == "failed"
+        assert not changes(calls)
+
+
+@pytest.mark.parametrize("alias_parents", [
+    {"sent": "outside", "outside": None},
+    {"sent": "outside", "outside": "mailbox-root", "root": "mailbox-root"},
+])
+async def test_graph_system_folder_outside_the_message_root_keeps_safe_folders_mutable(monkeypatch, alias_parents):
+    tree = {"/me/mailFolders": [graph_folder("other", "Other"), graph_folder("inbox", "Inbox")]}
+    calls = serve_graph(monkeypatch, tree, alias_parents=alias_parents)
+    assert [item.name for item in await graph_folders({}, mutable_only=True)] == ["Other"]
+    assert all(not path.endswith("/mailbox-root") for _, path, _ in calls)
+
+
+@BOTH_ACTIONS
+@pytest.mark.parametrize("problem", ["missing_count", "null_count", "string_count", "bool_count", "negative_count",
+                                     "short_child_page", "short_root_page", "missing_value", "bad_next_link",
+                                     "foreign_next_link", "repeated_next_link",
+                                     "alias_parent", "missing_system_child", "missing_system_grandchild",
+                                     "unreadable_system_ancestor", "cyclic_system_ancestors", "missing_root_branch",
+                                     "listed_root_parent"])
+async def test_graph_confirm_with_an_uncertain_listing_sends_nothing(store, fake_store, monkeypatch, kind, extra, problem):
+    root_path = "/me/mailFolders"
+    tree = {**NESTED_TREE, root_path: [item.copy() for item in NESTED_TREE[root_path]]}
+    target = tree[root_path][1]
+    pages = {}
+    alias_parents = {}
+    if problem == "missing_count":
+        del target["childFolderCount"]
+    elif problem in {"null_count", "string_count", "bool_count", "negative_count"}:
+        target["childFolderCount"] = {
+            "null_count": None, "string_count": "0", "bool_count": False, "negative_count": -1,
+        }[problem]
+    elif problem == "short_child_page":
+        target["childFolderCount"] = 1
+    elif problem == "short_root_page":
+        tree[root_path].append(graph_folder("missing", "Missing"))
+        pages[root_path] = {"value": tree[root_path][:-1]}
+    elif problem == "missing_value":
+        target["childFolderCount"] = 1
+        pages["/me/mailFolders/other/childFolders"] = {}
+    elif problem == "bad_next_link":
+        pages[root_path] = {"value": tree[root_path], "@odata.nextLink": ""}
+    elif problem == "foreign_next_link":
+        pages[root_path] = {"value": tree[root_path][:1],
+                            "@odata.nextLink": f"https://example.org/v1.0{root_path}?$skiptoken=next"}
+        pages[root_path + "next"] = {"value": tree[root_path][1:]}
+    elif problem == "repeated_next_link":
+        continuation = f"{providers.GRAPH_API}{root_path}?$skiptoken=next"
+        pages[root_path] = {"value": tree[root_path], "@odata.nextLink": continuation}
+        pages[root_path + "next"] = {"value": [], "@odata.nextLink": continuation}
+    elif problem in {"missing_system_child", "missing_system_grandchild", "unreadable_system_ancestor",
+                     "cyclic_system_ancestors", "missing_root_branch", "listed_root_parent"}:
+        tree[root_path][0]["childFolderCount"] = 0
+        del tree["/me/mailFolders/top/childFolders"]
+        del tree["/me/mailFolders/mid/childFolders"]
+        alias_parents["sent"] = "other"
+        if problem != "missing_system_child":
+            alias_parents["sent"] = "unlisted"
+            alias_parents.update({
+                "missing_system_grandchild": {"unlisted": "other"},
+                "unreadable_system_ancestor": {},
+                "cyclic_system_ancestors": {"unlisted": "sent"},
+                "missing_root_branch": {"unlisted": "root"},
+                "listed_root_parent": {"unlisted": "other", "root": "other"},
+            }[problem])
+    else:
+        alias_parents["sent"] = "other"
+
+    calls = serve_graph(monkeypatch, tree, alias_parents=alias_parents, page_overrides=pages)
+    row, _ = await setup(fake_store, "microsoft", "oauth2")
+    confirmed = await confirm_card(row, kind, extra, "Other", "other")
+    assert confirmed.proposal_status == "failed"
+    assert calls and changes(calls) == []
+
+
 @pytest.mark.parametrize("target,name", [("top", "Top"), ("mid", "Top/Mid")])
 @BOTH_ACTIONS
 async def test_graph_confirm_of_an_ancestor_of_a_well_known_folder_sends_nothing(
         store, fake_store, monkeypatch, target, name, kind, extra):
     calls = serve_graph(monkeypatch, NESTED_TREE)
     row, _ = await setup(fake_store, "microsoft", "oauth2")
-    assert refused(await confirm_card(row, kind, extra, name, target))
+    assert refused(await confirm_card(row, kind, extra, name, target), "folder_protected")
     assert calls and changes(calls) == []
 
 
@@ -326,21 +504,31 @@ async def test_graph_hidden_folders_protect_their_ancestors_and_are_never_offere
     assert [item.name for item in await graph_folders({})] == ["Top", "Other", "Inbox"]
 
 
-@pytest.mark.parametrize("target,name", [("top", "Top"), ("intern", "Top/Intern"), ("cache", "Cache"), ("below", "Cache/Below")])
+@pytest.mark.parametrize("target,name,code", [
+    ("top", "Top", "folder_protected"),
+    ("intern", "Top/Intern", "destination_gone"),
+    ("cache", "Cache", "destination_gone"),
+    ("below", "Cache/Below", "destination_gone"),
+])
 @BOTH_ACTIONS
 async def test_graph_confirm_of_a_hidden_folder_or_the_parent_of_a_hidden_system_folder_sends_nothing(
-        store, fake_store, monkeypatch, target, name, kind, extra):
+        store, fake_store, monkeypatch, target, name, code, kind, extra):
     calls = serve_graph(monkeypatch, HIDDEN_TREE)
     row, _ = await setup(fake_store, "microsoft", "oauth2")
-    assert refused(await confirm_card(row, kind, extra, name, target))
+    assert refused(await confirm_card(row, kind, extra, name, target), code)
     assert calls and changes(calls) == []
 
 
-@pytest.mark.parametrize("tree", [NESTED_TREE, HIDDEN_TREE], ids=["nested", "hidden"])
+@pytest.mark.parametrize("tree,root_count", [
+    (NESTED_TREE, 3),
+    (HIDDEN_TREE, 4),
+    ({**HIDDEN_TREE, "/me/mailFolders": [HIDDEN_TREE["/me/mailFolders"][0] | {"childFolderCount": 1},
+                                        *HIDDEN_TREE["/me/mailFolders"][1:]]}, 3),
+], ids=["nested", "hidden", "higher_listing_with_hidden"])
 @pytest.mark.parametrize("kind,extra,method", [("rename", {"new_name": "Neu"}, "PATCH"), ("delete", {"deletes_mail": True}, "DELETE")])
 async def test_graph_confirm_of_a_folder_without_a_system_folder_still_reaches_the_provider(
-        store, fake_store, monkeypatch, tree, kind, extra, method):
-    calls = serve_graph(monkeypatch, tree)
+        store, fake_store, monkeypatch, tree, root_count, kind, extra, method):
+    calls = serve_graph(monkeypatch, tree, root_count=root_count)
     row, _ = await setup(fake_store, "microsoft", "oauth2")
     confirmed = await confirm_card(row, kind, extra, "Other", "other")
     assert proposals.proposal_view(confirmed).result.done == 1

@@ -12,7 +12,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from api.errors import quiet_validation_route, refuse
-from api.mail import attachments as attachments_module, proposals
+from api.mail import action_capabilities, attachments as attachments_module, proposals
 from api.mail.chat_schemas import ChatMessageOut, to_message_out
 from api.preferences.candidates import PreferenceDecision
 from api.routers.api.v1.google_tasks import require_google_tasks_owner
@@ -97,15 +97,26 @@ def _refuse(error: Exception):
 
 
 @router.post("/{proposal_id}/confirm", operation_id="chat_proposal_confirm",
+             responses={409: {"description": "Proposal is no longer pending, its context was revoked, or no selected deletion is supported"}},
              description="Führt nach Bestätigung die ausgewählten Einträge oder die aktuellen Treffer der gespeicherten Suche aus.")
 async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
     try:
-        return to_message_out(await proposals.confirm(proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
-                                                      preference_decision=body.preference_decision, skill_edit=body.skill_edit,
-                                                      attachment_ids=body.attachment_ids, manual_attempt_id=body.manual_attempt_id,
-                                                      acknowledge=body.acknowledge))
+        updated = await proposals.confirm(
+            proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
+            preference_decision=body.preference_decision, skill_edit=body.skill_edit,
+            attachment_ids=body.attachment_ids, manual_attempt_id=body.manual_attempt_id,
+            acknowledge=body.acknowledge,
+        )
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalSelectionError, proposals.ProposalContextRevokedError) as error:
         _refuse(error)
+
+    result = to_message_out(updated)
+    card = result.proposal
+    if card and card.kind in proposals.TRASH_DELETE_KINDS and result.proposal_status == "failed" and card.result:
+        problems = card.result.failed
+        if problems and all(problem.code == "provider_action_unsupported" for problem in problems):
+            raise action_capabilities.unsupported()
+    return result
 
 
 @router.post("/{proposal_id}/save-draft", operation_id="chat_proposal_save_draft",

@@ -142,8 +142,7 @@ const scrollElementTo = function scrollElementTo(...args) {
 window.Element.prototype.scrollTo ??= scrollElementTo;
 
 /**
- * jsdom has no `matchMedia`; the design system's layouts read their breakpoints through it. This one
- * answers as a screen wider than every breakpoint: a `min-width` (or `width >`, `width >=`) query
+ * Give the design system a screen wider than every breakpoint: a `min-width` (or `width >`, `width >=`) query
  * matches, any other (`max-width`, `prefers-reduced-motion`, …) does not.
  * @param {string} media The media query.
  * @returns {MediaQueryList} A list that never changes, so its listeners are never called.
@@ -161,15 +160,14 @@ const matchMedia = (media) =>
     },
   });
 
-// On the window's prototype, not the window: a test that stands in its own `matchMedia` and then
-// deletes it uncovers this one rather than leaving the next file without any.
-if (!("matchMedia" in window)) {
-  Object.defineProperty(Object.getPrototypeOf(window), "matchMedia", {
-    configurable: true,
-    value: matchMedia,
-    writable: true,
-  });
-}
+// jsdom 31.3 adds an own method. Keep the desktop default on the prototype so
+// deleting a test override restores the default for the next test.
+Reflect.deleteProperty(window, "matchMedia");
+Object.defineProperty(Object.getPrototypeOf(window), "matchMedia", {
+  configurable: true,
+  value: matchMedia,
+  writable: true,
+});
 
 // jsdom lays nothing out, so nothing resizes: charts and dialogs observe their size through this.
 globalThis.ResizeObserver ??= class ResizeObserver {

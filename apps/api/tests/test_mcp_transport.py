@@ -487,7 +487,7 @@ def test_scope_errors_empty_grant_unknown_and_mutating_tool_names(indexed_mail) 
 
         # Unknown tool or mutating operation_id is refused.
         for req_id, bad_tool in enumerate(
-            ("nonexistent_tool", "chat_proposal_confirm", "mail_account_delete", "mail_setup_preferences"), 5,
+            ("nonexistent_tool", "chat_proposal_confirm", "mail_account_delete", "mail_setup_preferences", "mail_setup_skills_routines"), 5,
         ):
             resp = client.post(
                 MCP_MOUNT_PATH,
@@ -503,7 +503,7 @@ def test_scope_errors_empty_grant_unknown_and_mutating_tool_names(indexed_mail) 
         empty = client.post(
             MCP_MOUNT_PATH,
             headers=_modern_headers("tools/call", "liam_mail_accounts"),
-            json=_modern_rpc(9, "tools/call", {"name": "liam_mail_accounts", "arguments": {}}),
+            json=_modern_rpc(10, "tools/call", {"name": "liam_mail_accounts", "arguments": {}}),
         )
         assert empty.status_code == 200
         assert empty.json()["result"]["structuredContent"]["accounts"] == []

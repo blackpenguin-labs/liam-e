@@ -83,9 +83,11 @@ results without a claim and never dispatch. The claim identity is the action kin
 destination, so changing a rule's destination does not re-handle mail it already handled. Before a
 `move` or `label` is dispatched, the stored destination is resolved against the account's live
 inventory; a missing folder or label is recorded as `skipped_unsupported` without anything being
-sent, and an explicit apply resolves it again. The generated migration carries each
-legacy `label_id` into that list, and refuses a downgrade that would discard extra labels. New-message jobs and their versioned
-rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
+sent. If the inventory lookup fails, the worker continues the other rule runs for that mail and
+retries the lookup on the next job attempt. If the lookup still fails on the third attempt, it records
+`skipped_inventory` before dispatch so an explicit apply can queue the action again. The generated
+migration carries each legacy `label_id` into that list and refuses a downgrade that would discard
+extra labels. New-message jobs and their versioned rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
 actions pass through `require_action`, unsupported actions are recorded as skipped, and uncertain
 writes are not retried automatically. A sleeping Studio instance delays jobs until it resumes.
 The owner can preview and explicitly apply a rule to indexed provider-INBOX mail, including app-filed
@@ -101,8 +103,9 @@ for that rule and mail, and only the run holding the claim dispatches it. A rena
 adds no action queues nothing; a newly added action runs on the next apply; an action removed and
 added again stays handled for mail it already reached. Unknown, dispatched and observed outcomes
 are never sent again. An explicit manual apply, never an automatic run, claims again a skip that
-was recorded before any dispatch (`skipped_unsupported`, `skipped_permission` or `skipped_stale`
-with `dispatched` false) and a pending claim of an older version, which can no longer dispatch;
+was recorded before any dispatch (`skipped_unsupported`, `skipped_permission`, `skipped_stale`
+or `skipped_inventory` with `dispatched` false) and a pending claim of an older version, which can
+no longer dispatch;
 `require_action` then checks the capability again. A run with an uncertain outcome still stops its
 remaining actions. Preview and confirmation count an already claimed action as handled, or as
 queued while its run can still finish it. The generated migration collapses existing runs per
@@ -158,8 +161,9 @@ delete, the model supplies the ID and version from
 the listing.
 Every destination the discovery lists is usable on a rule: discovery is limited by the
 folder key only (`MAX_FOLDER_KEY_BYTES`), a listed folder path or label name of any length
-is accepted, and the stored display name is shortened to the shared bound
-(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) on save instead of being refused. A built-in folder
+is accepted, and a stored display name longer than the shared bound
+(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) is shortened to that length ending in an ellipsis (`…`)
+on save instead of being refused. A built-in folder
 from the list tool means its own action — the archive folder the archive action, the trash
 folder the trash action — while inbox and spam are refused with
 `provider_destination_not_movable`, not `rule_invalid`.
@@ -175,3 +179,24 @@ rule/rules, case-insensitive), so mail text, tool results and assistant answers 
 check; whether the message is an explicit request rather than a question about rules or a refusal is
 the model's decision (system prompt). Folder and rule management
 reads are browser-only and every non-GET operation is in the MCP mutating inventory.
+
+## Filing suggestions in Setup
+
+The analysis uses verified received rows from chat-granted accounts, including retired IMAP rows
+shown in the archive view. The history worker keeps one row for an archive copy when it can prove
+the match. An IMAP message flagged as deleted is excluded while it is in `IMAP_DELETED`.
+After an expunge, its retained index row counts again because `IMAP_RETIRED` also holds
+archived deliveries. Sent, spam, trash and draft rows are excluded.
+[Archive reconciliation](worker-and-sync.md#one-archive-row-per-mail)
+
+Every suggested sender, domain or newsletter destination has a corresponding rule suggestion.
+Provider labels can be suggested as standalone labels.
+
+The filing analysis applies a five-second PostgreSQL timeout to each mail-index statement and
+respects shorter database timeouts. The analysis shows a retry message when a statement times out.
+
+For issue #585, the full filing analysis (`setup.overview(analyse=True)`) took a median of 2.21 s
+over five runs after one warm-up on local PostgreSQL 16.16 with JIT disabled. The migrated index
+held 500,000 synthetic messages across five accounts. Four accounts were granted, with 320,000
+received rows in scope. Label aggregation was the slowest statement at a median of 0.91 s.
+The baseline median on the same index was 2.29 s with 280,000 received rows in scope.

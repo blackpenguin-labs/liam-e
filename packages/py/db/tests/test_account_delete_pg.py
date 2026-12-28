@@ -227,6 +227,50 @@ def test_insight_of_mail_an_inbox_rebuild_removed_goes_with_the_account(pg_db):
     asyncio.run(run())
 
 
+def test_provider_folder_delete_removes_index_and_dependents_under_one_sync_fence(pg_db):
+    async def run():
+        account = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="a@example.org")
+        other = await mail_account.create_account(provider="microsoft", auth_type="oauth2", email_address="b@example.org")
+        keys = ["PROVIDER:parent", "PROVIDER:child"]
+        async with get_session_maker().begin() as session:
+            removed = [MailMessage(account_id=account.id, folder=key, provider_uid="1") for key in keys]
+            kept = [MailMessage(account_id=owner, folder=key, provider_uid="1") for owner, key in (
+                (other.id, keys[1]), (account.id, "PROVIDER:sibling"), (account.id, "INBOX"),
+            )]
+            session.add(MailSyncState(account_id=account.id, connector_generation=7, status="syncing"))
+            for mail in removed + kept:
+                session.add_all([
+                    mail,
+                    MailFiling(message_id=mail.id, folder_id="folder"),
+                    MailLabelAssignment(message_id=mail.id, label_id="label"),
+                    MailInsight(message_id=mail.id, model="test-only"),
+                    MailAction(message_id=mail.id, account_id=mail.account_id, kind="move", previous_json="{}"),
+                ])
+
+        async def verify(removed_count, generation, status):
+            removed_ids = [mail.id for mail in removed]
+            kept_ids = [mail.id for mail in kept]
+            for model in (MailMessage, MailFiling, MailLabelAssignment, MailInsight, MailAction):
+                message_id = model.id if model is MailMessage else model.message_id
+                assert await _count(model, message_id.in_(removed_ids)) == removed_count
+                assert await _count(model, message_id.in_(kept_ids)) == len(kept_ids)
+            async with get_session_maker()() as session:
+                state = (await session.execute(select(MailSyncState).where(
+                    MailSyncState.account_id == account.id))).scalar_one()
+                assert (state.connector_generation, state.status) == (generation, status)
+
+        async with _failing_delete("mail_message"):
+            with pytest.raises(DBAPIError):
+                await mail_message.delete_folder(account.id, keys, provider_deleted=True)
+            await verify(2, 7, "syncing")
+
+        assert await mail_message.delete_folder(account.id, keys, provider_deleted=True) == 2
+        await verify(0, 8, "idle")
+        assert await mail_message.delete_folder(account.id, keys, provider_deleted=True) == 0
+
+    asyncio.run(run())
+
+
 def test_assignments_of_snapshot_only_mail_go_with_the_account(pg_db):
     async def run():
         from api.routers.api.v1.mail import accounts as routes
@@ -447,11 +491,11 @@ def test_rule_job_continues_when_account_delete_removes_a_run(pg_db, monkeypatch
         else:
             dispatch = rules.dispatch_rule_run
 
-            async def dispatch_after_delete(run, *, recover):
+            async def dispatch_after_delete(run, **kwargs):
                 if run.rule_id == first.id:
                     assert run.status == "local_done"
                     await remove_account()
-                return await dispatch(run, recover=recover)
+                return await dispatch(run, **kwargs)
 
             monkeypatch.setattr(rules, "dispatch_rule_run", dispatch_after_delete)
 
