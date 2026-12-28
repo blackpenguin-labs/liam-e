@@ -95,12 +95,14 @@ function isProviderDestinationKind(kind: Proposal['kind']): kind is ProviderDest
 function refreshProviderDestination(client: QueryClient, result: ChatMessageOut) {
   const proposal = result.proposal
   const destination = proposal?.provider_destination
-  if (result.proposal_status !== 'done' || !proposal || !isProviderDestinationKind(proposal.kind) || !destination) return
+  if (!proposal || !isProviderDestinationKind(proposal.kind) || !destination) return
+  const cleanupPending = proposal.result?.failed?.some(item => item.code === 'folder_cleanup_pending')
+  if (result.proposal_status !== 'done' && !cleanupPending) return
   const saved = cardState(client, result.id)
   if (saved.refreshedDestination) return
   saved.refreshedDestination = true
   const inventory = destination.kind === 'folder' ? providerFoldersQuery : providerLabelsQuery
-  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true })
+  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true, refetchType: cleanupPending ? 'none' : 'active' })
 }
 
 function safeLink(value: string | null): string | null {
@@ -280,6 +282,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     const action = destination?.action ?? 'create'
     if (message.proposal_status === 'failed' || failed.length) {
       const code = failed[0]?.code
+      if (code === 'folder_cleanup_pending') return <Notice tone="info">{t.deleteCleanupPending}</Notice>
       // A refused provider call gets a folder- or label-specific error, not the generic provider one.
       const refused = code === 'provider_failed' || code === 'action_failed'
       if (refused && destination) {

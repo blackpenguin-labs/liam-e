@@ -7,13 +7,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from db.accessors import mail_job, mail_message
 from db.models.mail_account import MailAccount
 from db.models.mail_folder import MailFolder
 from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.mail import action_backends, action_capabilities, agent, agent_tools, proposals, provider_destinations
+from api.mail import action_backends, action_capabilities, agent, agent_tools, jobs, proposals, provider_destinations
 from api.mail.agent_tools import TurnContext, execute_tool
 from api.mail.provider_folders import imap_wire_name
 from api.routers.api.v1.chat.proposals import router
@@ -175,8 +176,8 @@ def graph_rw_http(monkeypatch):
             return httpx.Response(200, json={"value": children(path.split("/")[-2])})
         if request.method == "GET" and path.startswith("/me/mailFolders/"):
             folder_id = path.rsplit("/", 1)[-1]
+            folder = next((entry for entry in folders if entry["id"] == folder_id), None)
             if "totalItemCount" in request.url.params.get("$select", ""):
-                folder = next((entry for entry in folders if entry["id"] == folder_id), None)
                 if folder is None:
                     return httpx.Response(404)
                 if getattr(calls, "incomplete_counts", False):
@@ -185,7 +186,9 @@ def graph_rw_http(monkeypatch):
                 return httpx.Response(200, json={"totalItemCount": folder.get("totalItemCount", 0),
                                                   "childFolderCount": folder.get("childFolderCount", 0)})
             if folder_id not in calls.aliases:
-                return httpx.Response(404)
+                if request.url.params.get("$select") == "id" and getattr(calls, "lookups_unavailable", False):
+                    return httpx.Response(503)
+                return httpx.Response(200, json=folder) if folder is not None else httpx.Response(404)
             return httpx.Response(200, json={"id": calls.aliases[folder_id], "parentFolderId": calls.aliases["msgfolderroot"],
                                             "childFolderCount": len(children("root"))})
         if request.method == "PATCH" and path.startswith("/me/mailFolders/"):
@@ -207,7 +210,17 @@ def graph_rw_http(monkeypatch):
             folder = next((entry for entry in folders if entry["id"] == folder_id), None)
             if folder is None:
                 return httpx.Response(404, json={"error": {"message": "not found"}})
-            folders.remove(folder)
+            if getattr(calls, "delete_refused", False):
+                raise httpx.ReadTimeout("Delete unconfirmed", request=request)
+            if moved := getattr(calls, "move_before_delete", None):
+                moved["parentFolderId"] = "root"
+            pending = [folder]
+            while pending:
+                removed = pending.pop()
+                pending.extend(children(removed["id"]))
+                folders.remove(removed)
+            if getattr(calls, "reply_lost", False):
+                raise httpx.ReadTimeout("Delete unconfirmed", request=request)
             return httpx.Response(204)
         return httpx.Response(404)
 
@@ -345,6 +358,100 @@ async def test_graph_empty_folder_delete_via_confirmed_card(store, fake_store, g
     assert {folder.key for folder in await list_provider_folders(row.id)} == {"PROVIDER:f2"}
 
 
+@pytest.mark.parametrize("failure", [None, "lost_reply", "lookup_unavailable", "local_cleanup"])
+async def test_graph_parent_delete_retires_only_its_subtree(store, fake_store, graph_rw_http, monkeypatch, failure):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    graph_rw_http.folders[1]["childFolderCount"] = 1
+    long_id = "x" * MAX_FOLDER_KEY_BYTES
+    graph_rw_http.folders.extend([
+        {"id": "child", "displayName": "April", "parentFolderId": "f1", "childFolderCount": 1, "isHidden": True},
+        {"id": long_id, "displayName": "Week", "parentFolderId": "child", "childFolderCount": 0},
+        {"id": "other", "displayName": "Bestehend/April", "childFolderCount": 0},
+    ])
+    for folder_id in ("f1", "child", long_id, "other"):
+        fake_store.messages[folder_id] = MailMessage(
+            id=folder_id, account_id=row.id, folder=f"PROVIDER:{folder_id}", provider_uid="1")
+    fake_store.messages["other-account"] = MailMessage(
+        id="other-account", account_id="second-account", folder="PROVIDER:child", provider_uid="1")
+    fake_store.messages["no-proof"] = MailMessage(
+        id="no-proof", account_id=row.id, folder="PROVIDER:missing", provider_uid="1")
+
+    outcome = await execute_tool("propose_provider_destination_delete", {
+        "account_id": row.id, "name": "Bestehend", "deletes_mail": True,
+    }, ctx)
+    graph_rw_http.reply_lost = failure in ("lost_reply", "lookup_unavailable")
+    graph_rw_http.lookups_unavailable = failure == "lookup_unavailable"
+    with monkeypatch.context() as patch:
+        if failure == "local_cleanup":
+            patch.setattr(mail_message, "delete_folder", AsyncMock(side_effect=RuntimeError("index unavailable")))
+        confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    result = proposals.proposal_view(confirmed).result
+    if failure in ("lookup_unavailable", "local_cleanup"):
+        assert (result.done, result.failed[0].code) == (
+            (0, "interrupted") if failure == "lookup_unavailable" else (1, "folder_cleanup_pending"))
+        assert {"f1", "child", long_id} <= fake_store.messages.keys()
+        job, = fake_store.jobs.values()
+        # A failed recovery read neither deletes rows nor dispatches the provider action.
+        graph_rw_http.lookups_unavailable = True
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "queued" and job.attempts == 0
+        assert {"f1", "child", long_id} <= fake_store.messages.keys()
+        graph_rw_http.lookups_unavailable = False
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "done"
+        assert await mail_message.delete_folder(
+            row.id, ["PROVIDER:f1", "PROVIDER:child", f"PROVIDER:{long_id}"], provider_deleted=True) == 0
+    else:
+        assert result.done == 1
+    assert sum(method == "DELETE" for method, *_ in graph_rw_http) == 1
+    assert set(fake_store.messages) == {"other", "other-account", "no-proof"}
+    assert {folder.key for folder in await list_provider_folders(row.id)} == {
+        "PROVIDER:f2", "PROVIDER:other", "PROVIDER:missing",
+    }
+
+
+async def test_graph_delete_keeps_a_child_moved_out_of_the_subtree(store, fake_store, graph_rw_http):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    graph_rw_http.folders[1]["childFolderCount"] = 1
+    child = {"id": "child", "displayName": "April", "parentFolderId": "f1", "childFolderCount": 0}
+    graph_rw_http.folders.append(child)
+    graph_rw_http.move_before_delete = child
+    fake_store.messages["kept"] = MailMessage(id="kept", account_id=row.id, folder="PROVIDER:child", provider_uid="1")
+    outcome = await execute_tool("propose_provider_destination_delete", {
+        "account_id": row.id, "name": "Bestehend", "deletes_mail": True,
+    }, ctx)
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    assert "kept" in fake_store.messages
+    assert {folder.key for folder in await list_provider_folders(row.id)} == {"PROVIDER:f2", "PROVIDER:child"}
+
+
+async def test_graph_lost_reply_keeps_the_index_if_the_folder_still_exists(store, fake_store, graph_rw_http):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    fake_store.messages["stale"] = MailMessage(id="stale", account_id=row.id, folder="PROVIDER:f1", provider_uid="1")
+    outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
+    graph_rw_http.delete_refused = True
+
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "interrupted"
+    # A same-ID rename would hide it from name-based verification, but it is still live.
+    graph_rw_http.folders[1]["displayName"] = "April"
+    job, = fake_store.jobs.values()
+    assert await jobs.run_once(job.run_after)
+    assert job.status == "queued"
+    assert "stale" in fake_store.messages
+    assert sum(method == "DELETE" for method, *_ in graph_rw_http) == 1
+
+
+async def test_graph_does_not_dispatch_without_a_cleanup_record(store, fake_store, graph_rw_http, monkeypatch):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
+    monkeypatch.setattr(mail_job, "enqueue", AsyncMock(side_effect=RuntimeError("index unavailable")))
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert confirmed.proposal_status == "failed"
+    assert all(method != "DELETE" for method, *_ in graph_rw_http)
+
+
 async def test_graph_non_empty_folder_delete_is_refused_unless_the_card_states_mail_deletion(store, fake_store, graph_rw_http):
     row, ctx = await setup(fake_store, "microsoft", "oauth2")
     # At propose time the tool already refuses: the folder still holds mail.
@@ -477,6 +584,49 @@ class FilingImapServer(ImapServer):
             return "NO", [b"Mailbox does not exist"]
         self.boxes.discard(wire)
         return "OK", []
+
+
+@pytest.mark.parametrize("ambiguous_listing", [False, True])
+async def test_imap_lost_delete_reply_recovers_only_with_a_reliable_listing(
+    store, fake_store, monkeypatch, ambiguous_listing,
+):
+    class LostReplyServer(FilingImapServer):
+        broken_listing = False
+
+        def list(self, *args):
+            if self.broken_listing:
+                return "OK", [b"incomplete LIST row"]
+            return super().list(*args)
+
+        def delete(self, name):
+            super().delete(name)
+            self.broken_listing = ambiguous_listing
+            raise TimeoutError("Delete reply lost")
+
+    server = LostReplyServer()
+    server.boxes.add("Bestehend/April")
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    for wire in ("Bestehend", "Bestehend/April"):
+        fake_store.messages[wire] = MailMessage(id=wire, account_id=row.id, folder=f"PROVIDER:{wire}", provider_uid="1")
+    outcome = await execute_tool("propose_provider_destination_delete", {
+        "account_id": row.id, "name": "Bestehend", "deletes_mail": True,
+    }, ctx)
+
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    result = proposals.proposal_view(confirmed).result
+    if ambiguous_listing:
+        assert result.failed[0].code == "interrupted"
+        assert "Bestehend" in fake_store.messages
+        job, = fake_store.jobs.values()
+        server.broken_listing = False
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "done"
+    else:
+        assert result.done == 1
+    assert server.deleted == ["Bestehend"]
+    assert "Bestehend/April" in server.boxes
+    assert set(fake_store.messages) == {"Bestehend/April"}
 
 
 async def test_imap_protects_every_special_use_mailbox_and_localized_fallback(store, fake_store, monkeypatch):
@@ -865,6 +1015,8 @@ async def test_app_destination_rename_conflict_is_409_and_the_card_stays_pending
 @pytest.mark.parametrize(("tool", "text"), [
     ("propose_destination_delete", "Delete the label Projects"),
     ("propose_provider_destination_delete", "Ordner Projekte löschen"),
+    ("propose_destination_delete", "Delete the folder Calendar Tasks"),
+    ("propose_provider_destination_delete", "Ordner Aufgaben und Termine löschen"),
 ])
 async def test_delete_destination_followup_kept_only_when_tool_is_offered(fake_store, tool, text):
     _, ctx = await setup(fake_store, "imap", "imap_password")

@@ -55,7 +55,7 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
 
 async def graph_folders(
     headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False,
-    siblings_of: str | None = None,
+    siblings_of: str | None = None, delete_target: tuple[str, str] | None = None,
 ) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
@@ -73,9 +73,13 @@ async def graph_folders(
     and no folder that contains one, because deleting a folder removes the folders below it.
     A well-known folder can be hidden, so this walk asks for hidden folders too. They only
     protect the folders above them: a hidden folder, or a folder below one, is never answered.
+    For a ``delete_target`` (id, name), return the eligible target and all its descendants,
+    including hidden folders and keys that only older index rows can have.
     """
     from api.mail.sync_graph import _safe_delta_url
 
+    if delete_target is not None:
+        mutable_only = all_keys = True
     async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
                                  limits=httpx.Limits(max_connections=4)) as client:
         root_count = None
@@ -212,6 +216,18 @@ async def graph_folders(
                 while parent is not None and parent not in protected:
                     protected.add(parent)
                     parent = parents.get(parent)
+            if delete_target is not None:
+                target_id, name = delete_target
+                target = folders.get(target_id)
+                if (target is None or target.name != name or target_id in protected or target_id in hidden
+                        or not folder_key_within_limit(target.key)):
+                    return []
+                subtree = {target_id: target}
+                # The traversal records each parent before its children, regardless of display names.
+                for uid, parent in parents.items():
+                    if parent in subtree:
+                        subtree[uid] = folders[uid]
+                return list(subtree.values())
             # Hidden folders were walked only to find those ancestors. They are never offered:
             # the default listing does not show them either.
             return [folder for uid, folder in folders.items() if uid not in protected and uid not in hidden]
@@ -325,70 +341,80 @@ def _list_extension(raw: bytes) -> bool:
     return False
 
 
-def imap_mailboxes(listing: list, *, mutable_only: bool = False) -> list[tuple[list[str], str]]:
+def imap_mailboxes(listing: list, *, mutable_only: bool = False, strict: bool = False) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals.
 
     ``mutable_only`` answers the mailboxes that may be renamed or deleted, each once: no system
     mailbox and no mailbox that contains one, because RENAME and DELETE also change the
     mailboxes below. A role on any row of a mailbox counts, and what lies above a system
     mailbox follows the hierarchy delimiter of its own row.
+    ``strict`` raises for an ambiguous answer when a caller needs to prove a mailbox is absent.
     """
+    try:
+        return _parse_imap_mailboxes(listing, mutable_only=mutable_only, strict=strict or mutable_only)
+    except ValueError:
+        if strict or not mutable_only:
+            raise
+        return []
+
+
+def _parse_imap_mailboxes(listing: list, *, mutable_only: bool, strict: bool) -> list[tuple[list[str], str]]:
     parsed = []
     protected = set()
     literal_trailer = False
     for line in listing:
-        if mutable_only:
+        if strict:
             if literal_trailer and isinstance(line, bytes) and (not line or line.startswith(b" ")):
                 if line and not _list_extension(line):
-                    return []
+                    raise ValueError("Invalid IMAP LIST extension")
                 literal_trailer = False
                 continue
             literal_trailer = isinstance(line, tuple)
         literal = None
         if isinstance(line, tuple):
-            if mutable_only and (len(line) != 2 or not isinstance(line[1], bytes)):
-                return []
+            if strict and (len(line) != 2 or not isinstance(line[1], bytes)):
+                raise ValueError("Invalid IMAP LIST literal")
             line, literal = line
         if not isinstance(line, bytes):
-            if mutable_only and listing != [None]:
-                return []
+            if strict and listing != [None]:
+                raise ValueError("Invalid IMAP LIST row")
             continue
-        spacing = rb" " if mutable_only else rb"\s+"
+        spacing = rb" " if strict else rb"\s+"
         match = re.fullmatch(rb'\(([^)]*)\)' + spacing + rb'(?:"((?:[^"\\]|\\.)*)"|(?i:NIL))' + spacing + rb'(.+)', line)
         if not match:
-            if mutable_only:
-                return []
+            if strict:
+                raise ValueError("Invalid IMAP LIST row")
             continue
         raw = literal if literal is not None else match[3]
-        if mutable_only:
+        if strict:
             if match[1] and not all(_FLAG_ATOM.fullmatch(token) for token in match[1].split(b" ")):
-                return []
+                raise ValueError("Invalid IMAP LIST flags")
             if match[2] is not None and (
                 not re.fullmatch(_LIST_QUOTED, b'"' + match[2] + b'"')
                 or len(re.sub(rb'\\(.)', rb'\1', match[2])) != 1
             ):
-                return []
+                raise ValueError("Invalid IMAP LIST delimiter")
             if literal is not None:
                 marker = re.fullmatch(rb"\{([0-9]+)\}", match[3])
                 if not marker or (marker[1].lstrip(b"0") or b"0") != str(len(literal)).encode():
-                    return []
+                    raise ValueError("Invalid IMAP LIST literal")
             else:
                 name_token = _LIST_NAME.match(match[3])
                 if not name_token:
-                    return []
+                    raise ValueError("Invalid IMAP LIST name")
                 extension = match[3][name_token.end():]
                 if extension and not _list_extension(extension):
-                    return []
+                    raise ValueError("Invalid IMAP LIST extension")
                 raw = name_token[0]
         flags = match[1].decode("ascii").lower().split()
-        if not mutable_only and literal is None and (extended := re.fullmatch(rb'("(?:[^"\\]|\\.)*"|[^\s"]+)\s+\(.*\)', raw)):
+        if not strict and literal is None and (extended := re.fullmatch(rb'("(?:[^"\\]|\\.)*"|[^\s"]+)\s+\(.*\)', raw)):
             # Parenthesized extension data (RFC 5258) may follow the name and is not part of it.
             raw = extended[1]
         if literal is None and raw.startswith(b'"') and raw.endswith(b'"'):
             raw = re.sub(rb'\\(.)', rb'\1', raw[1:-1])
         if not raw or any(c < 32 or c >= 127 for c in raw):
-            if mutable_only:
-                return []
+            if strict:
+                raise ValueError("Invalid IMAP LIST name")
             continue
         wire = raw.decode("ascii")
         if mutable_only:

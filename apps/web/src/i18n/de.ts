@@ -1339,6 +1339,7 @@ export const de = {
       deleteEmptyFolder: 'Der Ordner ist leer. Es gehen keine Mails verloren.',
       deleteFolderDeletesMail: 'Die Mails im Ordner werden mitgelöscht.',
       doneDeleteFolder: (name: string) => `Ordner „${name}“ beim Mailanbieter gelöscht.`,
+      deleteCleanupPending: 'Der Ordner wurde beim Mailanbieter gelöscht. Die Ordnerliste in liam-e wird noch aktualisiert.',
       doneDeleteLabel: (name: string) => `Label „${name}“ beim Mailanbieter gelöscht. Die Mails sind erhalten.`,
       failedDeleteFolder: 'Der Mailanbieter hat den Ordner nicht gelöscht. Es wurde nichts gelöscht. Versuch es gleich noch mal.',
       failedDeleteLabel: 'Der Mailanbieter hat das Label nicht gelöscht. Es wurde nichts gelöscht. Versuch es gleich noch mal.',
