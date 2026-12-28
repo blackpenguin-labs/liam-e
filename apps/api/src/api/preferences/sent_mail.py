@@ -30,13 +30,18 @@ Return null for either field without a clear example."""
 _QUOTE_LINE = re.compile(r"(?m)^[^\S\n]*>.*$")
 _REPLY_HEADER = re.compile(
     r"(?im)^[ \t]*(?:On [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)wrote|"
-    r"Am [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)schrieb[^\n:]*(?:\n(?![^\S\n]*>)[^\n:]*)?|"
     r"Le [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)a écrit)[^\S\n]*:[^\S\n]*$|"
+    r"^[ \t]*Am [^\n]*[ \t]+schrieb[^\n:]*:[ \t]*$|"
+    # Wrapped German headers must end before a marked quote, within three lines.
+    r"^[ \t]*Am (?=(?:[^\n]+\n){1,3}\s*>)[^\n]*(?:\n(?![^\S\n]*(?:>|$))[^\n]+){0,2}?"
+    r"(?:[ \t]+|\n[ \t]*)schrieb[^\n:]*(?:\n(?![^\S\n]*(?:>|$))[^\n:]*){0,2}?"
+    r":(?=[^\S\n]*\n\s*>)|"
     r"^[ \t]*Il [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)ha scritto[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
     r"^[ \t]*El [^\n]*(?:\n(?![^\S\n]*>)[^\n]*)??escribió[^\S\n]*:(?=[^\S\n]*\n\s*>)|"
     # A German attribution can start with the sender address on its own line.
-    r"^(?![^\S\n]*>)(?:[^\n@]*[^\s@]@\w[^\n]*\n(?![^\S\n]*>)[ \t]*(?:[^\n:]+ )?|"
-    r"[^\n:]+ )schrieb[ \t]*:[ \t]*$|"
+    r"^(?![^\S\n]*>)[^\n@]*[^\s@]@\w[^\n]*\n"
+    r"(?:(?![^\S\n]*(?:>|$))[^\n]+\n)??"
+    r"(?![^\S\n]*>)[ \t]*(?:[^\n:]+ )?schrieb[ \t]*:(?=[^\S\n]*\n\s*>)|"
     # A bare colon before a marked quote identifies only that line.
     r"^(?![^\S\n]*>)[^\n]*[:：](?=[^\S\n]*\n\s*>)"
 )
