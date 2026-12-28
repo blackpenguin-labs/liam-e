@@ -5,12 +5,13 @@ Proposals are confirmed via ``POST /api/v1/chat/proposals/{proposal_id}/confirm`
 
 from collections.abc import Collection
 import json
+from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import calendar_proposal_queue, calendar_source, chat_approval, chat_context, chat_settings, mail_message, user_preference
-from db.engine import get_session_maker
+from db.accessors import _claim_process, calendar_proposal_queue, calendar_source, chat_approval, chat_context, chat_settings, mail_message, user_preference
+from db.engine import get_session_maker, proposal_claim_lock
 from db.models._common import utcnow
 from db.models.chat_message import ChatMessage
 from db.models.chat_context import ChatContext
@@ -18,6 +19,9 @@ from db.models.mail_account import MailAccount, ProviderActionPermissionMissing,
 from db.models import mail_account as account_model
 from db.models.mail_message import MailMessage
 from db.models.mail_sync_state import MailSyncState
+
+# Start this window at the first observation of a missing session, even for an old claim.
+_CLAIM_SESSION_LOSS_GRACE = timedelta(seconds=30)
 
 
 async def add_message(
@@ -55,9 +59,9 @@ async def add_message(
 
 async def claim_proposal(message_id: str, *, required_accounts: Collection[str] = (),
                          mail_ids: Collection[str] = (), label_write: str | None = None,
-                         standing_kind: str | None = None) -> ChatMessage | None:
+                         standing_kind: str | None = None, operation: str = "confirm") -> ChatMessage | None:
     async with get_session_maker()() as session:
-        message = await claim_proposal_in_session(session, message_id, standing_kind=standing_kind)
+        message = await claim_proposal_in_session(session, message_id, standing_kind=standing_kind, operation=operation)
         if message is not None and (required_accounts or mail_ids):
             context = await session.get(ChatContext, message.context_id)
             permitted = set(json.loads(context.account_scope_json)['account_ids'])
@@ -89,7 +93,7 @@ async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, accoun
     from db.accessors import mail_unsubscribe_attempt
 
     async with get_session_maker()() as session:
-        claimed = await claim_proposal_in_session(session, message.id, manual_result=message.proposal_json)
+        claimed = await claim_proposal_in_session(session, message.id, manual_result=message.proposal_json, operation="confirm")
         if claimed is None:
             return False
         context = await session.get(ChatContext, claimed.context_id)
@@ -103,11 +107,12 @@ async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, accoun
 
 async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
                                     standing_kind: str | None = None,
-                                    manual_result: str | None = None) -> ChatMessage | None:
+                                    manual_result: str | None = None, operation: str | None = None) -> ChatMessage | None:
     """Claim a local mutation without committing; UPDATE holds the row lock.
 
-    The caller must keep claim, domain mutation and finish in one transaction.
-    A rollback restores pending. Provider actions must keep using claim_proposal.
+    Local mutations keep claim, effect and finish in one transaction; a rollback restores pending.
+    A caller committing the claim before a provider action supplies its operation so the claim
+    records the process that owns it. Most provider actions use claim_proposal for this.
     The context predicate deliberately matches the existing claim boundary.
 
     ``standing_kind`` marks a claim made without the owner's click: it succeeds only while that
@@ -143,6 +148,19 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
         stored = (await session.execute(select(ChatMessage.proposal_json).where(
             ChatMessage.id == message_id).with_for_update())).scalar_one()
         marker["proposal_json"] = json.dumps({**json.loads(stored), "standing_approval": True}, ensure_ascii=False)
+    claimed_at = utcnow()
+    if operation is not None:
+        extras = (await session.execute(select(ChatMessage.extras_json).where(
+            ChatMessage.id == message_id, eligible).with_for_update())).scalar_one_or_none()
+        if extras is None:
+            return None
+        marker["extras_json"] = json.dumps({
+            **_json_object(extras),
+            "confirmation_process": {
+                **_claim_process.current(), "operation": operation,
+                "session_lock": await proposal_claim_lock(), "claimed_at": claimed_at.isoformat(),
+            },
+        })
     result = await session.execute(
         update(ChatMessage).where(
             ChatMessage.id == message_id, ChatMessage.role == "proposal",
@@ -150,7 +168,7 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             select(ChatContext.id).where(
                 ChatContext.id == ChatMessage.context_id, ChatContext.revoked.is_(False)
             ).exists(),
-        ).values(proposal_status="running", claimed_at=utcnow(), **marker).returning(ChatMessage)
+        ).values(proposal_status="running", claimed_at=claimed_at, **marker).returning(ChatMessage)
     )
     return result.scalar_one_or_none()
 
@@ -282,3 +300,80 @@ async def list_messages(conversation_id: str) -> list[ChatMessage]:
             .order_by(ChatMessage.created_at)
         )
         return list(result.scalars().all())
+
+
+def _json_object(raw: str) -> dict:
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
+    """Settle only the exact running claim whose owner is gone."""
+    from db.accessors import mail_draft_attachment
+
+    if message.role != "proposal" or message.proposal_status != "running" or message.claimed_at is None:
+        return message
+    extras = _json_object(message.extras_json)
+    claim = extras.get("confirmation_process")
+    # An older server may have claimed the card again without replacing the process marker.
+    if not isinstance(claim, dict) or claim.get("claimed_at") != message.claimed_at.isoformat():
+        return message
+    proposal = _json_object(message.proposal_json)
+    kind = proposal.get("kind")
+    if not isinstance(kind, str):
+        return message
+    result = proposal.get("result") or {}
+    if not isinstance(result, dict) or not isinstance(result.get("failed", []), list):
+        return message
+
+    if kind in {"calendar", "google_task"}:
+        # Keep the existing provider receipt check available.
+        status = "unknown"
+    else:
+        code = "interrupted"
+        item_id = message.id
+        if kind == "send":
+            item_id = "draft"
+            code = "draft_save_unconfirmed" if claim.get("operation") == "save_draft" else "send_unconfirmed"
+        proposal["result"] = {
+            **result, "failed": [{"id": item_id, "code": code}, *result.get("failed", [])],
+        }
+        has_item_outcome = any(isinstance(item, dict) and item.get("outcome") in ("partial", "unconfirmed")
+                               for item in result.get("failed", []))
+        status = "partial" if (
+            result.get("done") or result.get("undo_action_ids") or result.get("manual") or has_item_outcome
+        ) else "failed"
+
+    async with get_session_maker().begin() as session:
+        gone = await _claim_process.is_gone(session, claim)
+        if gone is False:
+            return message
+        observed = update(ChatMessage).where(
+            ChatMessage.id == message.id, ChatMessage.role == "proposal",
+            ChatMessage.proposal_status == "running",
+            ChatMessage.claimed_at == message.claimed_at,
+            ChatMessage.extras_json == message.extras_json,
+            ChatMessage.proposal_json == message.proposal_json,
+        ).returning(ChatMessage)
+        if gone is None:
+            now = await session.scalar(select(func.clock_timestamp()))
+            try:
+                missing_since = datetime.fromisoformat(claim.get("session_missing_since", ""))
+                grace_elapsed = now - missing_since >= _CLAIM_SESSION_LOSS_GRACE
+            except (TypeError, ValueError):
+                extras["confirmation_process"] = {**claim, "session_missing_since": now.isoformat()}
+                marked = (await session.execute(
+                    observed.values(extras_json=json.dumps(extras))
+                )).scalar_one_or_none()
+                return marked or await session.get(ChatMessage, message.id) or message
+            if not grace_elapsed:
+                return message
+        settled = (await session.execute(observed.values(
+            proposal_status=status, proposal_json=json.dumps(proposal)
+        ))).scalar_one_or_none()
+        if settled is not None and kind == "send":
+            await mail_draft_attachment.delete_for_proposal_in_session(session, settled.id)
+        return settled or await session.get(ChatMessage, message.id) or message

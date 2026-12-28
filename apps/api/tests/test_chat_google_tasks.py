@@ -35,7 +35,8 @@ async def turn(store, provider, monkeypatch):
         row.proposal_status = status
         return row
 
-    async def claim(session, key):
+    async def claim(session, key, *, operation):
+        assert operation == "confirm"
         assert session is provider.session
         return await transition(key, "running")
 
@@ -208,7 +209,7 @@ def approved(turn, standing_approvals, monkeypatch):
         options.append(claim_options)
         if claim_options.get("standing_kind") not in (None, *standing_approvals):
             return None
-        claimed = await stored_claim(session, key)
+        claimed = await stored_claim(session, key, operation=claim_options["operation"])
         # The real claim records the marker in the same update (test_chat_approval_pg.py).
         if claimed is not None and claim_options.get("standing_kind"):
             claimed.proposal_json = json.dumps({**json.loads(claimed.proposal_json), "standing_approval": True})
@@ -280,7 +281,7 @@ async def test_standing_approval_writes_once_and_records_it(turn, provider, appr
     card = outcome.proposal_message
     assert card.proposal_status == "done" and json.loads(outcome.content)["status"] == "done"
     assert json.loads(card.proposal_json)["standing_approval"] is True
-    assert approved == [{"standing_kind": "google_task"}]
+    assert approved == [{"standing_kind": "google_task", "operation": "confirm"}]
     assert provider.patch == {"due": "2027-01-03T00:00:00.000Z"} and provider.methods == ["GET", "PATCH"]
 
 

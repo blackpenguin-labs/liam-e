@@ -693,7 +693,7 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     mail_ids = {proposal.draft.reply_to_message_id} if proposal.draft.reply_to_message_id else set()
     try:
         claimed = await _claimed(message_access.claim_proposal(
-            proposal_id, required_accounts={proposal.draft.account_id}, mail_ids=mail_ids))
+            proposal_id, required_accounts={proposal.draft.account_id}, mail_ids=mail_ids, operation="save_draft"))
     except chat_settings.AccountNotGranted:
         raise ProposalContextRevokedError from None
     if claimed is None:
@@ -1402,7 +1402,8 @@ async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: 
     outcome: google_write.TaskWriteOut | None = None
 
     async def claim(session):
-        claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("google_task", standing))
+        claimed = await message_access.claim_proposal_in_session(
+            session, message.id, operation="confirm", **_claim_options("google_task", standing))
         if claimed is None:
             current = await message_access.get_message(message.id)
             if current and current.proposal_status == "pending":
@@ -1991,7 +1992,8 @@ class _Ending:
     meanwhile. It is tried once and never again: a write that reports a failure may have gone
     through all the same, and the card it settled or reopened may be claimed again by then, so a
     second write could change the card of another request. A failed write is logged; a card it
-    leaves ``running`` gets the web app's hint after 15 minutes that the outcome is unknown.
+    leaves ``running`` can be recovered after the claiming process exits. While it is still running,
+    the web app shows the unknown outcome hint after 15 minutes.
 
     The write can only store what the path holds, so a path keeps that current while it works:
     it records each undo ID as soon as its provider action has succeeded, not after the whole
