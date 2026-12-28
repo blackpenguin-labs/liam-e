@@ -137,10 +137,12 @@ async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Se
         payload["threadId"] = reply_to.thread_id
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         response = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
-        # The message is already accepted here: an unreadable answer must not turn it into a failure.
+        # The message is already accepted here, and the ID is optional: nothing that goes wrong
+        # while reading the answer (invalid JSON, another shape, a RecursionError from deep
+        # nesting) may turn the accepted send into a failure.
         try:
             sent_id = response.json().get("id")
-        except (ValueError, AttributeError):
+        except Exception:
             sent_id = None
         return {"status": "sent", "via": "gmail", "id": sent_id}
 

@@ -20,7 +20,7 @@ import logging
 import mimetypes
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
@@ -40,6 +40,10 @@ logger = logging.getLogger(__name__)
 # Upper bound when reading one original attachment back from a provider. Gmail refuses raw
 # messages beyond 25 MiB, so a larger original could never be dispatched through it anyway.
 MAX_FETCH_BYTES = 25 * 1024 * 1024
+# Bounds on one provider answer while it is read, before any of it is parsed: base64 of the
+# largest attachment plus room for the JSON around it, and a listing that carries metadata only.
+MAX_ENCODED_FETCH_BYTES = MAX_FETCH_BYTES // 3 * 4 + 1024 * 1024
+MAX_LISTING_BYTES = 1024 * 1024
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
 
 
@@ -230,6 +234,15 @@ def _decode(data: str) -> bytes:
         raise AttachmentUnavailableError() from None
 
 
+def _provider_type(value: Any) -> str:
+    """The ``type/subtype`` a provider answer names, lowercased, or "" when it names no usable one."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.split(";", 1)[0].strip().lower()
+    maintype, _, subtype = cleaned.partition("/")
+    return cleaned if maintype and subtype else ""
+
+
 def _same_name(provider_name: Any, name: str) -> bool:
     """Compare a provider's attachment name with the sanitized draft entry name."""
     return sanitize_name(provider_name if isinstance(provider_name, str) else None) == sanitize_name(name)
@@ -251,13 +264,45 @@ def graph_next_link_allowed(url: str) -> bool:
             and "@" not in urlsplit(url).netloc)
 
 
-async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> list[dict[str, Any]]:
-    """Read every page of a Graph attachment listing; a partial or unsafe listing raises."""
+async def _get_json(client: httpx.AsyncClient, url: str, *, headers: dict[str, str], limit: int,
+                    params: dict[str, str] | None = None) -> dict[str, Any]:
+    """GET one JSON object, refusing a body beyond ``limit`` while it is read.
+
+    The bound applies to the decoded stream, so neither a missing ``Content-Length`` nor a
+    compressed body can make the app hold more than ``limit`` bytes of one answer.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async with client.stream("GET", url, headers=headers, params=params) as response:
+        response.raise_for_status()
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > limit:
+                raise AttachmentUnavailableError()
+            chunks.append(chunk)
+    try:
+        parsed = json.loads(b"".join(chunks))
+    except (ValueError, RecursionError):
+        raise AttachmentUnavailableError() from None
+    if not isinstance(parsed, dict):
+        raise AttachmentUnavailableError()
+    return parsed
+
+
+async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: dict[str, str], *,
+                                 limit: int | None = None) -> list[dict[str, Any]]:
+    """Read every page of a Graph attachment listing; a partial or unsafe listing raises.
+
+    With ``limit`` each page is refused beyond that many bytes while it is read.
+    """
     items: list[dict[str, Any]] = []
     for _ in range(MAX_GRAPH_PAGES):
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-        page = response.json()
+        if limit is None:
+            response = await client.get(url, headers=headers)
+            response.raise_for_status()
+            page = response.json()
+        else:
+            page = await _get_json(client, url, headers=headers, limit=limit)
         value = page.get("value") or []
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             raise AttachmentUnavailableError()
@@ -304,19 +349,19 @@ async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: 
     uid = quote(message.provider_uid, safe="")
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         headers = {"Authorization": f"Bearer {token}"}
-        response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
-        response.raise_for_status()
-        parts = _gmail_parts(response.json().get("payload") or {})
+        full = await _get_json(client, f"/messages/{uid}", params={"format": "full"}, headers=headers, limit=MAX_ENCODED_FETCH_BYTES)
+        payload = full.get("payload")
+        parts = _gmail_parts(payload if isinstance(payload, dict) else {})
         part = _original_item(parts, key=key, name=name, gmail=True)
-        body = part.get("body") or {}
+        body = part.get("body") if isinstance(part.get("body"), dict) else {}
         attachment_id = body.get("attachmentId")
         size = body.get("size")
         if isinstance(size, int) and size > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
         if attachment_id:
-            response = await client.get(f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
-            response.raise_for_status()
-            encoded = response.json().get("data")
+            detail = await _get_json(client, f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}",
+                                     headers=headers, limit=MAX_ENCODED_FETCH_BYTES)
+            encoded = detail.get("data")
         else:
             encoded = body.get("data")
         if not isinstance(encoded, str) or not encoded:
@@ -326,24 +371,27 @@ async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: 
             raise AttachmentUnavailableError()
         if isinstance(size, int) and len(data) != size:
             raise AttachmentUnavailableError()
-        return ResolvedAttachment(name=name, content_type=str(part.get("mimeType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=attachment_id)
+        # Gmail names the MIME type only on the part; a part without one stays untyped here, so a
+        # card with a stored type never matches a default put in its place.
+        return ResolvedAttachment(name=name, content_type=_provider_type(part.get("mimeType")), data=data, attachment_id=attachment_id)
 
 
 async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: str) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
-        items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments", headers)
+        # Metadata only: without the selection every listed file would arrive with its content.
+        items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments?$select=id,name,size,contentType",
+                                             headers, limit=MAX_LISTING_BYTES)
         item = _original_item(items, key=key, name=name, gmail=False)
         if isinstance(item.get("size"), int) and item["size"] > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
         attachment_id = item.get("id")
         if not attachment_id:
             raise AttachmentUnavailableError()
-        response = await client.get(f"/me/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
-        response.raise_for_status()
         # A missing or undecodable payload must fail the send, never become an empty file.
-        detail = response.json()
+        detail = await _get_json(client, f"/me/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}",
+                                 headers=headers, limit=MAX_ENCODED_FETCH_BYTES)
         if detail.get("id", attachment_id) != attachment_id:
             raise AttachmentUnavailableError()
         encoded = detail.get("contentBytes")
@@ -357,14 +405,14 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
             raise AttachmentUnavailableError()
         if isinstance(item.get("size"), int) and len(data) != item["size"]:
             raise AttachmentUnavailableError()
-        # The bytes come from the detail response, so its MIME type is the one that counts; a
-        # listing that says something else means the provider serves conflicting metadata.
-        listed_type = str(item.get("contentType") or "").split(";")[0].strip().lower()
-        detail_type = str(detail.get("contentType") or "").split(";")[0].strip().lower()
+        # The bytes come from the detail response, so only its MIME type counts. The listing type
+        # never stands in for a missing one: the result then stays untyped and a card with a stored
+        # type refuses it. A listing that says something else is conflicting metadata.
+        listed_type = _provider_type(item.get("contentType"))
+        detail_type = _provider_type(detail.get("contentType"))
         if listed_type and detail_type and listed_type != detail_type:
             raise AttachmentUnavailableError()
-        content_type = str(detail.get("contentType") or item.get("contentType") or DEFAULT_CONTENT_TYPE)
-        return ResolvedAttachment(name=name, content_type=content_type, data=data, attachment_id=str(attachment_id))
+        return ResolvedAttachment(name=name, content_type=detail_type, data=data, attachment_id=str(attachment_id))
 
 
 _RFC822_SIZE = re.compile(rb"RFC822\.SIZE (\d+)")
@@ -380,6 +428,29 @@ def _rfc822_size(data: Any) -> int | None:
     return None
 
 
+class _LiteralBudget:
+    """Refuse a server-declared IMAP literal beyond the budget before imaplib reads it.
+
+    imaplib reads a literal of whatever size the server announces, so a server that ignores the
+    requested window could make the app download any amount before a length check runs. This
+    replaces the connection's ``read``, which imaplib calls only for literals, and counts every
+    literal of the connection against one budget.
+    """
+
+    def __init__(self, connection: Any, limit: int) -> None:
+        self.remaining = limit
+        self.exceeded = False
+        self._read = connection.read
+        connection.read = self
+
+    def __call__(self, size: int) -> bytes:
+        if size > self.remaining:
+            self.exceeded = True
+            raise AttachmentUnavailableError()
+        self.remaining -= size
+        return self._read(size)
+
+
 def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: int, name: str, host: str, port: int, password: str) -> ResolvedAttachment:
     """Blocking IMAP read of one attachment part; runs in a worker thread."""
     from api.mail.action_backends import _folder, _message_uid, _ok, _quoted, imap_locatable
@@ -387,6 +458,7 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
     if not imap_locatable(message):
         raise AttachmentUnavailableError()
     connection = transport.open_imap(host, port)
+    budget = _LiteralBudget(connection, MAX_FETCH_BYTES + 1)
     try:
         _ok(connection.login(account.email_address, password))
         listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
@@ -400,17 +472,24 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         size = _rfc822_size(sized)
         if size is None or size > MAX_FETCH_BYTES:
             raise AttachmentUnavailableError()
-        # The partial fetch bounds the download itself: the server never sends more than the
-        # verified size, even if the message grew after the size query.
-        # One byte beyond the reported size is probed, so a size the server understates shows up as
-        # a longer body instead of passing as a cut one. The bound stays fixed at MAX_FETCH_BYTES + 1.
-        data = _ok(connection.uid("FETCH", uid, f"(BODY.PEEK[]<0.{min(size + 1, MAX_FETCH_BYTES + 1)}>)"))
+        # The partial fetch asks for no more than the verified size, even if the message grew
+        # after the size query. One byte beyond the reported size is probed, so a size the server
+        # understates shows up as a longer body instead of passing as a cut one.
+        # The window is only a request: the literal budget refuses a server that announces more,
+        # before any of it is read.
+        window = min(size + 1, MAX_FETCH_BYTES + 1)
+        budget.remaining = window
+        data = _ok(connection.uid("FETCH", uid, f"(BODY.PEEK[]<0.{window}>)"))
         raw = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
         if raw is None or len(raw) != size:
             raise AttachmentUnavailableError()
     finally:
         try:
-            connection.logout()
+            if budget.exceeded:
+                # The refused literal is still on the wire and LOGOUT would read through it.
+                connection.shutdown()
+            else:
+                connection.logout()
         except (imaplib.IMAP4.error, OSError):
             pass
     parsed = BytesParser(policy=policy.default).parsebytes(raw)
@@ -430,12 +509,16 @@ def _matches_card(fetched: ResolvedAttachment, size: int, content_type: str) -> 
 
     A differing byte size or MIME type means the provider serves another file than the one the
     owner saw; the send then fails before dispatch. A value of 0 or "" (a card without it) passes.
+    A card with a stored type needs the type the provider names for these bytes: a fetch that
+    came back untyped fails, and only a card without a type sends an untyped file as the default.
     """
     if size > 0 and len(fetched.data) != size:
         raise AttachmentUnavailableError()
     declared = (content_type or "").split(";")[0].strip().lower()
-    if declared and declared != fetched.content_type.split(";")[0].strip().lower():
+    if declared and declared != _provider_type(fetched.content_type):
         raise AttachmentUnavailableError()
+    if not _provider_type(fetched.content_type):
+        return replace(fetched, content_type=DEFAULT_CONTENT_TYPE)
     return fetched
 
 

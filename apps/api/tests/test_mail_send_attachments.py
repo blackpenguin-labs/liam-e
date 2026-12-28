@@ -1,8 +1,12 @@
 """Attachments on confirmed sends: MIME assembly per transport and forward fetch with fake providers."""
 
 import base64
+import imaplib
 import json
 import re
+import socket
+import threading
+from contextlib import suppress
 from datetime import datetime, timezone
 from email import message_from_bytes
 from unittest.mock import AsyncMock, Mock
@@ -98,6 +102,22 @@ async def test_gmail_raw_carries_the_attachments(monkeypatch):
     attached = [part for part in message.walk() if part.get_filename()]
     assert [(part.get_filename(), part.get_content_type(), part.get_payload(decode=True)) for part in attached] == [
         ("Abrechnung_2025.pdf", "application/pdf", PDF), ("Foto.png", "image/png", PNG)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", [RecursionError("maximum recursion depth exceeded"), ValueError("no JSON"), None])
+async def test_gmail_accepted_send_stays_sent_when_the_answer_cannot_be_read(monkeypatch, failure):
+    """Gmail answered 2xx, so the mail is out; the optional ID must not decide the outcome."""
+    def handle(request):
+        return httpx.Response(200, json=["not", "an", "object"])
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    if failure is not None:
+        monkeypatch.setattr(httpx.Response, "json", Mock(side_effect=failure))
+    result = await send.send_message(MailAccount(provider="google", email_address="mira@example.org"), to=["toni@example.org"],
+                                     subject="Hallo", body="Text", credentials={})
+    assert result == {"status": "sent", "via": "gmail", "id": None}
 
 
 # --- Graph payload -----------------------------------------------------------
@@ -601,6 +621,77 @@ async def test_fetch_original_from_graph_with_conflicting_detail_type_fails(monk
                                          name="Abrechnung_2025.pdf", size=len(PDF), content_type="application/pdf")
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("detail_type", [{}, {"contentType": ""}, {"contentType": None}, {"contentType": "pdf"}])
+async def test_fetch_original_from_graph_needs_the_detail_type_for_a_typed_card(monkeypatch, detail_type):
+    """The listing says PDF, but the detail that holds the bytes names no usable type."""
+    def handle(request):
+        if request.url.path == "/me/messages/provider-id/attachments":
+            return httpx.Response(200, json=GRAPH_LIST)
+        if request.url.path == "/me/messages/provider-id/attachments/at-1":
+            return httpx.Response(200, json={"id": "at-1", "name": "Abrechnung_2025.pdf", **detail_type,
+                                             "contentBytes": base64.b64encode(PDF).decode()})
+        return httpx.Response(404)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(handle), base_url="https://graph.example.org"))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    account = MailAccount(provider="microsoft", auth_type="oauth2")
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(account, original(), index=0, name="Abrechnung_2025.pdf", size=len(PDF), content_type="application/pdf")
+    # A card without a stored type has nothing to compare; the listing type still never stands in.
+    untyped = await attachments.fetch_original(account, original(), index=0, name="Abrechnung_2025.pdf", size=len(PDF))
+    assert (untyped.content_type, untyped.data) == (attachments.DEFAULT_CONTENT_TYPE, PDF)
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_gmail_needs_the_part_type_for_a_typed_card(monkeypatch):
+    """A part without a MIME type must not pass as the default type a card happens to store."""
+    full = {"payload": {"parts": [{"partId": "1", "filename": "Abrechnung_2025.pdf", "body": {"attachmentId": "att-1", "size": len(PDF)}}]}}
+    def handle(request):
+        if request.url.path == "/messages/provider-id/attachments/att-1":
+            return httpx.Response(200, json={"size": len(PDF), "data": base64.urlsafe_b64encode(PDF).decode().rstrip("=")})
+        return httpx.Response(200, json=full)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org"))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    account = MailAccount(provider="google", auth_type="oauth2")
+    message = original(attachments_json=json.dumps([{"name": "Abrechnung_2025.pdf", "size": len(PDF), "content_type": ""}]))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(account, message, index=0, name="Abrechnung_2025.pdf", size=len(PDF),
+                                         content_type=attachments.DEFAULT_CONTENT_TYPE)
+    untyped = await attachments.fetch_original(account, message, index=0, name="Abrechnung_2025.pdf", size=len(PDF))
+    assert (untyped.content_type, untyped.data) == (attachments.DEFAULT_CONTENT_TYPE, PDF)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider,base", [("google", "https://gmail.example.org"), ("microsoft", "https://graph.example.org")])
+async def test_fetch_original_stops_reading_an_oversized_provider_answer(monkeypatch, provider, base):
+    """The bound holds while the answer is read, not after the whole body is in memory."""
+    served = []
+
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"contentBytes": "' if provider == "microsoft" else b'{"data": "'
+            while True:
+                served.append(1024)
+                yield b"A" * 1024
+
+    def handle(request):
+        if request.url.path.endswith(("/attachments/at-1", "/attachments/att-1")):
+            return httpx.Response(200, stream=Endless())
+        return httpx.Response(200, json=GRAPH_LIST if provider == "microsoft" else GMAIL_FULL)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url=base)
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(attachments, "MAX_ENCODED_FETCH_BYTES", 8 * 1024)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider=provider, auth_type="oauth2"), original(), index=0, name="Abrechnung_2025.pdf")
+    assert sum(served) <= 16 * 1024
+
+
 class FakeAttachmentIMAP:
     def __init__(self, raw: bytes, *, declared_size: int | None = None, truncate_to: int | None = None):
         self.raw = raw
@@ -630,8 +721,87 @@ class FakeAttachmentIMAP:
             payload = payload[: int(window.group(1))]
         return "OK", [(f"42 (UID 42 BODY[] {{{len(payload)}}}".encode(), payload), b")"]
 
+    def read(self, size):
+        raise AssertionError("this fake answers without imaplib's literal read")
+
     def logout(self):
         return "BYE", []
+
+
+class LiteralImapServer:
+    """A scripted IMAP server on a loopback socket, read by the real ``imaplib.IMAP4``.
+
+    It reports ``declared_size`` as RFC822.SIZE and answers the body fetch with a literal that
+    announces ``announced`` bytes, whatever window the client asked for. Only ``raw`` is really
+    sent, so a client that trusts the announcement waits for bytes that never come.
+    """
+
+    def __init__(self, raw: bytes, *, declared_size: int, announced: int | None = None):
+        self.raw = raw
+        self.declared_size = declared_size
+        self.announced = announced
+        self.commands = []
+        self._socket = socket.socket()
+        self._socket.bind(("127.0.0.1", 0))
+        self._socket.listen(1)
+        self.port = self._socket.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        connection, _ = self._socket.accept()
+        try:
+            connection.sendall(b"* OK fake IMAP4rev1 ready\r\n")
+            for line in connection.makefile("rb"):
+                tag, _, rest = line.rstrip(b"\r\n").partition(b" ")
+                self.commands.append(rest.decode("ascii", "replace"))
+                name = rest.split(b" ", 1)[0].upper()
+                if name == b"CAPABILITY":
+                    connection.sendall(b"* CAPABILITY IMAP4rev1\r\n")
+                elif name == b"EXAMINE":
+                    connection.sendall(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 7] uidvalidity\r\n")
+                elif name == b"LOGOUT":
+                    connection.sendall(b"* BYE\r\n")
+                elif b"RFC822.SIZE" in rest:
+                    connection.sendall(b"* 1 FETCH (UID 42 RFC822.SIZE %d)\r\n" % self.declared_size)
+                elif b"BODY.PEEK[]" in rest:
+                    window = int(re.search(rb"<0\.(\d+)>", rest).group(1))
+                    body = self.raw if self.announced is not None else self.raw[:window]
+                    announced = self.announced if self.announced is not None else len(body)
+                    connection.sendall(b"* 1 FETCH (UID 42 BODY[] {%d}\r\n" % announced + body + b")\r\n")
+                connection.sendall(tag + b" OK done\r\n")
+        except OSError:
+            pass
+        finally:
+            with suppress(OSError):
+                connection.close()
+
+    def close(self):
+        with suppress(OSError):
+            self._socket.close()
+
+
+@pytest.fixture
+def literal_imap(monkeypatch):
+    """Hand the fetch a real ``imaplib.IMAP4`` connected to a scripted server; record literal reads."""
+    servers = []
+    literal_reads = []
+    real_read = imaplib.IMAP4.read
+
+    def read(self, size):
+        literal_reads.append(size)
+        return real_read(self, size)
+
+    def start(raw, **kwargs):
+        server = LiteralImapServer(raw, **kwargs)
+        servers.append(server)
+        monkeypatch.setattr(imaplib.IMAP4, "read", read)
+        _imap_patches(monkeypatch, None)
+        monkeypatch.setattr(transport, "open_imap", lambda host, port: imaplib.IMAP4("127.0.0.1", server.port, timeout=5))
+        return server, literal_reads
+
+    yield start
+    for server in servers:
+        server.close()
 
 
 def _imap_raw(*, unnamed_first: bool = False) -> bytes:
@@ -722,6 +892,38 @@ async def test_fetch_original_from_imap_refuses_an_oversized_message(monkeypatch
     message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
     with pytest.raises(attachments.AttachmentUnavailableError):
         await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="Abrechnung_2025.pdf")
+
+
+@pytest.mark.anyio
+async def test_fetch_original_from_imap_through_the_real_imaplib(literal_imap):
+    """The literal budget leaves an honest server's answer alone."""
+    raw = _imap_raw()
+    server, literal_reads = literal_imap(raw, declared_size=len(raw))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    found = await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"),
+                                             message, index=1, name="Foto.png", size=len(PNG), content_type="image/png")
+    assert (found.content_type, found.data) == ("image/png", PNG)
+    assert literal_reads == [len(raw)]
+    assert server.commands[-1] == "LOGOUT"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("understated,announced", [
+    (True, None),  # RFC822.SIZE says 10 bytes, the literal announces the whole message
+    (False, attachments.MAX_FETCH_BYTES * 4),  # an honest size, then a literal far beyond the fetch bound
+])
+async def test_fetch_original_from_imap_refuses_an_oversized_literal_before_reading_it(literal_imap, understated, announced):
+    """A server that ignores the requested window must not get its literal read first and checked after."""
+    raw = _imap_raw()
+    server, literal_reads = literal_imap(raw, declared_size=10 if understated else len(raw),
+                                         announced=len(raw) if announced is None else announced)
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"),
+                                         message, index=0, name="Abrechnung_2025.pdf")
+    assert literal_reads == []
+    # The connection is dropped: a LOGOUT would have to read through the refused literal.
+    assert "LOGOUT" not in server.commands
 
 
 @pytest.mark.anyio
