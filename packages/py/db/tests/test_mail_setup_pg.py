@@ -9,11 +9,12 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from api.routers.api.v1.mail import folders, rules
 from api.routers.api.v1.settings import setup
 from db.accessors import chat_settings, mail_filing, mail_message, mail_rule, mail_rule_run
-from db.engine import get_session_maker
+from db.engine import get_engine, get_session_maker
 from db.models.mail_account import MailAccount
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 
@@ -126,10 +127,33 @@ def test_setup_counts_and_suggestions_use_only_received_folders(pg_db):
     asyncio.run(run())
 
 
+def test_setup_counts_deleted_imap_mail_only_after_it_is_retired(pg_db):
+    async def run():
+        account_ids = ["granted"]
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id="granted", provider="imap", auth_type="imap_password",
+                                    email_address="granted@example.test"))
+            session.add(MailMessage(
+                id="deleted", account_id="granted", provider_uid="1",
+                sender_address="news@letters.example", list_unsubscribe="<https://letters.example/stop>",
+            ))
+        async with mail_message.writing(account_id="granted") as session:
+            await mail_message.apply_imap_hidden(session, "granted", "7", {"1": "deleted"}, {})
+        assert await mail_message.setup_counts(account_ids) == {}
+        assert (await mail_message.setup_mail_stats(account_ids)).newsletters == 0
+
+        for _ in range(2):
+            async with mail_message.writing(account_id="granted") as session:
+                await mail_message.apply_imap_hidden(session, "granted", "7", {}, {"7:1": "deleted"})
+            assert await mail_message.setup_counts(account_ids) == {"granted": 1}
+            assert (await mail_message.setup_mail_stats(account_ids)).newsletters == 1
+
+    asyncio.run(run())
+
+
 def test_setup_statement_timeout_returns_retryable_error_and_releases_session(pg_db, monkeypatch):
     async def run():
         async with get_session_maker().begin() as session:
-            original_timeout = await session.scalar(text("SHOW statement_timeout"))
             session.add(MailAccount(id="granted", provider="imap", auth_type="imap_password",
                                     email_address="granted@example.test"))
             session.add(MailMessage(account_id="granted", provider_uid="1"))
@@ -138,22 +162,35 @@ def test_setup_statement_timeout_returns_retryable_error_and_releases_session(pg
         app = FastAPI()
         app.include_router(setup.router, prefix="/setup")
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://example.test") as client:
-            async with get_session_maker().begin() as lock:
-                await lock.execute(text("LOCK TABLE mail_message IN ACCESS EXCLUSIVE MODE"))
-                async with asyncio.timeout(3):
-                    response = await client.get("/setup", params={"analyse": "true"})
-                    assert response.status_code == 503
-                    assert response.json() == {"detail": "mail_setup_unavailable"}
-                    assert response.headers["Cache-Control"] == "no-store"
-                    with pytest.raises(DBAPIError) as error:
-                        await mail_message.setup_mail_stats(["granted"])
-                    assert error.value.orig.sqlstate == "57014"
+            with monkeypatch.context() as patch:
+                async with get_engine().connect() as connection:
+                    # Keep the same backend checked out while each setup session ends its transaction.
+                    patch.setattr(mail_message, "get_session_maker", lambda: async_sessionmaker(connection))
+                    await connection.execute(text("SET statement_timeout = 0"))
+                    await connection.commit()
+                    async with get_session_maker().begin() as lock:
+                        await lock.execute(text("LOCK TABLE mail_message IN ACCESS EXCLUSIVE MODE"))
+                        async with asyncio.timeout(3):
+                            response = await client.get("/setup", params={"analyse": "true"})
+                            assert response.status_code == 503
+                            assert response.json() == {"detail": "mail_setup_unavailable"}
+                            assert response.headers["Cache-Control"] == "no-store"
+                            with pytest.raises(DBAPIError) as error:
+                                await mail_message.setup_mail_stats(["granted"])
+                            assert error.value.orig.sqlstate == "57014"
+                        async with connection.begin():
+                            assert await connection.scalar(text("SHOW statement_timeout")) == "0"
+
+                    # Rollback also clears a session-level SET. Commit to detect that regression.
+                    async with mail_message._setup_read_session() as session:
+                        assert await session.scalar(text("SHOW statement_timeout")) == "100ms"
+                        await session.commit()
+                    async with connection.begin():
+                        assert await connection.scalar(text("SHOW statement_timeout")) == "0"
 
             response = await client.get("/setup", params={"analyse": "true"})
             assert response.status_code == 200
             assert response.json()["accounts"][0]["count"] == 1
-            async with get_session_maker()() as session:
-                assert await session.scalar(text("SHOW statement_timeout")) == original_timeout
 
     monkeypatch.setattr(mail_message, "_SETUP_STATEMENT_TIMEOUT_MS", 100)
     asyncio.run(run())

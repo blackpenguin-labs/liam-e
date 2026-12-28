@@ -491,7 +491,7 @@ async def test_graph_confirm_of_an_ancestor_of_a_well_known_folder_sends_nothing
         store, fake_store, monkeypatch, target, name, kind, extra):
     calls = serve_graph(monkeypatch, NESTED_TREE)
     row, _ = await setup(fake_store, "microsoft", "oauth2")
-    assert refused(await confirm_card(row, kind, extra, name, target))
+    assert refused(await confirm_card(row, kind, extra, name, target), "folder_protected")
     assert calls and changes(calls) == []
 
 
@@ -504,13 +504,18 @@ async def test_graph_hidden_folders_protect_their_ancestors_and_are_never_offere
     assert [item.name for item in await graph_folders({})] == ["Top", "Other", "Inbox"]
 
 
-@pytest.mark.parametrize("target,name", [("top", "Top"), ("intern", "Top/Intern"), ("cache", "Cache"), ("below", "Cache/Below")])
+@pytest.mark.parametrize("target,name,code", [
+    ("top", "Top", "folder_protected"),
+    ("intern", "Top/Intern", "destination_gone"),
+    ("cache", "Cache", "destination_gone"),
+    ("below", "Cache/Below", "destination_gone"),
+])
 @BOTH_ACTIONS
 async def test_graph_confirm_of_a_hidden_folder_or_the_parent_of_a_hidden_system_folder_sends_nothing(
-        store, fake_store, monkeypatch, target, name, kind, extra):
+        store, fake_store, monkeypatch, target, name, code, kind, extra):
     calls = serve_graph(monkeypatch, HIDDEN_TREE)
     row, _ = await setup(fake_store, "microsoft", "oauth2")
-    assert refused(await confirm_card(row, kind, extra, name, target))
+    assert refused(await confirm_card(row, kind, extra, name, target), code)
     assert calls and changes(calls) == []
 
 

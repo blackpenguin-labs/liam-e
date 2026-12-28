@@ -13,7 +13,7 @@ from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount, gmail_studio
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
-from api.mail import action_capabilities, connectors, providers, service, transport
+from api.mail import action_capabilities, connectors, netguard, providers, service, transport
 from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionDeleteUnconfirmedError, ActionKind, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
@@ -177,12 +177,19 @@ class LabelBackend:
             labels = response.json().get("labelIds")
             if not isinstance(labels, list) or "TRASH" not in labels:
                 raise ActionUnsupportedError()
-            response = await client.delete(path)
+            try:
+                response = await client.delete(path)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                raise  # The DELETE could not be dispatched.
+            except httpx.RequestError:
+                raise ActionDeleteUnconfirmedError() from None
+            if response.status_code == 408 or response.is_server_error:
+                raise ActionDeleteUnconfirmedError()
             if response.status_code == 404:
                 raise LookupError("Gmail message not found")
             response.raise_for_status()
             if response.status_code not in (200, 204):
-                raise RuntimeError("Gmail permanent delete unconfirmed")
+                raise ActionDeleteUnconfirmedError()
 
     async def change_user_labels(
         self, message: MailMessage, *, add: set[str], remove: set[str], move: bool = False,
@@ -762,8 +769,8 @@ def _uidvalidity(connection) -> str:
     return values[0].decode()
 
 
-class _ImapDeleteRefused(RuntimeError):
-    """A command was refused and no flag change from this attempt remains."""
+class _ImapDeleteFailed(RuntimeError):
+    """The delete did not complete and no flag change from this attempt remains."""
 
 
 def _imap_uid_present(connection, uid: str, *criteria: str) -> bool:
@@ -1014,14 +1021,20 @@ class ImapBackend:
                 # remove another client's deletions, so permanent deletion is refused.
                 raise ActionUnsupportedError()
             _ok(connection.select(_quoted(trash)))
-            if ":" not in message.provider_uid:
-                # A Message-ID alone is not enough to delete irreversibly: the stored identity
-                # must carry the trash mailbox's UIDVALIDITY generation.
+            generation, _, uid = message.provider_uid.partition(":")
+            if not uid.isascii() or not uid.isdigit() or not message.rfc_message_id:
                 raise ActionUnsupportedError()
-            uid = _message_uid(connection, message)
-            if not uid.isdigit():
-                raise ActionUnsupportedError()
+            if _uidvalidity(connection) != generation:
+                raise RuntimeError("Indexed IMAP folder UIDVALIDITY changed")
+            identity = ("HEADER", "Message-ID", _quoted(message.rfc_message_id))
+            if not _imap_uid_present(connection, uid, *identity):
+                # Only a separate, exact UID read can distinguish an absent mail from a
+                # present UID whose Message-ID search did not match.
+                if not _imap_uid_present(connection, uid):
+                    raise LookupError("IMAP message not found")
+                raise RuntimeError("IMAP message not uniquely found")
             already_deleted = _imap_uid_present(connection, uid, "DELETED")
+            original_flag = "DELETED" if already_deleted else "UNDELETED"
             expunge_attempted = False
             expunge_refused = False
             try:
@@ -1034,7 +1047,7 @@ class ImapBackend:
                         # imaplib raises for tagged BAD instead of returning the status.
                         status = "BAD"
                     if status != "OK":
-                        raise _ImapDeleteRefused()
+                        raise _ImapDeleteFailed()
                 expunge_attempted = True
                 try:
                     status, _ = connection.uid("EXPUNGE", uid)
@@ -1048,32 +1061,40 @@ class ImapBackend:
                     # Remove only the flag this call added. Never close with EXPUNGE.
                     if not already_deleted:
                         _ok(connection.uid("STORE", uid, "-FLAGS", "(\\Deleted)"))
-                    if (_imap_uid_present(connection, uid)
-                            and _imap_uid_present(connection, uid, "DELETED") == already_deleted):
-                        raise _ImapDeleteRefused()
+                    if _imap_uid_present(connection, uid, original_flag):
+                        raise _ImapDeleteFailed()
                 elif not _imap_uid_present(connection, uid):
                     return
-            except _ImapDeleteRefused:
+            except _ImapDeleteFailed:
                 raise
             except (imaplib.IMAP4.error, OSError, RuntimeError):
                 # A dropped reply does not establish whether the provider ran the command.
                 pass
 
-        if expunge_attempted:
-            try:
-                with self._connection(host, port, password) as connection:
-                    # Recheck the exact mailbox and UID generation without issuing another write.
-                    _ok(connection.select(_quoted(trash), readonly=True))
-                    if _uidvalidity(connection) == message.provider_uid.partition(":")[0]:
-                        present = _imap_uid_present(connection, uid)
-                        if not present and not expunge_refused:
-                            return
-                        if present and expunge_refused and _imap_uid_present(connection, uid, "DELETED") == already_deleted:
-                            raise _ImapDeleteRefused()
-            except _ImapDeleteRefused:
-                raise
-            except (imaplib.IMAP4.error, OSError, RuntimeError):
-                pass
+        try:
+            with self._connection(host, port, password) as connection:
+                # After a lost STORE reply, this call never sent EXPUNGE. Reopen for flag
+                # cleanup only, and revalidate the trash role before any recovery write.
+                if not expunge_attempted:
+                    capabilities = _capabilities_after_login(connection)
+                    if _trash_mailbox(_role_aware_list(connection, capabilities), capabilities) != trash:
+                        raise ActionUnsupportedError()
+                _ok(connection.select(_quoted(trash), readonly=expunge_attempted))
+                if _uidvalidity(connection) == generation:
+                    if not expunge_attempted:
+                        if _imap_uid_present(connection, uid, *identity, "DELETED"):
+                            _ok(connection.uid("STORE", uid, "-FLAGS", "(\\Deleted)"))
+                        if _imap_uid_present(connection, uid, *identity, "UNDELETED"):
+                            raise _ImapDeleteFailed()
+                    elif expunge_refused:
+                        if _imap_uid_present(connection, uid, original_flag):
+                            raise _ImapDeleteFailed()
+                    elif not _imap_uid_present(connection, uid):
+                        return
+        except _ImapDeleteFailed:
+            raise
+        except (imaplib.IMAP4.error, OSError, RuntimeError, netguard.BlockedAddressError, transport.MailHostNotAllowedError):
+            pass
         raise ActionDeleteUnconfirmedError()
 
     async def _run(self, message: MailMessage, folder: str, is_read: bool | None, is_flagged: bool | None = None,

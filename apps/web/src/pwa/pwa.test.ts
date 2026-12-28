@@ -2,6 +2,7 @@ import { describe, expect, mock, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
+import { runInNewContext } from 'node:vm'
 
 import { LOCALE_COOKIE } from '../i18n/locales'
 import { registerServiceWorker, type VisibilityDocumentLike } from './register'
@@ -451,8 +452,8 @@ describe('PWA bootstrap & manifest', () => {
 
 describe('PWA matrix case 6 diagnostics (#286)', () => {
   const require = createRequire(import.meta.url)
-  const { describeWorker, formatControllerChangeFailure } = require('../../../../tests/pwa_matrix.cjs') as {
-    describeWorker: (worker: { state: string; postMessage: (msg: unknown, transfer?: MessagePort[]) => void } | null, timeoutMs?: number) => Promise<string | null>
+  const { describeTabWorkers, formatControllerChangeFailure } = require('../../../../tests/pwa_matrix.cjs') as {
+    describeTabWorkers: (tab: { evaluate: (probe: (ms: number) => unknown, ms: number) => Promise<unknown> }, timeoutMs?: number) => Promise<unknown>
     formatControllerChangeFailure: (
       tab1Change: { changed: boolean; candidateRedundant: boolean; updateFailure: string | null; waited: number },
       workers1: unknown,
@@ -462,8 +463,16 @@ describe('PWA matrix case 6 diagnostics (#286)', () => {
     ) => string
   }
 
-  test('describeWorker labels slow, silent, throwing and unexpected workers as unknown instead of v1', async () => {
-    expect(await describeWorker(null, 20)).toBeNull()
+  test('the matrix probe reports worker versions and falls back to unknown', async () => {
+    type Worker = { state: string; postMessage: (message: unknown, ports: MessagePort[]) => void }
+    const probeRegistration = (registration: { installing: Worker | null; waiting: Worker | null; active: Worker | null } | undefined) =>
+      describeTabWorkers({
+        // Like Playwright, execute the serialized callback in a separate context.
+        evaluate: async (probe, ms) => runInNewContext(`(${probe.toString()})(ms)`, {
+          ms, MessageChannel, setTimeout, clearTimeout,
+          navigator: { serviceWorker: { getRegistration: async () => registration } },
+        }),
+      }, 50)
 
     const v1 = { state: 'activated', postMessage: (_msg: unknown, ports?: MessagePort[]) => ports?.[0]?.postMessage('v1') }
     const v2 = { state: 'installing', postMessage: (_msg: unknown, ports?: MessagePort[]) => ports?.[0]?.postMessage('v2') }
@@ -471,11 +480,11 @@ describe('PWA matrix case 6 diagnostics (#286)', () => {
     const unexpected = { state: 'waiting', postMessage: (_msg: unknown, ports?: MessagePort[]) => ports?.[0]?.postMessage('v99') }
     const throwing = { state: 'redundant', postMessage: () => { throw new Error('detached') } }
 
-    expect(await describeWorker(v1, 50)).toBe('activated/v1')
-    expect(await describeWorker(v2, 50)).toBe('installing/v2')
-    expect(await describeWorker(silent, 25)).toBe('activated/unknown')
-    expect(await describeWorker(unexpected, 50)).toBe('waiting/unknown')
-    expect(await describeWorker(throwing, 50)).toBe('redundant/unknown')
+    expect(await probeRegistration(undefined)).toBeNull()
+    expect(await probeRegistration({ installing: v2, waiting: null, active: v1 }))
+      .toEqual({ installing: 'installing/v2', waiting: null, active: 'activated/v1' })
+    expect(await probeRegistration({ installing: throwing, waiting: unexpected, active: silent }))
+      .toEqual({ installing: 'redundant/unknown', waiting: 'waiting/unknown', active: 'activated/unknown' })
   })
 
   test('formatControllerChangeFailure always reports both tabs and v2 requests when either tab fails', () => {
