@@ -10,7 +10,7 @@ from itertools import accumulate, batched
 
 from sqlalchemy import (
     Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
-    literal_column, not_, or_, select, table, tuple_, update,
+    literal_column, not_, or_, select, table, text, tuple_, update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, insert
 from sqlalchemy.exc import DBAPIError
@@ -311,11 +311,28 @@ class SetupMailStats:
     newsletters: int
 
 
+_SETUP_STATEMENT_TIMEOUT_MS = 5_000
+
+
+@asynccontextmanager
+async def _setup_read_session():
+    async with get_session_maker()() as session:
+        # Bound each scan for this transaction only, keeping any stricter database timeout.
+        # pg_settings reports the value in milliseconds and uses zero for no timeout.
+        await session.execute(text("""
+            SELECT set_config('statement_timeout',
+                              CAST(LEAST(NULLIF(setting::integer, 0), :timeout_ms) AS text), true)
+            FROM pg_settings WHERE name = 'statement_timeout'
+        """), {"timeout_ms": _SETUP_STATEMENT_TIMEOUT_MS})
+        yield session
+
+
 def _setup_scope(account_ids: list[str]):
+    # Match the archive view. History keeps the retired row when it recognizes its archive copy.
     return (
         MailMessage.account_id.in_(account_ids),
         MailMessage.unverified_connector.is_(False),
-        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE")), MailMessage.folder.startswith(PROVIDER_FOLDER)),
+        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED)), MailMessage.folder.startswith(PROVIDER_FOLDER)),
     )
 
 
@@ -323,7 +340,7 @@ async def setup_counts(account_ids: list[str]) -> dict[str, int]:
     if not account_ids:
         return {}
     stmt = select(MailMessage.account_id, func.count()).where(*_setup_scope(account_ids)).group_by(MailMessage.account_id)
-    async with get_session_maker()() as session:
+    async with _setup_read_session() as session:
         return {account_id: count for account_id, count in await session.execute(stmt)}
 
 
@@ -349,7 +366,7 @@ async def setup_sent_accounts(account_ids: list[str]) -> set[str]:
     stmt = select(MailAccount.id).where(
         MailAccount.id.in_(account_ids), exists(select(MailMessage.id).where(*_setup_sent_scope())),
     )
-    async with get_session_maker()() as session:
+    async with _setup_read_session() as session:
         return set((await session.scalars(stmt)).all())
 
 
@@ -397,7 +414,7 @@ async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
     total = func.count()
     newsletters = (select(total).select_from(MailMessage)
                    .where(*scope, MailMessage.list_unsubscribe.op("~")("[^[:space:]]")))
-    async with get_session_maker()() as session:
+    async with _setup_read_session() as session:
         return SetupMailStats(
             await _top_setup_values(session, sender, total, scope, valid_sender, func.length(sender) <= 120, minimum=2),
             await _top_setup_values(session, domain, total, scope, valid_sender, func.length(domain) <= 120, minimum=2),
@@ -421,7 +438,7 @@ async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_
         .order_by(func.max(MailMessage.internal_date).desc().nulls_last(), subject)
         .limit(limit)
     )
-    async with get_session_maker()() as session:
+    async with _setup_read_session() as session:
         return list((await session.scalars(stmt)).all())
 
 

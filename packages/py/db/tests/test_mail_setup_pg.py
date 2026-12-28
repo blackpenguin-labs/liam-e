@@ -7,13 +7,15 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from api.routers.api.v1.mail import folders, rules
 from api.routers.api.v1.settings import setup
 from db.accessors import chat_settings, mail_filing, mail_message, mail_rule, mail_rule_run
 from db.engine import get_session_maker
 from db.models.mail_account import MailAccount
-from db.models.mail_message import PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
 
@@ -80,13 +82,22 @@ def test_setup_aggregates_only_granted_verified_index_rows_and_deduplicates_afte
 
 def test_setup_counts_and_suggestions_use_only_received_folders(pg_db):
     async def run():
+        archived = dict(
+            sender_address="news@letters.example", labels_json='["Travel"]',
+            list_unsubscribe="<https://letters.example/stop>", rfc_message_id="<sample@letters.example>",
+            subject="Archived delivery", body_text="Full body", body_complete=True, html_status="absent",
+        )
         async with get_session_maker().begin() as session:
+            session.add(MailAccount(id="granted", provider="imap", auth_type="imap_password",
+                                    email_address="granted@example.test"))
             session.add_all([
-                MailMessage(account_id="granted", provider_uid="1", folder=folder,
+                MailMessage(account_id="granted", provider_uid=uid, folder=folder,
                             sender_address="news@letters.example", labels_json='["Travel"]',
                             list_unsubscribe="<https://letters.example/stop>")
-                for folder in ("INBOX", "ARCHIVE", f"{PROVIDER_FOLDER}Projects")
+                for folder, uid in (("INBOX", "1"), ("ARCHIVE", "7:1"), (f"{PROVIDER_FOLDER}Projects", "8:1"))
             ])
+            session.add(MailMessage(account_id="granted", provider_uid="inbox:4:2", folder=IMAP_RETIRED,
+                                    body_version=1, **archived))
             session.add_all([
                 MailMessage(account_id="granted", provider_uid=str(uid), folder=folder,
                             sender_address=f"mail@{folder.lower()}.example", labels_json=f'["{folder} mail"]',
@@ -94,14 +105,57 @@ def test_setup_counts_and_suggestions_use_only_received_folders(pg_db):
                 for folder in ("SENT", "SPAM", "TRASH", "DRAFTS", "IMAP_DELETED") for uid in range(2)
             ])
 
+        # Repeated history scans keep the retired row as the index entry for this exact copy.
+        for _ in range(2):
+            async with mail_message.writing(account_id="granted") as session:
+                await mail_message.insert_history(
+                    session, "granted", [dict(archived, folder="ARCHIVE", provider_uid="7:2")], imap=True, body_version=1,
+                )
+        archive = await mail_message.list_page(folder="ARCHIVE", account_ids=["granted"])
+        assert {(row.folder, row.provider_uid) for row in archive} == {
+            ("ARCHIVE", "7:1"), (IMAP_RETIRED, mail_message.SEEN_IN_ARCHIVE + "7:2"),
+        }
         assert await mail_message.setup_mail_stats(["granted"]) == mail_message.SetupMailStats(
-            senders=[("news@letters.example", 3)],
-            domains=[("letters.example", 3)],
-            provider_labels=[("Travel", 3)],
-            newsletters=3,
+            senders=[("news@letters.example", 4)],
+            domains=[("letters.example", 4)],
+            provider_labels=[("Travel", 4)],
+            newsletters=4,
         )
-        assert await mail_message.setup_counts(["granted"]) == {"granted": 3}
+        assert await mail_message.setup_counts(["granted"]) == {"granted": 4}
 
+    asyncio.run(run())
+
+
+def test_setup_statement_timeout_returns_retryable_error_and_releases_session(pg_db, monkeypatch):
+    async def run():
+        async with get_session_maker().begin() as session:
+            original_timeout = await session.scalar(text("SHOW statement_timeout"))
+            session.add(MailAccount(id="granted", provider="imap", auth_type="imap_password",
+                                    email_address="granted@example.test"))
+            session.add(MailMessage(account_id="granted", provider_uid="1"))
+        await chat_settings.update(1, ["granted"])
+
+        app = FastAPI()
+        app.include_router(setup.router, prefix="/setup")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://example.test") as client:
+            async with get_session_maker().begin() as lock:
+                await lock.execute(text("LOCK TABLE mail_message IN ACCESS EXCLUSIVE MODE"))
+                async with asyncio.timeout(3):
+                    response = await client.get("/setup", params={"analyse": "true"})
+                    assert response.status_code == 503
+                    assert response.json() == {"detail": "mail_setup_unavailable"}
+                    assert response.headers["Cache-Control"] == "no-store"
+                    with pytest.raises(DBAPIError) as error:
+                        await mail_message.setup_mail_stats(["granted"])
+                    assert error.value.orig.sqlstate == "57014"
+
+            response = await client.get("/setup", params={"analyse": "true"})
+            assert response.status_code == 200
+            assert response.json()["accounts"][0]["count"] == 1
+            async with get_session_maker()() as session:
+                assert await session.scalar(text("SHOW statement_timeout")) == original_timeout
+
+    monkeypatch.setattr(mail_message, "_SETUP_STATEMENT_TIMEOUT_MS", 100)
     asyncio.run(run())
 
 

@@ -12,7 +12,6 @@ DestinationKind = Literal["folder", "label"]
 RuleCondition = Literal["sender_address", "sender_domain", "newsletter"]
 
 MAX_DESTINATIONS = {"folder": 3, "label": 6}
-MAX_RULES = 6
 _PER_SOURCE = 3
 _CATEGORY_NAMES = {
     "CATEGORY_PERSONAL": "Personal",
@@ -118,7 +117,7 @@ async def _suggest(ids: list[str], result: MailSetup) -> None:
                 return False
             result.destinations.append(SetupDestination(kind=kind, name=name, reason=reason, count=count))
             added[kind] += 1
-        if reason != "provider_label" and len(result.rules) < MAX_RULES:
+        if reason != "provider_label":
             target = SetupTarget(kind=kind, name=row.name if row else name, existing_id=row.id if row else None)
             result.rules.append(SetupRule(name=name, condition=reason, value=value, count=count, target=target))
         seen.add(key)
