@@ -332,8 +332,10 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   answer. Browser history reads settle a running claim using its recorded process identity.
   In the same Linux PID namespace, process start time distinguishes an exited process from a
   reused PID. Across containers, each claiming process holds a dedicated Postgres session advisory
-  lock. Recovery can acquire the recorded lock only once that session has ended. Across process
-  namespaces this assumes Postgres keeps the session alive for the life of the confirmation.
+  lock. When local process identity is unavailable, recovery records the first time it sees the
+  lock missing and checks again after a 30-second grace period. A live process visible through
+  procfs remains protected even if its database session is lost. Across namespaces a connection
+  loss that outlasts the grace period can still be indistinguishable from a process exit.
   A legacy claim without either form of evidence stays running. Recovery compares the exact
   observed claim and stored progress before writing. It keeps confirmed progress and
   undo references, reports sends and draft saves as unconfirmed, and leaves calendar and Google

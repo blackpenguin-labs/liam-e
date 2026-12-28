@@ -57,7 +57,8 @@ def _local_process_gone(claim: object) -> bool | None:
         return None
 
 
-async def is_gone(session: AsyncSession, claim: dict) -> bool:
+async def is_gone(session: AsyncSession, claim: dict) -> bool | None:
+    """Return None when a missing session is the only evidence of exit."""
     local = _local_process_gone(claim)
     if local is not None:
         return local
@@ -66,5 +67,6 @@ async def is_gone(session: AsyncSession, claim: dict) -> bool:
         return False
     # Recovery uses a different connection. A shared transaction lock cannot acquire this key
     # while the original session holds it, and rolls back automatically on any error.
-    return bool(await session.scalar(text("SELECT pg_try_advisory_xact_lock_shared(:high, :low)"),
-                                     proposal_lock_parts(key)))
+    lock_missing = await session.scalar(text("SELECT pg_try_advisory_xact_lock_shared(:high, :low)"),
+                                        proposal_lock_parts(key))
+    return None if lock_missing else False

@@ -336,7 +336,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
   return <><Notice tone={entirelyFailed ? 'danger' : message.proposal_status === 'done' && !result?.manual?.length ? 'success' : 'info'} action={!entirelyFailed && ids.length && visible && !busy && !confirming ? { label: texts.proposal.undo, onClick: () => { void undo() } } : undefined}>
     <span>{text}{message.proposal_status === 'partial' && <>{gone > 0 && goneText(gone)}{changed > 0 && texts.proposal.partialChanged(changed)}{other > 0 && failureCount(other)}</>}
-      {interrupted && <> {texts.proposalErrors.interrupted}</>}
+      {interrupted && otherFailure?.code !== 'interrupted' && <> {texts.proposalErrors.interrupted}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
       {unconfirmed > 0 && <> {texts.proposal.deleteUnconfirmed(unconfirmed)}</>}

@@ -6,6 +6,7 @@ The engine is created lazily so importing this module never opens a connection
 
 import asyncio
 import os
+from contextlib import suppress
 from secrets import randbits
 
 from env.db import env
@@ -81,9 +82,12 @@ async def proposal_claim_lock() -> int:
                 await connection.execute(text("SELECT 1"))
                 await connection.commit()
                 return key
-            except DBAPIError:
+            except BaseException as error:
                 _claim_session = None
-                await connection.close()
+                with suppress(Exception):
+                    await connection.close()
+                if not isinstance(error, DBAPIError):
+                    raise
 
         # The two-integer key space keeps these locks separate from the app's bigint locks.
         connection = await _get_readiness_engine().connect()
@@ -95,7 +99,8 @@ async def proposal_claim_lock() -> int:
                     break
             await connection.commit()
         except BaseException:
-            await connection.close()
+            with suppress(Exception):
+                await connection.close()
             raise
         _claim_session = (pid, key, connection)
         return key

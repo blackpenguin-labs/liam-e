@@ -62,7 +62,9 @@ def test_a_claim_that_is_rolled_back_leaves_no_time_and_the_next_claim_has_its_o
 @pytest.mark.parametrize(("operation", "code"), [
     ("confirm", "send_unconfirmed"), ("save_draft", "draft_save_unconfirmed"),
 ])
-def test_recovery_distinguishes_send_from_save_and_leaves_live_and_legacy_claims_alone(pg_db, operation, code):
+def test_recovery_distinguishes_send_from_save_and_leaves_live_and_legacy_claims_alone(
+    pg_db, monkeypatch, operation, code,
+):
     async def run():
         from db.accessors import chat_context
         from db.accessors import chat_message as m
@@ -81,6 +83,7 @@ import asyncio
 import json
 import sys
 from db.accessors import _claim_process, chat_message
+from db.engine import dispose_engine
 from env.db import env
 
 async def run():
@@ -88,6 +91,9 @@ async def run():
     _claim_process._process_domain = lambda: ["claiming container"]
     await chat_message.claim_proposal(card_id, operation=operation)
     print("claimed", flush=True)
+    await asyncio.to_thread(sys.stdin.readline)
+    await dispose_engine()
+    print("disconnected", flush=True)
     await asyncio.to_thread(sys.stdin.read)
 
 asyncio.run(run())
@@ -99,6 +105,17 @@ asyncio.run(run())
             claimed = await m.get_message(card.id)
             assert claimed.proposal_status == "running"
             assert (await m.end_interrupted_proposal(claimed)).proposal_status == "running"
+            process.stdin.write(b"disconnect\n")
+            await process.stdin.drain()
+            assert await asyncio.wait_for(process.stdout.readline(), 15) == b"disconnected\n"
+            claimed = await m.end_interrupted_proposal(claimed)
+            assert "session_missing_since" in json.loads(claimed.extras_json)["confirmation_process"]
+            assert (await m.end_interrupted_proposal(claimed)).proposal_status == "running"
+            with monkeypatch.context() as patch:
+                # When the reader can inspect the live owner, even an elapsed grace cannot settle it.
+                patch.setattr(m._claim_process, "_process_domain", lambda: ["claiming container"])
+                patch.setattr(m, "_CLAIM_SESSION_LOSS_GRACE", timedelta(0))
+                assert (await m.end_interrupted_proposal(claimed)).proposal_status == "running"
         finally:
             if process.returncode is None:
                 process.kill()
@@ -113,6 +130,7 @@ asyncio.run(run())
         # An older process can claim a reused card and leave the prior claim's metadata behind.
         other_claim = claimed.model_copy(update={"claimed_at": claimed.claimed_at + timedelta(seconds=1)})
         assert await m.end_interrupted_proposal(other_claim) is other_claim
+        monkeypatch.setattr(m, "_CLAIM_SESSION_LOSS_GRACE", timedelta(0))
         settled, repeated = await asyncio.gather(
             m.end_interrupted_proposal(claimed), m.end_interrupted_proposal(claimed))
         assert settled.proposal_status == repeated.proposal_status == "failed"

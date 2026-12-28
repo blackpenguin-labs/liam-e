@@ -618,6 +618,17 @@ test('a recovered partial card shows confirmed progress and an interrupted outco
   expect(await screen.findByText(`${de.proposal.results.archive(1)} ${de.proposalErrors.interrupted}`)).toBeTruthy()
 })
 
+test('a recovered card without progress shows the interruption once', async () => {
+  const recovered = message('failed')
+  recovered.proposal = {
+    ...recovered.proposal!, kind: 'archive',
+    result: { failed: [{ id: recovered.id, code: 'interrupted' }] },
+  }
+  setup(recovered)
+  expect(await screen.findByText(de.proposalErrors.interrupted)).toBeTruthy()
+  expect(screen.getAllByText(de.proposalErrors.interrupted)).toHaveLength(1)
+})
+
 test('partial unsubscribe separates gone, changed and other failures', async () => {
   setup(message('partial', { done: 1, failed: [{ id: 'a', code: 'item_gone' }, { id: 'b', code: 'item_changed' }, { id: 'c', code: 'action_failed' }] }))
   expect(await screen.findByText('1 Abmeldung angefragt. 1 Absender ist nicht mehr da. 1 Absender hat seinen Abmeldeweg geändert. 1 ließ sich nicht abbestellen.')).toBeTruthy()

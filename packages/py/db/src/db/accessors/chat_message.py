@@ -5,8 +5,9 @@ Proposals are confirmed via ``POST /api/v1/chat/proposals/{proposal_id}/confirm`
 
 from collections.abc import Collection
 import json
+from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from db.accessors import _claim_process, calendar_proposal_queue, calendar_source, chat_approval, chat_context, chat_settings, mail_message, user_preference
@@ -18,6 +19,9 @@ from db.models.mail_account import MailAccount, ProviderActionPermissionMissing,
 from db.models import mail_account as account_model
 from db.models.mail_message import MailMessage
 from db.models.mail_sync_state import MailSyncState
+
+# Start this window at the first observation of a missing session, even for an old claim.
+_CLAIM_SESSION_LOSS_GRACE = timedelta(seconds=30)
 
 
 async def add_message(
@@ -312,7 +316,8 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
 
     if message.role != "proposal" or message.proposal_status != "running" or message.claimed_at is None:
         return message
-    claim = _json_object(message.extras_json).get("confirmation_process")
+    extras = _json_object(message.extras_json)
+    claim = extras.get("confirmation_process")
     # An older server may have claimed the card again without replacing the process marker.
     if not isinstance(claim, dict) or claim.get("claimed_at") != message.claimed_at.isoformat():
         return message
@@ -343,17 +348,32 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
         ) else "failed"
 
     async with get_session_maker().begin() as session:
-        if not await _claim_process.is_gone(session, claim):
+        gone = await _claim_process.is_gone(session, claim)
+        if gone is False:
             return message
-        settled = (await session.execute(
-            update(ChatMessage).where(
-                ChatMessage.id == message.id, ChatMessage.role == "proposal",
-                ChatMessage.proposal_status == "running",
-                ChatMessage.claimed_at == message.claimed_at,
-                ChatMessage.extras_json == message.extras_json,
-                ChatMessage.proposal_json == message.proposal_json,
-            ).values(proposal_status=status, proposal_json=json.dumps(proposal)).returning(ChatMessage)
-        )).scalar_one_or_none()
+        observed = update(ChatMessage).where(
+            ChatMessage.id == message.id, ChatMessage.role == "proposal",
+            ChatMessage.proposal_status == "running",
+            ChatMessage.claimed_at == message.claimed_at,
+            ChatMessage.extras_json == message.extras_json,
+            ChatMessage.proposal_json == message.proposal_json,
+        ).returning(ChatMessage)
+        if gone is None:
+            now = await session.scalar(select(func.clock_timestamp()))
+            try:
+                missing_since = datetime.fromisoformat(claim.get("session_missing_since", ""))
+                grace_elapsed = now - missing_since >= _CLAIM_SESSION_LOSS_GRACE
+            except (TypeError, ValueError):
+                extras["confirmation_process"] = {**claim, "session_missing_since": now.isoformat()}
+                marked = (await session.execute(
+                    observed.values(extras_json=json.dumps(extras))
+                )).scalar_one_or_none()
+                return marked or await session.get(ChatMessage, message.id) or message
+            if not grace_elapsed:
+                return message
+        settled = (await session.execute(observed.values(
+            proposal_status=status, proposal_json=json.dumps(proposal)
+        ))).scalar_one_or_none()
         if settled is not None and kind == "send":
             await mail_draft_attachment.delete_for_proposal_in_session(session, settled.id)
         return settled or await session.get(ChatMessage, message.id) or message
