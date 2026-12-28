@@ -73,17 +73,24 @@ def test_deduplication_preserves_existing_targets_and_respects_rule_conditions(c
     assert result["rules"][0]["target"] == {"name": "NEWSLETTER", "kind": "label", "existing_id": "existing"}
 
 
-def test_caps_and_all_rules_have_a_target(client, index):
+def test_all_seven_eligible_destinations_get_a_rule_within_destination_caps(client, index):
     values = [(f"sample-{n}", 99 - n) for n in range(30)]
     mail_message.setup_mail_stats.return_value = mail_message.SetupMailStats(
         [(f"sender@{value}.example", count) for value, count in values],
         [(f"{value}.example", count) for value, count in values], values, 1)
     result = client.get(PATH, params={"analyse": "true"}).json()
-    targets = {(row["kind"], row["name"]) for row in result["destinations"]}
     for kind, cap in setup.MAX_DESTINATIONS.items():
-        assert sum(row_kind == kind for row_kind, _ in targets) == cap
-    assert len(result["rules"]) == setup.MAX_RULES
-    assert all((rule["target"]["kind"], rule["target"]["name"]) in targets for rule in result["rules"])
+        assert sum(row["kind"] == kind for row in result["destinations"]) == cap
+    eligible = {
+        (row["kind"], row["name"], row["reason"], row["count"])
+        for row in result["destinations"] if row["reason"] != "provider_label"
+    }
+    rule_targets = {
+        (rule["target"]["kind"], rule["target"]["name"], rule["condition"], rule["count"])
+        for rule in result["rules"]
+    }
+    assert len(result["rules"]) == len(eligible) == 7
+    assert rule_targets == eligible
 
 
 def test_scope_revocation_during_analysis_discards_results(client, index):
