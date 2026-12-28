@@ -61,6 +61,21 @@ docker() { printf '%s' "$content"; return "$status"; }
     assert "**/*.partial" in (ROOT / ".dockerignore").read_text().splitlines()
 
 
+def test_selfhost_compose_and_env_example_expose_google_tasks_settings():
+    import yaml
+
+    compose = yaml.safe_load((ROOT / "compose.selfhost.yaml").read_text())
+    api_env = compose["x-api"]["environment"]
+    env_example = (ROOT / "deploy/selfhost/env.example").read_text().splitlines()
+    for name in (
+        "GOOGLE_TASKS_OAUTH_CLIENT_ID",
+        "GOOGLE_TASKS_OAUTH_CLIENT_SECRET_FILE",
+        "GOOGLE_TASKS_TOKEN_ENCRYPTION_KEY_FILE",
+    ):
+        assert api_env[name] == f"${{{name}:-}}"
+        assert f"{name}=" in env_example
+
+
 def test_selfhost_compose_and_env_example_expose_mail_insight_max_tokens():
     import yaml
 

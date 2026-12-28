@@ -129,6 +129,14 @@ async def renew(job_id: str, attempt: int) -> bool:
         return (await session.execute(stmt)).scalar_one_or_none() is not None
 
 
+async def cancel(job_id: str) -> None:
+    """Cancel an open job by ID, including any outstanding claim."""
+    stmt = (update(MailJob).where(MailJob.id == job_id, MailJob.status.in_(("queued", *RUNNING, READY_REFRESH)))
+            .values(status="cancelled", locked_at=None, updated_at=utcnow()))
+    async with get_session_maker().begin() as session:
+        await session.execute(stmt)
+
+
 async def finish(job_id: str, attempt: int) -> bool:
     stmt = (update(MailJob).where(MailJob.id == job_id, MailJob.status.in_(RUNNING), MailJob.attempts == attempt)
             .values(status="done", locked_at=None, updated_at=utcnow()).returning(MailJob.id))

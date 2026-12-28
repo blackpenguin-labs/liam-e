@@ -673,6 +673,19 @@ test.each([1, 2])('partial result uses the correct form for %i failures', async 
   expect(await screen.findByText(`1 Abmeldung angefragt. ${ending}`)).toBeTruthy()
 })
 
+const unsubscribeInterrupted = 'Die Aktion wurde unterbrochen. Prüf, ob sie angekommen ist, bevor du sie erneut anstößt.'
+
+test('an unsubscribe with only an unknown outcome is shown as interrupted, not as failed or as a deletion', async () => {
+  setup(message('partial', { done: 0, failed: [{ id: 'a', code: 'interrupted', outcome: 'unconfirmed' }] }))
+  expect(await screen.findByText(unsubscribeInterrupted)).toBeTruthy()
+  expect(screen.queryByText(/gelöscht|Keine Abmeldung/u)).toBeNull()
+})
+
+test('a partial unsubscribe names the unknown outcome next to the delivered request', async () => {
+  setup(message('partial', { done: 1, failed: [{ id: 'b', code: 'interrupted', outcome: 'unconfirmed' }] }))
+  expect(await screen.findByText(`1 Abmeldung angefragt. ${unsubscribeInterrupted}`)).toBeTruthy()
+})
+
 test('manual unsubscribe links have a large touch target', async () => {
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
   const rule = css.match(/@media \(pointer: coarse\) \{ \.le-proposal-manual a \{ ([^{}]+) \} \}/u)

@@ -1,5 +1,6 @@
 """Browser-only setup from the existing mail index."""
 
+import logging
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Response
@@ -7,12 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.errors import quiet_validation_route
+from api.llm.base import ChatProviderResponseError
 from api.locales import Locale
 from api.mail import setup, setup_suggestions
+from api.mail.chat_client import status_code
 from api.preferences import sent_mail
 
 router = APIRouter(route_class=quiet_validation_route("mail_setup_invalid", "Prüfe die Angaben zur Auswertung."))
 _NO_STORE = {"Cache-Control": "no-store"}
+
+logger = logging.getLogger(__name__)
 
 
 class SentMailAnalysis(BaseModel):
@@ -48,6 +53,17 @@ async def mail_setup(response: Response, analyse: bool = False) -> setup.MailSet
         raise HTTPException(503, detail="mail_setup_unavailable", headers=_NO_STORE) from None
 
 
+def _log_preference_failure(error: Exception) -> None:
+    """The kind of failure only. ``ChatProviderResponseError`` texts are fixed; every other message
+    can quote a mail and stays out of the log."""
+    kind = type(error).__name__
+    if isinstance(error, ChatProviderResponseError):
+        kind = f"{kind}: {error}"
+    elif (status := status_code(error)) is not None:
+        kind = f"{kind} status={status}"
+    logger.warning("Setup preference analysis failed: %s", kind)
+
+
 @router.post("/preferences", operation_id="mail_setup_preferences")
 async def mail_setup_preferences(body: SentMailAnalysis, response: Response) -> sent_mail.SentMailPreferences:
     """Analyse excerpts of indexed sent mail for the model recipient confirmed by the browser."""
@@ -62,8 +78,9 @@ async def mail_setup_preferences(body: SentMailAnalysis, response: Response) -> 
         raise HTTPException(409, detail="preference_recipient_unknown", headers=_NO_STORE) from None
     except TimeoutError:
         raise HTTPException(504, detail="mail_setup_preferences_timeout", headers=_NO_STORE) from None
-    except Exception:
+    except Exception as error:
         # Model, validation and database errors can carry the excerpts. Never expose their details.
+        _log_preference_failure(error)
         raise HTTPException(503, detail="mail_setup_preferences_unavailable", headers=_NO_STORE) from None
 
 

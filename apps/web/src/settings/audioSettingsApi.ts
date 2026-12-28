@@ -7,6 +7,7 @@ import { ApiError } from '../api/unwrap'
 export type { AudioSettingsOut, AudioSwitchDisabled }
 export type AudioFeature = AudioSwitchEnable['feature']
 export const AUDIO_FEATURES: readonly AudioFeature[] = ['voice_mode', 'dictation', 'read_aloud']
+export const AUDIO_SETTINGS_READ_TIMEOUT_MS = 15_000
 const AUDIO_SETTINGS_KEY = ['audio-settings'] as const
 
 /** Revision of the last confirmed turn-off per switch; outlives a remount of the page, like the cache. */
@@ -62,15 +63,72 @@ async function callSettings<T>(
   throw new AudioSettingsError(result.response?.status, result.error)
 }
 
+function readAudioSettings(signal: AbortSignal, timeoutMs: number): Promise<AudioSettingsOut> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+
+  const cleanup = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort)
+      onAbort = undefined
+    }
+  }
+
+  return new Promise<AudioSettingsOut>((resolve, reject) => {
+    const fail = (cause: unknown) => {
+      cleanup()
+      reject(cause)
+    }
+
+    onAbort = () => {
+      controller.abort(signal.reason)
+      fail(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+
+    if (signal.aborted) {
+      onAbort()
+      return
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    timer = setTimeout(() => {
+      const timeoutError = new AudioSettingsError(undefined, { detail: { code: 'audio_settings_unavailable' } })
+      controller.abort(timeoutError)
+      fail(timeoutError)
+    }, timeoutMs)
+
+    try {
+      void callSettings(audioSettingsGet({ signal: controller.signal })).then(
+        data => {
+          cleanup()
+          resolve(data)
+        },
+        cause => {
+          fail(cause)
+        },
+      )
+    } catch (cause) {
+      fail(cause)
+    }
+  })
+}
+
 // Refetch on focus: the owner usually comes back from the device check in another tab.
-// Do not consume `signal`: TanStack Query cancels with `revert: true` on unmount when a query
-// reads `signal`, which can roll back a newer confirmed write to an older pre-fetch snapshot.
-export const audioSettingsQuery = () => queryOptions({
+// Pass a combined abort/deadline signal so leaving the page aborts a stalled read, a read that
+// never settles still times out into the retry/turn-off state, and TanStack Query updates its
+// revert snapshot on `setQueryData`, so unmount cancellation does not roll back a confirmed write.
+export const audioSettingsQuery = (timeoutMs: number = AUDIO_SETTINGS_READ_TIMEOUT_MS) => queryOptions({
   queryKey: AUDIO_SETTINGS_KEY,
   refetchOnMount: 'always',
   refetchOnWindowFocus: 'always',
-  queryFn: async ({ client }) => {
-    const next = await callSettings(audioSettingsGet())
+  retry: false,
+  queryFn: async ({ client, signal }) => {
+    const next = await readAudioSettings(signal, timeoutMs)
     return mergeAudioSettings(client, client.getQueryData<AudioSettingsOut>(AUDIO_SETTINGS_KEY), next)
   },
 })

@@ -9,11 +9,11 @@ import asyncio
 import base64
 import json
 import smtplib
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import timezone
 from email.message import EmailMessage
 from email.utils import formatdate
-from typing import Any, Sequence
+from typing import Any, AsyncIterator, Callable, Coroutine, Sequence
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -118,26 +118,132 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], *, to: list[st
     return {"status": "sent", "via": "smtp"}
 
 
-async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str, str], **kwargs: Any) -> httpx.Response:
-    """Classify ambiguous failures only on the request that submits the message."""
+# Bound on the optional answer body of an accepted send.
+MAX_SEND_ANSWER_BYTES = 64 * 1024
+# Bound on the time spent on that body. A stop that arrives after the acceptance waits for the
+# send to return (see :func:`_keeping_acceptance`), so the optional body must not hold it long.
+MAX_SEND_ANSWER_SECONDS = 10.0
+
+
+async def _keeping_acceptance(start: Callable[[asyncio.Event], Coroutine[Any, Any, dict[str, Any]]]) -> dict[str, Any]:
+    """Run a send so that a cancellation after the provider's acceptance cannot lose the outcome.
+
+    ``start`` gets an event that :func:`_post_send` sets as soon as it has read a 2xx status.
+    A cancellation before that stops the send as usual. One that arrives afterwards (while the
+    optional body is read, the answer is closed or the client shuts down) lets the send return
+    its result first and is then handed back to the caller unchanged: it is delivered at the
+    caller's next await. A caller that records the result before it awaits anything else
+    therefore stores the send as sent, not as an unknown outcome.
+    """
+    accepted = asyncio.Event()
+    task = asyncio.ensure_future(start(accepted))
+    caller = asyncio.current_task()
+    assert caller is not None
+    stops = 0
     try:
-        response = await client.post(path, headers=headers, **kwargs)
+        while True:
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    raise
+                if not accepted.is_set():
+                    # No status yet: stop the send and let it clean up before the stop goes on.
+                    task.cancel()
+                    await asyncio.wait({task})
+                    if task.cancelled() or task.exception() is not None or not accepted.is_set():
+                        raise
+                stops += 1
+    finally:
+        for _ in range(stops):
+            # Hand each request back unchanged, so a time limit around the caller still counts its own.
+            caller.uncancel()
+            caller.cancel()
+
+
+async def _read_answer(response: httpx.Response) -> bytes:
+    """Read the optional answer body of an accepted send, giving up beyond the bound."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes():
+        total += len(chunk)
+        if total > MAX_SEND_ANSWER_BYTES:
+            raise ValueError("send answer too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _post_send(client: httpx.AsyncClient, path: str, *, headers: dict[str, str],
+                     accepted: asyncio.Event | None = None, **kwargs: Any) -> bytes | None:
+    """Submit the message and classify the outcome by the status line alone.
+
+    The answer is streamed, so the status is known before any of the body is read. A 2xx status
+    is an accepted send whatever happens afterwards: the body is optional, and one that times
+    out, breaks off, is too large or cannot be decoded only makes this return ``None``. Without
+    a status (timeout or broken connection while submitting) or with a 5xx one, the outcome is
+    unknown. Any other status is a refusal and raises ``httpx.HTTPStatusError``. ``accepted`` is
+    set the moment a 2xx status is known, before anything else is awaited.
+    """
+    request = client.build_request("POST", path, headers=headers, **kwargs)
+    try:
+        response = await client.send(request, stream=True)
     except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError, httpx.DecodingError):
         raise SendUnconfirmed() from None
-    if response.is_server_error:
-        raise SendUnconfirmed()
-    response.raise_for_status()
-    return response
+    try:
+        if response.is_success:
+            if accepted is not None:
+                accepted.set()
+            try:
+                async with asyncio.timeout(MAX_SEND_ANSWER_SECONDS):
+                    return await _read_answer(response)
+            except Exception:
+                return None
+        if response.is_server_error:
+            raise SendUnconfirmed()
+        # The refusal is settled by the status; its body only serves the caller's error mapping.
+        with suppress(Exception):
+            await response.aread()
+        response.raise_for_status()
+        # Not reachable for a status outside 2xx; falling through would read as accepted.
+        raise httpx.HTTPStatusError("unexpected status", request=request, response=response)
+    finally:
+        with suppress(Exception):
+            await response.aclose()
 
 
-async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
+@asynccontextmanager
+async def _send_client(base_url: str) -> AsyncIterator[httpx.AsyncClient]:
+    """The client of one send. An error while it shuts down never replaces the send's outcome.
+
+    The outcome is settled inside the block. If the block returned, the provider accepted the
+    message and the send returns its result. If it raised (a refusal, or ``SendUnconfirmed``
+    for a lost answer), that error goes on unchanged: a shutdown error in its place would turn
+    an unknown outcome into a definite failure. The shutdown error itself is dropped either way.
+    """
+    client = httpx.AsyncClient(timeout=60, base_url=base_url)
+    await client.__aenter__()
+    try:
+        yield client
+    finally:
+        with suppress(Exception):
+            await client.__aexit__(None, None, None)
+
+
+async def _send_gmail(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, attachments: Sequence[ResolvedAttachment] = (), accepted: asyncio.Event | None = None) -> dict[str, Any]:
     message = _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     payload = {"raw": base64.urlsafe_b64encode(message.as_bytes()).decode().rstrip("=")}
     if reply_to and reply_to.thread_id:
         payload["threadId"] = reply_to.thread_id
-    async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
-        response = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"})
-        return {"status": "sent", "via": "gmail", "id": response.json().get("id")}
+    async with _send_client(providers.GMAIL_API) as client:
+        answer = await _post_send(client, "/messages/send", json=payload, headers={"Authorization": f"Bearer {token}"}, accepted=accepted)
+        # The message is already accepted here, and the ID is optional: nothing that goes wrong
+        # while reading the answer (no body, invalid JSON, another shape, a RecursionError from
+        # deep nesting) may turn the accepted send into a failure or an unknown outcome.
+        try:
+            sent_id = json.loads(answer or b"").get("id")
+        except Exception:
+            sent_id = None
+        return {"status": "sent", "via": "gmail", "id": sent_id}
 
 
 def _graph_payload(*, to: list[str], cc: Sequence[str], subject: str, body: str) -> dict[str, Any]:
@@ -187,19 +293,19 @@ async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], 
         response.raise_for_status()
 
 
-async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, forward_of: MailMessage | None, reply_all: bool, attachments: Sequence[ResolvedAttachment] = ()) -> dict[str, Any]:
+async def _send_graph(account: MailAccount, token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None, forward_of: MailMessage | None, reply_all: bool, attachments: Sequence[ResolvedAttachment] = (), accepted: asyncio.Event | None = None) -> dict[str, Any]:
     payload = _graph_payload(to=to, cc=cc, subject=subject, body=body)
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
+    async with _send_client(providers.GRAPH_API) as client:
         original = reply_to or forward_of
         if original:
             draft_id = await _graph_create_draft(client, headers, original, reply=reply_to is not None, reply_all=reply_all)
             await _graph_fill_draft(client, headers, draft_id, payload, attachments)
-            await _post_send(client, f"/me/messages/{draft_id}/send", headers=headers)
+            await _post_send(client, f"/me/messages/{draft_id}/send", headers=headers, accepted=accepted)
         else:
             if attachments:
                 payload["attachments"] = [attachments_module.graph_attachment(attachment) for attachment in attachments]
-            await _post_send(client, "/me/sendMail", json={"message": payload}, headers=headers)
+            await _post_send(client, "/me/sendMail", json={"message": payload}, headers=headers, accepted=accepted)
         return {"status": "sent", "via": "graph"}
 
 
@@ -218,7 +324,12 @@ async def send_message(
     reply_all: bool = False, credentials: dict[str, Any] | None = None,
     attachments: Sequence[ResolvedAttachment] = (),
 ) -> dict[str, Any]:
-    """Send one confirmed message; provider failures are mapped by the caller."""
+    """Send one confirmed message; provider failures are mapped by the caller.
+
+    A Gmail or Graph send that the provider accepted returns its result even if the caller was
+    cancelled meanwhile; the cancellation then arrives at the caller's next await. Record the
+    result before awaiting anything else.
+    """
     if is_seed_account(account.id):
         raise SeedAccountError()
     subject = prefixed_subject(subject, reply_to=reply_to, forward_of=forward_of)
@@ -241,8 +352,11 @@ async def send_message(
         return await asyncio.to_thread(_send_smtp, account, {**credentials, "password": password}, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        return await _send_gmail(account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
+        return await _keeping_acceptance(lambda accepted: _send_gmail(
+            account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments, accepted=accepted))
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
-        return await _send_graph(account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all, attachments=attachments)
+        return await _keeping_acceptance(lambda accepted: _send_graph(
+            account, token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all,
+            attachments=attachments, accepted=accepted))
     raise ValueError("unknown provider")

@@ -1,13 +1,40 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from db.models.mail_account import MailAccount
 from db.models.mail_sync_state import MailSyncState
+from sqlalchemy.exc import DBAPIError
 
 from api.mail import jobs
 from api.mail.sync_types import SyncResult
 from api.lifespan.startup import mail_worker
+
+
+@pytest.mark.parametrize("error,attempts", [
+    (httpx.ReadTimeout("Temporary"), 3),
+    (httpx.HTTPStatusError("Rate limited", request=None, response=httpx.Response(429)), 3),
+    (DBAPIError(None, None, Exception(), connection_invalidated=True), 3),
+    (httpx.HTTPStatusError("Forbidden", request=None, response=httpx.Response(403)), 1),
+    (PermissionError("Access denied"), 1),
+    (ValueError("Invalid lookup"), 1),
+])
+async def test_folder_cleanup_retries_only_temporary_errors(fake_store, monkeypatch, caplog, error, attempts):
+    recover = AsyncMock(side_effect=error)
+    monkeypatch.setattr(jobs.provider_destinations, "reconcile_folder_delete", recover)
+    kind = jobs.provider_destinations.FOLDER_DELETE_CLEANUP
+    job = await fake_store.enqueue(kind, {"account_id": "account", "folder_ids": ["folder"]}, dedupe_key=kind)
+
+    for attempt in range(1, attempts + 1):
+        assert await jobs.run_once(job.run_after)
+        assert job.attempts == attempt
+        assert job.last_error == "folder_delete_cleanup_failed"
+        assert job.status == ("queued" if attempt < attempts else "failed")
+    assert not await jobs.run_once(job.run_after + timedelta(days=1))
+    assert recover.await_count == attempts
+    assert f"Folder delete cleanup failed ({type(error).__name__})" in caplog.messages
 
 
 @pytest.fixture(autouse=True)

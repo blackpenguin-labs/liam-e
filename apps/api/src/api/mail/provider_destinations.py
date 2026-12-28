@@ -11,6 +11,7 @@ and the mail is kept; a Graph or IMAP folder is deleted only when empty, unless 
 card states that the contained mail is deleted (``deletes_mail``). Renaming never touches mail.
 """
 
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
@@ -26,6 +27,7 @@ from api.mail.provider_folders import FolderProtectedError, ProviderFolder, imap
 
 NAME_MAX = 120
 FOLDER_DELETE_CLEANUP = "provider_folder_delete_cleanup"
+_logger = logging.getLogger(__name__)
 # A new name is one level: creating "a/b" would create more than one folder or label.
 _NAME_PATTERN = r"^[^/\x00-\x1f\x7f]+$"
 # An existing destination may be nested ("Projects/2026"): its current name is matched as it is.
@@ -275,6 +277,14 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
             raise unconfirmed from error
         if not cleaned:
             raise
+    except Exception:
+        # Backends report uncertain dispatch results separately. Preserve the refusal even
+        # if the database is unavailable when closing the cleanup receipt.
+        try:
+            await mail_job.cancel(job.id)
+        except Exception as error:
+            _logger.warning("Could not cancel folder delete cleanup (%s)", type(error).__name__)
+        raise
     else:
         try:
             await _clean_deleted_folders(account, backend, folder_ids, acknowledged=True, started_at=now,

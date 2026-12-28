@@ -1,6 +1,6 @@
 // i18n-exempt: API error codes, feature keys, query keys and CSS classes.
-import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useRef, useState } from 'react'
+import { onlineManager, replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
 import type { ProbeOut, UploadLimitOut } from '../api/generated/types.gen'
 import { apiErrorMessage, errorCode } from '../api/unwrap'
 import { Button, Notice, Switch, Tooltip } from '../ds'
@@ -12,6 +12,7 @@ import { providerText } from '../audio/provider-text'
 import { useAudioCapabilities } from '../chat/audio-capabilities'
 import {
   AUDIO_FEATURES,
+  AUDIO_SETTINGS_READ_TIMEOUT_MS,
   AudioSettingsError,
   audioSettingsQuery,
   disableAudioFeature,
@@ -114,25 +115,54 @@ function mapError(cause: unknown, texts: Texts): Outcome {
  * dictation, read-aloud and voice mode on own servers, needs the device check's stored results for
  * the configured model.
  */
-export function AudioSettings() {
+export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }: { readTimeoutMs?: number } = {}) {
   const provider = useAudioCapabilities()?.provider
   const { texts, locale } = useI18n()
   const t = texts.audioSettings
   const client = useQueryClient()
-  const query = useQuery({
-    ...audioSettingsQuery(),
+  const readOptions = {
+    ...audioSettingsQuery(readTimeoutMs),
     // Every read merges against the cached revision and confirmed turn-offs, so a stale read
     // cannot overwrite a newer state and `settle` does not have to cancel an in-flight read.
-    structuralSharing: (prev, next) =>
+    structuralSharing: (prev: unknown, next: unknown) =>
       next === undefined
         ? next
         : replaceEqualDeep(prev, mergeAudioSettings(client, prev as AudioSettingsOut | undefined, next as AudioSettingsOut)),
-  })
+  }
+  const query = useQuery(readOptions)
   // The server never has this query; render its loading state until hydration is done (#223).
   const hydrated = useHydrated()
   const [busy, setBusy] = useState<AudioFeature | 'all' | null>(null)
   const [outcome, setOutcome] = useState<Outcome>()
   const lock = useRef(false)
+  const retrying = useRef(false)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  const retryRead = async () => {
+    if (retrying.current || query.isFetching) return
+    retrying.current = true
+    try {
+      if (query.isPaused || !onlineManager.isOnline()) {
+        if (query.isPaused) await client.cancelQueries({ queryKey: readOptions.queryKey, exact: true }, { revert: true })
+        if (!mounted.current) return
+        await client.fetchQuery({ ...readOptions, networkMode: 'always', staleTime: 0 }).catch(() => undefined)
+        return
+      }
+      await query.refetch()
+    } finally {
+      retrying.current = false
+    }
+  }
+
+  const refreshAfterDisable = async (cancelRefetch: boolean) => {
+    // A paused refetch never settles while offline, which would leave `busy` and `lock` stuck.
+    if (!mounted.current || !onlineManager.isOnline()) return
+    await query.refetch({ cancelRefetch })
+  }
 
   const settle = (next: AudioSettingsOut) => {
     const { queryKey } = audioSettingsQuery()
@@ -143,13 +173,17 @@ export function AudioSettings() {
     if (lock.current) return
     lock.current = true; setBusy(target); setOutcome(undefined)
     try {
-      setOutcome({ tone: 'success', text: await action() })
+      const text = await action()
+      if (mounted.current) setOutcome({ tone: 'success', text })
     } catch (cause) {
-      setOutcome(mapError(cause, texts))
-      // The checks changed under the page: show where they stand now.
-      if (errorCode(cause) === 'audio_check_required') void query.refetch()
+      if (mounted.current) {
+        setOutcome(mapError(cause, texts))
+        // The checks changed under the page: show where they stand now.
+        if (errorCode(cause) === 'audio_check_required') void query.refetch()
+      }
     } finally {
-      lock.current = false; setBusy(null)
+      lock.current = false
+      if (mounted.current) setBusy(null)
       // The composer reads what is available from the capabilities, not from this page.
       void client.invalidateQueries({ queryKey: ['audio', 'capabilities'] })
     }
@@ -164,8 +198,9 @@ export function AudioSettings() {
     const stale = (cached !== undefined && cached.revision > revision) || latestDisabledAudioRevision(client) > revision
     // Remember the confirmed turn-off apart from the snapshot revision, so a later, older enable response cannot undo it.
     recordDisabledAudioRevision(client, feature, revision)
-    // Cancel without reverting so a pending read's older snapshot cannot undo a newer confirmed enable.
-    if (!stale) await client.cancelQueries({ queryKey, exact: true }, { revert: false })
+    // Cancel without reverting so a pending read's older snapshot cannot undo a newer confirmed enable,
+    // but only while this view is still mounted and will follow up with its own read.
+    if (mounted.current && !stale) await client.cancelQueries({ queryKey, exact: true }, { revert: false })
     // A newer cached state (a later enable or a change to another switch) wins over this older
     // acknowledgement. Otherwise only the confirmed switch flips and the revision is never stamped,
     // because the snapshot may miss changes between; the refetch that follows supplies it.
@@ -178,7 +213,7 @@ export function AudioSettings() {
   const disable = (feature: AudioFeature) => run(feature, async () => {
     let cancelRefetch = true
     try { cancelRefetch = await markOff(feature, await disableAudioFeature(feature)) }
-    finally { await query.refetch({ cancelRefetch }) }
+    finally { await refreshAfterDisable(cancelRefetch) }
     return t.turnedOff(label(feature))
   })
   const disableAll = () => run('all', async () => {
@@ -190,7 +225,7 @@ export function AudioSettings() {
         ran = true
         fresh = fresh || current
       }
-    } finally { await query.refetch({ cancelRefetch: !ran || fresh }) }
+    } finally { await refreshAfterDisable(!ran || fresh) }
     return t.turnedOffAll
   })
   const enable = (feature: AudioFeature, revision: number) => run(feature, async () => {
@@ -198,7 +233,7 @@ export function AudioSettings() {
     return t.turnedOn(label(feature))
   })
 
-  const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void query.refetch() } } : undefined}>{outcome.text}</Notice>
+  const outcomeNotice = outcome && <Notice tone={outcome.tone} action={outcome.reload ? { label: texts.settingsUi.reload, onClick: () => { setOutcome(undefined); void retryRead() } } : undefined}>{outcome.text}</Notice>
   const header = <>
     <h2 id="le-audio-title" className="heading">{t.title}</h2>
     <p className="le-access-description">{providerText(t.description, t.descriptionFor, provider)}</p>
@@ -207,10 +242,10 @@ export function AudioSettings() {
   if (!hydrated || !query.data) {
     return <section className="le-access" aria-labelledby="le-audio-title">
       {header}
-      {!hydrated || query.isPending
+      {!hydrated || query.isLoading
         ? <><p role="status">{t.loading}</p><div className="le-access-placeholder" aria-hidden="true" /></>
         : <>
-            <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{identityUnconfirmed(query.error) ? texts.errors.caller_identity_unavailable : t.errorUnavailable}</Notice>
+            <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void retryRead() } }}>{identityUnconfirmed(query.error) ? texts.errors.caller_identity_unavailable : t.errorUnavailable}</Notice>
             <div className="le-access-actions">
               <Tooltip content={t.turnOffAllTip}><Button variant="secondary" disabled={busy !== null} onClick={() => { void disableAll() }}>{t.turnOffAll}</Button></Tooltip>
             </div>

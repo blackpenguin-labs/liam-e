@@ -1,8 +1,9 @@
 // i18n-exempt: synthetic API fixtures, model IDs and test labels.
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
+import { createQueryClient } from '../api/queryClient'
 import type { AudioSettingsOut, LiveProbeOut, ProbeOut } from '../api/generated/types.gen'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
@@ -51,11 +52,12 @@ const checked = (over: Partial<AudioSettingsOut> = {}): AudioSettingsOut => off(
 type RecordedRequest = { method: string; path: string; body: unknown; signal?: AbortSignal }
 let requests: RecordedRequest[]
 
-function setup({ initial = off(), respond, locale = 'de', reuse }: {
+function setup({ initial = off(), respond, locale = 'de', reuse, readTimeoutMs }: {
   reuse?: QueryClient
   initial?: AudioSettingsOut
   respond?: (request: RecordedRequest) => Response | Promise<Response | undefined> | undefined
   locale?: 'de' | 'en'
+  readTimeoutMs?: number
 } = {}) {
   requests = []
   let current = structuredClone(initial)
@@ -89,7 +91,7 @@ function setup({ initial = off(), respond, locale = 'de', reuse }: {
     <I18nProvider locale={locale}>
       <QueryClientProvider client={client}>
         <SettingsSaveProvider>
-          <AudioSettings />
+          <AudioSettings readTimeoutMs={readTimeoutMs} />
           <SettingsSaveBar />
         </SettingsSaveProvider>
       </QueryClientProvider>
@@ -112,6 +114,7 @@ const posts = () => requests.filter(request => request.method === 'POST').map(({
 
 afterEach(() => {
   cleanup()
+  onlineManager.setOnline(true)
   globalThis.fetch = original
   api.setConfig(config)
 })
@@ -386,7 +389,7 @@ test('a held read cancelled by a turn-off with a failed follow-up keeps the newe
     fireEvent.click(await toggle('dictation'))
     expect(await screen.findByText(de.audioSettings.turnedOff(de.audioSettings.dictation.label))).toBeTruthy()
     expect(reads).toBe(3)
-    expect(readSignal?.aborted).toBe(false)
+    expect(readSignal?.aborted).toBe(true)
     expect(cancelSpy).toHaveBeenCalledWith({ queryKey: audioSettingsQuery().queryKey, exact: true }, { revert: false })
     const cached = client.getQueryData<AudioSettingsOut>(audioSettingsQuery().queryKey)
     expect(cached?.revision).toBe(5)
@@ -442,10 +445,10 @@ test('leaving the page while a settings read is held does not roll back a confir
   fireEvent.click(await toggle('read_aloud'))
   await waitFor(() => expect(isOn(screen.getByRole('switch', { name: labels().read_aloud }))).toBe(true))
   expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(5)
-  // Leaving the page must not cancel-and-revert the held read over the confirmed enable.
+  // Leaving the page cancels the held read without rolling back the confirmed enable.
   unmount()
-  expect(readSignal?.aborted).toBe(false)
-  expect(client.getQueryState(key)?.fetchStatus).toBe('fetching')
+  expect(readSignal?.aborted).toBe(true)
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
   expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(5)
   expect(client.getQueryData<AudioSettingsOut>(key)?.read_aloud.enabled).toBe(true)
   // Even after the held older read resolves, revision 5 and the confirmed enable survive.
@@ -461,6 +464,275 @@ test('leaving the page while a settings read is held does not roll back a confir
   expect(await screen.findByText(de.audioSettings.turnedOn(de.audioSettings.voiceMode.label))).toBeTruthy()
   expect(isOn(await toggle('voice_mode'))).toBe(true)
   expect(posts().at(-1)).toEqual({ method: 'POST', path: '/api/v1/settings/audio/enable', body: { feature: 'voice_mode', expected_revision: 5 } })
+})
+
+test('leaving while the first settings read stalls aborts it so reopening can retry and load', async () => {
+  let releaseFirst: () => void = () => {}
+  const heldFirst = new Promise<void>(resolve => { releaseFirst = resolve })
+  let reads = 0
+  let firstSignal: AbortSignal | undefined
+  const respond = (request: RecordedRequest) => {
+    if (request.method !== 'GET' || !request.path.endsWith('/settings/audio')) return undefined
+    reads += 1
+    if (reads === 1) {
+      firstSignal = request.signal
+      return heldFirst.then(() => Response.json(off({ revision: 1 })))
+    }
+    if (reads === 2) return refused(503, 'audio_settings_unavailable')
+    return Response.json(checked({ revision: 2 }))
+  }
+  const { client, unmount } = setup({ respond })
+  const key = audioSettingsQuery().queryKey
+  expect(await screen.findByText(de.audioSettings.loading)).toBeTruthy()
+  await waitFor(() => expect(reads).toBe(1))
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+
+  // Leaving the page aborts the stalled first read instead of keeping it alive across remounts.
+  unmount()
+  expect(firstSignal?.aborted).toBe(true)
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
+
+  // Opening Audio again starts a fresh read; if it fails, retry and turn-off-all are offered.
+  setup({ respond, reuse: client })
+  await waitFor(() => expect(reads).toBe(2))
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(screen.getByRole('button', { name: de.audioSettings.turnOffAll })).toBeTruthy()
+
+  // Retrying starts another read and loads the switches without waiting for the stalled first read.
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  expect(await toggle('dictation')).toBeTruthy()
+  expect(reads).toBe(3)
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(2)
+
+  // Even if the stalled first read resolves later with an older revision, revision 2 survives.
+  releaseFirst()
+  await Promise.resolve()
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(2)
+})
+
+test('a replacement settings read that never settles times out so retry and turn-off-all appear', async () => {
+  let reads = 0
+  let firstSignal: AbortSignal | undefined
+  let secondSignal: AbortSignal | undefined
+  const respond = (request: RecordedRequest) => {
+    if (request.method !== 'GET' || !request.path.endsWith('/settings/audio')) return undefined
+    reads += 1
+    if (reads === 1) {
+      firstSignal = request.signal
+      return new Promise<Response>(() => {})
+    }
+    if (reads === 2) {
+      secondSignal = request.signal
+      return new Promise<Response>(() => {})
+    }
+    return Response.json(checked({ revision: 2 }))
+  }
+  // Use the production QueryClient (with browser retries enabled) so a timed-out read must surface
+  // retry right away instead of hanging behind automatic retries.
+  const productionClient = createQueryClient()
+  const { client, unmount } = setup({ respond, reuse: productionClient, readTimeoutMs: 40 })
+  const key = audioSettingsQuery().queryKey
+  expect(await screen.findByText(de.audioSettings.loading)).toBeTruthy()
+  await waitFor(() => expect(reads).toBe(1))
+
+  // Leaving aborts the stalled first read.
+  unmount()
+  expect(firstSignal?.aborted).toBe(true)
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
+
+  // Reopening starts a replacement read that never settles; its deadline aborts it and offers retry.
+  setup({ respond, reuse: client, readTimeoutMs: 40 })
+  await waitFor(() => expect(reads).toBe(2))
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(secondSignal?.aborted).toBe(true)
+  expect(reads).toBe(2)
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
+  expect(screen.getByRole('button', { name: de.audioSettings.turnOffAll })).toBeTruthy()
+
+  // Clicking retry starts a fresh read and loads the switches.
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  expect(await toggle('dictation')).toBeTruthy()
+  expect(reads).toBe(3)
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(2)
+})
+
+test('when the browser is considered offline with an empty cache, the paused read still offers Retry and recovers', async () => {
+  let reads = 0
+  const respond = (request: RecordedRequest) => {
+    if (request.method !== 'GET' || !request.path.endsWith('/settings/audio')) return undefined
+    reads += 1
+    if (reads === 1) return refused(503, 'audio_settings_unavailable')
+    return Response.json(checked({ revision: 2 }))
+  }
+  onlineManager.setOnline(false)
+  const { client } = setup({ respond, reuse: createQueryClient() })
+  const key = audioSettingsQuery().queryKey
+
+  // The read is paused while offline, yet the page never stays stuck on loading without Retry.
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(screen.queryByText(de.audioSettings.loading)).toBeNull()
+  expect(client.getQueryState(key)?.fetchStatus).toBe('paused')
+  expect(reads).toBe(0)
+  expect(screen.getByRole('button', { name: de.audioSettings.turnOffAll })).toBeTruthy()
+
+  // Clicking Retry while still offline tries once; if that fails, Retry stays offered.
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  await waitFor(() => expect(reads).toBe(1))
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(screen.getByRole('button', { name: de.chat.retry })).toBeTruthy()
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
+
+  // Clicking Retry again while still offline (e.g. local server reachable despite stale offline flag) loads.
+  fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
+  expect(await toggle('dictation')).toBeTruthy()
+  expect(reads).toBe(2)
+  expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(2)
+})
+
+test('when offline with a paused read, „Audio ausschalten“ completes without hanging on a paused refetch', async () => {
+  let reads = 0
+  const respond = (request: RecordedRequest) => {
+    if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+      reads += 1
+      return Response.json(checked({ revision: 3 }))
+    }
+    return undefined
+  }
+  onlineManager.setOnline(false)
+  const { client } = setup({ respond, reuse: createQueryClient() })
+  const key = audioSettingsQuery().queryKey
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  expect(client.getQueryState(key)?.fetchStatus).toBe('paused')
+
+  fireEvent.click(screen.getByRole('button', { name: de.audioSettings.turnOffAll }))
+  expect(await screen.findByText(de.audioSettings.turnedOffAll)).toBeTruthy()
+  expect(reads).toBe(0)
+  expect(posts()).toEqual(['voice_mode', 'dictation', 'read_aloud'].map(feature => ({ method: 'POST', path: '/api/v1/settings/audio/disable', body: { feature } })))
+  expect(isDisabled(screen.getByRole('button', { name: de.audioSettings.turnOffAll }))).toBe(false)
+
+  // Once the browser comes back online, the settings load cleanly.
+  onlineManager.setOnline(true)
+  expect(await toggle('dictation')).toBeTruthy()
+  expect(reads).toBe(1)
+})
+
+test('a late disable response after unmount updates the cache without starting a settings read', async () => {
+  let releaseDisable: () => void = () => {}
+  const heldDisable = new Promise<void>(resolve => { releaseDisable = resolve })
+  let reads = 0
+  const respond = (request: RecordedRequest) => {
+    if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+      reads += 1
+      return Response.json(checked({ revision: 4, dictation: { enabled: true, ready: true } }))
+    }
+    if (request.path.endsWith('/disable')) {
+      return heldDisable.then(() => Response.json({ feature: 'dictation', revision: 5 }))
+    }
+    return undefined
+  }
+  const { client, unmount } = setup({ respond })
+  const key = audioSettingsQuery().queryKey
+  fireEvent.click(await toggle('dictation'))
+  await waitFor(() => expect(posts()).toHaveLength(1))
+  expect(reads).toBe(1)
+
+  unmount()
+  releaseDisable()
+  await waitFor(() => expect(client.getQueryData<AudioSettingsOut>(key)?.dictation.enabled).toBe(false))
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(reads).toBe(1)
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
+
+  // Reopening reads fresh, and even an older snapshot (revision 4) keeps dictation off.
+  setup({ respond, reuse: client })
+  expect(isOn(await toggle('dictation'))).toBe(false)
+  await waitFor(() => expect(reads).toBe(2))
+  expect(isOn(await toggle('dictation'))).toBe(false)
+})
+
+test('a late turn-off-all response after unmount starts no read and does not cancel a reopened page’s read', async () => {
+  let releaseDisable: () => void = () => {}
+  const heldDisable = new Promise<void>(resolve => { releaseDisable = resolve })
+  let releaseReopenRead: () => void = () => {}
+  const heldReopenRead = new Promise<void>(resolve => { releaseReopenRead = resolve })
+  let reads = 0
+  let disableRev = 4
+  let reopenSignal: AbortSignal | undefined
+  const disables: Feature[] = []
+  const respond = (request: RecordedRequest) => {
+    if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+      reads += 1
+      if (reads === 1) return refused(503, 'audio_settings_unavailable')
+      reopenSignal = request.signal
+      // Older server snapshot taken before turn-off-all settled.
+      return heldReopenRead.then(() => Response.json(checked({
+        revision: 4,
+        voice_mode: { enabled: true, ready: true },
+        dictation: { enabled: true, ready: true },
+        read_aloud: { enabled: true, ready: true },
+      })))
+    }
+    if (request.path.endsWith('/disable')) {
+      const body = request.body as { feature: Feature }
+      disables.push(body.feature)
+      const answer = () => {
+        disableRev += 1
+        return Response.json({ feature: body.feature, revision: disableRev })
+      }
+      return body.feature === 'voice_mode' ? heldDisable.then(answer) : answer()
+    }
+    return undefined
+  }
+  const { client, unmount } = setup({ respond })
+  expect(await screen.findByText(de.audioSettings.errorUnavailable)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.audioSettings.turnOffAll }))
+  await waitFor(() => expect(disables).toEqual(['voice_mode']))
+  expect(reads).toBe(1)
+
+  // Leave while turn-off-all is still in flight, then reopen before it answers.
+  unmount()
+  setup({ respond, reuse: client })
+  await waitFor(() => expect(reads).toBe(2))
+
+  // The unmounted page's turn-off-all finishes: it neither starts a third read nor cancels the reopened read.
+  releaseDisable()
+  await waitFor(() => expect(disables).toEqual(['voice_mode', 'dictation', 'read_aloud']))
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(reads).toBe(2)
+  expect(reopenSignal?.aborted).toBe(false)
+
+  // When the reopened read finishes with the older snapshot, every disabled switch stays off.
+  releaseReopenRead()
+  expect(isOn(await toggle('voice_mode'))).toBe(false)
+  expect(isOn(await toggle('dictation'))).toBe(false)
+  expect(isOn(await toggle('read_aloud'))).toBe(false)
+})
+
+test('a late failed disable response after unmount starts no settings read', async () => {
+  let releaseDisable: () => void = () => {}
+  const heldDisable = new Promise<void>(resolve => { releaseDisable = resolve })
+  let reads = 0
+  const respond = (request: RecordedRequest) => {
+    if (request.method === 'GET' && request.path.endsWith('/settings/audio')) {
+      reads += 1
+      return Response.json(checked({ revision: 4, dictation: { enabled: true, ready: true } }))
+    }
+    if (request.path.endsWith('/disable')) {
+      return heldDisable.then(() => refused(503, 'audio_settings_unavailable'))
+    }
+    return undefined
+  }
+  const { client, unmount } = setup({ respond })
+  const key = audioSettingsQuery().queryKey
+  fireEvent.click(await toggle('dictation'))
+  await waitFor(() => expect(posts()).toHaveLength(1))
+  expect(reads).toBe(1)
+
+  unmount()
+  releaseDisable()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(reads).toBe(1)
+  expect(client.getQueryState(key)?.fetchStatus).toBe('idle')
 })
 
 test('passed checks show model and stand, and dictation and read-aloud can turn on', async () => {
