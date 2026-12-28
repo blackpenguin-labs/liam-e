@@ -466,7 +466,7 @@ class GraphBackend:
                 raise LookupError("Graph folder not found")
             if response.status_code in (400, 409) and not deletes_mail:
                 raise FolderNotEmptyError(folder_id)
-            if response.status_code >= 500:
+            if response.status_code == 408 or response.status_code >= 500:
                 raise ActionDeleteUnconfirmedError()
             response.raise_for_status()
             if response.status_code != 204:
@@ -977,12 +977,18 @@ class ImapBackend:
                     raise FolderNotEmptyError(wire)
             try:
                 status, _ = connection.delete(_quoted(wire))
+            except (imaplib.IMAP4.abort, OSError, RuntimeError, ValueError) as error:
+                raise ActionDeleteUnconfirmedError() from error
+            except imaplib.IMAP4.error:
+                # imaplib raises its base error for tagged BAD and abort for a lost reply.
+                raise RuntimeError("IMAP DELETE failed") from None
+            if status in ("NO", "BAD"):
+                raise RuntimeError("IMAP DELETE failed")
+            try:
                 still_listed = wire in self._listed_mailboxes(connection)
             except (imaplib.IMAP4.error, OSError, RuntimeError, ValueError) as error:
                 raise ActionDeleteUnconfirmedError() from error
-            if still_listed:
-                if status != "OK":
-                    raise RuntimeError("IMAP DELETE failed")
+            if status != "OK" or still_listed:
                 raise ActionDeleteUnconfirmedError()
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:

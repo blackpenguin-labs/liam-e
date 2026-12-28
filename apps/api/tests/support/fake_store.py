@@ -441,7 +441,7 @@ class FakeStore:
         monkeypatch.setattr(mail_message, "stale_body_texts", self.stale_body_texts)
         monkeypatch.setattr(mail_message, "stale_bodies", self.stale_bodies)
         monkeypatch.setattr(mail_message, "set_body", self.set_body)
-        for name in ("enqueue", "claim_next", "finish", "fail", "defer", "latest_for_account", "delete_for_account", "connector_label_checks"):
+        for name in ("enqueue", "claim_next", "cancel", "finish", "fail", "defer", "latest_for_account", "delete_for_account", "connector_label_checks"):
             monkeypatch.setattr(mail_job, name, getattr(self, "job_" + name))
         async def no_rules(session, account_id, message_ids):
             return None
@@ -640,6 +640,12 @@ class FakeStore:
         job = min(eligible, key=lambda j: (j.run_after, j.id))
         job.status, job.locked_at, job.attempts = "running", now, job.attempts + 1
         return job
+
+    async def job_cancel(self, job_id):
+        job = self.jobs.get(job_id)
+        if job is not None and job.status in ("queued", "running"):
+            job.status = "cancelled"
+            job.locked_at = None
 
     async def job_finish(self, job_id, attempt):
         job = self.jobs[job_id]
