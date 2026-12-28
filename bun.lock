@@ -74,7 +74,7 @@
     },
   },
   "patchedDependencies": {
-    "jsdom@31.3.0": "patches/jsdom@31.3.0.patch",
+    "jsdom@31.3.0": "patches/jsdom-31.3.0.patch",
   },
   "overrides": {
     "@pierre/diffs": "1.6.2",

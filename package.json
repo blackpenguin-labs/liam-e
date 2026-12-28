@@ -52,7 +52,8 @@
     "@mistralai-capabilities/feature-observability": "0.1.101",
     "@mistralai-capabilities/frontend-tanstack-start": "0.1.101"
   },
+  "//patchedDependencies": "Bun resolves undici to its built-in module, which lacks the decompression interceptor used by jsdom. Remove the patch and regenerate bun.lock once the supported Bun version supplies a compatible undici API or jsdom loads the installed package upstream. Verify with a clean frozen install and the full Web tests job without the patch.",
   "patchedDependencies": {
-    "jsdom@31.3.0": "patches/jsdom@31.3.0.patch"
+    "jsdom@31.3.0": "patches/jsdom-31.3.0.patch"
   }
 }
