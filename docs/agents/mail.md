@@ -90,10 +90,13 @@ IMAP what lies above a system mailbox follows the hierarchy delimiter of that ma
 mailbox in several rows, a role on any of them makes it a system folder, and an ordinary one is
 offered once. On Graph the walk for rename and delete asks for hidden folders as well
 (`includeHiddenFolders=true`), because a well-known folder can be hidden. A hidden folder, and
-any folder below one, only protects its ancestors and is never offered itself. All of this
-assumes well-formed provider answers; answers that leave a folder's place open (a `LIST` row
-that cannot be read with certainty, a missing Graph `childFolderCount`, a well-known folder the
-walk places elsewhere than its own answer) are not refused yet (#587). These restrictions leave
+any folder below one, only protects its ancestors and is never offered itself. Rename and
+delete require a reliable hierarchy. An ambiguous IMAP `LIST` row, invalid Graph folder count,
+incomplete Graph listing or disagreement between a Graph system folder's alias and its
+location in the walk blocks the change. The walk accepts extra rows from a listing that
+includes hidden folders. If a well-known folder is missing from the walk, its parent chain
+must end outside the walked hierarchy and message root before any change can proceed.
+These restrictions leave
 reading, moving and duplicate checks unchanged. Their shared `LIST` reader (`imap_mailboxes`)
 now reads `NIL` in any case and keeps parenthesized extension data out of a mailbox name, so
 the checks before and after `RENAME` and `DELETE` read the same names. Permanent deletion and
