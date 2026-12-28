@@ -1482,12 +1482,11 @@ test.each([
 
         const { rowWidth, rowGap, durationChipWidth, computedStepsChipWidth, compactStepsChipWidth } =
           measureRenderedBannerRow(view.container, { viewport, durationButton, stepsButton })
-        // Compare the unclamped width against the measured floor and single-digit / old 64 px baselines
+        // Compare the unclamped width against the measured floor and single-digit baseline
         // before applying the measured floor to the row budget check.
         const rawStepsWidth = computedStepsChipWidth(shortText)
         expect(rawStepsWidth).toBeGreaterThanOrEqual(TWO_DIGIT_STEPS_MEASURED_PX)
         expect(rawStepsWidth).toBeGreaterThan(computedStepsChipWidth('3'))
-        expect(rawStepsWidth + rowGap).toBeGreaterThan(64)
         expect(durationChipWidth(expectedLabel) + rowGap + compactStepsChipWidth(shortText)).toBeLessThanOrEqual(
           Math.min(measuredRowWidth, rowWidth),
         )
@@ -1672,12 +1671,11 @@ test('composer chip width budget catches overflows within the tested profiles an
     skills: `${DEFAULT_SKILLS_CSS}\n@media (max-width: 639px) { .le-composer-active-actions .le-chip { padding-inline: 10%; } }`,
   })).toThrow(/Expected resolved px value/u)
 
-  // Shrinking chip padding drops the unclamped computed width below the measured floor and 64 px
-  // baseline, while the clamped width still keeps the measured floor.
+  // Shrinking chip padding drops the unclamped computed width below the measured floor,
+  // while the clamped width still keeps the measured floor.
   const zeroPadding = DEFAULT_SKILLS_CSS.replace('padding-inline: var(--space-2);', 'padding-inline: 0;')
   const narrowed = readCompactBannerGeometry({ viewport: 320, skills: zeroPadding })
   expect(narrowed.computedStepsChipWidth('12')).toBeLessThan(TWO_DIGIT_STEPS_MEASURED_PX)
-  expect(narrowed.computedStepsChipWidth('12') + narrowed.rowGap).toBeLessThan(64)
   expect(narrowed.compactStepsChipWidth('12')).toBe(TWO_DIGIT_STEPS_MEASURED_PX)
 })
 

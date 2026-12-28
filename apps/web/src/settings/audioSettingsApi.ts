@@ -63,14 +63,15 @@ async function callSettings<T>(
 }
 
 // Refetch on focus: the owner usually comes back from the device check in another tab.
-// Do not consume `signal`: TanStack Query cancels with `revert: true` on unmount when a query
-// reads `signal`, which can roll back a newer confirmed write to an older pre-fetch snapshot.
+// Pass `signal` so leaving the page aborts a stalled read and reopening starts fresh instead of
+// joining the hung request; TanStack Query updates its revert snapshot on `setQueryData`, so
+// unmount cancellation does not roll back a confirmed write.
 export const audioSettingsQuery = () => queryOptions({
   queryKey: AUDIO_SETTINGS_KEY,
   refetchOnMount: 'always',
   refetchOnWindowFocus: 'always',
-  queryFn: async ({ client }) => {
-    const next = await callSettings(audioSettingsGet())
+  queryFn: async ({ client, signal }) => {
+    const next = await callSettings(audioSettingsGet({ signal }))
     return mergeAudioSettings(client, client.getQueryData<AudioSettingsOut>(AUDIO_SETTINGS_KEY), next)
   },
 })
