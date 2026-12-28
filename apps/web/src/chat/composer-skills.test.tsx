@@ -949,42 +949,226 @@ test.each([['de', de], ['en', en]] as const)('phone-sized skill labels stay with
 
 // Below 375 px the steps chip shows the list icon and the count; a two-digit count ("12") measured
 // 70.9 px in Chromium (Plus Jakarta Sans 600 at 13 px, ~6.5 px/char). The measured actions row holds
-// 238 px at 320 px and 278 px at 360 px. Derive chip chrome and gaps from the stylesheets so width
-// changes in CSS are caught alongside label growth.
+// 238 px at 320 px and 278 px at 360 px. Derive chip padding, border, and gaps from the stylesheets
+// so CSS spacing changes are caught alongside label growth.
 const CHAR_PX = 6.5
 const TWO_DIGIT_STEPS_MEASURED_PX = 70.9
 
-function readCompactBannerGeometry() {
-  const tokens = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8')
-  const ds = readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8')
-  const skills = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8')
-  const px = (css: string, pattern: RegExp) => {
-    const value = Number(css.match(pattern)?.[1])
-    expect(Number.isFinite(value)).toBe(true)
-    return value
-  }
-  const space1 = px(tokens, /--space-1:\s*(\d+(?:\.\d+)?)px/u)
-  const space2 = px(tokens, /--space-2:\s*(\d+(?:\.\d+)?)px/u)
-  const iconSm = px(ds, /\.le-ico--sm\s*\{[^}]*width:\s*(\d+(?:\.\d+)?)px/u)
-  const chipBorder = px(ds, /\.le-chip\s*\{[^}]*border:\s*(\d+(?:\.\d+)?)px/u)
-  const mediaBlocks = [...skills.matchAll(/@media\s*\(max-width:\s*(\d+)px\)\s*\{([\s\S]*?)\n\}/gu)]
-  const narrowMatch = mediaBlocks.find(([, , body]) => body!.includes('.le-steps-full { display: none; }'))
-  expect(narrowMatch).toBeDefined()
-  const compactMaxWidth = Number(narrowMatch![1])
-  const narrowBlock = narrowMatch![2] ?? ''
-  const actionsRule = skills.match(/\.le-composer-active-actions\s*\{([^}]*)\}/u)?.[1] ?? ''
-  const shortRule = narrowBlock.match(/\.le-composer-active-actions\s+\.le-steps-short\s*\{([^}]*)\}/u)?.[1] ?? ''
-  expect(actionsRule).toContain('gap: var(--space-1)')
-  expect(shortRule).toContain('gap: var(--space-1)')
+type CssRule = { selector: string; declarations: [string, string][]; maxWidth: number }
 
-  const chipFrame = 2 * space2 + 2 * chipBorder
-  const rowGap = space1
-  const durationChipWidth = (label: string) => chipFrame + label.length * CHAR_PX + space1 + iconSm
+function splitSelectors(header: string): string[] {
+  const selectors: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i]
+    if (ch === '(') depth++
+    else if (ch === ')') depth = Math.max(0, depth - 1)
+    else if (ch === ',' && depth === 0) {
+      selectors.push(header.slice(start, i))
+      start = i + 1
+    }
+  }
+  selectors.push(header.slice(start))
+  return selectors.map(s => s.trim().replace(/\s+/gu, ' ')).filter(Boolean)
+}
+
+function parseCssRules(css: string, maxWidth = Number.POSITIVE_INFINITY): CssRule[] {
+  const clean = css.replace(/\/\*[\s\S]*?\*\//gu, '')
+  const rules: CssRule[] = []
+  let index = 0
+  while (index < clean.length) {
+    const open = clean.indexOf('{', index)
+    if (open === -1) break
+    const semi = clean.indexOf(';', index)
+    if (semi !== -1 && semi < open) {
+      index = semi + 1
+      continue
+    }
+    const header = clean.slice(index, open).trim()
+    let depth = 1
+    let close = open + 1
+    while (close < clean.length && depth > 0) {
+      if (clean[close] === '{') depth++
+      else if (clean[close] === '}') depth--
+      close++
+    }
+    const body = clean.slice(open + 1, close - 1)
+    index = close
+    if (!header) continue
+    if (header.startsWith('@media')) {
+      const mediaMax = header.match(/^@media\s*\(\s*max-width:\s*(\d+(?:\.\d+)?)px\s*\)$/u)
+      if (mediaMax) rules.push(...parseCssRules(body, Math.min(maxWidth, Number(mediaMax[1]))))
+      continue
+    }
+    if (header.startsWith('@')) continue
+    const declarations: [string, string][] = []
+    for (const part of body.split(';')) {
+      const colon = part.indexOf(':')
+      if (colon === -1) continue
+      const property = part.slice(0, colon).trim().toLowerCase()
+      const value = part.slice(colon + 1).trim()
+      if (property && value) declarations.push([property, value])
+    }
+    for (const selector of splitSelectors(header)) {
+      rules.push({ selector, declarations, maxWidth })
+    }
+  }
+  return rules
+}
+
+function readCompactBannerGeometry({
+  viewport = 320,
+  tokens = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8'),
+  ds = readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8'),
+  skills = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8'),
+}: {
+  viewport?: number
+  tokens?: string
+  ds?: string
+  skills?: string
+} = {}) {
+  const tokenValues = new Map<string, number>()
+  for (const [, name, value] of tokens.replace(/\/\*[\s\S]*?\*\//gu, '').matchAll(/(--[a-z0-9-]+):\s*(\d+(?:\.\d+)?)px\b/gu)) {
+    tokenValues.set(name!, Number(value))
+  }
+  const resolvePx = (raw: string) => {
+    const value = raw.trim()
+    if (value === '0') return 0
+    const literal = value.match(/^(\d+(?:\.\d+)?)px$/u)
+    if (literal) return Number(literal[1])
+    const token = value.match(/^var\(\s*(--[a-z0-9-]+)\s*\)$/u)
+    const resolved = token ? tokenValues.get(token[1]!) : undefined
+    expect(resolved !== undefined && Number.isFinite(resolved)).toBe(true)
+    return resolved!
+  }
+  const cssValues = (raw: string) => raw.match(/var\([^)]*\)|\S+/gu) ?? []
+  const parseBorderWidth = (parts: string[]) => {
+    if (parts.includes('none')) return 0
+    const widthToken = parts.find(part => /^(?:0|\d+(?:\.\d+)?px|var\(\s*--[a-z0-9-]+\s*\))$/u.test(part))
+    return widthToken ? resolvePx(widthToken) : undefined
+  }
+
+  const dsRules = parseCssRules(ds).filter(rule => rule.maxWidth >= viewport)
+  const allSkillsRules = parseCssRules(skills)
+  const narrowRule = allSkillsRules.find(
+    rule =>
+      Number.isFinite(rule.maxWidth) &&
+      (rule.selector === '.le-composer-active-actions .le-steps-full' || rule.selector === '.le-steps-full') &&
+      rule.declarations.some(([prop, val]) => prop === 'display' && val === 'none'),
+  )
+  expect(narrowRule).toBeDefined()
+  const compactMaxWidth = narrowRule!.maxWidth
+  const skillsRules = allSkillsRules.filter(rule => rule.maxWidth >= viewport)
+
+  const iconSmDecl = dsRules
+    .filter(rule => rule.selector === '.le-ico--sm')
+    .flatMap(rule => rule.declarations)
+    .filter(([prop]) => prop === 'width')
+    .at(-1)
+  expect(iconSmDecl).toBeDefined()
+  const iconSm = resolvePx(iconSmDecl![1])
+
+  const chipSelectors = new Set([
+    '.le-composer-active-actions .le-chip',
+    '.le-composer-active-actions > .le-chip',
+    '.le-composer-active-actions .le-chip--quiet',
+    '.le-composer-active-actions .le-chip.le-chip--quiet',
+  ])
+  const chipDecls = [
+    ...dsRules.filter(rule => rule.selector === '.le-chip'),
+    ...dsRules.filter(rule => rule.selector === '.le-chip--quiet'),
+    ...skillsRules.filter(rule => chipSelectors.has(rule.selector)),
+  ].flatMap(rule => rule.declarations)
+
+  let chipPadStart: number | undefined
+  let chipPadEnd: number | undefined
+  let chipBorderStart: number | undefined
+  let chipBorderEnd: number | undefined
+  let chipGap: number | undefined
+  for (const [prop, raw] of chipDecls) {
+    const parts = cssValues(raw)
+    if (prop === 'padding') {
+      expect(parts.length >= 1 && parts.length <= 4).toBe(true)
+      if (parts.length === 1) chipPadStart = chipPadEnd = resolvePx(parts[0]!)
+      else if (parts.length === 2 || parts.length === 3) chipPadStart = chipPadEnd = resolvePx(parts[1]!)
+      else { chipPadEnd = resolvePx(parts[1]!); chipPadStart = resolvePx(parts[3]!) }
+    } else if (prop === 'padding-inline') {
+      expect(parts.length === 1 || parts.length === 2).toBe(true)
+      if (parts.length === 1) chipPadStart = chipPadEnd = resolvePx(parts[0]!)
+      else { chipPadStart = resolvePx(parts[0]!); chipPadEnd = resolvePx(parts[1]!) }
+    } else if (prop === 'padding-inline-start' || prop === 'padding-left') {
+      chipPadStart = resolvePx(raw)
+    } else if (prop === 'padding-inline-end' || prop === 'padding-right') {
+      chipPadEnd = resolvePx(raw)
+    } else if (prop === 'gap') {
+      expect(parts.length === 1 || parts.length === 2).toBe(true)
+      chipGap = resolvePx(parts.length === 2 ? parts[1]! : parts[0]!)
+    } else if (prop === 'column-gap') {
+      chipGap = resolvePx(raw)
+    } else if (prop === 'border' || prop === 'border-inline') {
+      const width = parseBorderWidth(parts)
+      if (width !== undefined) chipBorderStart = chipBorderEnd = width
+    } else if (prop === 'border-left' || prop === 'border-inline-start') {
+      const width = parseBorderWidth(parts)
+      if (width !== undefined) chipBorderStart = width
+    } else if (prop === 'border-right' || prop === 'border-inline-end') {
+      const width = parseBorderWidth(parts)
+      if (width !== undefined) chipBorderEnd = width
+    } else if (prop === 'border-width') {
+      expect(parts.length >= 1 && parts.length <= 4).toBe(true)
+      if (parts.length === 1) chipBorderStart = chipBorderEnd = resolvePx(parts[0]!)
+      else if (parts.length === 2 || parts.length === 3) chipBorderStart = chipBorderEnd = resolvePx(parts[1]!)
+      else { chipBorderEnd = resolvePx(parts[1]!); chipBorderStart = resolvePx(parts[3]!) }
+    } else if (prop === 'border-inline-width') {
+      expect(parts.length === 1 || parts.length === 2).toBe(true)
+      if (parts.length === 1) chipBorderStart = chipBorderEnd = resolvePx(parts[0]!)
+      else { chipBorderStart = resolvePx(parts[0]!); chipBorderEnd = resolvePx(parts[1]!) }
+    } else if (prop === 'border-left-width' || prop === 'border-inline-start-width') {
+      chipBorderStart = resolvePx(raw)
+    } else if (prop === 'border-right-width' || prop === 'border-inline-end-width') {
+      chipBorderEnd = resolvePx(raw)
+    }
+  }
+  expect(chipPadStart).toBeDefined()
+  expect(chipPadEnd).toBeDefined()
+  expect(chipBorderStart).toBeDefined()
+  expect(chipBorderEnd).toBeDefined()
+  expect(chipGap).toBeDefined()
+
+  const readColumnGap = (decls: [string, string][]) => {
+    let gap: number | undefined
+    for (const [prop, raw] of decls) {
+      const parts = cssValues(raw)
+      if (prop === 'gap') {
+        expect(parts.length === 1 || parts.length === 2).toBe(true)
+        gap = resolvePx(parts.length === 2 ? parts[1]! : parts[0]!)
+      } else if (prop === 'column-gap') {
+        gap = resolvePx(raw)
+      }
+    }
+    expect(gap).toBeDefined()
+    return gap!
+  }
+
+  const rowGap = readColumnGap(
+    skillsRules.filter(rule => rule.selector === '.le-composer-active-actions').flatMap(rule => rule.declarations),
+  )
+  const shortGap = readColumnGap(
+    skillsRules
+      .filter(rule => rule.selector === '.le-composer-active-actions .le-steps-short' || rule.selector === '.le-steps-short')
+      .flatMap(rule => rule.declarations),
+  )
+
+  const chipFrame = chipPadStart! + chipPadEnd! + chipBorderStart! + chipBorderEnd!
+  const durationChipWidth = (label: string) => chipFrame + label.length * CHAR_PX + chipGap! + iconSm
+  const computedStepsChipWidth = (countText: string) =>
+    chipFrame + iconSm + shortGap + countText.length * CHAR_PX + chipGap! + iconSm
   const compactStepsChipWidth = (countText: string) => Math.max(
-    chipFrame + iconSm + space1 + countText.length * CHAR_PX + space1 + iconSm,
+    computedStepsChipWidth(countText),
     countText.length >= 2 ? TWO_DIGIT_STEPS_MEASURED_PX : 0,
   )
-  return { compactMaxWidth, rowGap, durationChipWidth, compactStepsChipWidth }
+  return { compactMaxWidth, rowGap, durationChipWidth, computedStepsChipWidth, compactStepsChipWidth }
 }
 
 const twelveStepSkill: SkillOut = {
@@ -1003,7 +1187,7 @@ test.each([
   [320, 'en', 238, en],
   [360, 'en', 278, en],
 ] as const)('duration labels leave room for a two-digit compact steps chip at %i px (%s)', (viewport, locale, rowWidth, texts) => {
-  const { compactMaxWidth, rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry()
+  const { compactMaxWidth, rowGap, durationChipWidth, computedStepsChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({ viewport })
   expect(viewport).toBeLessThanOrEqual(compactMaxWidth)
 
   const states = [
@@ -1030,21 +1214,70 @@ test.each([
     expect(shortText).toBe('12')
     expect(stepsButton.querySelector('.le-steps-full')?.textContent).toBe(texts.skills.showSteps(12))
 
-    const stepsWidth = compactStepsChipWidth(shortText)
-    expect(stepsWidth).toBeGreaterThanOrEqual(TWO_DIGIT_STEPS_MEASURED_PX)
-    expect(stepsWidth).toBeGreaterThan(compactStepsChipWidth('3'))
-    expect(stepsWidth + rowGap).toBeGreaterThan(64)
-    expect(durationChipWidth(expectedLabel) + rowGap + stepsWidth).toBeLessThanOrEqual(rowWidth)
+    // Compare the unclamped width against the measured floor and single-digit / old 64 px baselines
+    // before applying the measured floor to the row budget check.
+    const rawStepsWidth = computedStepsChipWidth(shortText)
+    expect(rawStepsWidth).toBeGreaterThanOrEqual(TWO_DIGIT_STEPS_MEASURED_PX)
+    expect(rawStepsWidth).toBeGreaterThan(computedStepsChipWidth('3'))
+    expect(rawStepsWidth + rowGap).toBeGreaterThan(64)
+    expect(durationChipWidth(expectedLabel) + rowGap + compactStepsChipWidth(shortText)).toBeLessThanOrEqual(rowWidth)
   }
 })
 
 test('two-digit steps width budget rejects a 320 px duration label that only fit the old 64 px reservation', () => {
-  const { rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry()
+  const { rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({ viewport: 320 })
   const overlongLabel = 'x'.repeat(20)
   // Under the previous fixed 64 px reservation (238 - 64 = 174 px), a 20-char label appeared to fit.
   expect(durationChipWidth(overlongLabel)).toBeLessThanOrEqual(238 - 64)
   // With a two-digit steps chip (70.9+ px plus 4 px gap), the same label overflows the 320 px row.
   expect(durationChipWidth(overlongLabel) + rowGap + compactStepsChipWidth('12')).toBeGreaterThan(238)
+})
+
+test('composer chip width budget catches stylesheet padding or gap growth and compares before clamping', () => {
+  const skills = readFileSync(new URL('./composer-skills.css', import.meta.url), 'utf8')
+  const totalAt320 = (css: string) => {
+    const { rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({ viewport: 320, skills: css })
+    return durationChipWidth(de.skills.durationUntilStopped) + rowGap + compactStepsChipWidth('12')
+  }
+
+  // Raising padding-inline or inner gap on .le-composer-active-actions .le-chip overflows 320 px.
+  const widerPadding = skills.replace('padding-inline: var(--space-2);', 'padding-inline: var(--space-3);')
+  expect(widerPadding).not.toBe(skills)
+  expect(totalAt320(widerPadding)).toBeGreaterThan(238)
+
+  const widerChipGap = skills.replace(
+    /(\.le-composer-active-actions \.le-chip\s*\{[^}]*)gap: var\(--space-1\);/u,
+    '$1gap: var(--space-2);',
+  )
+  expect(widerChipGap).not.toBe(skills)
+  expect(totalAt320(widerChipGap)).toBeGreaterThan(238)
+
+  const widerRowGap = skills.replace(
+    /(\.le-composer-active-actions\s*\{[^}]*)gap: var\(--space-1\);/u,
+    '$1gap: var(--space-2);',
+  )
+  expect(widerRowGap).not.toBe(skills)
+  expect(totalAt320(widerRowGap)).toBeGreaterThan(238)
+
+  const widerShortGap = skills.replace(
+    /(\.le-composer-active-actions \.le-steps-short\s*\{[^}]*)gap: var\(--space-1\);/u,
+    '$1gap: var(--space-2);',
+  )
+  expect(widerShortGap).not.toBe(skills)
+  expect(totalAt320(widerShortGap)).toBeGreaterThan(238)
+
+  // Dropping the phone rule falls back to .le-chip--quiet padding and .le-chip gap, overflowing 320 px.
+  const withoutPhoneChipRule = skills.replace(/\.le-composer-active-actions \.le-chip\s*\{[^}]*\}/u, '')
+  expect(withoutPhoneChipRule).not.toBe(skills)
+  expect(totalAt320(withoutPhoneChipRule)).toBeGreaterThan(238)
+
+  // Shrinking chip padding drops the unclamped computed width below the measured floor and 64 px
+  // baseline, while the clamped width still keeps the measured floor.
+  const zeroPadding = skills.replace('padding-inline: var(--space-2);', 'padding-inline: 0;')
+  const narrowed = readCompactBannerGeometry({ viewport: 320, skills: zeroPadding })
+  expect(narrowed.computedStepsChipWidth('12')).toBeLessThan(TWO_DIGIT_STEPS_MEASURED_PX)
+  expect(narrowed.computedStepsChipWidth('12') + narrowed.rowGap).toBeLessThan(64)
+  expect(narrowed.compactStepsChipWidth('12')).toBe(TWO_DIGIT_STEPS_MEASURED_PX)
 })
 
 test('the compact steps chip has responsive CSS rules', () => {
