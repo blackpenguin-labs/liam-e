@@ -411,9 +411,11 @@ class FakeStore:
 
         monkeypatch.setattr(mail_message, "delete_message", delete_message)
 
-        async def delete_folder(account_id, folder, *, provider_deleted):
+        async def delete_folder(account_id, folder, *, provider_deleted, indexed_before=None):
             assert provider_deleted
-            ids = [row.id for row in self.messages.values() if row.account_id == account_id and row.folder == folder]
+            keys = {folder} if isinstance(folder, str) else set(folder)
+            ids = [row.id for row in self.messages.values() if row.account_id == account_id and row.folder in keys
+                   and (indexed_before is None or row.created_at <= indexed_before)]
             for message_id in ids:
                 remove_message_rows(message_id)
             return len(ids)

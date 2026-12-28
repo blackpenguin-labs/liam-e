@@ -1345,6 +1345,7 @@ export const en = {
       deleteEmptyFolder: 'The folder is empty. No email is lost.',
       deleteFolderDeletesMail: 'The emails in the folder are deleted with it.',
       doneDeleteFolder: name => `Folder “${name}” deleted at the mail provider.`,
+      deleteCleanupPending: 'The folder was deleted at the mail provider. The folder list in liam-e still needs to update.',
       doneDeleteLabel: name => `Label “${name}” deleted at the mail provider. The emails are kept.`,
       failedDeleteFolder: 'The mail provider didn’t delete the folder. Nothing was deleted. Try again in a moment.',
       failedDeleteLabel: 'The mail provider didn’t delete the label. Nothing was deleted. Try again in a moment.',

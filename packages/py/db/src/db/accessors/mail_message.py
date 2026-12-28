@@ -1709,12 +1709,19 @@ async def set_body(message_id: str, *, session: AsyncSession | None = None, body
 
 
 async def delete_folder(
-    account_id: str, folder: str, *, session: AsyncSession | None = None,
-    exclude_uids: Collection[str] = (), provider_deleted: bool = False,
+    account_id: str, folder: str | Collection[str], *, session: AsyncSession | None = None,
+    exclude_uids: Collection[str] = (), provider_deleted: bool = False, indexed_before: datetime | None = None,
 ) -> int:
-    conditions = [MailMessage.account_id == account_id, MailMessage.folder == folder]
+    """Drop the indexed rows, atomically across all keys of a confirmed provider deletion."""
+    if isinstance(folder, str):
+        folder_match = MailMessage.folder == folder
+    else:
+        folder_match = MailMessage.folder == any_(bindparam("folders", list(folder), type_=ARRAY(String)))
+    conditions = [MailMessage.account_id == account_id, folder_match]
     if exclude_uids:
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
+    if indexed_before is not None:
+        conditions.append(MailMessage.created_at <= indexed_before)
     async with _writer(session) as session:
         if provider_deleted:
             # Block an in-flight sync from publishing a page fetched before the provider delete.

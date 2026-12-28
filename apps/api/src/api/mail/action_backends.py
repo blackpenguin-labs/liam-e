@@ -356,6 +356,24 @@ class GraphBackend:
     async def list_folders(self, *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
         return await graph_folders(await _headers(self.account), all_keys=all_keys, mutable_only=mutable_only)
 
+    async def folder_delete_subtree(self, folder_id: str, name: str) -> list[ProviderFolder]:
+        return await graph_folders(await _headers(self.account), delete_target=(folder_id, name))
+
+    async def missing_folder_ids(self, folder_ids: list[str]) -> set[str]:
+        """Check exact IDs, including folders that were moved, hidden or renamed."""
+        missing = set()
+        headers = await _headers(self.account)
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
+            for folder_id in folder_ids:
+                response = await client.get(f"/me/mailFolders/{quote(folder_id, safe='')}", params={"$select": "id"})
+                if response.status_code == 404:
+                    missing.add(folder_id)
+                else:
+                    response.raise_for_status()
+                    if response.status_code != 200 or response.json().get("id") != folder_id:
+                        raise ValueError("Invalid Graph folder lookup")
+        return missing
+
     async def create_folder(self, name: str) -> ProviderFolder:
         """``POST /me/mailFolders``; a taken display name is reported, never duplicated."""
         headers = await _headers(self.account)
@@ -429,12 +447,19 @@ class GraphBackend:
                 messages, children = await self.folder_item_count(folder_id)
                 if messages is None or children is None or messages or children:
                     raise FolderNotEmptyError(folder_id)
-            response = await client.delete(f"/me/mailFolders/{quote(folder_id, safe='')}")
+            try:
+                response = await client.delete(f"/me/mailFolders/{quote(folder_id, safe='')}")
+            except httpx.TransportError as error:
+                raise ActionDeleteUnconfirmedError() from error
             if response.status_code == 404:
                 raise LookupError("Graph folder not found")
             if response.status_code in (400, 409) and not deletes_mail:
                 raise FolderNotEmptyError(folder_id)
+            if response.status_code >= 500:
+                raise ActionDeleteUnconfirmedError()
             response.raise_for_status()
+            if response.status_code != 204:
+                raise ActionDeleteUnconfirmedError()
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
         return await self._change(message, folder=folder, target_id=target_id)
@@ -906,6 +931,17 @@ class ImapBackend:
         """
         await asyncio.to_thread(self._delete_mailbox, *await self._credentials(), wire, deletes_mail)
 
+    async def missing_folder_ids(self, folder_ids: list[str]) -> set[str]:
+        return await asyncio.to_thread(self._missing_folder_ids, *await self._credentials(), folder_ids)
+
+    def _missing_folder_ids(self, host: str, port: int, password: str, folder_ids: list[str]) -> set[str]:
+        with self._connection(host, port, password) as connection:
+            return set(folder_ids) - self._listed_mailboxes(connection)
+
+    @staticmethod
+    def _listed_mailboxes(connection) -> set[str]:
+        return {wire for _, wire in imap_mailboxes(_ok(connection.list('""', '"*"')), strict=True)}
+
     def _delete_mailbox(self, host: str, port: int, password: str, wire: str, deletes_mail: bool) -> None:
         with self._connection(host, port, password) as connection:
             listing = _listing_with_roles(connection)
@@ -916,13 +952,15 @@ class ImapBackend:
                 count = self._mailbox_message_count(connection, wire)
                 if count is None or count:
                     raise FolderNotEmptyError(wire)
-            status, _ = connection.delete(_quoted(wire))
-            if status != "OK":
-                if any(entry == wire for _, entry in imap_mailboxes(_ok(connection.list('""', '"*"')))):
+            try:
+                status, _ = connection.delete(_quoted(wire))
+                still_listed = wire in self._listed_mailboxes(connection)
+            except (imaplib.IMAP4.error, OSError, RuntimeError, ValueError) as error:
+                raise ActionDeleteUnconfirmedError() from error
+            if still_listed:
+                if status != "OK":
                     raise RuntimeError("IMAP DELETE failed")
-                return
-            if any(entry == wire for _, entry in imap_mailboxes(_ok(connection.list('""', '"*"')))):
-                raise RuntimeError("IMAP mailbox delete unconfirmed")
+                raise ActionDeleteUnconfirmedError()
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:
         # Pin the LIST name even if the server reassigns a special-use flag.

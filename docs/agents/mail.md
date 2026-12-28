@@ -125,8 +125,18 @@ the mail; deleting a Graph or IMAP folder is refused while it is not empty (`fol
 proposal and again at confirmation) unless the card states `deletes_mail: true`, which makes the
 card irreversible. Emptiness must be positively established: an incomplete Graph count answer or an
 IMAP `OK [None]` (no EXISTS count) refuses the deletion as well. IMAP otherwise counts the messages
-with a readonly `SELECT ... EXISTS`. Like creation, rename and delete have deliberately no REST
-route and are never covered by a standing approval.
+with a readonly `SELECT ... EXISTS`. A confirmed Graph deletion removes the folder tree, including
+subfolders and their contents. An IMAP delete targets the selected mailbox and its contents.
+The local cleanup retires the deleted folder keys and their indexed mail, insights, undo records,
+filings and label assignments for that account. It checks Graph descendants by ID so a folder
+moved out of the tree is kept. The confirmation queues the exact keys before contacting the
+provider. A lost reply triggers a read-back, and the worker retries incomplete index cleanup
+after verifying absence. An unavailable provider or database defers the job. The worker never
+issues another delete. If the provider confirmed the delete but index cleanup failed, the card
+reports that the folder was deleted and the picker may still show it until cleanup finishes.
+Recovery uses the recorded folder IDs. A missing entry in ordinary folder discovery alone
+does not establish a delete. Like creation, rename and delete have deliberately no REST route
+and are never covered by a standing approval.
 
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.
 

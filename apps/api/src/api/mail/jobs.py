@@ -10,7 +10,7 @@ from db.accessors import mail_account, mail_job, mail_sync_state
 from env.mail import env as mail_env
 
 from api.locales import resolve_locale
-from api.mail import insights, sync
+from api.mail import insights, provider_destinations, sync
 from api.notifications import push, triggers
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -201,11 +201,22 @@ async def _push(payload: dict[str, Any]) -> None:
         raise JobDeferred(datetime.now(timezone.utc) + push.RETRY_AFTER, again)
 
 
+async def _folder_delete_cleanup(payload: dict[str, Any]) -> None:
+    try:
+        cleaned = await provider_destinations.reconcile_folder_delete(payload["account_id"], payload["folder_ids"])
+    except Exception as error:
+        # A failed read or transaction gives no verdict. Keep the receipt through an outage.
+        raise JobDeferred(datetime.now(timezone.utc) + timedelta(minutes=5)) from error
+    if not cleaned:
+        raise JobFailed("folder_delete_unconfirmed", retry=True)
+
+
 register_claim_handler("sync", _sync_with_lease)
 register_claim_handler("mail_rule_apply", _rules_with_lease)
 register_handler(mail_job.VERIFIED_INSIGHTS, _insights)
 register_handler("insights", _insights)
 register_handler(push.JOB_KIND, _push)
+register_handler(provider_destinations.FOLDER_DELETE_CLEANUP, _folder_delete_cleanup)
 
 
 def _retry_at(claimed_at: datetime, attempt: int) -> datetime:

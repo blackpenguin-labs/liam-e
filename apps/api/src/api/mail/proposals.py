@@ -1287,7 +1287,7 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
                 destination.id = renamed.id  # name stays the original, new_name carries the new one
             else:
                 await action_capabilities.require_action(account, "delete_destination")
-                await provider_destinations.delete_destination(account, destination)
+                await provider_destinations.delete_destination(account, destination, proposal_id=message.id)
                 destination.id = None
             result.done = 1
             status = "done"
@@ -1299,6 +1299,13 @@ async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal
             result.failed.append(ItemProblem(id=message.id, code="destination_exists"))
         except actions.FolderNotEmptyError:
             result.failed.append(ItemProblem(id=message.id, code="folder_not_empty"))
+        except provider_destinations.FolderCleanupPending:
+            destination.id = None
+            result.done = 1
+            status = "partial"
+            result.failed.append(ItemProblem(id=message.id, code="folder_cleanup_pending"))
+        except actions.ActionDeleteUnconfirmedError:
+            result.failed.append(ItemProblem(id=message.id, code="interrupted"))
         except actions.ActionUnsupportedError:
             result.failed.append(ItemProblem(id=message.id, code="action_unsupported"))
         except write_result.PermissionMissing as error:

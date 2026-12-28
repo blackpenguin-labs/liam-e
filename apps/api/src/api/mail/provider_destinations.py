@@ -12,22 +12,28 @@ card states that the contained mail is deleted (``deletes_mail``). Renaming neve
 """
 
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
-from db.accessors import mail_message
+from db.accessors import mail_account, mail_job, mail_message
 from db.models.mail_account import MailAccount
 from db.models.mail_message import PROVIDER_FOLDER
 from pydantic import BaseModel, StringConstraints, model_validator
 
 from api.mail import action_backends, providers
-from api.mail.actions import ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError
+from api.mail.actions import ActionDeleteUnconfirmedError, ActionUnsupportedError, DestinationExistsError, FolderNotEmptyError
 from api.mail.provider_folders import ProviderFolder
 
 NAME_MAX = 120
+FOLDER_DELETE_CLEANUP = "provider_folder_delete_cleanup"
 # A new name is one level: creating "a/b" would create more than one folder or label.
 _NAME_PATTERN = r"^[^/\x00-\x1f\x7f]+$"
 # An existing destination may be nested ("Projects/2026"): its current name is matched as it is.
 _EXISTING_NAME_PATTERN = r"^[^\x00-\x1f\x7f]+$"
+
+
+class FolderCleanupPending(RuntimeError):
+    """The provider deleted the folder, and index cleanup still needs to run."""
 
 
 class ProviderDestination(BaseModel):
@@ -196,8 +202,8 @@ async def _reindex_imap_folder(account: MailAccount, old_wire: str, new_wire: st
     await mail_message.rename_provider_folder_key(account.id, PROVIDER_FOLDER + old_wire, PROVIDER_FOLDER + new_wire)
 
 
-async def delete_destination(account: MailAccount, destination: ProviderDestination) -> None:
-    """Delete exactly one folder or label at the provider.
+async def delete_destination(account: MailAccount, destination: ProviderDestination, *, proposal_id: str) -> None:
+    """Delete the destination named in the confirmed card.
 
     A Gmail label is removed from its messages and the mail is kept. A Graph or IMAP folder is
     deleted only when empty, unless ``deletes_mail`` states that the contained mail is deleted
@@ -213,12 +219,78 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
             raise LookupError("Provider label not found")
         await backend.delete_user_label(destination.id)
         return
-    folder = await _resolve_folder(backend, destination)
+    if not destination.id:
+        raise LookupError("Provider folder not found")
     if isinstance(backend, action_backends.GraphBackend):
-        await backend.delete_folder(folder.id, deletes_mail=destination.deletes_mail)
+        subtree = await backend.folder_delete_subtree(destination.id, destination.name)
+        if not subtree:
+            raise LookupError("Provider folder not found")
+        folder_ids = [folder.id for folder in subtree]
     else:
-        await backend.delete_mailbox(folder.id, deletes_mail=destination.deletes_mail)
-    await mail_message.delete_folder(account.id, folder.key, provider_deleted=True)
+        folder_ids = [(await _resolve_folder(backend, destination)).id]
+
+    # Commit the validated IDs before dispatch. Recovery can run even if the request dies or
+    # the local transaction fails. The job can check absence and clean the index, but never DELETE.
+    now = datetime.now(timezone.utc)
+    payload = {"account_id": account.id, "folder_ids": folder_ids}
+    job = await mail_job.enqueue(FOLDER_DELETE_CLEANUP, payload, dedupe_key=f"{FOLDER_DELETE_CLEANUP}:{proposal_id}",
+                                 run_after=now + timedelta(seconds=30))
+    if job is None:
+        raise RuntimeError("Provider folder cleanup could not be queued")
+    try:
+        if isinstance(backend, action_backends.GraphBackend):
+            await backend.delete_folder(destination.id, deletes_mail=destination.deletes_mail)
+        else:
+            await backend.delete_mailbox(destination.id, deletes_mail=destination.deletes_mail)
+    except ActionDeleteUnconfirmedError as unconfirmed:
+        try:
+            cleaned = await _clean_deleted_folders(account, backend, folder_ids, acknowledged=False)
+        except Exception as error:
+            raise unconfirmed from error
+        if not cleaned:
+            raise
+    else:
+        try:
+            await _clean_deleted_folders(account, backend, folder_ids, acknowledged=True, started_at=now)
+        except Exception as error:
+            raise FolderCleanupPending() from error
+
+
+async def _clean_deleted_folders(
+    account: MailAccount, backend: action_backends.GraphBackend | action_backends.ImapBackend,
+    folder_ids: list[str], *, acknowledged: bool, started_at: datetime | None = None,
+) -> bool:
+    """Remove only the selected account's folder keys whose deletion is established."""
+    root_id, *children = folder_ids
+    # An IMAP name can be reused. Leave rows indexed after the delete began or after the
+    # current read-back began for a subsequent observation.
+    indexed_before = started_at or datetime.now(timezone.utc)
+    to_check = []
+    if children:
+        stored = set(await mail_message.stored_provider_folders(account.id))
+        to_check = [child for child in children if PROVIDER_FOLDER + child in stored]
+    if not acknowledged:
+        # A filtered listing can omit an existing folder. Check the original ID, regardless
+        # of its current name, role or position, before interpreting a lost response.
+        if root_id not in await backend.missing_folder_ids([root_id]):
+            return False
+    # A child may have moved out of the subtree between the walk and the write.
+    missing = await backend.missing_folder_ids(to_check) if to_check else set()
+    keys = [PROVIDER_FOLDER + folder_id for folder_id in (root_id, *sorted(missing))]
+    await mail_message.delete_folder(account.id, keys, provider_deleted=True,
+                                     indexed_before=indexed_before if isinstance(backend, action_backends.ImapBackend) else None)
+    return True
+
+
+async def reconcile_folder_delete(account_id: str, folder_ids: list[str]) -> bool:
+    """Retry index cleanup for a confirmed card, using only reads at the provider."""
+    account = await mail_account.get_account(account_id)
+    if account is None:
+        return True
+    stored = set(await mail_message.stored_provider_folders(account_id))
+    if not any(PROVIDER_FOLDER + folder_id in stored for folder_id in folder_ids):
+        return True
+    return await _clean_deleted_folders(account, action_backends.folder_backend(account), folder_ids, acknowledged=False)
 
 
 async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:
