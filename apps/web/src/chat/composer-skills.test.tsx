@@ -952,20 +952,32 @@ test.each([['de', de], ['en', en]] as const)('phone-sized skill labels stay with
 // 70.9 px in Chromium (Plus Jakarta Sans 600 at 13 px, ~6.5 px/char). The measured actions row holds
 // 238 px at 320 px and 278 px at 360 px.
 //
-// Resolve chip and container geometry through jsdom's real CSS cascade (`getComputedStyle` on the
-// rendered composer DOM) after unwrapping matching `@media` rules for the tested viewport and
-// pointer profile. This catches base-rule, specificity, `!important`, and `@media` changes across
-// `tokens.css`, `ds.css`, `ds-app.css`, and `composer-skills.css`.
+// Scope of this jsdom guard:
+// Resolves chip and container spacing with jsdom `getComputedStyle` over `tokens.css`, `ds.css`,
+// `ds-app.css`, and `composer-skills.css` on the fixed chat-route wrapper chain (`.le-app >
+// .le-sheet > .le-page-fade > .le-chat-view > .le-chat-composer > .le-composer >
+// .le-composer-selection > ActiveSkillBanner`), after unwrapping `@media` rules for the tested
+// light-scheme, portrait, no-reduced-motion profiles at 320 px and 360 px (`coarse`/`none` and
+// `fine`/`hover`). Within that harness and those profiles it catches base-rule, specificity,
+// `!important`, and matching `@media` spacing changes.
 //
-// Limits of jsdom (no browser layout/font engine):
-// - Text glyph widths stay estimated from the Chromium-measured 6.5 px/char at 13 px (scaled with
-//   computed `font-size` and `letter-spacing`) plus the 70.9 px floor; font-family or font-weight
-//   glyph shifts and real flex wrapping still require a browser check.
-// - Styles outside the four loaded CSS files (e.g. build-time Tailwind utility classes) are not
-//   compiled here.
-// - Layout-dependent spacing (`%`, `@container`, non-zero `env(safe-area-inset-*)`, viewport-scaled
+// What this guard does not see (cannot model the full browser cascade or layout engine):
+// - Dark-scheme and other untested media/theme profiles: rules inside
+//   `@media (prefers-color-scheme: dark)`, `[data-theme="dark"]`,
+//   `@media (prefers-reduced-motion: reduce)`, or `@media (orientation: landscape)` are not
+//   evaluated, so spacing changes gated on them will not fail this test.
+// - Unrelated ancestors, route variants, and interactive states: selectors that depend on ancestors
+//   outside the fixed chat-route wrapper chain above, variant classes (e.g.
+//   `.le-chat-view--mail-question`), sibling combinators, or pseudo-states (`:focus-within`,
+//   `:hover`) do not match this harness and are not seen.
+// - Styles outside the four loaded CSS files (e.g. build-time Tailwind utility classes or other
+//   component stylesheets) are not loaded here.
+// - Browser font metrics and flex/grid layout: text glyph widths remain estimated from the
+//   Chromium-measured 6.5 px/char at 13 px (scaled with computed `font-size` and `letter-spacing`)
+//   plus the 70.9 px floor; font-family/font-weight glyph shifts and real wrapping still require a
+//   browser check. Layout-dependent spacing (`%`, `@container`, non-zero `env(safe-area-inset-*)`,
 //   `vw`) cannot be laid out by jsdom; non-`px` computed spacing, `@container`, and unknown `@media`
-//   features therefore fail loudly instead of silently passing.
+//   features throw instead of silently passing.
 const CHAR_PX = 6.5
 const BASE_CHIP_FONT_PX = 13
 const ROOT_FONT_PX = 16
@@ -980,9 +992,6 @@ type MediaEnv = {
   width: number
   pointer: 'coarse' | 'fine'
   hover: 'hover' | 'none'
-  colorScheme?: 'light' | 'dark'
-  reducedMotion?: 'reduce' | 'no-preference'
-  orientation?: 'portrait' | 'landscape'
 }
 
 type StylesheetOverrides = {
@@ -1103,14 +1112,16 @@ function evaluateMediaFeature(inner: string, env: MediaEnv, source: string): boo
     if ((feature === 'hover' || feature === 'any-hover') && (value === 'hover' || value === 'none')) {
       return env.hover === value
     }
+    // Only the default light / no-reduced-motion / portrait profile is evaluated here;
+    // dark-scheme, reduced-motion, and landscape media rules are dropped rather than checked.
     if (feature === 'prefers-color-scheme' && (value === 'light' || value === 'dark')) {
-      return (env.colorScheme ?? 'light') === value
+      return value === 'light'
     }
     if (feature === 'prefers-reduced-motion' && (value === 'reduce' || value === 'no-preference')) {
-      return (env.reducedMotion ?? 'no-preference') === value
+      return value === 'no-preference'
     }
     if (feature === 'orientation' && (value === 'portrait' || value === 'landscape')) {
-      return (env.orientation ?? 'portrait') === value
+      return value === 'portrait'
     }
   }
 
@@ -1279,6 +1290,7 @@ function createChipMeasurer(chip: HTMLElement, actionsEl: HTMLElement) {
 const COMPOSER_ANCESTOR_SELECTORS = [
   '.le-app',
   '.le-sheet',
+  '.le-page-fade',
   '.le-chat-view',
   '.le-chat-composer',
   '.le-composer',
@@ -1326,16 +1338,18 @@ function ComposerBannerHarness({
     <I18nProvider locale={locale}>
       <div className="le-app">
         <main className="le-sheet">
-          <div className="le-chat-view">
-            <div className="le-chat-composer">
-              <div className="le-composer">
-                <div className="le-composer-selection">
-                  <ActiveSkillBanner
-                    entry={{ skill: twelveStepSkill, persistence }}
-                    skillsLoaded
-                    onChangePersistence={() => {}}
-                    onRemove={() => {}}
-                  />
+          <div className="le-page-fade">
+            <div className="le-chat-view">
+              <div className="le-chat-composer">
+                <div className="le-composer">
+                  <div className="le-composer-selection">
+                    <ActiveSkillBanner
+                      entry={{ skill: twelveStepSkill, persistence }}
+                      skillsLoaded
+                      onChangePersistence={() => {}}
+                      onRemove={() => {}}
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1492,7 +1506,7 @@ test('two-digit steps width budget rejects a 320 px duration label that only fit
   expect(durationChipWidth(overlongLabel) + rowGap + compactStepsChipWidth('12')).toBeGreaterThan(rowWidth)
 })
 
-test('composer chip width budget catches stylesheet, base-rule, media-query, and specificity overflows and compares before clamping', () => {
+test('composer chip width budget catches overflows within the tested profiles and chat-route wrapper chain and compares before clamping', () => {
   const overflowsAt320 = (overrides: StylesheetOverrides & { pointer?: 'coarse' | 'fine' }) => {
     const { rowWidth, rowGap, durationChipWidth, compactStepsChipWidth } = readCompactBannerGeometry({
       viewport: 320,
@@ -1574,7 +1588,8 @@ test('composer chip width budget catches stylesheet, base-rule, media-query, and
   expect(widerSpaceToken).not.toBe(DEFAULT_TOKENS_CSS)
   expect(overflowsAt320({ tokens: widerSpaceToken })).toBe(true)
 
-  // Later media queries in Level 3, Level 4 range, rem, compound, comma-list, coarse-pointer, and nested forms.
+  // Later matching media queries (within the tested light/portrait/no-reduced-motion profiles)
+  // in Level 3, Level 4 range, rem, compound, comma-list, coarse-pointer, and nested forms.
   for (const mediaHeader of [
     '@media (max-width: 374px)',
     '@media (width <= 639px)',
@@ -1610,8 +1625,9 @@ test('composer chip width budget catches stylesheet, base-rule, media-query, and
     dsApp: `${DEFAULT_DS_APP_CSS}\n@media (pointer: coarse) { .le-composer .le-chip { min-width: 100px; } }`,
   })).toBe(true)
 
-  // More specific selectors — including earlier in the same file, in an earlier stylesheet,
-  // with unlisted tag/ancestor/attribute selectors, and targeting only one of the two chips.
+  // More specific selectors within the harness DOM — earlier in the same file, in an earlier
+  // stylesheet, with tag/attribute qualifiers, via inner wrappers like .le-menu-anchor, or via
+  // the live route wrapper .le-page-fade.
   expect(overflowsAt320({
     skills: `.le-composer-active-actions .le-chip.le-chip--quiet { padding-inline: var(--space-3); }\n${DEFAULT_SKILLS_CSS}`,
   })).toBe(true)
@@ -1630,6 +1646,14 @@ test('composer chip width budget catches stylesheet, base-rule, media-query, and
 
   expect(overflowsAt320({
     skills: `${DEFAULT_SKILLS_CSS}\n.le-composer-active-actions .le-chip[aria-label] { padding-inline: var(--space-4); }`,
+  })).toBe(true)
+
+  expect(overflowsAt320({
+    dsApp: `${DEFAULT_DS_APP_CSS}\n.le-page-fade { padding-inline: var(--space-3); }`,
+  })).toBe(true)
+
+  expect(overflowsAt320({
+    skills: `${DEFAULT_SKILLS_CSS}\n.le-page-fade .le-composer-active-actions .le-chip { padding-inline: var(--space-3); }`,
   })).toBe(true)
 
   // Unsupported @media features, @container queries, and non-px computed spacing fail loudly instead of silently passing.
