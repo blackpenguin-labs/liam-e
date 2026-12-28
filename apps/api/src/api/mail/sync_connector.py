@@ -25,7 +25,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollRecord, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
 
 
 logger = logging.getLogger(__name__)
@@ -46,25 +46,24 @@ def _parsing_for(changes: SyncChanges):
         _page.reset(token)
 
 
-# The record of the running poll (`recording`): whether an answer left an entry out, and the
-# inbox mail already read. Unlike the page, it outlives a read that fails or starts over after
-# the entry was seen.
-_poll: ContextVar[PollRecord | None] = ContextVar("connector_sync_poll", default=None)
+# The flag of the running poll (`flagging`): whether an answer left an entry out. Unlike the page,
+# it outlives a read that fails or starts over after the entry was seen.
+_poll: ContextVar[PollFlag | None] = ContextVar("connector_sync_poll", default=None)
 
 
 @contextmanager
-def recording(record: PollRecord):
-    """Collect in ``record`` what the connector answers parsed inside give, also when the read
-    that parsed them fails afterwards, or starts over, and returns no page with them. Inside
-    another such block, the outer record takes over what this one collected."""
+def flagging(flag: PollFlag):
+    """Set ``flag`` when a connector answer parsed inside leaves an entry out, also when the read
+    that parsed it fails afterwards, or starts over, and returns no page. Inside another such
+    block, the outer flag is set as well."""
     outer = _poll.get()
-    token = _poll.set(record)
+    token = _poll.set(flag)
     try:
-        yield record
+        yield flag
     finally:
         _poll.reset(token)
-        if outer is not None:
-            outer.absorb(record)
+        if flag.incomplete and outer is not None:
+            outer.left_out()
 
 
 def _left_out() -> None:
@@ -72,16 +71,9 @@ def _left_out() -> None:
     is parsed for is incomplete (`SyncChanges.incomplete`), and so is the poll."""
     if (changes := _page.get()) is not None:
         changes.incomplete = True
-    if (record := _poll.get()) is not None:
-        record.left_out()
+    if (flag := _poll.get()) is not None:
+        flag.left_out()
     logger.warning("Connector answer: entry skipped, no usable provider ID")
-
-
-def _inbox_mail(changes: SyncChanges, parsed: dict) -> None:
-    """A mail an answer places in the inbox: on the page being built and in the poll's record."""
-    changes.upserts.append(parsed)
-    if (record := _poll.get()) is not None:
-        record.read(parsed)
 
 
 async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
@@ -162,16 +154,16 @@ async def fetch_changes(
         checkpoint.cursor = "initial:" + json.dumps([current.cursor, previous_token])
         await before_history(checkpoint)
     # The historical read may start over after an expired continuation, or fail and be deferred.
-    # Its record keeps what it read before that: an entry it left out keeps the poll incomplete
-    # either way, and the inbox mail it read is stored with this page.
-    scanned = PollRecord()
+    # An entry it left out before that keeps the poll incomplete either way. The mail it read
+    # before that is dropped with its page.
+    scanned = PollFlag()
     try:
-        with recording(scanned):
+        with flagging(scanned):
             history = await _history_page(account, cursor, limit, max_body_chars)
     except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
         if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
             raise
-        current.initial_history_uids.update(scanned.settle(current))
+        scanned.mark(current)
         # Keep this exact historical page for retry. The caller still verifies the mailbox
         # identity after this return and fences publication of the independent delta.
         logger.warning("Connector history page deferred: %s", type(error).__name__)
@@ -182,7 +174,7 @@ async def fetch_changes(
     current.initial_deferred_threads.update(history.deferred_threads)
     current.initial_deferred_threads.update(history.restored_members)
     merge_observations(current, history)
-    current.initial_history_uids.update(scanned.settle(current))
+    scanned.mark(current)
     if history.cursor.startswith("initial:"):
         _, token = json.loads(history.cursor.removeprefix("initial:"))
         current.cursor = "initial:" + json.dumps([current.cursor, token])
@@ -447,7 +439,7 @@ async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str,
                         changes.deferred_threads.append(thread_id)
                         changes.unconfirmed_uids.add(uid)
                     elif belongs and uid not in seen:
-                        _inbox_mail(changes, parsed)
+                        changes.upserts.append(parsed)
                         seen.add(uid)
                     elif not belongs:
                         changes.moved_from_inbox(uid, json.loads(parsed["labels_json"] or "[]"))
@@ -659,7 +651,7 @@ async def _retry_threads(account: MailAccount, recovered: SyncChanges, thread_id
                 recovered.unconfirmed_uids.add(uid)
                 pending = True
             elif in_inbox:
-                _inbox_mail(recovered, parsed)
+                recovered.upserts.append(parsed)
             else:
                 recovered.moved_from_inbox(uid, json.loads(parsed["labels_json"] or "[]"))
         if pending:
@@ -684,7 +676,7 @@ async def _retry_threads(account: MailAccount, recovered: SyncChanges, thread_id
                 recovered.deferred_threads.append(thread_id)
             elif inbox_labels(labels):
                 parsed.update(_label_fields(labels))
-                _inbox_mail(recovered, parsed)
+                recovered.upserts.append(parsed)
             else:
                 recovered.moved_from_inbox(uid, labels)
 

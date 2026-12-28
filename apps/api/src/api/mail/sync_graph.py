@@ -16,7 +16,7 @@ from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HistoryPage, HistoryRequest, PollRecord, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
+from api.mail.sync_types import HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +85,9 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     token = await service.valid_access_token(account, credentials)
     headers = {"Authorization": f"Bearer {token}", "Prefer": f"odata.maxpagesize={max(1, limit)}"}
     pending, link = _split_cursor(cursor)
-    # One record for the whole poll: it outlives the round a reset request ends, so the round
-    # that starts over keeps an entry the first one left out and the mail the first one read.
-    poll = PollRecord()
+    # One flag for the whole poll: it outlives the round a reset request ends, so the round that
+    # starts over is incomplete when the first one left an entry out.
+    poll = PollFlag()
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API) as client:
         try:
             changes = await _delta(client, headers, link, poll, limit=limit, max_body_chars=max_body_chars)
@@ -98,7 +98,7 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             changes = await _delta(client, headers, "", poll, limit=limit, max_body_chars=max_body_chars)
             changes.full_rebuild = False
             pending = _InboxCheck()
-        poll.settle(changes)
+        poll.mark(changes)
         # Check only once the round has reached its delta link: a stored mail that leaves before the
         # round returns it may never come back as a removal, and one that leaves after a check does.
         if pending is not None and not changes.initial_pending:
@@ -185,7 +185,7 @@ async def _check_inbox(client: httpx.AsyncClient, headers: dict[str, str], accou
     return _InboxCheck(stuck) if any(uid not in answers for uid in batch[first + 1:]) else done
 
 
-async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, poll: PollRecord, *, limit: int, max_body_chars: int) -> SyncChanges:
+async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str, poll: PollFlag, *, limit: int, max_body_chars: int) -> SyncChanges:
     changes = SyncChanges(cursor=cursor, full_rebuild=not cursor)
     url = cursor or _DELTA_START
     params = None if cursor else {"$top": str(limit), "$select": _DELTA_SELECT}
@@ -207,12 +207,10 @@ async def _delta(client: httpx.AsyncClient, headers: dict[str, str], cursor: str
                 continue
             if "@removed" in item:
                 latest[item["id"]] = None
-                poll.gone(item["id"])
             else:
                 if item.get("hasAttachments"):
                     item["attachments"] = await fetch_attachments(client, item["id"], headers)
                 latest[item["id"]] = parse_message(item, folder="INBOX", max_body_chars=max_body_chars)
-                poll.read(latest[item["id"]])
         url = page.get("@odata.nextLink", "")
         params = None
         if url and len(latest) >= limit:

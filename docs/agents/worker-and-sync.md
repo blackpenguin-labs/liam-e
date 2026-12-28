@@ -106,24 +106,26 @@ verified poll that falls back to its checkpoint after a throttled read publishes
 as an incomplete page when any answer of the poll left an entry out, also an answer read after
 the checkpoint was taken.
 
-A poll can drop the page it was building and build another, and the page built last then knows
-neither the entry an earlier answer left out nor the mail that answer held. One record per poll
-(`sync_types.PollRecord`) therefore holds both, the flag and the usable mail already read, and
-hands them to the page that is published (`PollRecord.settle`): that page is incomplete, and it
-also stores the mail an earlier answer held, even when the restarted read does not return it. The
-page's own row wins, and a mail it saw leave the inbox stays out. A poll without a left-out entry
-is not changed by the record: a page built after a restart stands for itself. The record is
-carried through every such step:
+A poll can drop the page it was building and build another, and the page built last then does not
+know the entry an earlier answer left out. One flag per poll (`sync_types.PollFlag`) therefore
+outlives the page: it is only ever set, it holds no mail, and it marks the page that is published
+incomplete (`PollFlag.mark`). Once an unusable ID was seen anywhere in the poll, nothing is
+removed, moved, merged or rebuild-deleted and no scan position advances:
 
-- Gmail: a history page followed by a 404. The rebuild that starts over deletes nothing, keeps
-  the cursor, and also reads the mail the history pages named.
-- Graph: a delta page followed by a reset request. The round that starts over keeps the cursor,
-  moves nothing out, and also stores the mail the first round read.
+- Gmail: a history page followed by a 404. The rebuild that starts over deletes nothing and keeps
+  the cursor.
+- Graph: a delta page followed by a reset request. The round that starts over keeps the cursor
+  and moves nothing out.
 - Studio connector: the historical scan of an import whose continuation is refused, whether it
   starts over (400, 410) or is deferred (any other failure, `sync_connector.fetch_changes`), and
-  the fallback of a verified poll to its checkpoint (`sync._sync_account`, where the mail read
-  after the checkpoint passes the checkpoint's own checks again, without a point read).
-- IMAP: one search answer builds one page, with no restart or fallback in between.
+  the fallback of a verified poll to its checkpoint (`sync._sync_account`).
+- IMAP: one search answer builds one page, with no restart or fallback in between, so the page's
+  own flag is the poll's.
+
+The flag carries no rows. A restart, reset or fallback publishes only what its own run read: the
+usable mail of a page that was dropped is not stored by this poll. Since the scan position stays,
+a later poll reads from the same place again, and the mail is indexed once a poll reads it on a
+page it publishes (#666 tracks this limit).
 
 An incomplete first poll of an inbox-only connector saves no scan position at all, so the next
 poll is a first import again.

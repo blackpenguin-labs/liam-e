@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 from email.utils import getaddresses
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable
 from html.parser import HTMLParser
 from typing import Any
 
@@ -68,10 +68,6 @@ class SyncChanges:
         self.imap_hidden = {}
         self.imap_new_hidden = []
         self.imap_retired = {}
-
-    def left_inbox(self) -> set[str]:
-        """The mails this page saw leave the inbox, or could not place in it."""
-        return (set(self.moved_out) - self.confirmed_inbox) | self.unconfirmed_uids
 
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)
@@ -136,55 +132,27 @@ def unstorable(value: object) -> bool:
 
 
 @dataclass
-class PollRecord:
-    """What the provider answers of one poll gave so far: whether one of them left an entry out
-    (`usable_id`), and the usable mail already read.
+class PollFlag:
+    """Whether a provider answer of one poll left an entry out (`usable_id`). It is only ever set.
 
-    One record lives as long as its poll, and each provider's parser writes to it. A poll can
-    drop the page it was building and build another: a scan that starts over after an expired
+    One flag lives as long as its poll, and each provider's parser sets it. A poll can drop the
+    page it was building and build another: a scan that starts over after an expired
     continuation, a rebuild after a refused history or delta link, a continuation that fails and
-    is deferred, a fallback to an earlier checkpoint. The page built last then knows neither the
-    entry an earlier answer left out nor the mail that answer held. The record does, and `settle`
-    hands both to the page that is published."""
+    is deferred, a fallback to an earlier checkpoint. The page built last does not know the entry
+    an earlier answer left out. The flag does, and `mark` hands it to the page that is published.
+    It holds no mail: a page that is dropped takes the mail it read with it, and the page that is
+    published holds only what its own run read."""
 
     incomplete: bool = False
-    # Mail read in full, by provider UID, in the order it was first read.
-    rows: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # Usable IDs an answer named whose mail is read later in the poll (Gmail's history).
-    named: set[str] = field(default_factory=set)
 
     def left_out(self) -> None:
         """An entry of an answer was left out because its ID cannot be used."""
         self.incomplete = True
 
-    def read(self, row: dict[str, Any]) -> None:
-        self.rows[row["provider_uid"]] = row
-
-    def gone(self, uid: str) -> None:
-        """A later answer says this mail left: it is no usable mail of the poll any more."""
-        self.rows.pop(uid, None)
-        self.named.discard(uid)
-
-    def absorb(self, other: "PollRecord") -> None:
-        """Take over what a part of the poll with a record of its own gave."""
-        self.incomplete = self.incomplete or other.incomplete
-        self.rows.update(other.rows)
-        self.named.update(other.named)
-
-    def settle(self, changes: SyncChanges, *, skip: Collection[str] = ()) -> set[str]:
-        """Hand the record to the page that is published; returns the UIDs of the mail it added.
-
-        A complete poll changes nothing: a page built after a restart then stands for itself, as
-        it always did. An incomplete poll marks the page incomplete and adds the mail an earlier
-        answer held and the page lacks. The page's own row wins, a mail the page saw leave the
-        inbox stays out, and so does one in ``skip``."""
-        if not self.incomplete:
-            return set()
-        changes.incomplete = True
-        held = {row["provider_uid"] for row in changes.upserts} | changes.left_inbox() | set(skip)
-        added = [row for uid, row in self.rows.items() if uid not in held]
-        changes.upserts.extend(added)
-        return {row["provider_uid"] for row in added}
+    def mark(self, changes: SyncChanges) -> None:
+        """Mark the page that is published incomplete when an answer of the poll left an entry out."""
+        if self.incomplete:
+            changes.incomplete = True
 
 
 def usable_id(value: object) -> bool:

@@ -2075,9 +2075,9 @@ async def test_verified_connector_checkpoint_is_not_published_whole_after_an_unu
     monkeypatch.setattr(sync.message_access, "upsert_message", upsert)
     assert (await sync.sync_account(owner.id)).status == "ok"
     state = fake_store.states[owner.id]
-    # The mail of the checkpoint is stored either way. An incomplete poll also stores the usable
-    # mail it read after the checkpoint, beside the unusable member; the next poll may not see it.
-    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new", *(["late"] if unusable else [])]
+    # Only the mail of the checkpoint is stored either way: the fallback publishes what the
+    # checkpoint read, not the mail a later read of the poll held beside the unusable member.
+    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new"]
     if unusable:
         assert (state.cursor, state.connector_cursor) == ("15", connector_mailbox.encode(binding, "15"))
         assert state.connector_deferred_threads == ["t-deferred"]
@@ -2133,9 +2133,9 @@ async def test_inbox_only_connector_retries_the_first_import_after_an_incomplete
 async def test_inbox_only_connector_import_stays_incomplete_after_an_expired_continuation(monkeypatch, fake_store, unusable, failure):
     """A resumed import reads a page with an unusable thread ID, and the continuation of that page
     is refused. 400 and 410 start the historical scan over, 500 defers it. Either way the poll
-    stays incomplete: it stores its usable mail, takes no stored mail out of the inbox and keeps
-    both cursors. The usable mail includes "only", which the refused page alone listed: the scan
-    that starts over does not return it."""
+    stays incomplete: it takes no stored mail out of the inbox and keeps both cursors. It stores
+    only what its own run read: "only", which the refused page alone listed, is dropped with that
+    page and left to a later poll."""
     from api.mail import connector_mailbox
     resumed = "initial:" + json.dumps([15, "tok"])
     owner = await fake_store.create_account(provider="gmail", auth_type="mistral_connector", email_address="me@example.test")
@@ -2168,8 +2168,8 @@ async def test_inbox_only_connector_import_stays_incomplete_after_an_expired_con
     state = fake_store.states[owner.id]
     # The historical scan read its page, was refused the continuation and, after 400 or 410, started over.
     assert tokens[-3 if failure != 500 else -2:] == ["tok", "tok2", ""][:3 if failure != 500 else 2]
-    # Without an unusable entry the refused page is dropped whole, as it always was.
-    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new", *(["only"] if unusable else [])]
+    # The refused page is dropped whole, with or without an unusable entry.
+    assert [call.kwargs["provider_uid"] for call in upsert.await_args_list] == ["new"]
     if unusable:
         assert (state.cursor, state.connector_cursor) == ("15", resumed)
         assert fake_store.messages["local-old"].folder == "INBOX"
@@ -2187,8 +2187,8 @@ async def test_inbox_only_connector_import_stays_incomplete_after_an_expired_con
 async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monkeypatch, fake_store, unusable):
     """A history page holds an unusable ID, and the next page answers 404. The rebuild that
     follows is incomplete as well: it stores what it lists, deletes nothing and keeps the cursor.
-    It also stores "only", which the history page named beside the unusable ID and the rebuild
-    listing does not return."""
+    "only", which the history page named beside the unusable ID and the rebuild listing does not
+    return, is not stored: the rebuild publishes only what its own run read."""
     await token_setup(monkeypatch, sync_gmail)
     def gmail(request):
         path = request.url.path
@@ -2209,15 +2209,14 @@ async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monke
     written = sorted(call.kwargs["provider_uid"] for call in calls.upsert_message.await_args_list)
     if unusable:
         assert fake_store.states["a"].cursor == "7" == result.cursor
-        assert written == ["new", "only"]
         calls.delete_folder.assert_not_awaited()
         calls.reconcile_label_folders.assert_not_awaited()
     else:
         # Negative case: after usable history entries only, the rebuild deletes what it did not
-        # list, and stores only what it lists.
+        # list.
         assert fake_store.states["a"].cursor == "42"
-        assert written == ["back", "new"]
         calls.delete_folder.assert_awaited_once()
+    assert "only" not in written and "new" in written
 
 
 @pytest.mark.anyio
@@ -2225,8 +2224,9 @@ async def test_gmail_rebuild_after_an_unusable_history_id_stays_incomplete(monke
 async def test_graph_reset_after_an_unusable_delta_id_stays_incomplete(monkeypatch, fake_store, unusable):
     """A delta page holds an unusable ID, and its next link answers with a reset request. The
     round that starts over is incomplete as well: the mail its inbox check finds gone keeps its
-    row, and the cursor stays. It also stores "only", which the first page held beside the
-    unusable ID and the round that starts over does not return."""
+    row, and the cursor stays. "only", which the first page held beside the unusable ID and the
+    round that starts over does not return, is not stored: the round publishes only what its own
+    run read."""
     owner = await graph_owner_after_reset(fake_store, monkeypatch)
     def graph(request):
         if str(request.url) == STORED_LINK:
@@ -2243,7 +2243,7 @@ async def test_graph_reset_after_an_unusable_delta_id_stays_incomplete(monkeypat
     delete_folder.assert_not_awaited()
     if unusable:
         assert fake_store.states[owner.id].cursor == STORED_LINK
-        assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "INBOX", "new": "INBOX", "only": "INBOX"}
+        assert folders(fake_store) == {"a": "INBOX", "b": "INBOX", "gone": "INBOX", "new": "INBOX"}
     else:
         # Negative case: after usable entries only, the reset moves the cursor and the inbox
         # check takes the mail Graph no longer has out of the inbox. The first round is dropped

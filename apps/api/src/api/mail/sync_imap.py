@@ -18,7 +18,7 @@ from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HistoryPage, HistoryRequest, PollRecord, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
+from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -186,8 +186,8 @@ def _fetch(host: str, port: int, email_address: str, password: str, cursor: str,
         changes = SyncChanges(full_rebuild=rebuild, cursor=f"{validity}:{selected[-1] if selected else last}")
         # A UID token that is no UID was left out above, before any FETCH named it: the search
         # answer is incomplete. This poll reads one search answer and builds one page from it,
-        # with no restart or fallback in between, so its record has nothing to carry over.
-        PollRecord(incomplete=bool(skipped)).settle(changes)
+        # with no restart or fallback in between, so the page's own flag is the poll's.
+        changes.incomplete = bool(skipped)
         changes.imap_retired = {key: local_id for key, local_id in hidden.items() if not key.startswith(prefix)}
         numeric = [int(uid) for uid in known.keys() | pending.keys() if uid.isdigit()]
         recheck = []
