@@ -60,7 +60,8 @@ _APOSTROPHE_TRANSLATION = str.maketrans({
 # negation exception); the prompt instructs the model not to mention confirmation at all.
 _CONFIRMATION_SKIP_PATTERNS = (
     re.compile(
-        r"\b(?:(?:do\s+not|don't|dont)(?:\s+have\s+to)?|never|no\s+need\s+to)\s+(?:ask|wait|check|prompt)"
+        r"\b(?:(?:do\s+not|don't|dont|does\s+not|doesn't|doesnt)(?:\s+(?:have|need)\s+to)?"
+        r"|never|no\s+need\s+to)\s+(?:ask|wait|check|prompt)"
         + _WORD_SEP
         + _INTERVENING_WORDS
         + r"(?:confirmation|approval)s?\b",
