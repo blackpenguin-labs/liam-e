@@ -887,6 +887,8 @@ def _imap_patches(monkeypatch, connection):
     monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "imap.example.org", "imap_port": 993}))
     monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="password"))
+    # The committed sync cursor of an inbox row that has no mailbox generation of its own.
+    monkeypatch.setattr(attachments.message_access, "legacy_imap_uidvalidity", AsyncMock(return_value="7"))
 
 
 @pytest.mark.anyio
@@ -935,6 +937,158 @@ async def test_fetch_original_from_imap_refuses_an_oversized_message(monkeypatch
 async def test_fetch_original_from_connector_is_unsupported():
     with pytest.raises(attachments.AttachmentsUnsupportedError):
         await attachments.fetch_original(MailAccount(provider="gmail", auth_type=connectors.CONNECTOR), original(), index=0, name="Abrechnung_2025.pdf")
+
+
+IMAP_ACCOUNT = MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org")
+
+
+def _fake_provider(monkeypatch, handle):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(attachments.httpx, "AsyncClient",
+                        lambda **kwargs: real(transport=httpx.MockTransport(handle), base_url="https://provider.example.org"))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("generation", [None, "6"])
+async def test_fetch_original_from_imap_refuses_an_unknown_or_changed_generation(monkeypatch, generation):
+    connection = FakeAttachmentIMAP(_imap_raw())
+    _imap_patches(monkeypatch, connection)
+    monkeypatch.setattr(attachments.message_access, "legacy_imap_uidvalidity", AsyncMock(return_value=generation))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="Abrechnung_2025.pdf")
+    assert "fetch" not in connection.commands
+
+
+def _imap_special() -> bytes:
+    from email.message import EmailMessage
+    attached = EmailMessage()
+    attached["Subject"] = "Weitergeleitet"
+    attached.set_content("innen")
+    message = EmailMessage()
+    message.set_content("Hallo")
+    message.add_attachment(b"", maintype="text", subtype="plain", filename="leer.txt")
+    message.add_attachment(attached, filename="mail.eml")
+    return message.as_bytes()
+
+
+@pytest.mark.anyio
+async def test_download_from_imap_serves_empty_files_and_attached_mails(monkeypatch):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_special()))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    empty = await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="leer.txt", download=True)
+    assert empty.data == b""
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_special()))
+    mail = await attachments.fetch_original(IMAP_ACCOUNT, message, index=1, name="mail.eml", download=True)
+    assert b"Subject: Weitergeleitet" in mail.data and mail.name == "mail.eml"
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_special()))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="leer.txt")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [{"size": 0}, {"size": 0, "attachmentId": "att"}])
+async def test_download_from_gmail_serves_an_empty_file(monkeypatch, body):
+    def handle(request):
+        if request.url.path.endswith("/attachments/att"):
+            return httpx.Response(200, json={"size": 0})
+        return httpx.Response(200, json={"payload": {"parts": [{"partId": "1", "filename": "leer.txt", "body": body}]}})
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "leer.txt", "size": 0}]))
+    account = MailAccount(provider="google", auth_type="oauth2")
+    found = await attachments.fetch_original(account, message, index=0, name="leer.txt", download=True)
+    assert found.data == b""
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(account, message, index=0, name="leer.txt")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("item", "value", "name"), [
+    # Graph counts overhead into ``size``, so it exceeds the content.
+    ({"size": 400}, b"abc", "a.txt"),
+    ({"size": 120}, b"", "a.txt"),
+    ({"size": 900, "@odata.type": "#microsoft.graph.itemAttachment"}, b"Subject: innen\r\n\r\nx", "a.txt.eml"),
+    ({"size": 900, "@odata.type": "#microsoft.graph.itemAttachment"}, b"BEGIN:VCALENDAR\r\n", "a.txt.ics"),
+])
+async def test_download_from_graph_reads_the_raw_content(monkeypatch, item, value, name):
+    found = await _graph_download(monkeypatch, item, lambda request: httpx.Response(200, content=value))
+    assert (found.name, found.data) == (name, value)
+
+
+async def _graph_download(monkeypatch, item, raw):
+    def handle(request):
+        if request.url.path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": [{"id": "at-1", "name": "a.txt", **item}]})
+        assert request.url.path.endswith("/attachments/at-1/$value")
+        return raw(request)
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "a.txt", "size": 3}]))
+    return await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), message, index=0, name="a.txt", download=True)
+
+
+@pytest.mark.anyio
+async def test_download_from_graph_fails_on_a_body_cut_short(monkeypatch):
+    def cut_short(request):
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body", request=request)
+    with pytest.raises(httpx.RemoteProtocolError):
+        await _graph_download(monkeypatch, {"size": 400}, cut_short)
+
+
+@pytest.mark.anyio
+async def test_download_from_graph_refuses_a_cloud_link(monkeypatch):
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _graph_download(monkeypatch, {"size": 400, "@odata.type": "#microsoft.graph.referenceAttachment"}, lambda request: httpx.Response(405))
+
+
+@pytest.mark.anyio
+async def test_download_from_graph_refuses_partial_content(monkeypatch):
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _graph_download(monkeypatch, {"size": 400}, lambda request: httpx.Response(206, content=b"ab"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [
+    b"Subject=3A innen\r\n\r\nHallo",
+    b"From: a@example.org\r\nSubject=3A innen\r\n\r\nHallo",
+    b"Subject: innen\r\n\r\nHal=\r\nlo",
+])
+async def test_download_from_imap_decodes_a_quoted_printable_message(monkeypatch, body):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single("message/global", "quoted-printable", body)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    found = await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="a.bin", download=True)
+    headers, _, text = found.data.replace(b"\r\n", b"\n").partition(b"\n\n")
+    assert b"Subject: innen" in headers.split(b"\n") and text.strip() == b"Hallo"
+
+
+def _imap_single(content_type: str, encoding: str, body: bytes) -> bytes:
+    return (b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: " + content_type.encode()
+            + b"\r\nContent-Disposition: attachment; filename=a.bin\r\nContent-Transfer-Encoding: " + encoding.encode()
+            + b"\r\n\r\n" + body + b"\r\n--b--\r\n")
+
+
+INNER = b"Subject: innen\r\nContent-Type: text/plain\r\n\r\nHallo\r\n"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("content_type", ["message/rfc822", "message/global"])
+@pytest.mark.parametrize("encoding", ["8bit", "base64"])
+async def test_download_from_imap_returns_an_attached_message_however_encoded(monkeypatch, content_type, encoding):
+    body = base64.encodebytes(INNER) if encoding == "base64" else INNER
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single(content_type, encoding, body)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    found = await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="a.bin", download=True)
+    assert found.data.lstrip().startswith(b"Subject: innen") and b"Hallo" in found.data
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [b"!!!!", b"YWJj!!!!", b"Y", b"YWJjZA"])
+async def test_download_from_imap_refuses_broken_base64(monkeypatch, body):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single("application/octet-stream", "base64", body)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="a.bin", download=True)
 
 
 def test_draft_attachments_of_original_lists_name_size_type_in_order():

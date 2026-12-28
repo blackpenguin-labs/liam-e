@@ -5,16 +5,17 @@ import { retryUnlessIdentityRefused } from '../api/callerIdentity'
 import type { MessagePageOut } from '../api/generated/types.gen'
 import { calendarSettingsQuery, chatCalendarSourcesQuery, chatSettingsQuery, MessageNotFoundError, messageQuery, messagesInfiniteQuery, summaryQuery } from '../api/queries'
 import { retryHelps, useChatSession } from '../chat/session'
-import { Avatar, Button, Icon, IconButton, Menu, Notice, Tag, Tooltip } from '../ds'
+import { Avatar, Button, IconButton, Menu, Notice, Tag, Tooltip } from '../ds'
 import { providerLabel } from '../ds/providerLabel'
 import { useI18n } from '../i18n/I18n'
-import { formatBytes, formatMailTime } from '../i18n/format'
+import { formatMailTime } from '../i18n/format'
 import { useBreakpoint, useCoarsePointer } from '../shell/useBreakpoint'
 import { toMessageFilters, isNamedFolderCategory, type InboxSearch } from './filters'
 import { InsightBox, type FollowupHandlers } from './InsightBox'
 import { OriginalDialog } from './OriginalDialog'
 import { gmailActionHint } from './gmailActionHint'
 import { ActionToast } from './ActionToast'
+import { Attachments } from './Attachments'
 import { MailHtml } from './MailHtml'
 import { useMailActionsContext } from './useMailActions'
 import { FilingMenu } from './FilingMenu'
@@ -142,7 +143,8 @@ export function MailView({ id }: { id: string }) {
         {outsideChat && !data.local_reference_only && <p className="le-hint" role="note">{outsideReason}</p>}
         {data.local_reference_only ? <Notice tone="info">{texts.mail.localReference}</Notice> : <InsightBox id={id} followups={followups} />}
         <MailHtml key={id} id={id} text={data.body_text} localOnly={data.local_reference_only ?? false} />
-        {data.attachments.length > 0 && <div className="le-mail-attachments">{data.attachments.map((attachment, index) => <span key={index} className="le-mail-attachment"><Icon name="paperclip" size="sm" /><span className="le-mail-attachment-name">{attachment.name}</span><span className="le-mail-attachment-size">{formatBytes(attachment.size, locale)}</span></span>)}</div>}
+        {/* Attachments are readable exactly where the original is (the API applies the same rule). */}
+        {data.attachments.length > 0 && <Attachments key={id} messageId={id} items={data.attachments} downloadable={data.can_show_original ?? false} />}
       </article>}
     </div>
     {original === id && data?.can_show_original && <OriginalDialog id={id} onClose={() => setOriginal(null)} />}

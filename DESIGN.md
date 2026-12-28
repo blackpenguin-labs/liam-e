@@ -942,7 +942,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
 - There is no direct „Antworten“. The primary action is „Antwort entwerfen“: the draft is created
   in chat and sent only after confirmation (§9.2). Beside it is „Im Chat fragen“, opening chat with
   this mail as context.
-- Mail body appears as text (§9.3), attachments as chips with name and size.
+- Mail body appears as text (§9.3), attachments as chips with name and size. Where the original
+  mail can be fetched, a chip is a button: a PDF opens in a new tab, an image in a dialog, every
+  other file is downloaded.
 - HTML mail follows the chosen appearance. In dark mode, readers can temporarily show its light
   original; image loading remains a separate per-view choice.
 
