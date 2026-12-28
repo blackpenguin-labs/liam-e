@@ -1042,6 +1042,26 @@ async def test_download_from_graph_refuses_a_cloud_link(monkeypatch):
         await _graph_download(monkeypatch, {"size": 400, "@odata.type": "#microsoft.graph.referenceAttachment"}, lambda request: httpx.Response(405))
 
 
+@pytest.mark.anyio
+async def test_download_from_graph_refuses_partial_content(monkeypatch):
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _graph_download(monkeypatch, {"size": 400}, lambda request: httpx.Response(206, content=b"ab"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [
+    b"Subject=3A innen\r\n\r\nHallo",
+    b"From: a@example.org\r\nSubject=3A innen\r\n\r\nHallo",
+    b"Subject: innen\r\n\r\nHal=\r\nlo",
+])
+async def test_download_from_imap_decodes_a_quoted_printable_message(monkeypatch, body):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single("message/global", "quoted-printable", body)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    found = await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="a.bin", download=True)
+    headers, _, text = found.data.replace(b"\r\n", b"\n").partition(b"\n\n")
+    assert b"Subject: innen" in headers.split(b"\n") and text.strip() == b"Hallo"
+
+
 def _imap_single(content_type: str, encoding: str, body: bytes) -> bytes:
     return (b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: " + content_type.encode()
             + b"\r\nContent-Disposition: attachment; filename=a.bin\r\nContent-Transfer-Encoding: " + encoding.encode()
@@ -1063,7 +1083,7 @@ async def test_download_from_imap_returns_an_attached_message_however_encoded(mo
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("body", [b"!!!!", b"YWJj!!!!", b"Y"])
+@pytest.mark.parametrize("body", [b"!!!!", b"YWJj!!!!", b"Y", b"YWJjZA"])
 async def test_download_from_imap_refuses_broken_base64(monkeypatch, body):
     _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single("application/octet-stream", "base64", body)))
     message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
