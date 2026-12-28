@@ -224,7 +224,6 @@ def test_unprefixed_quote_tails_are_dropped(text, html, expected):
     ("\n\n", "Montag, <sam@example.test>\nSam Beispiel schrieb:", "\n"),
     ("\n", "Montag, <sam@example.test>\nSam Beispiel\nschrieb:", "\n\n \t\n"),
     ("\n", "Sam Beispiel\n<sam@example.test>\nschrieb:", "\n"),
-    ("\n\n", "Montag, 10 Uhr\nSam Beispiel\n<sam@example.test> schrieb:", "\n"),
     ("\n\n", "Montag, 10 Uhr\nSam Beispiel schrieb\n<sam@example.test>:", "\n"),
     ("\n \t\n", "Montag, 10 Uhr\nSam Beispiel\nschrieb:", "\n"),
     ("\n", "Am Montag schrieb Sam Beispiel\n<sam@example.test>:", "\n"),
@@ -246,12 +245,31 @@ def test_localized_reply_attribution_is_dropped_with_quote(separator, attributio
     "Sam Beispiel <sam@example.test>\nschrieb:",
     "Montag, <sam@example.test>\nSam Beispiel schrieb:",
     "Sam Beispiel schrieb\n<sam@example.test>:",
-    "Sam Beispiel\n<sam@example.test> schrieb:",
     "月曜日にサムさんが書きました：",
 ])
 def test_attribution_directly_after_signature_keeps_authored_paragraph(attribution):
     authored = "Thanks.\nRegards\nAlex"
     text = f"{authored}\n{attribution}\n> Quoted text"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
+    assert sample.pieces == [authored]
+
+
+@pytest.mark.parametrize("signature", ["Alex", "Viele Grüße\nAlex", "Montag, 10 Uhr\nAlex"])
+@pytest.mark.parametrize("attribution", [
+    "Sam Beispiel <sam@example.test> schrieb:",
+    "<sam@example.test> schrieb:",
+])
+def test_one_line_attribution_keeps_the_preceding_signature_paragraph(signature, attribution):
+    authored = f"Danke.\n\n{signature}"
+    text = f"{authored}\n{attribution}\n> Quoted text"
+    sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
+    assert sample.pieces == [authored]
+
+
+@pytest.mark.parametrize("ending", ["schrieb:", "Sam Beispiel schrieb\n<sam@example.test>:"])
+def test_wrapped_attribution_without_a_date_preserves_ambiguous_line(ending):
+    authored = "Danke.\n\nAlex"
+    text = f"{authored}\n{ending}\n> Quoted text"
     sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
     assert sample.pieces == [authored]
 

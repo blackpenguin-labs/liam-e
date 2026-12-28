@@ -33,8 +33,9 @@ _GERMAN_ADDRESS_LINE = r"(?![^\S\n]*>)[^\n@]*[^\s@]@\w[^\n]*\n"
 _GERMAN_WRAP_LINE = r"(?![^\S\n]*(?:>|$))[^\n]+\n"
 _GERMAN_REPLY_END = r"(?![^\S\n]*>)[ \t]*(?:[^\n:]+ )?schrieb[ \t]*:"
 _BEFORE_QUOTE = r"(?=[^\S\n]*\n\s*>)"
-_GERMAN_WRAPPED_END = (
-    r"(?![^\S\n]*>)(?:[^\n:]*\bschrieb\b[^\n:]*@\w[^\n:]*|[^\n:]*@\w[^\n:]*\bschrieb)[ \t]*:"
+_GERMAN_DATE_LINE = (
+    r"[ \t]*(?:(?:Montag|Dienstag|Mittwoch|Donnerstag|Freitag|Samstag|Sonntag)(?=[ \t]*(?:,|\n))|"
+    r"\d{1,2}\.\d{1,2}\.\d{2,4}\b)[^\n]*\n"
 )
 _GERMAN_ADDRESS = r"<[^\s<>@]+@\w[^\s<>]*>"
 _GERMAN_NAME_ADDRESS_END = rf"(?![^\S\n]*>)[^\n:]+ schrieb[ \t]*\n[ \t]*{_GERMAN_ADDRESS}[ \t]*:"
@@ -52,14 +53,13 @@ _REPLY_HEADER = re.compile(
     # continuation of the sender line even without a paragraph break.
     rf"^{_GERMAN_WRAP_LINE}[ \t]*{_GERMAN_ADDRESS}[ \t]*\n"
     rf"[ \t]*schrieb[ \t]*:{_BEFORE_QUOTE}|"
-    # Require a paragraph boundary for ambiguous three-line wraps. A middle
-    # line with an address can already start a complete two-line attribution.
-    rf"^(?:\A|[ \t]*\n){_GERMAN_WRAP_LINE}"
+    # Extend a partial ending only with date evidence at a paragraph boundary.
+    # A complete one-line attribution can immediately follow an authored signature.
+    rf"^(?:\A|[ \t]*\n){_GERMAN_DATE_LINE}"
     rf"(?:{_GERMAN_NAME_ADDRESS_END}|"
     rf"(?!{_GERMAN_ADDRESS_LINE}){_GERMAN_WRAP_LINE}"
-    rf"(?:{_GERMAN_WRAPPED_END}|[ \t]*schrieb[ \t]*:)){_BEFORE_QUOTE}|"
+    rf"[ \t]*schrieb[ \t]*:){_BEFORE_QUOTE}|"
     rf"^{_GERMAN_NAME_ADDRESS_END}{_BEFORE_QUOTE}|"
-    rf"^{_GERMAN_WRAP_LINE}[ \t]*{_GERMAN_ADDRESS}[ \t]+schrieb[ \t]*:{_BEFORE_QUOTE}|"
     # Skip an unquoted wrap as a unit so its last line cannot match as a standalone header.
     rf"^(?:{_GERMAN_ADDRESS_LINE}(?:{_GERMAN_WRAP_LINE})??|[ \t]*Am [^\n]*\n(?:{_GERMAN_WRAP_LINE})??)"
     rf"{_GERMAN_REPLY_END}(?:{_BEFORE_QUOTE}|(?P<unquoted_wrap>[ \t]*$))|"
