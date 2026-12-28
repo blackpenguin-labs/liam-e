@@ -81,6 +81,16 @@ request, bound in a query or stored:
   by a usable id, a missing one included, gives no members), and the message id of a member in a
   thread answer (`_indexed_message`).
 
+Two entries are skipped without marking the page, as they were before this rule
+(`sync_types.absent_id`: the message id is missing, null or empty, so the entry names no mail): a
+Gmail history entry (`sync_gmail._names_no_message`) and a Studio thread member, in a listing or
+in a thread answer (`sync_connector._no_member_id`). The poll stays complete and the scan position
+advances. The valid members beside a skipped one keep the labels the listing gave them, the member
+list still counts as partial, so nothing is inferred from its size, and a thread answer with such
+a member is read again later as a deferred thread. A message id that is stated but cannot be used,
+and every other entry above (a thread id, a line of the Gmail rebuild listing, the full message
+answer), keeps the page incomplete.
+
 One rule applies to the page such an entry was on (`SyncChanges.incomplete`, applied in
 `sync._sync_account` and `sync._apply_page`). The left-out entry may have named any stored mail,
 so the page only adds or updates the mail it could use (`SyncChanges.keep_additions`): it

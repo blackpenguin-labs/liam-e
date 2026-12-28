@@ -161,6 +161,15 @@ def usable_id(value: object) -> bool:
     return isinstance(value, str) and bool(value) and not _UNSTORABLE.search(value)
 
 
+def absent_id(value: object) -> bool:
+    """Whether an entry states no message ID at all: the field is missing, null or empty.
+
+    Such an entry names no mail. It is skipped without marking the poll incomplete, as before
+    `usable_id` existed: nothing can be asked, stored or inferred for it. An ID that is stated but
+    cannot be used (no text, or text the database refuses) is not absent."""
+    return value is None or (isinstance(value, str) and not value)
+
+
 def storable(row: dict[str, Any]) -> dict[str, Any]:
     """The parsed mail as the index can hold it. Every provider parser returns its row through this:
     mail is untrusted input, and the database refuses a row it cannot hold.

@@ -13,7 +13,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
 from api.mail import providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,8 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                         continue
                     for kind in ("messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"):
                         for entry in event.get(kind) or []:
+                            if _names_no_message(entry):
+                                continue
                             if _usable(uid := _field(entry, "message", "id"), poll):
                                 ids.add(uid)
                                 if kind == "messagesDeleted":
@@ -111,13 +113,23 @@ def _field(entry: object, *path: str) -> object:
     return entry
 
 
+def _names_no_message(entry: object) -> bool:
+    """Whether a history entry is an object that states no message ID (`absent_id`): no message,
+    or a message whose ID is missing, null or empty. It is skipped and the poll stays complete."""
+    if not isinstance(entry, dict):
+        return False
+    message = entry.get("message", {})
+    return isinstance(message, dict) and absent_id(message.get("id"))
+
+
 def _usable(uid: object, poll: PollFlag) -> bool:
     """Whether the message ID of an entry (of a history page, of the inbox listing, or the full
     message answer) can be put into a request and bound in a query (`usable_id`).
 
     An entry without such an ID (missing, empty, no text, or text the database refuses) is left
     out here, before the ID is asked for, looked up or taken for a deletion, and makes the poll
-    incomplete (`PollFlag`)."""
+    incomplete (`PollFlag`). The one exception is a history entry that states no message ID
+    (`_names_no_message`), which is skipped before it gets here."""
     if usable_id(uid):
         return True
     poll.left_out()

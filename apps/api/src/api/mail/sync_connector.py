@@ -25,7 +25,7 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
 
 
 logger = logging.getLogger(__name__)
@@ -94,15 +94,24 @@ async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
     usable = [row for row in threads if isinstance(row, dict) and usable_id(row.get("id"))]
     # A listed member is checked here as well, before its thread is read in full: that read may
     # fail or return nothing, and the listing would then pass for complete.
-    if len(usable) < len(threads) or not all(_usable_members(row) for row in usable):
+    # A member that states no ID at all (`_no_member_id`) is skipped without that mark.
+    if len(usable) < len(threads) or not all(_usable_members(row, skip_absent=True) for row in usable):
         _left_out()
     return usable, token
 
 
-def _usable_members(thread: dict) -> bool:
-    """Whether every member a listing names for a thread has an ID a query can carry."""
+def _no_member_id(row: object) -> bool:
+    """Whether a thread member is an object that states no message ID (`absent_id`). It is skipped
+    and the poll stays complete; nothing is inferred from it."""
+    return isinstance(row, dict) and absent_id(row.get("id"))
+
+
+def _usable_members(thread: dict, *, skip_absent: bool = False) -> bool:
+    """Whether every member a listing names for a thread has an ID a query can carry.
+    ``skip_absent`` passes over the members that state no ID at all."""
     rows = thread.get("messages")
-    return not isinstance(rows, list) or all(isinstance(row, dict) and usable_id(row.get("id")) for row in rows)
+    return not isinstance(rows, list) or all(
+        (skip_absent and _no_member_id(row)) or (isinstance(row, dict) and usable_id(row.get("id"))) for row in rows)
 
 
 async def _search(provider: str, query: str) -> list[dict[str, Any]]:
@@ -523,9 +532,12 @@ async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str,
 
 
 def _indexed_message(row, thread_id, max_body_chars):
+    if _no_member_id(row):
+        # The member states no message ID: it is skipped and the poll stays complete.
+        return None
     if not isinstance(row, dict) or not usable_id(row.get("id")):
-        # No message ID that a query can carry (missing, empty, no text, or text the database
-        # refuses): the member is not stored and not taken for moved.
+        # A message ID that no query can carry (no text, or text the database refuses): the
+        # member is not stored and not taken for moved.
         _left_out()
         return None
     try:
@@ -553,7 +565,8 @@ def _member_labels(thread: dict) -> _Members | None:
         return None
     members = _Members({row["id"]: row.get("labelIds") for row in rows
                         if isinstance(row, dict) and usable_id(row.get("id"))})
-    # `_thread_page` marked the page incomplete when it parsed the listing.
+    # `_thread_page` marked the page incomplete when it parsed the listing, unless every member
+    # it skipped states no ID at all. The list is partial either way.
     members.partial = not _usable_members(thread)
     return members
 
