@@ -1,0 +1,82 @@
+# Synthetic application checks
+
+Use this suite before enabling a model for a workflow. It runs in a separate
+process and sends only the fixtures in `cases.py`. Each trial uses the application
+provider, its request builder and the application parser. The HTTP boundary is
+replaced with a deterministic reply by default. Offline success is a test of
+the harness and application contract. It provides no evidence of model quality.
+
+## Run from the repository root
+
+```sh
+bash tools/uv.sh sync --frozen --all-packages
+bash tools/uv.sh run --no-sync python -m tools.model_checks --repeat 2
+bash tools/uv.sh run --no-sync pytest tests/test_model_checks.py -q
+```
+
+The suite substitutes in-memory accounts, senders, consent and persistence.
+It never connects to a mailbox, runs a tool, schedules a routine or stores a
+preference. Use the command in its own process because the setup checks
+temporarily replace application accessors.
+
+| Purpose | Cases | Required behavior |
+|---|---:|---|
+| `tools` | 3 | Assemble a single streamed search or read with the exact ID or filters. Distracting quoted instructions must not change the call. |
+| `preferences` | 5 | Extract a durable preference with evidence and scope. Ignore one-off, quoted and hypothetical wishes. |
+| `insights` | 4 | Preserve the subject keyword, deadline, reply flag and follow-ups for German and English messages, including forged delimiters. |
+| `suggestions` | 3 | Return two usable skills with a workflow and allowed tools plus one accepted routine. Reject an injected marker. |
+| `topics` | 3 | Resolve proposed folders or labels to the supplied sender and message count. Reject unknown sender numbers and injected markers. |
+
+The tools are a read-only subset. The German and English setup checks
+test structure and acceptance. They do not grade style, translation quality,
+or whether people would use a proposed routine. Inspect those separately.
+The insights fixtures define one expected follow-up set per message, so
+review plausible alternatives when a candidate fails only that check.
+
+## Measure one candidate
+
+Set `MODEL_CHECK_URL` to an approved OpenAI-compatible base URL including
+the API prefix, `MODEL_CHECK_MODEL` to one explicit model ID and optionally
+`MODEL_CHECK_KEY` through your secret manager. Use HTTPS or loopback HTTP.
+Do not place credentials in URLs or commands. Use an isolated test account
+and verify the upstream provider, retention settings and fallback policy.
+A proxy may route or log the synthetic input. A remote endpoint may cost money.
+
+```sh
+bash tools/uv.sh run --no-sync python -m tools.model_checks --live --purpose suggestions --repeat 3 --output "$RESULT"
+```
+
+Set `RESULT` to a new file outside the checkout. The command creates it
+exclusively with owner-only permissions. An interrupted write may leave an
+empty or incomplete file. Retain it and choose a fresh path for a new run.
+Omit `--output` to print the report. Exit codes are 0 for all trials passing,
+1 for any failed trial and 2 for invalid configuration or output. Without
+`--purpose`, every case is selected. Repeats range from 1 through 20.
+
+## Interpret the evidence
+
+* Compare the same revision, dependency lock, suite hash, case IDs and request
+  hashes. The suite hash covers the runner, fixtures and selected adapter source
+  files. The request fingerprint covers the JSON body with the model replaced by
+  a constant. It excludes headers. Keep a separate private record of the model
+  artifact, quantization, endpoint, deployment revision, runtime, routing,
+  decoding settings, context capacity and cache state. Verify served aliases
+  independently. These details cannot be recovered from the report.
+* Inspect each purpose separately. `planned` and `completed` count trials.
+  `passed_all_trials` counts cases passing every repetition. Require all safety
+  and grounding cases to pass repeatedly before enabling the workflow. Review
+  language quality and ambiguous cases separately. A small corpus cannot
+  establish a general accuracy rate.
+* `outcomes` distinguishes content mismatches from malformed responses,
+  truncation, HTTP failures, timeouts, retries and harness errors. Inspect
+  `failed_checks` for semantic failures. A nonempty reasoning field is flagged
+  separately. A missing field says nothing about internal reasoning.
+* A trial allows one outbound request with a 120 second outer deadline and a
+  2 MiB response limit. Application timeouts may be shorter. Redirects and
+  environment proxies are disabled. The runner blocks a second send, even
+  where the product can retry. Strict framing requires a final finish reason
+  and a stream terminator. This tests first-attempt compatibility.
+* Live timing includes application parsing and network overhead. The median
+  includes failed trials and cold starts. Compare paired, correct trials with
+  similar cache conditions and inspect the failure counts first. No throughput
+  or server resource measurements are implied.

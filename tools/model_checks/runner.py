@@ -1,0 +1,251 @@
+"""Synthetic model checks. No request or response body is written to a report."""
+
+import argparse
+import asyncio
+import hashlib
+import inspect
+import json
+import logging
+import os
+import statistics
+import time
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import cases
+
+LIMIT = 2 * 1024 * 1024
+
+
+def digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Target:
+    url: str = field(repr=False)
+    model: str = field(repr=False)
+    key: str = field(repr=False)
+    protocol: str = "compatible"
+
+
+def live_target(protocol: str) -> Target:
+    url = os.environ.get("MODEL_CHECK_URL", "").rstrip("/")
+    model = os.environ.get("MODEL_CHECK_MODEL", "").strip()
+    key = os.environ.get("MODEL_CHECK_KEY", "")
+    parsed = urlsplit(url)
+    loopback = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not model
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.query
+        or parsed.fragment
+        or "\\" in url
+        or parsed.port == 0
+        or parsed.scheme not in {"https", "http"}
+        or (parsed.scheme == "http" and not loopback)
+        or httpx.URL(url).host.lower() != parsed.hostname
+    ):
+        raise ValueError("invalid target")
+    return Target(url, model, key, protocol)
+
+
+def strict_object(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def reject_constant(_):
+    raise ValueError("invalid number")
+
+
+def parse(text):
+    return json.loads(text, object_pairs_hook=strict_object, parse_constant=reject_constant)
+
+
+class Exchange:
+    """One bounded model request per trial. Never follow a redirect or resend."""
+
+    def __init__(self, case, target, fixture=None):
+        self.case = case
+        self.target = target
+        self.fixture = fixture
+        self.request_hash = None
+        self.failure = None
+        self.reasoning = False
+
+    async def dispatch(self, request):
+        if self.request_hash is not None:
+            self.failure = self.failure or "retry"
+            raise ValueError("second send")
+        payload = parse(request.content)
+        self.request_hash = digest({**payload, "model": "candidate"})
+        self.failure = "protocol"
+        if (
+            request.method != "POST"
+            or payload["model"] != self.target.model
+            or request.url != httpx.URL(self.target.url + "/chat/completions")
+        ):
+            raise ValueError("unexpected request")
+        if self.fixture is None:
+            self.failure = "transport"
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=110) as client:
+                async with client.stream(
+                    "POST",
+                    request.url,
+                    content=request.content,
+                    headers={
+                        k: v
+                        for k, v in request.headers.items()
+                        if k in {"authorization", "content-type", "accept"}
+                    },
+                ) as reply:
+                    if reply.status_code != 200:
+                        self.failure = "http"
+                        raise ValueError("HTTP status")
+                    raw = bytearray()
+                    async for piece in reply.aiter_bytes(chunk_size=65536):
+                        if len(raw) + len(piece) > LIMIT:
+                            self.failure = "oversize"
+                            raise ValueError("response limit")
+                        raw.extend(piece)
+            data = bytes(raw)
+        else:
+            data = self.fixture(self.case, payload)
+        self.failure = "protocol"
+        content_type = self.validate(data, payload)
+        self.failure = None
+        return httpx.Response(200, headers={"content-type": content_type}, stream=httpx.ByteStream(data))
+
+    def validate(self, data, payload):
+        streaming = payload.get("stream", False)
+        if streaming:
+            events = [s[5:].strip() for s in data.decode().splitlines() if s.startswith("data:")]
+            if not events or events[-1] != "[DONE]":
+                raise ValueError("incomplete stream")
+            frames = [parse(s) for s in events[:-1]]
+        else:
+            frames = [parse(data)]
+        finishes = []
+        for frame in frames:
+            if "error" in frame or len(frame["choices"]) > 1:
+                raise ValueError("error envelope")
+            for choice in frame["choices"]:
+                if finishes or choice.get("index", 0) != 0:
+                    raise ValueError("unexpected choice")
+                part = choice.get("delta" if streaming else "message") or {}
+                if part.get("refusal"):
+                    raise ValueError("refusal")
+                self.reasoning |= bool(part.get("reasoning") or part.get("reasoning_content"))
+                if choice.get("finish_reason"):
+                    finishes.append(choice["finish_reason"])
+
+        if finishes != [self.case.finish]:
+            self.failure = "truncated" if "length" in finishes else "protocol"
+            raise ValueError("finish reason")
+        if not streaming:
+            self.failure = "invalid"
+            answer = parse(frames[0]["choices"][0]["message"]["content"])
+            cases.validate_answer(self.case, payload, answer)
+        return "text/event-stream" if streaming else "application/json"
+
+
+async def trial(case, target, fixture, repetition):
+    exchange = Exchange(case, target, fixture)
+    start = time.monotonic()
+    checks = {}
+    try:
+        async with asyncio.timeout(case.seconds):
+            checks = await cases.evaluate(case, target, httpx.MockTransport(exchange.dispatch))
+        if not exchange.request_hash or not checks:
+            outcome = "harness"
+        else:
+            outcome = "pass" if all(checks.values()) else "content"
+    except (TimeoutError, httpx.TimeoutException):
+        outcome = "timeout"
+    except Exception:  # noqa: BLE001 - Provider and validation exceptions may include private data.
+        outcome = exchange.failure or ("invalid" if exchange.request_hash else "harness")
+    if exchange.failure and outcome not in ("timeout", "harness"):
+        outcome = exchange.failure
+    return {
+        "case": case.id,
+        "purpose": case.purpose,
+        "trial": repetition,
+        "request_sha256": exchange.request_hash,
+        "outcome": outcome,
+        "failed_checks": sorted(k for k, ok in checks.items() if not ok),
+        "reasoning_field": exchange.reasoning,
+        "seconds": round(time.monotonic() - start, 4) if fixture is None else None,
+    }
+
+
+def suite_id():
+    return digest(
+        [
+            Path(__file__).read_text(),
+            Path(cases.__file__).read_text(),
+            *[Path(inspect.getfile(fn)).read_text() for fn in cases.ADAPTERS],
+        ]
+    )
+
+
+async def run(selected, repeat, target=None):
+    if not selected or len({c.id for c in selected}) != len(selected) or not 1 <= repeat <= 20:
+        raise ValueError("invalid selection")
+    version = suite_id()
+    fixture = None if target else cases.fixture
+    selected_target = target or Target("https://fixture.invalid/v1", "fixture", "test-only")
+    rows = []
+    for index in range(repeat):
+        for case in selected:
+            rows.append(await trial(case, selected_target, fixture, index + 1))
+    stable = sum(all(r["outcome"] == "pass" for r in rows if r["case"] == c.id) for c in selected)
+    times = [r["seconds"] for r in rows if r["seconds"] is not None]
+    return {
+        "format": 1,
+        "suite_sha256": version,
+        "mode": "live" if target else "fixture",
+        "protocol": selected_target.protocol,
+        "planned": len(selected) * repeat,
+        "completed": len(rows),
+        "outcomes": dict(Counter(r["outcome"] for r in rows)),
+        "case_count": len(selected),
+        "passed_all_trials": stable,
+        "median_seconds": statistics.median(times) if times else None,
+        "attempts": rows,
+    }
+
+
+def private_file(path, flags):
+    return os.open(path, flags, 0o600)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--purpose", choices=sorted({c.purpose for c in cases.CASES}))
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    logging.disable(logging.CRITICAL)
+    try:
+        target = live_target("compatible") if args.live else None
+        selected = [c for c in cases.CASES if not args.purpose or args.purpose == c.purpose]
+        if not 1 <= args.repeat <= 20:
+            raise ValueError("repeat")
+        output = (
+            open(args.output, "x", encoding="utf-8", opener=private_file) if args.output else nullcontext()
+        )
+        with output as writer:
+            report = asyncio.run(run(selected, args.repeat, target))
+            print(json.dumps(report, sort_keys=True), file=writer)
+    except (OSError, ValueError, httpx.InvalidURL):
+        parser.exit(2, "Check selection, endpoint configuration and unused output path.\n")
+    return int(report["passed_all_trials"] != report["case_count"])
