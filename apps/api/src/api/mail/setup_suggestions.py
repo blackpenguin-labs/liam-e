@@ -10,8 +10,10 @@ returns the surviving drafts for the owner to read, edit and explicitly create.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from datetime import datetime, timedelta
 import json
+import logging
 import re
 from zoneinfo import ZoneInfo
 
@@ -36,6 +38,8 @@ MAX_SUBJECTS = 12
 SUBJECT_MAX_CHARS = 120
 TIMEOUT_SECONDS = 30
 MAX_OUTPUT_TOKENS = 2200
+
+logger = logging.getLogger(__name__)
 
 # Bounded intervening words within the same sentence, allowing every whitespace character and
 # intra-clause punctuation (disjoint character classes avoid backtracking).
@@ -238,6 +242,10 @@ class SetupSuggestions(BaseModel):
     routines: list[SetupRoutineSuggestion]
 
 
+class InvalidSuggestionShape(ValueError):
+    """The model content is not a JSON object with lists of suggestions."""
+
+
 class _RawRoutine(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=routine_service.MAX_NAME)
@@ -381,21 +389,27 @@ def _parse_suggestions(
     existing_skill_slugs: set[str],
     existing_routine_names: set[str],
 ) -> SetupSuggestions:
-    parsed = json.loads(content)
+    try:
+        parsed = json.loads(content)
+    except TypeError:
+        raise InvalidSuggestionShape from None
     if not isinstance(parsed, dict):
-        raise ValueError("expected JSON object")
+        raise InvalidSuggestionShape
     raw_skills = parsed.get("skills", [])
     raw_routines = parsed.get("routines", [])
     if not isinstance(raw_skills, list) or not isinstance(raw_routines, list):
-        raise ValueError("skills and routines must be lists")
+        raise InvalidSuggestionShape
 
     seen_skill_names = set(existing_skill_names)
     seen_skill_slugs = set(existing_skill_slugs)
     skills: list[SetupSkillSuggestion] = []
-    for item in raw_skills:
+    dropped_skills: Counter[str] = Counter()
+    for index, item in enumerate(raw_skills):
         if len(skills) >= MAX_SKILLS:
+            dropped_skills["limit"] = len(raw_skills) - index
             break
         if not isinstance(item, dict):
+            dropped_skills["invalid_payload"] += 1
             continue
         try:
             draft = SkillDraft.model_validate(item)
@@ -409,12 +423,15 @@ def _parse_suggestions(
                 authoring=True,
             )
         except (ValidationError, SkillError, ValueError, TypeError):
+            dropped_skills["invalid_payload"] += 1
             continue
         slug_key = data["slug"].casefold()
         name_key = _name_key(data["name"])
         if slug_key in seen_skill_slugs or name_key in seen_skill_names:
+            dropped_skills["duplicate"] += 1
             continue
         if _skill_skips_confirmation(data):
+            dropped_skills["confirmation_bypass"] += 1
             continue
         seen_skill_slugs.add(slug_key)
         seen_skill_names.add(name_key)
@@ -429,30 +446,39 @@ def _parse_suggestions(
 
     seen_routine_names = set(existing_routine_names)
     routines: list[SetupRoutineSuggestion] = []
-    for item in raw_routines:
+    dropped_routines: Counter[str] = Counter()
+    for index, item in enumerate(raw_routines):
         if len(routines) >= MAX_ROUTINES:
+            dropped_routines["limit"] = len(raw_routines) - index
             break
         if not isinstance(item, dict):
+            dropped_routines["invalid_payload"] += 1
             continue
         try:
             raw = _RawRoutine.model_validate(item)
         except (ValidationError, ValueError, TypeError):
+            dropped_routines["invalid_payload"] += 1
             continue
         name = " ".join(raw.name.split())
         prompt = raw.prompt.strip()
         if not name or not prompt:
+            dropped_routines["invalid_payload"] += 1
             continue
         name_key = _name_key(name)
         if name_key in seen_routine_names:
+            dropped_routines["duplicate"] += 1
             continue
         if _routine_skips_confirmation(name, prompt):
+            dropped_routines["confirmation_bypass"] += 1
             continue
         start_local = _resolve_start_local(raw, timezone, now)
         if start_local is None:
+            dropped_routines["invalid_schedule"] += 1
             continue
         try:
             routine_schedule.parse(start_local, timezone, raw.rrule)
         except routine_schedule.ScheduleError:
+            dropped_routines["invalid_schedule"] += 1
             continue
         seen_routine_names.add(name_key)
         routines.append(SetupRoutineSuggestion(
@@ -463,7 +489,13 @@ def _parse_suggestions(
             rrule=raw.rrule,
         ))
 
-    return SetupSuggestions(skills=skills, routines=routines)
+    result = SetupSuggestions(skills=skills, routines=routines)
+    logger.info(
+        "Setup skills and routines analysis completed: "
+        "skills_returned=%d skills_dropped=%s routines_returned=%d routines_dropped=%s",
+        len(raw_skills), dict(dropped_skills), len(raw_routines), dict(dropped_routines),
+    )
+    return result
 
 
 async def _effective_locale(browser_hint: Locale | None) -> Locale:
