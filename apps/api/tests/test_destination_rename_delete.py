@@ -540,6 +540,9 @@ async def test_imap_non_empty_mailbox_delete_is_refused_unless_the_card_states_m
     row, ctx = await setup(fake_store, "imap", "imap_password")
     fake_store.messages["old"] = MailMessage(id="old", account_id=row.id, folder="PROVIDER:Voll", provider_uid="1")
     fake_store.messages["kept"] = MailMessage(id="kept", account_id=row.id, folder="INBOX", provider_uid="1")
+    for message_id in ("old", "kept"):
+        await fake_store.action_record(message_id=message_id, account_id=row.id, kind="move", previous_json="{}")
+        fake_store.insights[message_id] = object()
     outcome = await execute_tool("propose_provider_destination_delete",
                                  {"account_id": row.id, "name": "Voll", "reason": "Weg"}, ctx)
     assert json.loads(outcome.content)["error"] == "folder_not_empty"
@@ -553,6 +556,8 @@ async def test_imap_non_empty_mailbox_delete_is_refused_unless_the_card_states_m
     assert proposals.proposal_view(confirmed).result.failed[0].code == "folder_not_empty"
     assert server.deleted == []
     assert "old" in fake_store.messages
+    assert {action.message_id for action in fake_store.actions.values()} == {"old", "kept"}
+    assert set(fake_store.insights) == {"old", "kept"}
     # The card that states the mail is deleted may proceed.
     outcome = await execute_tool("propose_provider_destination_delete",
                                  {"account_id": row.id, "name": "Voll", "deletes_mail": True, "reason": "Weg"}, ctx)
@@ -560,6 +565,8 @@ async def test_imap_non_empty_mailbox_delete_is_refused_unless_the_card_states_m
     assert proposals.proposal_view(confirmed).result.done == 1
     assert server.deleted == ["Voll"] and "Voll" not in server.boxes
     assert set(fake_store.messages) == {"kept"}
+    assert {action.message_id for action in fake_store.actions.values()} == {"kept"}
+    assert set(fake_store.insights) == {"kept"}
     assert {folder.key for folder in await list_provider_folders(row.id)} == {"PROVIDER:Bestehend"}
     # An empty mailbox deletes without any statement.
     outcome = await execute_tool("propose_provider_destination_delete",
