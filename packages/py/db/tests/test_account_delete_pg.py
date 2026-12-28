@@ -447,11 +447,11 @@ def test_rule_job_continues_when_account_delete_removes_a_run(pg_db, monkeypatch
         else:
             dispatch = rules.dispatch_rule_run
 
-            async def dispatch_after_delete(run, *, recover):
+            async def dispatch_after_delete(run, **kwargs):
                 if run.rule_id == first.id:
                     assert run.status == "local_done"
                     await remove_account()
-                return await dispatch(run, recover=recover)
+                return await dispatch(run, **kwargs)
 
             monkeypatch.setattr(rules, "dispatch_rule_run", dispatch_after_delete)
 
