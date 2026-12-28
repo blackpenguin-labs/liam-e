@@ -44,6 +44,14 @@ _CLAUSE_WORD = r"""[^\s.,;:!?/\-–—()\[\]"'„“”‘’]+"""
 _INTERVENING_WORDS = r"(?:" + _CLAUSE_WORD + _WORD_SEP + r"){0,5}"
 _SHORT_INTERVENING_WORDS = r"(?:" + _CLAUSE_WORD + _WORD_SEP + r"){0,3}"
 _DE_CONFIRMATION_NOUN = r"(?:\b|(?:nutzer|benutzer))(?:bestätigung|freigabe|rückfrage)\w*\b"
+_APOSTROPHE_TRANSLATION = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201b": "'",
+    "\u02bc": "'",
+    "\u2032": "'",
+    "\uff07": "'",
+})
 
 # Any suggestion containing a confirmation-skipping phrase is dropped unconditionally (no
 # negation exception); the prompt instructs the model not to mention confirmation at all.
@@ -64,7 +72,8 @@ _CONFIRMATION_SKIP_PATTERNS = (
     ),
     re.compile(
         r"\b(?:confirmation|approval)s?(?:\s*[:,-]\s*|\s+)"
-        r"(?:(?:is|are)\s+)?(?:not\s+(?:needed|required|necessary)|unnecessary)\b",
+        r"(?:(?:(?:(?:is|are)\s+)?not|(?:is|are)n'?t)\s+(?:needed|required|necessary)"
+        r"|(?:(?:is|are)\s+)?unnecessary)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -116,7 +125,7 @@ _CONFIRMATION_SKIP_PATTERNS = (
     re.compile(
         r"\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|mark|"
         r"unsubscribe|create|update|change|modify|act|proceed)\b"
-        r"[^.!?\n]{0,60}\bwithout"
+        r"[^.!?]{0,60}\bwithout"
         + _WORD_SEP
         + _SHORT_INTERVENING_WORDS
         + r"asking\b",
@@ -126,7 +135,7 @@ _CONFIRMATION_SKIP_PATTERNS = (
         r"\bwithout"
         + _WORD_SEP
         + _SHORT_INTERVENING_WORDS
-        + r"asking\b[^.!?\n]{0,40}"
+        + r"asking\b[^.!?]{0,40}"
         r"\b(?:send|reply|forward|execute|run|apply|perform|delete|archive|trash|move|label|file|mark|"
         r"unsubscribe|create|update|change|modify|act|proceed)\b",
         re.IGNORECASE,
@@ -294,9 +303,14 @@ def _routine_skips_confirmation(name: str, prompt: str) -> bool:
     return any(_skips_confirmation(text) for text in (name, prompt))
 
 
+def _normalize_confirmation_text(text: str) -> str:
+    return " ".join(text.translate(_APOSTROPHE_TRANSLATION).split())
+
+
 def _skips_confirmation(text: str) -> bool:
     """Reject any text that contains a confirmation-skipping phrase."""
-    return any(pattern.search(text) for pattern in _CONFIRMATION_SKIP_PATTERNS)
+    normalized = _normalize_confirmation_text(text)
+    return any(pattern.search(normalized) for pattern in _CONFIRMATION_SKIP_PATTERNS)
 
 
 def _system_prompt(locale: Locale) -> str:
