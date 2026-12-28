@@ -270,6 +270,40 @@ revoke the grant of the whole OAuth client and Gmail would stop too; to end it t
 app under "Third-party apps" in your Google account (this also ends its Gmail access). Changes to events still need your confirmation in the calendar or on a proposal card.
 Without the client settings the option stays hidden.
 
+## 6. Connect Google Tasks (optional)
+
+Google Tasks has its own OAuth settings and its own grant, separate from mail and calendar. You can
+use the same Google OAuth client as for Gmail or a second one. In the Google Cloud project of that
+client:
+
+1. Enable the Google Tasks API.
+2. Add the scope `https://www.googleapis.com/auth/tasks` to the consent screen.
+3. Add the redirect URI `https://<LIAM_DOMAIN>/api/v1/google-tasks/callback`.
+
+Store the client secret and a new encryption key for the Tasks tokens as files:
+
+```bash
+cd deploy/selfhost
+IFS= read -rsp 'Google Tasks client secret: ' tasks_secret &&
+  printf '%s' "$tasks_secret" > secrets/optional/google_tasks_oauth_client_secret
+printf '\n'
+unset tasks_secret
+python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode(), end="")' \
+  > secrets/optional/google_tasks_token_encryption_key
+chmod 0444 secrets/optional/google_tasks_*
+```
+
+Then set in `deploy/selfhost/.env` and start the stack again:
+
+- `GOOGLE_TASKS_OAUTH_CLIENT_ID` is the client's ID.
+- `GOOGLE_TASKS_OAUTH_CLIENT_SECRET_FILE=/run/secrets/optional/google_tasks_oauth_client_secret`
+- `GOOGLE_TASKS_TOKEN_ENCRYPTION_KEY_FILE=/run/secrets/optional/google_tasks_token_encryption_key`
+
+Connect under „Einstellungen → Aufgaben“ and choose the lists. Back up the key with the other
+secrets: without it you have to connect again. Disconnecting removes the local grant and the cached
+lists only; to revoke it at Google, remove the app's access in your Google account. This path has not
+been tested live against Google with a self-hosted installation.
+
 ## What is different from Studio
 
 - No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
