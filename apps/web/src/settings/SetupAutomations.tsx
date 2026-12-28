@@ -199,6 +199,7 @@ export function SetupAutomations({ accounts }: { accounts?: SetupAccount[] }) {
   const showResults = analysed && !analysis.isError
   const skippedSkills = analysis.data?.skipped_skills ?? 0
   const skippedRoutines = analysis.data?.skipped_routines ?? 0
+  const allSkipped = skippedSkills + skippedRoutines > 0 && skills.length === 0 && routines.length === 0
 
   const editSkill = (key: string, patch: Partial<Pick<SkillDraft, 'selected' | 'name' | 'slug' | 'description' | 'instructions'>>) =>
     setSkills(current => current.map(row => row.key === key ? { ...row, ...patch, outcome: 'selected' in patch ? row.outcome : undefined } : row))
@@ -234,6 +235,7 @@ export function SetupAutomations({ accounts }: { accounts?: SetupAccount[] }) {
       {analysis.isError && <Notice tone="danger">
         {errorCode(analysis.error) === 'mail_setup_suggestions_truncated' ? t.truncated : t.analysisError}
       </Notice>}
+      {showResults && allSkipped && <p role="status">{t.allSkipped}</p>}
       {showResults && skippedSkills > 0 && <p role="status">{t.skippedSkills(skippedSkills)}</p>}
       {showResults && !skippedSkills && skills.length === 0 && <p role="status">{t.noSkills}</p>}
       {showResults && skills.length > 0 && <>

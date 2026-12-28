@@ -423,7 +423,24 @@ test.each([['de', de], ['en', en]] as const)('reports truncation and filtered su
   await screen.findByText(t.skippedSkills(2))
   expect(screen.queryByText(t.truncated)).toBeNull()
   expect(screen.queryByText(t.noSkills)).toBeNull()
+  expect(screen.queryByText(t.allSkipped)).toBeNull()
   expect(screen.getByText(t.skippedRoutines(1))).toBeTruthy()
   expect(screen.getByRole<HTMLInputElement>('checkbox', { name: t.selectRoutine('Weekly newsletter summary') }).checked).toBe(false)
   expect(writes).toHaveLength(2)
+})
+
+test.each([['de', de], ['en', en]] as const)('offers a retry only when every suggestion was skipped (%s)', async (locale, texts) => {
+  const t = texts.mailSetupAutomations
+  const { writes } = open(locale, path => {
+    if (path !== automationsPath) throw new Error('Unexpected request')
+    return Response.json({ skills: [], routines: [], skipped_skills: 1, skipped_routines: 2 })
+  })
+  const button = await screen.findByRole('button', { name: t.analyse })
+  await waitFor(() => expect(button).toHaveProperty('disabled', false))
+  fireEvent.click(button)
+  await screen.findByText(t.allSkipped)
+  expect(screen.getByText(t.skippedSkills(1))).toBeTruthy()
+  expect(screen.getByText(t.skippedRoutines(2))).toBeTruthy()
+  expect(screen.getByRole('button', { name: t.analyse })).toHaveProperty('disabled', false)
+  expect(writes).toHaveLength(1)
 })
