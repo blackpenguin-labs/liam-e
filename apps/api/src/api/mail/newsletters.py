@@ -70,7 +70,7 @@ class MailtoTarget:
 @dataclass
 class UnsubscribeOutcome:
     sender_id: str
-    status: Literal['done', 'manual', 'failed']
+    status: Literal['done', 'manual', 'failed', 'unconfirmed']
     link: str | None = None
     error_code: str | None = None
 
@@ -511,6 +511,9 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
             status = await netguard.safe_https_post(proof.url, data=proof.post, max_redirects=0)
             if 200 <= status < 300:
                 outcome.status = 'done'
+            elif status == 408 or 500 <= status < 600:
+                # The sender's server may have processed the POST before returning this status.
+                outcome.status = 'unconfirmed'
             else:
                 outcome.error_code = 'unsubscribe_rejected'
         except netguard.BlockedAddressError:

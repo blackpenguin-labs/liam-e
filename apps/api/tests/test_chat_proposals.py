@@ -1095,14 +1095,19 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
     archive.assert_awaited_once_with("inbox", "archive")
 
 
-@pytest.mark.parametrize("error,code,receipt", [
+@pytest.mark.parametrize("reply,code,receipt", [
     (httpcore.ConnectError, "unsubscribe_unreachable", "failed"),
     (httpcore.ConnectTimeout, "unsubscribe_unreachable", "failed"),
     (httpcore.ReadTimeout, "interrupted", "pending"),
     (httpcore.RemoteProtocolError, "interrupted", "pending"),
+    (400, "unsubscribe_rejected", "failed"),
+    (408, "interrupted", "pending"),
+    (429, "unsubscribe_rejected", "failed"),
+    (500, "interrupted", "pending"),
+    (503, "interrupted", "pending"),
+    (599, "interrupted", "pending"),
 ])
-async def test_one_click_unsubscribe_records_pinned_transport_failure(
-        store, fake_store, monkeypatch, error, code, receipt):
+async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, monkeypatch, reply, code, receipt):
     newsletters = proposals.newsletters
     address = "weekly@example.org"
     sender_id = f"{store.id}|{address}"
@@ -1122,24 +1127,31 @@ async def test_one_click_unsubscribe_records_pinned_transport_failure(
     stream = AsyncMock(spec=httpcore.AsyncNetworkStream)
     stream.start_tls.return_value = stream
     stream.get_extra_info.return_value = None
-    stream.read.side_effect = error()
-    dial = AsyncMock(return_value=stream, side_effect=error() if receipt == "failed" else None)
+    dial = AsyncMock(return_value=stream)
+    if isinstance(reply, int):
+        stream.read.return_value = f"HTTP/1.1 {reply} Test\r\nContent-Length: 0\r\n\r\n".encode()
+    elif reply in (httpcore.ConnectError, httpcore.ConnectTimeout):
+        dial.side_effect = reply()
+    else:
+        stream.read.side_effect = reply()
     monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", dial)
 
     item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="",
                                   method="one_click", target=target, message_id=message.id)
     card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
     await proposals.confirm(card.id, selected_ids=[sender_id])
-    # A request that may have reached the server has an unknown outcome, which is not a failure.
-    assert card.proposal_status == ("partial" if receipt == "pending" else "failed")
-    problem = proposals.proposal_view(card).result.failed[0]
+    stored = await proposals.message_access.get_message(card.id)
+    assert stored.proposal_status == ("partial" if receipt == "pending" else "failed")
+    result = proposals.proposal_view(stored).result
+    assert result.done == 0 and not result.manual and not result.undo_action_ids
+    problem, = result.failed
     assert (problem.code, problem.outcome) == (code, "unconfirmed" if receipt == "pending" else None)
     attempt, = fake_store.attempts.values()
     assert attempt.outcome == receipt
-    if receipt == "pending":
-        stream.write.assert_awaited()
-    else:
+    if dial.side_effect:
         stream.write.assert_not_awaited()
+    else:
+        assert stream.write.await_args_list[0].args[0].startswith(b"POST /leave HTTP/1.1\r\n")
     archive.assert_not_awaited()
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(card.id, selected_ids=[sender_id])
