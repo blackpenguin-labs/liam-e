@@ -14,7 +14,7 @@ before you put real mail into it.
 
 | Service | Image | Role |
 | --- | --- | --- |
-| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; asks oauth2-proxy before every request, then routes `/api/*` to the API and everything else to the web app. |
+| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; checks browser sign-in through oauth2-proxy and passes the public MCP routes below directly to the API. |
 | `oauth2-proxy` | `quay.io/oauth2-proxy/oauth2-proxy` | OIDC client of your identity provider; handles `/oauth2/*` (sign-in, callback, sign-out). |
 | `api` | built from `deploy/docker/Dockerfile.api` (`api` target) | FastAPI with the mail worker, `DEPLOYMENT_PROFILE=selfhosted`. |
 | `web` | built from `deploy/docker/Dockerfile.web` (`runtime` target) | The web app; calls `/api` on its own origin. |
@@ -22,7 +22,7 @@ before you put real mail into it.
 | `migrate` | same as `api` | Runs `alembic upgrade heads` on every start and exits. |
 | `ollama` | `ollama/ollama` | Optional model server, only with `--profile ollama`. |
 
-The API trusts a request only when Caddy forwards it with the shared proxy secret and the OIDC
+The API trusts a browser identity only when Caddy forwards it with the shared proxy secret and the OIDC
 subject of the bound owner. Caddy removes any `X-Auth-Request-*` and `X-Liam-Proxy-Secret` header a
 client sends before it asks oauth2-proxy. The details are in
 [providers-and-operations.md](providers-and-operations.md#credentials-and-configuration) under
@@ -308,9 +308,40 @@ That revokes the grant of the whole OAuth client: if you reuse the Gmail client,
 Calendar access ends too. This path has not been tested live against Google with a self-hosted
 installation.
 
+## 7. Connect an MCP client (optional)
+
+In **Settings → Outside access**, turn on the switch and save the mail accounts you want to
+share. The initial selection is empty. Add `https://<LIAM_DOMAIN>/api/mcp` to your MCP client
+as a Streamable HTTP server with OAuth. Start sign-in there, sign in through your usual OIDC
+provider and check both the client name and the redirect host before allowing access. Only
+approve a sign-in you started. Claude Code uses a local callback with a changing port. A live
+sign-in with that client remains to be checked after release.
+
+Every connected client can list, search, count and read indexed inbox mail from the selected
+accounts. Changes to the selection apply to every client. The client and its model can keep
+what they read. Use a session without tools that can change or send data. In **Connected MCP
+clients**, revoke access for one client to remove its registration. Turning off outside access
+disconnects all clients. Turning it back on requires fresh consent.
+
+If you replace Caddy, preserve the public host and pass only the following paths directly to
+the API without OIDC, cookies, proxy secret or identity headers. Preserve the Bearer header
+for the MCP transport.
+
+- `/api/mcp`
+- `/.well-known/oauth-protected-resource/api/mcp`
+- `/.well-known/oauth-authorization-server`
+- `/api/oauth/register`
+- `/api/oauth/token`
+
+Keep `/api/oauth/authorize`, `/mcp-consent`, the settings and every other app route behind
+sign-in. Preserve the authorization GET query across login. Restrict consent to the configured
+origin, block framing and keep query strings, headers, bodies and redirect locations out of logs.
+Only liam-e issues MCP tokens. The proxy login identifies the owner. See the [protocol and
+token lifetimes](mcp.md#self-hosted-oauth).
+
 ## What is different from Studio
 
-- No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
+- No Studio connectors, no agent read facade (`/api/agent-read` stays closed), no log
   export unless you set `TELEMETRY_ENABLED=true`. Without a `TELEMETRY_ENDPOINT` of your own the
   export then goes to Mistral's public endpoint, where it stays idle without a `MISTRAL_API_KEY`.
   With the key set it travels as the bearer, and only to the API origin that `MISTRAL_BASE_URL`
@@ -386,6 +417,6 @@ again before using dictation or read-aloud.
 
 `bash tools/selfhost_smoke.sh` starts an isolated Compose project with temporary synthetic secrets
 and mock OIDC and chat servers. It checks the published ports, deep-link sign-in, owner-only API
-access, a chat turn and proxy log filtering. It uses Docker Compose, curl, jq and Python 3. CI runs
+access, the public MCP routes, a chat turn and proxy log filtering. It uses Docker Compose, curl, jq and Python 3. CI runs
 it on ready pull requests. Real identity providers, public certificates and mail sync are outside
 this test.

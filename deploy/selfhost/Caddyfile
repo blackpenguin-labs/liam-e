@@ -1,5 +1,5 @@
 # Caddy in front of the self-hosted stack (compose.selfhost.yaml). Every request except the
-# sign-in routes is first checked by oauth2-proxy; the API trusts the signed-in subject only
+# sign-in and public MCP protocol routes is first checked by oauth2-proxy; the API trusts the signed-in subject only
 # together with the shared proxy secret, which Caddy alone adds. Guide: docs/self-hosting.md.
 
 {
@@ -18,6 +18,7 @@
 				request>headers>X-Auth-Request-User delete
 				request>headers>X-Forwarded-Uri delete
 				request>headers>Referer delete
+				resp_headers>Location delete
 			}
 		}
 	}
@@ -32,6 +33,14 @@
 	request_header -X-Auth-Request-Access-Token
 	request_header -X-Liam-Proxy-Secret
 
+	# Public protocol endpoints never receive an owner assertion or the shared secret.
+	@publicMcp path /api/mcp /.well-known/oauth-protected-resource/api/mcp /.well-known/oauth-authorization-server /api/oauth/token /api/oauth/register
+	handle @publicMcp {
+		reverse_proxy api:3000 {
+			header_up -Cookie
+		}
+	}
+
 	# Sign-in, callback and sign-out go to oauth2-proxy without a check.
 	handle /oauth2/* {
 		reverse_proxy oauth2-proxy:4180 {
@@ -41,6 +50,14 @@
 	}
 
 	handle {
+		# Preserve the authorization request across OIDC. Only this fixed relative path
+		# needs its query. Credentials are exchanged by POST, never in the return URL.
+		vars returnTo {http.request.uri.path_escaped}
+		@consentStart {
+			method GET
+			path /api/oauth/authorize
+		}
+		vars @consentStart returnTo {http.request.uri_escaped}
 		forward_auth oauth2-proxy:4180 {
 			uri /oauth2/auth
 			header_up X-Real-IP {remote_host}
@@ -48,9 +65,7 @@
 			copy_headers X-Auth-Request-User
 			@unauthenticated status 401
 			handle_response @unauthenticated {
-				# A relative return path without the query: oauth2-proxy logs a rejected absolute
-				# rd with its query, and queries (mail search terms) must stay out of logs.
-				redir * /oauth2/sign_in?rd={http.request.uri.path_escaped}
+				redir * /oauth2/sign_in?rd={http.vars.returnTo}
 			}
 		}
 

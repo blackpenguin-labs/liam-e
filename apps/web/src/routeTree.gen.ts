@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as AudioDeviceTestRouteImport } from './routes/audio-device-test'
+import { Route as McpConsentRouteImport } from './routes/mcp-consent'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppAccountsRouteImport } from './routes/_app/accounts'
 import { Route as AppCalendarRouteImport } from './routes/_app/calendar'
@@ -59,6 +60,11 @@ const AppRoute = AppRouteImport.update({
 const AudioDeviceTestRoute = AudioDeviceTestRouteImport.update({
   id: '/audio-device-test',
   path: '/audio-device-test',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const McpConsentRoute = McpConsentRouteImport.update({
+  id: '/mcp-consent',
+  path: '/mcp-consent',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppIndexRoute = AppIndexRouteImport.update({
@@ -275,6 +281,7 @@ const AppSettingsTasksIndexRoute = AppSettingsTasksIndexRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/audio-device-test': typeof AudioDeviceTestRoute
+  '/mcp-consent': typeof McpConsentRoute
   '/accounts': typeof AppAccountsRoute
   '/calendar': typeof AppCalendarRouteWithChildren
   '/mail': typeof AppMailRouteWithChildren
@@ -317,6 +324,7 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/audio-device-test': typeof AudioDeviceTestRoute
+  '/mcp-consent': typeof McpConsentRoute
   '/accounts': typeof AppAccountsRoute
   '/notifications': typeof AppNotificationsRoute
   '/tasks': typeof AppTasksRouteWithChildren
@@ -358,6 +366,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_app': typeof AppRouteWithChildren
   '/audio-device-test': typeof AudioDeviceTestRoute
+  '/mcp-consent': typeof McpConsentRoute
   '/_app/accounts': typeof AppAccountsRoute
   '/_app/calendar': typeof AppCalendarRouteWithChildren
   '/_app/mail': typeof AppMailRouteWithChildren
@@ -404,6 +413,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/audio-device-test'
+    | '/mcp-consent'
     | '/accounts'
     | '/calendar'
     | '/mail'
@@ -446,6 +456,7 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/audio-device-test'
+    | '/mcp-consent'
     | '/accounts'
     | '/notifications'
     | '/tasks'
@@ -486,6 +497,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/_app'
     | '/audio-device-test'
+    | '/mcp-consent'
     | '/_app/accounts'
     | '/_app/calendar'
     | '/_app/mail'
@@ -531,6 +543,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   AppRoute: typeof AppRouteWithChildren
   AudioDeviceTestRoute: typeof AudioDeviceTestRoute
+  McpConsentRoute: typeof McpConsentRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -547,6 +560,13 @@ declare module '@tanstack/react-router' {
       path: '/audio-device-test'
       fullPath: '/audio-device-test'
       preLoaderRoute: typeof AudioDeviceTestRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mcp-consent': {
+      id: '/mcp-consent'
+      path: '/mcp-consent'
+      fullPath: '/mcp-consent'
+      preLoaderRoute: typeof McpConsentRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_app/': {
@@ -974,6 +994,7 @@ const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
 const rootRouteChildren: RootRouteChildren = {
   AppRoute: AppRouteWithChildren,
   AudioDeviceTestRoute: AudioDeviceTestRoute,
+  McpConsentRoute: McpConsentRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

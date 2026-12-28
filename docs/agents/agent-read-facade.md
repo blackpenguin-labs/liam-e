@@ -19,6 +19,15 @@ blocked until access is proven. The Uvicorn access log removes query strings for
 `/api/mcp`, OAuth callbacks and mail search alike), even if the log entry format changes; gateway and
 proxy logs must independently receive the same protection before release. The export is reproduced with `bunx nx run api:gen-agent-openapi`.
 
+## Self-hosted MCP
+
+Only the native transport uses `SelfhostMcpVerifier` with the configured `SELFHOST_OWNER`.
+The HTTP facade stays closed. Discovery and protocol endpoints are mounted outside OpenAPI
+only for the self-hosted profile. The proxy and owner checks protect consent. The registry
+locks the switch row before issuing or rotating credentials. Turning off invalidates pending
+requests and existing grants by revision. See [self-hosted OAuth](../mcp.md#self-hosted-oauth).
+Gateway behavior below applies to Studio.
+
 ## Agent access switch
 
 The owner's switch "Zugriff von außen" / "Outside access" (#197, table `agent_access`) is the

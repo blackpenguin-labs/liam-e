@@ -13,8 +13,8 @@ answer, turning on answers 503 ``caller_identity_unavailable`` like the caller g
 
 ``verifier_configured`` reports whether a real read-access verifier is installed; until then the
 read facade keeps answering 401 even with access on. ``owner_bound`` reports whether turning on
-can work at all. ``selfhosted`` reports the deployment profile so the page can say that outside
-access does not exist there instead of offering a switch. None exposes a binding value. Every answer is ``Cache-Control: no-store``.
+can work at all. ``selfhosted`` reports the deployment profile so the page can offer per-client revocation.
+None exposes a binding value. Every answer is ``Cache-Control: no-store``.
 """
 
 from datetime import datetime

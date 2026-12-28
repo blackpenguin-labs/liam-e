@@ -5714,6 +5714,29 @@
         "title": "ManualStep",
         "type": "object"
       },
+      "McpClientOut": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "redirect_host": {
+            "title": "Redirect Host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "name",
+          "redirect_host"
+        ],
+        "title": "McpClientOut",
+        "type": "object"
+      },
       "McpSettingsOut": {
         "properties": {
           "account_ids": {
@@ -8659,6 +8682,22 @@
           "revision"
         ],
         "title": "Revision",
+        "type": "object"
+      },
+      "RevokeClient": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Client Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "title": "RevokeClient",
         "type": "object"
       },
       "RoutineCommand": {
@@ -21130,6 +21169,106 @@
           }
         },
         "summary": "Update Mcp Settings"
+      }
+    },
+    "/api/v1/settings/mcp/clients": {
+      "get": {
+        "operationId": "mcp_clients_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/McpClientOut"
+                  },
+                  "title": "Response Mcp Clients List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Clients"
+      }
+    },
+    "/api/v1/settings/mcp/consent": {
+      "get": {
+        "operationId": "mcp_consent_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpClientOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Consent"
+      }
+    },
+    "/api/v1/settings/mcp/revoke": {
+      "post": {
+        "operationId": "mcp_client_revoke",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeClient"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Mcp Client Revoke",
+                  "type": "boolean"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Client"
       }
     },
     "/api/v1/settings/setup": {

@@ -3151,6 +3151,24 @@ export type ManualStep = {
 };
 
 /**
+ * McpClientOut
+ */
+export type McpClientOut = {
+    /**
+     * Client Id
+     */
+    client_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Redirect Host
+     */
+    redirect_host: string;
+};
+
+/**
  * McpSettingsOut
  */
 export type McpSettingsOut = {
@@ -4757,6 +4775,16 @@ export type Revision = {
      * Revision
      */
     revision: number;
+};
+
+/**
+ * RevokeClient
+ */
+export type RevokeClient = {
+    /**
+     * Client Id
+     */
+    client_id: string;
 };
 
 /**
@@ -12353,6 +12381,81 @@ export type McpSettingsUpdateResponses = {
 };
 
 export type McpSettingsUpdateResponse = McpSettingsUpdateResponses[keyof McpSettingsUpdateResponses];
+
+export type McpClientsListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/mcp/clients';
+};
+
+export type McpClientsListResponses = {
+    /**
+     * Response Mcp Clients List
+     *
+     * Successful Response
+     */
+    200: Array<McpClientOut>;
+};
+
+export type McpClientsListResponse = McpClientsListResponses[keyof McpClientsListResponses];
+
+export type McpConsentGetData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Request Id
+         */
+        request_id: string;
+    };
+    url: '/api/v1/settings/mcp/consent';
+};
+
+export type McpConsentGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type McpConsentGetError = McpConsentGetErrors[keyof McpConsentGetErrors];
+
+export type McpConsentGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: McpClientOut;
+};
+
+export type McpConsentGetResponse = McpConsentGetResponses[keyof McpConsentGetResponses];
+
+export type McpClientRevokeData = {
+    body: RevokeClient;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/mcp/revoke';
+};
+
+export type McpClientRevokeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type McpClientRevokeError = McpClientRevokeErrors[keyof McpClientRevokeErrors];
+
+export type McpClientRevokeResponses = {
+    /**
+     * Response Mcp Client Revoke
+     *
+     * Successful Response
+     */
+    200: boolean;
+};
+
+export type McpClientRevokeResponse = McpClientRevokeResponses[keyof McpClientRevokeResponses];
 
 export type MailSetupGetData = {
     body?: never;

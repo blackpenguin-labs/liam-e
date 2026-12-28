@@ -132,12 +132,14 @@ test('shows the switch off by default with explanation, state line and limits, a
   expect(screen.queryByText(de.settingsUi.unsaved)).toBeNull()
 })
 
-test('a self-hosted installation shows one sentence and no switch or description', async () => {
+test('self-hosted switch explains MCP access and disconnecting clients in both languages', async () => {
   for (const [locale, texts] of [['de', de], ['en', en]] as const) {
     cleanup()
     setup({ initial: defaultState({ selfhosted: true }), locale })
     expect(await screen.findByText(texts.agentAccess.selfhosted)).toBeTruthy()
-    expect(screen.queryByRole('switch')).toBeNull()
+    fireEvent.click(await accessSwitch(texts))
+    expect(screen.getByText(texts.agentAccess.localConfirm)).toBeTruthy()
+    expect(screen.getByText(texts.agentAccess.localLimits)).toBeTruthy()
     expect(screen.queryByText(texts.agentAccess.description)).toBeNull()
     expect(screen.queryByText(texts.agentAccess.limits)).toBeNull()
   }
@@ -527,4 +529,55 @@ test('a failed background poll keeps the MCP account panel mounted', async () =>
   expect(requests.filter(request => request.method !== 'GET')).toEqual([])
   // The same node survives: the panel was not unmounted, so its local state is not discarded.
   expect(screen.getByRole('heading', { name: de.mcpAccounts.title })).toBe(heading)
+})
+
+test('self-hosted settings show the account grant and revoke only the chosen client', async () => {
+  const { AccessSettings } = await import('./AgentAccess')
+  const { createMemoryHistory, createRootRoute, createRouter, RouterProvider } = await import('@tanstack/react-router')
+  const connected = [{ client_id: 'test-only', name: 'Test CLI', redirect_host: 'localhost' }]
+  api.setConfig({ baseUrl: 'https://api.example.test' })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(input, init)
+    const path = new URL(req.url).pathname
+    if (path.endsWith('/mail/accounts')) return Response.json([])
+    if (path.endsWith('/settings/mcp')) return Response.json({ account_ids: [], version: 1 })
+    if (path.endsWith('/settings/mcp/clients')) return Response.json(connected)
+    if (path.endsWith('/settings/mcp/revoke')) {
+      expect(req.method).toBe('POST')
+      expect(await req.json()).toEqual({ client_id: 'test-only' })
+      connected.pop()
+      return Response.json(true)
+    }
+    return Response.json(defaultState({ selfhosted: true, enabled: true, verifier_configured: true }))
+  }) as typeof fetch
+  const root = createRootRoute({ component: () => <I18nProvider locale="en"><QueryClientProvider client={new QueryClient()}><SettingsSaveProvider><AccessSettings /></SettingsSaveProvider></QueryClientProvider></I18nProvider> })
+  render(<RouterProvider router={createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ['/settings/access'] }) })} />)
+  expect(await screen.findByText(en.mcpAccounts.title)).toBeTruthy()
+  expect(screen.queryByText(en.mcpAccounts.revokeBody)).toBeNull()
+  fireEvent.click(await screen.findByRole('button', { name: /Revoke access · Test CLI/ }))
+  expect(await screen.findByText(en.agentAccess.empty)).toBeTruthy()
+  expect(await screen.findByText(en.agentAccess.revoked)).toBeTruthy()
+})
+
+test('consent shows the server-bound destination and posts only the request reference and decision', async () => {
+  const { McpConsent } = await import('../routes/mcp-consent')
+  api.setConfig({ baseUrl: 'https://api.example.test' })
+  const before = window.location.hash
+  window.location.hash = '#test-only'
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init)
+      expect(new URL(req.url).searchParams.get('request_id')).toBe('test-only')
+      return Response.json({ client_id: 'test-only', name: 'Test CLI', redirect_host: 'app.example.test' })
+    }) as typeof fetch
+    render(<I18nProvider locale="de"><QueryClientProvider client={new QueryClient()}><McpConsent /></QueryClientProvider></I18nProvider>)
+    expect(await screen.findByText('app.example.test')).toBeTruthy()
+    expect(screen.getByText('Test CLI')).toBeTruthy()
+    const form = screen.getByRole('button', { name: de.agentAccess.allow }).closest('form')!
+    expect(form.method).toBe('post')
+    expect(form.getAttribute('action')).toBe('/api/oauth/authorize')
+    expect(Array.from(form.elements, el => el.getAttribute('name'))).toEqual(['request_id', 'decision', 'decision'])
+  } finally {
+    window.location.hash = before
+  }
 })
