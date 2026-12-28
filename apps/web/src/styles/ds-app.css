@@ -100,7 +100,7 @@
 /* Views with their own scroll area keep the app at viewport height. */
 .le-app:has(.le-accounts-scroll), .le-app:has(.le-chat-view), .le-app:has(.le-inbox) { height: 100dvh; overflow: hidden; }
 .le-sheet:has(.le-accounts-scroll) { min-height: 0; }
-.le-accounts-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
+.le-accounts-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
 .le-accounts-scroll > .le-notice { margin-block-end: var(--space-4); }
 .le-accounts-layout { display: flex; flex-wrap: wrap; gap: var(--space-6); align-items: flex-start; max-width: 1180px; }
 .le-accounts-list { flex: 1 1 460px; min-width: 0; }
@@ -165,12 +165,12 @@
 .le-shell-status .le-menu-anchor { margin-left: auto; }
 .le-shell-status--collapsed { padding: var(--space-1) var(--space-1) 0; }
 .le-shell-status--collapsed .le-menu-anchor { margin-left: 0; }
-.le-side .le-shell-conversations { flex: 1; min-height: 0; overflow-y: auto; margin-inline: calc(-1 * var(--space-1)); padding-inline: var(--space-1); padding-bottom: var(--space-1); }
+.le-side .le-shell-conversations { position: relative; flex: 1; min-height: 0; overflow-y: auto; margin-inline: calc(-1 * var(--space-1)); padding-inline: var(--space-1); padding-bottom: var(--space-1); }
 .le-shell-conversations > .le-side-label { position: sticky; top: 0; z-index: var(--le-z-raised); background: var(--surface); }
 .le-sheet:has(.le-chat-view) { min-height: 0; }
 .le-page-fade { animation: le-fade var(--le-dur) var(--le-ease) both; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .le-chat-view { display: flex; flex-direction: column; flex: 1; min-height: 0; width: 100%; }
-.le-chat-messages { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
+.le-chat-messages { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
 .le-chat-thread { width: 100%; max-width: var(--chat-width); align-self: center; box-sizing: border-box; }
 .le-chat-messages .le-greeting { padding: 0; }
 .le-chat-header { display: flex; justify-content: flex-end; padding: var(--space-3) var(--space-5) 0; }
@@ -222,7 +222,7 @@
 .le-sheet:has(.le-inbox) { min-height: 0; }
 .le-inbox { display: flex; flex: 1; min-height: 0; min-width: 0; }
 .le-inbox-list { position: relative; display: flex; flex-direction: column; flex: 0 0 var(--list-width); min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
-.le-inbox-reading { display: flex; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
+.le-inbox-reading { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
 .le-inbox-select { margin: auto; }
 .le-inbox-filters { display: flex; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-4); }
 /* One line from tablet up (#220): title and „Stand“ stacked on the left, the controls on the right;
@@ -274,7 +274,7 @@
 @media (pointer: coarse) { .le-inbox-selection .le-chip { min-height: var(--control-height-lg); min-width: var(--control-height-lg); } }
 .le-inbox-mobile-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: 0 var(--space-4); }
 .le-inbox-mobile-status .le-inbox-controls { flex-basis: 100%; justify-content: space-between; }
-.le-inbox-scroll { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: calc(var(--control-height-lg) + 2 * var(--space-4)); }
+.le-inbox-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding-bottom: calc(var(--control-height-lg) + 2 * var(--space-4)); }
 .le-inbox-scroll > .le-hint, .le-inbox-scroll > .le-notice { margin: var(--space-4); }
 .le-inbox-toast { display: grid; gap: var(--space-1); position: absolute; z-index: var(--le-z-toast); left: var(--space-4); right: var(--space-4); bottom: var(--space-4); border-radius: var(--radius-md); background: var(--surface-overlay); box-shadow: var(--shadow-overlay); }
 .le-inbox-toast .le-inbox-toast-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -293,7 +293,7 @@
 .le-mail-view { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
 /* The split view's top bar holds five icons and both chat buttons on one line at 1280 px (#220). */
 .le-mail-topbar { flex-shrink: 0; gap: var(--space-2); }
-.le-mail-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
+.le-mail-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-5); }
 .le-mail-action-notice { max-width: 720px; margin: 0 auto var(--space-4); }
 .le-mail-article { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--space-4); }
 .le-mail-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
