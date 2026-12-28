@@ -821,6 +821,40 @@ test('rule history describes reconciliation, partial writes and permission indep
   expect(screen.getByText(/Für diese Aktion fehlt liam-e die Berechtigung/)).toBeTruthy()
 })
 
+test.each([
+  ['move', { provider_folder: 'PROVIDER:proj-1', provider_folder_name: 'Projects' }, 'Ordner beim Anbieter: Projects: Beim Anbieter übersprungen'],
+  ['label', { provider_label_id: 'Label_1', provider_label_name: 'Work' }, 'Gmail-Label: Work: Beim Anbieter übersprungen'],
+] as const)('rule history reports skipped_inventory for %s in the run summary and action details', async (kind, destination, detail) => {
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL((input instanceof Request ? input : new Request(input, init)).url).pathname
+    if (path.endsWith('/runs')) return Response.json([
+      { id: 'run-skipped', status: 'done', provider_results_json: JSON.stringify({ mark_read: 'done', [kind]: 'skipped_inventory' }) },
+      { id: 'run-done', status: 'done', provider_results_json: JSON.stringify({ mark_read: 'done', [kind]: 'done' }) },
+    ])
+    if (path.endsWith('/folders') || path.endsWith('/accounts')) return Response.json([])
+    return Response.json([{ id: 'rule', name: 'Example', version: 1, sender_domain: ['example.test'], mark_read: true, ...destination, is_active: true }])
+  }) as typeof fetch
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  renderRules(client)
+  await ruleAction('Letzte Ausführungen', 'menuitemcheckbox')
+  const runsGroup = await screen.findByRole('group', { name: 'Letzte Ausführungen' })
+  await within(runsGroup).findByText(detail)
+  const summaries = Array.from(runsGroup.querySelectorAll('.le-filing-summary'))
+  expect(summaries).toHaveLength(2)
+  // Summary line and per-action detail both report the inventory skip instead of completed.
+  expect(summaries[0]?.querySelector('p')?.textContent).toBe('Beim Anbieter übersprungen')
+  expect(Array.from(summaries[0]?.querySelectorAll('small') ?? []).map(node => node.textContent)).toEqual([
+    'App-Zuordnung gespeichert',
+    detail,
+  ])
+  // Negative case: a completed provider destination still renders as completed without a skip detail.
+  expect(summaries[1]?.querySelector('p')?.textContent).toBe('Ausgeführt')
+  expect(Array.from(summaries[1]?.querySelectorAll('small') ?? []).map(node => node.textContent)).toEqual([
+    'App-Zuordnung gespeichert',
+  ])
+})
+
 test('rule editor saves multiple labels and lists their names', async () => {
   const create = spyOn(sdk, 'mailRuleCreate').mockResolvedValue({ data: { id: 'rule', name: 'Example' } } as never)
   api.setConfig({ baseUrl: window.location.origin })
