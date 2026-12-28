@@ -110,18 +110,27 @@ def name_taken(existing: list[str], name: str) -> bool:
     return any(entry.casefold() == name.casefold() for entry in existing)
 
 
-async def live_destinations(account: MailAccount, *, protected_ids: set[str] | None = None) -> list[ProviderFolder] | dict[str, str]:
-    """The provider's live destinations that may be renamed or deleted.
-
-    Gmail answers its user labels as ``{id: name}``; Graph and IMAP answer folders as
-    :class:`ProviderFolder` rows. Special folders (INBOX, Trash, ...) are never offered.
-    """
+async def live_destinations(
+    account: MailAccount, *, protected_folders: list[ProviderFolder] | None = None,
+) -> list[ProviderFolder] | dict[str, str]:
+    """List mutable destinations, optionally collecting protected folders for name resolution."""
     backend = _backend(account)
     if isinstance(backend, action_backends.LabelBackend):
         return await backend.list_user_labels()
-    if isinstance(backend, action_backends.ImapBackend):
-        return await backend.list_folders(mutable_only=True, protected_ids=protected_ids)
-    return await backend.list_folders(mutable_only=True)
+    return await _mutable_folders(backend, protected_folders)
+
+
+async def _mutable_folders(
+    backend: action_backends.GraphBackend | action_backends.ImapBackend,
+    protected_folders: list[ProviderFolder] | None = None,
+) -> list[ProviderFolder]:
+    if isinstance(backend, action_backends.GraphBackend):
+        return await backend.list_folders(mutable_only=True, protected_folders=protected_folders)
+    protected_ids: set[str] | None = set() if protected_folders is not None else None
+    folders = await backend.list_folders(mutable_only=True, protected_ids=protected_ids)
+    if protected_folders is not None and protected_ids:
+        protected_folders.extend(ProviderFolder(id=wire, name=imap_display_name(wire)) for wire in protected_ids)
+    return folders
 
 
 def resolve_destination(live, name: str) -> ProviderDestination | None:
@@ -151,13 +160,13 @@ def resolve_destination(live, name: str) -> ProviderDestination | None:
 
 async def resolve(account: MailAccount, name: str) -> ProviderDestination | None:
     """Resolve one live destination, distinguishing protected folders from missing ones."""
-    protected_ids: set[str] = set()
-    live = await live_destinations(account, protected_ids=protected_ids)
+    protected: list[ProviderFolder] = []
+    live = await live_destinations(account, protected_folders=protected)
     if isinstance(live, list):
-        live.extend(ProviderFolder(id=wire, name=imap_display_name(wire)) for wire in protected_ids)
+        live.extend(protected)
     found = resolve_destination(live, name)
     if found is not None:
-        if found.id in protected_ids:
+        if any(folder.id == found.id for folder in protected):
             raise FolderProtectedError()
         found.account_id = account.id
     return found
@@ -199,15 +208,18 @@ async def rename_destination(account: MailAccount, destination: ProviderDestinat
     if isinstance(backend, action_backends.GraphBackend):
         renamed = await backend.rename_folder(folder.id, destination.new_name)
     else:
+        archive = await _indexes_as_archive(backend, folder.id)
         renamed = await backend.rename_mailbox(folder.id, destination.new_name)
-        await _reindex_imap_folder(account, folder.id, renamed.id)
+        await mail_message.rename_provider_folder_key(
+            account.id, PROVIDER_FOLDER + folder.id, PROVIDER_FOLDER + renamed.id, include_imap_archive=archive,
+        )
     return ProviderDestination(account_id=account.id, name=destination.name, kind="folder", id=renamed.id,
                                action="rename", new_name=destination.new_name)
 
 
-async def _reindex_imap_folder(account: MailAccount, old_wire: str, new_wire: str) -> None:
-    """After an IMAP rename the indexed ``PROVIDER:`` folder keys follow the new wire name."""
-    await mail_message.rename_provider_folder_key(account.id, PROVIDER_FOLDER + old_wire, PROVIDER_FOLDER + new_wire)
+async def _indexes_as_archive(backend: action_backends.ImapBackend, wire: str) -> bool:
+    """Use the ordinary LIST mapping that archive actions and history use for indexing."""
+    return any(folder.id == wire and folder.special == "ARCHIVE" for folder in await backend.list_folders(all_keys=True))
 
 
 async def delete_destination(account: MailAccount, destination: ProviderDestination, *, proposal_id: str) -> None:
@@ -229,18 +241,23 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
         return
     if not destination.id:
         raise LookupError("Provider folder not found")
+    archive = False
     if isinstance(backend, action_backends.GraphBackend):
         subtree = await backend.folder_delete_subtree(destination.id, destination.name)
         if not subtree:
             raise LookupError("Provider folder not found")
         folder_ids = [folder.id for folder in subtree]
     else:
-        folder_ids = [(await _resolve_folder(backend, destination)).id]
+        folder = await _resolve_folder(backend, destination)
+        folder_ids = [folder.id]
+        archive = await _indexes_as_archive(backend, folder.id)
 
     # Commit the validated IDs before dispatch. Recovery can run even if the request dies or
     # the local transaction fails. The job can check absence and clean the index, but never DELETE.
     now = datetime.now(timezone.utc)
     payload = {"account_id": account.id, "folder_ids": folder_ids}
+    if archive:
+        payload["archive_indexed_before"] = now.isoformat()
     job = await mail_job.enqueue(FOLDER_DELETE_CLEANUP, payload, dedupe_key=f"{FOLDER_DELETE_CLEANUP}:{proposal_id}",
                                  run_after=now + timedelta(seconds=30))
     if job is None:
@@ -252,14 +269,16 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
             await backend.delete_mailbox(destination.id, deletes_mail=destination.deletes_mail)
     except ActionDeleteUnconfirmedError as unconfirmed:
         try:
-            cleaned = await _clean_deleted_folders(account, backend, folder_ids, acknowledged=False)
+            cleaned = await _clean_deleted_folders(account, backend, folder_ids, acknowledged=False,
+                                                   archive_indexed_before=now if archive else None)
         except Exception as error:
             raise unconfirmed from error
         if not cleaned:
             raise
     else:
         try:
-            await _clean_deleted_folders(account, backend, folder_ids, acknowledged=True, started_at=now)
+            await _clean_deleted_folders(account, backend, folder_ids, acknowledged=True, started_at=now,
+                                         archive_indexed_before=now if archive else None)
         except Exception as error:
             raise FolderCleanupPending() from error
 
@@ -267,6 +286,7 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
 async def _clean_deleted_folders(
     account: MailAccount, backend: action_backends.GraphBackend | action_backends.ImapBackend,
     folder_ids: list[str], *, acknowledged: bool, started_at: datetime | None = None,
+    archive_indexed_before: datetime | None = None,
 ) -> bool:
     """Remove only the selected account's folder keys whose deletion is established."""
     root_id, *children = folder_ids
@@ -285,20 +305,27 @@ async def _clean_deleted_folders(
     # A child may have moved out of the subtree between the walk and the write.
     missing = await backend.missing_folder_ids(to_check) if to_check else set()
     keys = [PROVIDER_FOLDER + folder_id for folder_id in (root_id, *sorted(missing))]
-    await mail_message.delete_folder(account.id, keys, provider_deleted=True,
+    await mail_message.delete_folder(account.id, keys, provider_deleted=True, archive_indexed_before=archive_indexed_before,
                                      indexed_before=indexed_before if isinstance(backend, action_backends.ImapBackend) else None)
     return True
 
 
-async def reconcile_folder_delete(account_id: str, folder_ids: list[str]) -> bool:
+async def reconcile_folder_delete(
+    account_id: str, folder_ids: list[str], *, archive_indexed_before: datetime | None = None,
+) -> bool:
     """Retry index cleanup for a confirmed card, using only reads at the provider."""
     account = await mail_account.get_account(account_id)
     if account is None:
         return True
-    stored = set(await mail_message.stored_provider_folders(account_id))
-    if not any(PROVIDER_FOLDER + folder_id in stored for folder_id in folder_ids):
+    backend = action_backends.folder_backend(account)
+    if not isinstance(backend, action_backends.ImapBackend):
+        archive_indexed_before = None
+    stored = set(await mail_message.stored_provider_folders(account_id, archive_indexed_before=archive_indexed_before))
+    if "ARCHIVE" not in stored and not any(PROVIDER_FOLDER + folder_id in stored for folder_id in folder_ids):
         return True
-    return await _clean_deleted_folders(account, action_backends.folder_backend(account), folder_ids, acknowledged=False)
+    return await _clean_deleted_folders(
+        account, backend, folder_ids, acknowledged=False, archive_indexed_before=archive_indexed_before,
+    )
 
 
 async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:
@@ -327,13 +354,10 @@ async def _resolve_folder(backend: action_backends.GraphBackend | action_backend
     A confirmed id that no longer carries the stored name is gone (renamed meanwhile); falling
     back to another folder that happens to carry the name would act on the wrong one.
     """
-    protected_ids: set[str] = set()
-    if isinstance(backend, action_backends.ImapBackend):
-        folders = await backend.list_folders(mutable_only=True, protected_ids=protected_ids)
-        if destination.id in protected_ids and imap_display_name(destination.id) == destination.name:
-            raise FolderProtectedError()
-    else:
-        folders = await backend.list_folders(mutable_only=True)
+    protected: list[ProviderFolder] = []
+    folders = await _mutable_folders(backend, protected)
+    if any(folder.id == destination.id and folder.name == destination.name for folder in protected):
+        raise FolderProtectedError()
     for folder in folders:
         if folder.id == destination.id and folder.name == destination.name:
             return folder

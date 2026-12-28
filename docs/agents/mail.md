@@ -120,10 +120,13 @@ keeps the original name in `name`. An existing destination may be nested (`Proje
 current name is matched as it is, while a new name (`name` on create, `new_name` on rename) stays
 one level, without a hierarchy separator. At confirmation the card's original provider id and name
 must both match the live folder; when the id is gone there is no fallback to another folder that
-happens to carry the name. Renaming never touches the mail inside (Gmail `users.labels.patch`,
+happens to carry the name. IMAP and Graph use `folder_protected` for a matched protected
+folder. Renaming never touches the mail inside (Gmail `users.labels.patch`,
 Graph `PATCH displayName`, IMAP `RENAME`); after an IMAP `RENAME` the indexed `PROVIDER:` folder
-keys are rewritten to the new wire name. Deleting a Gmail label removes only the label and keeps
-the mail; deleting a Graph or IMAP folder is refused while it is not empty (`folder_not_empty` at
+keys are rewritten to the new wire name. If ordinary IMAP LIST mapped the mailbox to the
+app's `ARCHIVE` key, its archive rows also follow the rename. Deleting a Gmail label removes
+only the label and keeps the mail; deleting a Graph or IMAP folder is refused while it is
+not empty (`folder_not_empty` at
 proposal and again at confirmation) unless the card states `deletes_mail: true`, which makes the
 card irreversible. Emptiness must be positively established: an incomplete Graph count answer or an
 IMAP `OK [None]` (no EXISTS count) refuses the deletion as well. IMAP otherwise counts the messages
@@ -136,8 +139,10 @@ provider. A lost reply triggers a read-back, and the worker retries incomplete i
 after verifying absence. An unavailable provider or database defers the job. The worker never
 issues another delete. If the provider confirmed the delete but index cleanup failed, the card
 reports that the folder was deleted and the picker may still show it until cleanup finishes.
-Recovery uses the recorded folder IDs. A missing entry in ordinary folder discovery alone
-does not establish a delete. Like creation, rename and delete have deliberately no REST route
+Recovery uses the recorded folder IDs and the pre-delete cutoff for rows under a deleted
+IMAP mailbox's `ARCHIVE` alias. Local inbox disappearance markers stay in the archive view.
+A missing entry in ordinary folder discovery alone does not establish a delete. Like creation,
+rename and delete have deliberately no REST route
 and are never covered by a standing approval.
 
 `flag` and `unflag` set the provider's mark (Gmail `STARRED`, Graph `flag.flagStatus`, IMAP `\Flagged`) and `is_flagged`; their Undo reverses only that mark. The mark before the action is read from the provider (Gmail Studio takes it from the live labels while writing); if that read fails, nothing is changed. Graph has a third status, `complete`, which counts as not flagged; Undo writes back the exact previous status. If the connector refuses `STARRED` as an unsupported label, both actions stop being offered for that account until it is bound to another mailbox. IMAP reads the flags back, because `UID STORE` answers `OK` for a missing UID. An IMAP Inbox row without a known UIDVALIDITY is not flagged. A failed flag change rolls back only `is_flagged`, so a move that finished meanwhile stays. Flags also work in named provider folders.

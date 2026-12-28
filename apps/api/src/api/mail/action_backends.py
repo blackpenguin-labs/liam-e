@@ -353,8 +353,12 @@ class GraphBackend:
             status = response.json()["flag"]["flagStatus"].lower()
             return {"flagged": "flagged", "notflagged": "notFlagged", "complete": "complete"}[status]
 
-    async def list_folders(self, *, all_keys: bool = False, mutable_only: bool = False) -> list[ProviderFolder]:
-        return await graph_folders(await _headers(self.account), all_keys=all_keys, mutable_only=mutable_only)
+    async def list_folders(
+        self, *, all_keys: bool = False, mutable_only: bool = False, protected_folders: list[ProviderFolder] | None = None,
+    ) -> list[ProviderFolder]:
+        return await graph_folders(
+            await _headers(self.account), all_keys=all_keys, mutable_only=mutable_only, protected_folders=protected_folders,
+        )
 
     async def folder_delete_subtree(self, folder_id: str, name: str) -> list[ProviderFolder]:
         return await graph_folders(await _headers(self.account), delete_target=(folder_id, name))

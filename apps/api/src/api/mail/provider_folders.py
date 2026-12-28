@@ -79,6 +79,7 @@ def _graph_folder_page_matches(url: str, parent: str | None) -> bool:
 async def graph_folders(
     headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False,
     siblings_of: str | None = None, delete_target: tuple[str, str] | None = None,
+    protected_folders: list[ProviderFolder] | None = None,
 ) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
@@ -239,10 +240,14 @@ async def graph_folders(
                 while parent is not None and parent not in protected:
                     protected.add(parent)
                     parent = parents.get(parent)
+            if protected_folders is not None:
+                protected_folders.extend(folder for uid, folder in folders.items() if uid in protected and uid not in hidden)
             if delete_target is not None:
                 target_id, name = delete_target
                 target = folders.get(target_id)
-                if (target is None or target.name != name or target_id in protected or target_id in hidden
+                if target is not None and target.name == name and target_id in protected and target_id not in hidden:
+                    raise FolderProtectedError()
+                if (target is None or target.name != name or target_id in hidden
                         or not folder_key_within_limit(target.key)):
                     return []
                 subtree = {target_id: target}

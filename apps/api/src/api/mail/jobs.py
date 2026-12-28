@@ -203,7 +203,11 @@ async def _push(payload: dict[str, Any]) -> None:
 
 async def _folder_delete_cleanup(payload: dict[str, Any]) -> None:
     try:
-        cleaned = await provider_destinations.reconcile_folder_delete(payload["account_id"], payload["folder_ids"])
+        archive_cutoff = payload.get("archive_indexed_before")
+        cleaned = await provider_destinations.reconcile_folder_delete(
+            payload["account_id"], payload["folder_ids"],
+            archive_indexed_before=datetime.fromisoformat(archive_cutoff) if archive_cutoff else None,
+        )
     except Exception as error:
         # A failed read or transaction gives no verdict. Keep the receipt through an outage.
         raise JobDeferred(datetime.now(timezone.utc) + timedelta(minutes=5)) from error

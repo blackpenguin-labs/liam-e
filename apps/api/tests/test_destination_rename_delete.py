@@ -1,7 +1,7 @@
 """Renaming and deleting destinations: app folders/labels via confirmed chat cards, provider folders/labels via confirmed cards only."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -246,7 +246,7 @@ async def test_graph_system_folders_are_excluded_by_live_id_only(store, fake_sto
         outcome = await execute_tool(f"propose_provider_destination_{action}",
                                      {"account_id": row.id, "name": "Folder 9", **args}, ctx)
         assert outcome.proposal_message is None
-        assert json.loads(outcome.content)["error"] == "provider_destination_not_found"
+        assert json.loads(outcome.content)["error"] == "folder_protected"
     assert all(method == "GET" for method, *_ in graph_rw_http)
 
 
@@ -258,7 +258,7 @@ async def test_graph_confirm_rechecks_system_id_before_writing(store, fake_store
     graph_rw_http.aliases["sentitems"] = "f1"
     confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
     assert confirmed.proposal_status == "failed"
-    assert proposals.proposal_view(confirmed).result.failed[0].code == "destination_gone"
+    assert proposals.proposal_view(confirmed).result.failed[0].code == "folder_protected"
     assert all(method == "GET" for method, *_ in graph_rw_http)
 
 
@@ -777,6 +777,67 @@ async def test_imap_rename_updates_the_indexed_provider_folder_keys(store, fake_
     assert server.renamed == [("Bestehend", "Neu")]
     assert fake_store.messages["m1"].folder == "PROVIDER:Neu"
     assert fake_store.messages["m2"].folder == "INBOX"
+
+
+@pytest.mark.parametrize("action,deferred", [("rename", False), ("delete", False), ("delete", True)])
+@pytest.mark.parametrize("archive_alias", [True, False])
+async def test_imap_owner_archive_updates_both_index_keys(store, fake_store, monkeypatch, action, deferred, archive_alias):
+    server = FilingImapServer()
+    server.capabilities += (b"SPECIAL-USE",)
+    server.boxes.update({"Archive", "Other"})
+    server.role_flags["Other"] = r"\Sent"
+    if not archive_alias:
+        server.flags["Other"] = r"\Archive"
+        server.role_flags["Other"] = ""
+    if deferred:
+        original_delete_folder = mail_message.delete_folder
+        monkeypatch.setattr(mail_message, "delete_folder", AsyncMock(side_effect=RuntimeError("Index unavailable")))
+
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    for mid, folder, uid, account_id in (
+        ("named", "PROVIDER:Archive", "12:1", row.id),
+        ("archive", "ARCHIVE", "12:2", row.id),
+        ("local", "ARCHIVE", "inbox:13:3", row.id),
+        ("unrelated", "ARCHIVE", "12:4", "other-account"),
+    ):
+        fake_store.messages[mid] = MailMessage(id=mid, account_id=account_id, folder=folder, provider_uid=uid)
+    args = {"new_name": "Neu"} if action == "rename" else {"deletes_mail": True}
+    outcome = await execute_tool(f"propose_provider_destination_{action}", {
+        "account_id": row.id, "name": "Archive", **args,
+    }, ctx)
+    assert outcome.proposal_message is not None, outcome.content
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    result = proposals.proposal_view(confirmed).result
+    assert result.done == 1
+    assert "Archive" not in server.boxes
+
+    if deferred:
+        assert result.failed[0].code == "folder_cleanup_pending"
+        job, = fake_store.jobs.values()
+        monkeypatch.setattr(mail_message, "delete_folder", original_delete_folder)
+        if archive_alias:
+            # Recovery must also find rows when only the archive alias has any stale mail.
+            del fake_store.messages["named"]
+        fake_store.messages["new"] = MailMessage(id="new", account_id=row.id, folder="ARCHIVE", provider_uid="14:1")
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "done"
+        assert fake_store.messages["new"].folder == "ARCHIVE"
+        if archive_alias:
+            server.boxes.add("Archive")
+            assert await provider_destinations.reconcile_folder_delete(
+                row.id, ["Archive"], archive_indexed_before=datetime.fromisoformat(json.loads(job.payload_json)["archive_indexed_before"]),
+            )
+
+    if action == "rename":
+        assert server.renamed == [("Archive", "Neu")]
+        assert fake_store.messages["named"].folder == "PROVIDER:Neu"
+        assert fake_store.messages["archive"].folder == ("PROVIDER:Neu" if archive_alias else "ARCHIVE")
+    else:
+        assert server.deleted == ["Archive"]
+        assert "named" not in fake_store.messages
+        assert ("archive" not in fake_store.messages) == archive_alias
+    assert fake_store.messages["local"].folder == fake_store.messages["unrelated"].folder == "ARCHIVE"
 
 
 async def test_imap_nested_existing_name_renames_but_new_names_stay_one_level(store, fake_store, monkeypatch):
