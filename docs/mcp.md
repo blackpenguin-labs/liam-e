@@ -22,8 +22,10 @@ routes and the settings. The rest of this document describes Studio.
    with no redirects or compression, a five-second deadline and a 16 KiB limit. Alternatively
    register dynamically at `/api/oauth/register`. Supply a client name and up to ten callback
    URLs. Only public clients with token endpoint authentication method `none` are supported.
-   Choose HTTPS or loopback HTTP. Only the port in `http://localhost:<port>/callback` may
-   vary between registration and authorization. The token exchange must repeat the exact URL.
+   Choose HTTPS or loopback HTTP. A loopback HTTP URL registered without a port accepts any
+   valid port on the same host with the exact path and query. A registration that specifies
+   a port allows it to change only for `http://localhost:<port>/callback`. All other URLs must
+   match exactly. The token exchange must repeat the exact URL used for authorization.
 3. Open `/api/oauth/authorize` with response type `code`, PKCE S256, the client ID, redirect URI,
    state and the exact `resource` (RFC 8707). The sole scope is `mail:read`. The bound owner
    checks the client name and destination in the browser. A name supplied by a client is

@@ -10537,6 +10537,40 @@ export type MailMessageActionResponses = {
 
 export type MailMessageActionResponse = MailMessageActionResponses[keyof MailMessageActionResponses];
 
+export type MailMessageAttachmentGetData = {
+    body?: never;
+    path: {
+        /**
+         * Message Id
+         */
+        message_id: string;
+        /**
+         * Index
+         */
+        index: number;
+    };
+    query?: never;
+    url: '/api/v1/mail/messages/{message_id}/attachments/{index}';
+};
+
+export type MailMessageAttachmentGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailMessageAttachmentGetError = MailMessageAttachmentGetErrors[keyof MailMessageAttachmentGetErrors];
+
+export type MailMessageAttachmentGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: Blob | File;
+};
+
+export type MailMessageAttachmentGetResponse = MailMessageAttachmentGetResponses[keyof MailMessageAttachmentGetResponses];
+
 export type MailMessageHtmlGetData = {
     body?: never;
     path: {

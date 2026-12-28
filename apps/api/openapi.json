@@ -18811,6 +18811,57 @@
         "summary": "Apply an undoable message action"
       }
     },
+    "/api/v1/mail/messages/{message_id}/attachments/{index}": {
+      "get": {
+        "description": "Fetch one attachment from the provider, without storing it or changing the read status.\n\nBrowser-only. The bytes come from a stranger: the content type follows the leading bytes,\nnever the sender's declaration, and the response is never rendered on this origin.",
+        "operationId": "mail_message_attachment_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "title": "Message Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "title": "Index",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Download one attachment of a message"
+      }
+    },
     "/api/v1/mail/messages/{message_id}/html": {
       "get": {
         "operationId": "mail_message_html_get",

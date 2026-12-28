@@ -125,7 +125,7 @@ def consent(client, owner, params, decision="allow"):
     preview = client.get(SETTINGS + "/consent", params={"request_id": page.fragment}, headers=owner)
     foreign = {**owner, "Origin": "https://other.example.test"}
     assert client.get(SETTINGS + "/consent", params={"request_id": page.fragment}, headers=foreign).status_code == 403
-    assert preview.json()["redirect_host"] == "localhost:3456"
+    assert preview.json()["redirect_host"] == urlsplit(params["redirect_uri"]).netloc
     assert preview.json()["name"] == "Test CLI"
     form = {"request_id": page.fragment, "decision": decision}
     without_origin = {k: v for k, v in owner.items() if k != "Origin"}
@@ -134,7 +134,7 @@ def consent(client, owner, params, decision="allow"):
     result = client.post(oauth.AUTHORIZE, data=form, headers=owner)
     assert result.status_code == 303
     assert client.post(oauth.AUTHORIZE, data=form, headers=owner).status_code == 400
-    assert result.headers["location"].startswith(CALLBACK + "?")
+    assert result.headers["location"].startswith(params["redirect_uri"] + "?")
     query = parse_qs(urlsplit(result.headers["location"]).query)
     assert query["iss"] == [ORIGIN] and query["state"] == [params["state"]]
     return query
@@ -263,10 +263,13 @@ def test_switch_revokes_even_after_reenable(browser, owner, store):
     assert browser.post(oauth.TOKEN, data=refresh(request, tokens)).status_code == 400
 
 
-def test_cimd_guard_size_and_identity(browser, owner, monkeypatch):
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_cimd_portless_loopback_and_document_checks(browser, owner, monkeypatch, host):
     url = "https://client.example.test/client.json"
-    params, _ = request_params(browser, url)
-    data = {"client_id": url, "client_name": "Test CLI", "redirect_uris": [CALLBACK]}
+    params, token = request_params(browser, url)
+    registered = f"http://{host}/callback"
+    params["redirect_uri"] = token["redirect_uri"] = f"http://{host}:3456/callback"
+    data = {"client_id": url, "client_name": "Test CLI", "redirect_uris": [registered]}
     resolver = AsyncMock(return_value=["127.0.0.1"])
     monkeypatch.setattr(netguard, "resolve_public", resolver)
     assert browser.get(oauth.AUTHORIZE, params=params, headers=owner).status_code == 400
@@ -287,11 +290,33 @@ def test_cimd_guard_size_and_identity(browser, owner, monkeypatch):
         return httpx.Response(200, stream=httpx.ByteStream(json.dumps(data).encode()), headers={"Content-Type": "application/json"})
 
     monkeypatch.setattr(netguard.PinnedStreamingTransport, "handle_async_request", get_document)
-    consent(browser, owner, params)
+    token["code"] = consent(browser, owner, params)["code"][0]
+    assert browser.post(oauth.TOKEN, data={**token, "redirect_uri": registered}).status_code == 400
+    assert browser.post(oauth.TOKEN, data=token).status_code == 200
     data["client_id"] += "/other"
     assert browser.get(oauth.AUTHORIZE, params=params, headers=owner).status_code == 400
     data.update(client_id=url, extra="x" * oauth_clients.MAX_BYTES)
     assert browser.get(oauth.AUTHORIZE, params=params, headers=owner).status_code == 400
+
+
+def test_portless_loopback_registration_only_allows_the_port_to_change(browser, owner):
+    registration = browser.post(oauth.REGISTER, json={
+        "client_name": "Test CLI",
+        "redirect_uris": ["http://localhost/return?cli=1", "https://localhost/callback", "http://localhost:1234/fixed"],
+    })
+    assert registration.status_code == 201
+    params, _ = request_params(browser, registration.json()["client_id"])
+
+    def authorize(uri):
+        return browser.get(oauth.AUTHORIZE, headers=owner, params={**params, "redirect_uri": uri}).status_code
+
+    for port in (3456, 65535):
+        assert authorize(f"http://localhost:{port}/return?cli=1") == 303
+    for uri in ("http://127.0.0.1:3456/return?cli=1", "http://localhost:3456/other?cli=1",
+                "http://localhost:3456/return?cli=2", "https://localhost:3456/return?cli=1",
+                "https://localhost:3456/callback", "http://localhost:3456/fixed",
+                "http://localhost:0/return?cli=1", "http://localhost:65536/return?cli=1"):
+        assert authorize(uri) == 400
 
 
 def test_expired_consent_code_and_refresh(browser, owner, store):

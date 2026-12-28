@@ -34,9 +34,15 @@ def validate_url(value: str) -> None:
 
 def matches(redirect: str, registered: list[str]) -> bool:
     validate_url(redirect)
-    return redirect in registered or bool(
-        _CALLBACK.fullmatch(redirect) and any(_CALLBACK.fullmatch(uri) for uri in registered)
-    )
+    if redirect in registered:
+        return True
+    parsed = urlsplit(redirect)
+    if parsed.scheme == "http" and parsed.port is not None:
+        # HTTP is loopback-only. Remove just the port, preserving the literal host, path and query.
+        host = parsed.netloc.rsplit(":", 1)[0]
+        if redirect.replace(parsed.netloc, host, 1) in registered:
+            return True
+    return bool(_CALLBACK.fullmatch(redirect) and any(_CALLBACK.fullmatch(uri) for uri in registered))
 
 
 def registration(client_id: str, data: dict) -> McpClient:
