@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
-import type { MailSetup as SetupResponse, SetupSuggestions } from '../api/generated/types.gen'
+import type { MailSetup as SetupResponse, SetupSuggestions, SetupTopics } from '../api/generated/types.gen'
 import { I18nProvider } from '../i18n/I18n'
 import { en } from '../i18n/en'
 import { de } from '../i18n/de'
@@ -29,6 +29,7 @@ const fixture: SetupResponse = {
 }
 
 const analysisPath = '/api/v1/settings/setup/preferences'
+const topicsPath = '/api/v1/settings/setup/topics'
 const automationsPath = '/api/v1/settings/setup/skills-routines'
 const preferencesPath = '/api/v1/preferences'
 const skillsPath = '/api/v1/skills'
@@ -269,6 +270,100 @@ test('reports individual failures, skips a dependent rule, and retries with the 
   fireEvent.click(screen.getByRole('button', { name: t.analyse }))
   await screen.findByRole('checkbox', { name: t.select(en.mailFiling.folder, 'example.org') })
   expect(screen.queryByRole('checkbox', { name: t.select(en.mailFiling.label, 'Travel') })).toBeNull()
+})
+
+const topicFixture: SetupTopics = { topics: [
+  { name: 'Trips', target: { kind: 'folder', name: 'Trips', existing_id: null }, reason: 'Travel bookings',
+    senders: ['x@gmail.com', 'rail@example.org'], count: 6 },
+  { name: 'Receipts', target: { kind: 'label', name: 'Receipts', existing_id: 'receipts' }, reason: 'Purchase receipts',
+    senders: ['shop@example.test'], count: 2 },
+] }
+
+test.each([['de', de], ['en', en]] as const)('shows the transfer notice and saves only the checked, renamed topic (%s)', async (locale, texts) => {
+  const t = texts.mailSetup
+  const { writes } = open(locale, path => {
+    if (path === topicsPath) return Response.json(topicFixture)
+    return Response.json({ id: path.endsWith('/folders') ? 'new-folder' : 'new-rule' })
+  })
+  await screen.findByText(t.topicsTransfer(texts.preferences.recipientMistral))
+  expect(writes).toEqual([])
+  fireEvent.click(screen.getByRole('button', { name: t.topicsAnalyse }))
+  expect(await screen.findByText('Travel bookings')).toBeTruthy()
+  expect(screen.getByText(t.topicMatches(t.count(6), 'x@gmail.com, rail@example.org'))).toBeTruthy()
+  expect(writes).toEqual([[topicsPath, { recipient: 'mistral', locale }]])
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: t.create }).disabled).toBe(true)
+  expect(screen.getByRole<HTMLInputElement>('checkbox', { name: t.topicSelect('Receipts') }).checked).toBe(false)
+  fireEvent.click(screen.getByRole('checkbox', { name: t.topicSelect('Trips') }))
+  fireEvent.change(screen.getByRole('textbox', { name: t.topicName('Trips') }), { target: { value: 'Transport' } })
+  fireEvent.click(screen.getByRole('button', { name: t.create }))
+  await screen.findByText(t.created)
+  expect(writes.slice(1)).toEqual([
+    ['/api/v1/mail/folders', { name: 'Transport', kind: 'folder' }],
+    ['/api/v1/mail/rules', { name: 'Transport', sender_address: ['x@gmail.com', 'rail@example.org'], folder_id: 'new-folder' }],
+  ])
+})
+
+test('a topic analysis failure keeps edited counted suggestions and a retry can reuse a destination', async () => {
+  const t = en.mailSetup
+  let attempts = 0
+  const { writes } = open('en', path => path !== topicsPath ? Response.json({ id: 'new-rule' })
+    : ++attempts === 1 ? Response.json({ detail: 'mail_setup_topics_unavailable' }, { status: 503 })
+    : Response.json(topicFixture))
+  await screen.findByText(t.topicsTransfer(en.preferences.recipientMistral))
+  fireEvent.click(screen.getByRole('button', { name: t.analyse }))
+  const counted = await screen.findByRole<HTMLInputElement>('textbox', { name: t.name(t.rule, 'example.org') })
+  fireEvent.change(counted, { target: { value: 'Projects' } })
+  fireEvent.click(screen.getByRole('button', { name: t.topicsAnalyse }))
+  await screen.findByText(t.topicsError)
+  expect(counted.value).toBe('Projects')
+  fireEvent.click(screen.getByRole('button', { name: t.topicsAnalyse }))
+  fireEvent.click(await screen.findByRole('checkbox', { name: t.topicSelect('Receipts') }))
+  expect(screen.getByText(t.target(en.mailFiling.label, 'Receipts'))).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: t.create }))
+  await screen.findByText(t.created)
+  expect(writes.slice(2)).toEqual([
+    ['/api/v1/mail/rules', { name: 'Receipts', sender_address: ['shop@example.test'], label_ids: ['receipts'] }],
+  ])
+})
+
+test('competing counted and topic rules cannot both be selected for a sender', async () => {
+  const t = en.mailSetup
+  open('en', () => Response.json(topicFixture))
+  await screen.findByText(t.topicsTransfer(en.preferences.recipientMistral))
+  fireEvent.click(screen.getByRole('button', { name: t.analyse }))
+  const counted = await screen.findByRole<HTMLInputElement>('checkbox', { name: t.select(t.rule, 'example.org') })
+  fireEvent.click(screen.getByRole('button', { name: t.topicsAnalyse }))
+  const topic = await screen.findByRole<HTMLInputElement>('checkbox', { name: t.topicSelect('Trips') })
+  fireEvent.click(counted)
+  expect(topic.disabled).toBe(true)
+  fireEvent.click(counted)
+  expect(topic.disabled).toBe(false)
+  fireEvent.click(topic)
+  expect(counted.disabled).toBe(true)
+})
+
+test('retrying a rejected topic rule reuses its confirmed destination', async () => {
+  const t = en.mailSetup
+  let attempts = 0
+  const { writes } = open('en', path => {
+    if (path === topicsPath) return Response.json(topicFixture)
+    if (path.endsWith('/folders')) return Response.json({ id: 'trip-folder' })
+    if (++attempts === 1) return Response.json({ detail: 'rule_invalid' }, { status: 422 })
+    return Response.json({ id: 'trip-rule' })
+  })
+  await screen.findByText(t.topicsTransfer(en.preferences.recipientMistral))
+  fireEvent.click(screen.getByRole('button', { name: t.topicsAnalyse }))
+  fireEvent.click(await screen.findByRole('checkbox', { name: t.topicSelect('Trips') }))
+  fireEvent.click(screen.getByRole('button', { name: t.create }))
+  await screen.findByText(t.rejected)
+  expect(screen.getByText(t.target(en.mailFiling.folder, 'Trips'))).toBeTruthy()
+  fireEvent.change(screen.getByRole('textbox', { name: t.topicName('Trips') }), { target: { value: 'File travel mail' } })
+  fireEvent.click(screen.getByRole('button', { name: t.create }))
+  await screen.findByText(t.created)
+  expect(writes.filter(([path]) => path.endsWith('/folders'))).toHaveLength(1)
+  expect(writes.at(-1)).toEqual([
+    '/api/v1/mail/rules', { name: 'File travel mail', sender_address: ['x@gmail.com', 'rail@example.org'], folder_id: 'trip-folder' },
+  ])
 })
 
 const automationsFixture: SetupSuggestions = {

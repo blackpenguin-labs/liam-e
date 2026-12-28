@@ -11688,6 +11688,82 @@
         "title": "SetupTarget",
         "type": "object"
       },
+      "SetupTopic": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "senders": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Senders",
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/components/schemas/SetupTarget"
+          }
+        },
+        "required": [
+          "name",
+          "target",
+          "reason",
+          "senders",
+          "count"
+        ],
+        "title": "SetupTopic",
+        "type": "object"
+      },
+      "SetupTopics": {
+        "properties": {
+          "topics": {
+            "items": {
+              "$ref": "#/components/schemas/SetupTopic"
+            },
+            "title": "Topics",
+            "type": "array"
+          }
+        },
+        "required": [
+          "topics"
+        ],
+        "title": "SetupTopics",
+        "type": "object"
+      },
+      "SetupTopicsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "locale": {
+            "default": "en",
+            "enum": [
+              "de",
+              "en"
+            ],
+            "title": "Locale",
+            "type": "string"
+          },
+          "recipient": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Recipient",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient"
+        ],
+        "title": "SetupTopicsIn",
+        "type": "object"
+      },
       "SkillCreateIn": {
         "additionalProperties": false,
         "properties": {
@@ -21173,6 +21249,45 @@
           }
         },
         "summary": "Mail Setup Skills Routines"
+      }
+    },
+    "/api/v1/settings/setup/topics": {
+      "post": {
+        "description": "Suggest app folders and labels from metadata for the confirmed model recipient.",
+        "operationId": "mail_setup_topics",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupTopicsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupTopics"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup Topics"
       }
     },
     "/api/v1/settings/ui": {

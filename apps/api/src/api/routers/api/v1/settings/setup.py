@@ -9,8 +9,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from api.errors import quiet_validation_route
 from api.llm.base import ChatCompletionTruncated, ChatProviderResponseError
-from api.locales import Locale
-from api.mail import setup, setup_suggestions
+from api.locales import DEFAULT_LOCALE, Locale
+from api.mail import setup, setup_suggestions, setup_topics
 from api.mail.chat_client import status_code
 from api.preferences import sent_mail
 
@@ -23,6 +23,12 @@ logger = logging.getLogger(__name__)
 class SentMailAnalysis(BaseModel):
     model_config = ConfigDict(extra="forbid")
     recipient: str = Field(min_length=1, max_length=300)
+
+
+class SetupTopicsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recipient: str = Field(min_length=1, max_length=300)
+    locale: Locale = DEFAULT_LOCALE
 
 
 class SetupSuggestionsIn(BaseModel):
@@ -62,6 +68,25 @@ def _log_preference_failure(error: Exception) -> None:
     elif (status := status_code(error)) is not None:
         kind = f"{kind} status={status}"
     logger.warning("Setup preference analysis failed: %s", kind)
+
+
+@router.post("/topics", operation_id="mail_setup_topics")
+async def mail_setup_topics(body: SetupTopicsIn, response: Response) -> setup_topics.SetupTopics:
+    """Suggest app folders and labels from metadata for the confirmed model recipient."""
+    response.headers.update(_NO_STORE)
+    try:
+        return await setup_topics.analyse(body.recipient, locale=body.locale)
+    except setup.ScopeChanged:
+        raise HTTPException(409, detail="mail_setup_scope_changed", headers=_NO_STORE) from None
+    except sent_mail.RecipientChanged:
+        raise HTTPException(409, detail="preference_recipient_changed", headers=_NO_STORE) from None
+    except sent_mail.RecipientUnknown:
+        raise HTTPException(409, detail="preference_recipient_unknown", headers=_NO_STORE) from None
+    except Exception as error:
+        # Model, validation and database errors can contain mail metadata or model output.
+        logger.warning("Setup topic analysis failed: %s", type(error).__name__)
+        code = 504 if isinstance(error, TimeoutError) else 503
+        raise HTTPException(code, detail="mail_setup_topics_unavailable", headers=_NO_STORE) from None
 
 
 @router.post("/preferences", operation_id="mail_setup_preferences")

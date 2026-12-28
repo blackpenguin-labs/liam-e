@@ -6322,6 +6322,53 @@ export type SetupTarget = {
 };
 
 /**
+ * SetupTopic
+ */
+export type SetupTopic = {
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Senders
+     */
+    senders: Array<string>;
+    target: SetupTarget;
+};
+
+/**
+ * SetupTopics
+ */
+export type SetupTopics = {
+    /**
+     * Topics
+     */
+    topics: Array<SetupTopic>;
+};
+
+/**
+ * SetupTopicsIn
+ */
+export type SetupTopicsIn = {
+    /**
+     * Locale
+     */
+    locale?: 'de' | 'en';
+    /**
+     * Recipient
+     */
+    recipient: string;
+};
+
+/**
  * SkillCreateIn
  */
 export type SkillCreateIn = {
@@ -12386,6 +12433,31 @@ export type MailSetupSkillsRoutinesResponses = {
 };
 
 export type MailSetupSkillsRoutinesResponse = MailSetupSkillsRoutinesResponses[keyof MailSetupSkillsRoutinesResponses];
+
+export type MailSetupTopicsData = {
+    body: SetupTopicsIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/setup/topics';
+};
+
+export type MailSetupTopicsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupTopicsError = MailSetupTopicsErrors[keyof MailSetupTopicsErrors];
+
+export type MailSetupTopicsResponses = {
+    /**
+     * Successful Response
+     */
+    200: SetupTopics;
+};
+
+export type MailSetupTopicsResponse = MailSetupTopicsResponses[keyof MailSetupTopicsResponses];
 
 export type SettingsUiGetData = {
     body?: never;

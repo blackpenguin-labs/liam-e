@@ -1,8 +1,10 @@
 """Postgres contracts for setup aggregation and repeated analysis."""
 
 import asyncio
+import json
 import os
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -11,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from api.mail import setup_topics
 from api.routers.api.v1.mail import folders, rules
 from api.routers.api.v1.settings import setup
 from db.accessors import chat_settings, mail_filing, mail_message, mail_rule, mail_rule_run
@@ -273,4 +276,98 @@ def test_setup_recent_subjects_bounds_and_scopes_to_received_granted_mail(pg_db)
         assert subjects == ["First subject", "Long subject xxxxxxx"]
         assert await mail_message.setup_recent_subjects([]) == []
 
+    asyncio.run(run())
+
+
+def test_topics_use_ranked_received_metadata_and_can_create_a_grouped_rule(pg_db, monkeypatch):
+    async def run():
+        now = datetime.now(UTC)
+        async with get_session_maker().begin() as session:
+            for name in ("granted", "private"):
+                session.add(MailAccount(id=name, email_address=f"{name}@example.test",
+                                        provider="imap", auth_type="imap_password"))
+            session.add_all([
+                MailMessage(
+                    account_id="granted", provider_uid=f"trip-{n}", sender_address="X@GMAIL.COM",
+                    sender="Travel Club <x@gmail.com>", subject=f"Booking {n}", body_text="Hidden body",
+                    snippet="Hidden snippet", labels_json='["Reservations"]',
+                    folder=f"{PROVIDER_FOLDER}Trips" if n < 3 else "INBOX",
+                    list_unsubscribe="<https://trip.example/unsubscribe>" if n == 3 else "",
+                    internal_date=now - timedelta(minutes=n),
+                )
+                for n in range(4)
+            ])
+            session.add_all([
+                MailMessage(account_id="granted", provider_uid=f"rail-{n}", folder=IMAP_RETIRED,
+                            sender_address="rail@example.org", subject="Train", internal_date=now)
+                for n in range(2)
+            ])
+            session.add_all([
+                MailMessage(account_id="granted", provider_uid=f"small-{n}", sender_address=f"mail@group-{n:02}.example")
+                for n in range(45)
+            ])
+            session.add_all([
+                MailMessage(account_id="granted", provider_uid=f"exclude-{folder}", folder=folder,
+                            sender_address="x@gmail.com", subject="Hidden folder subject")
+                for folder in ("SENT", "SPAM", "TRASH", "DRAFTS", "IMAP_DELETED")
+            ])
+            session.add_all([
+                MailMessage(account_id="granted", provider_uid=f"gmail-{label}", folder="ARCHIVE",
+                            sender_address="rail@example.org", subject="Hidden system label subject", labels_json=json.dumps([label]))
+                for label in ("SENT", "DRAFT", "TRASH", "SPAM")
+            ])
+            session.add_all([
+                MailMessage(account_id="granted", provider_uid="unverified", unverified_connector=True,
+                            sender_address="rail@example.org", subject="Hidden unverified subject", labels_json='["Hidden label"]'),
+                MailMessage(account_id="private", provider_uid="private", folder=f"{PROVIDER_FOLDER}Private folder",
+                            sender_address="x@gmail.com", subject="Hidden private subject", labels_json='["Private label"]'),
+            ])
+        await chat_settings.update(1, ["granted"])
+
+        app = FastAPI()
+        app.include_router(setup.router, prefix="/setup")
+        app.include_router(folders.router, prefix="/folders")
+        app.include_router(rules.router, prefix="/rules")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://example.test") as client:
+            response = await client.post("/setup/topics", json={"recipient": "mistral"})
+            assert response.status_code == 200
+            topic, = response.json()["topics"]
+            assert topic == {
+                "name": "Transport", "target": {"kind": "folder", "name": "Transport", "existing_id": None},
+                "reason": "Trip bookings", "senders": ["x@gmail.com", "rail@example.org"], "count": 6,
+            }
+            assert await mail_filing.list_destinations() == []
+            assert await mail_rule.list_rules() == []
+            payload = json.loads(provider.complete.call_args.kwargs["messages"][1]["content"])
+            assert len(payload["senders"]) == 40
+            assert payload["senders"][0] == {
+                "number": 1, "name": "Travel Club", "address": "x@gmail.com", "count": 4,
+                "subjects": ["Booking 0", "Booking 1", "Booking 2"], "newsletter": True, "main_provider_folder": "Trips",
+            }
+            assert payload["senders"][1]["main_provider_folder"] == "Archive"
+            assert payload["provider_folders"] == ["Archive", "Inbox", "Trips"]
+            assert payload["provider_labels"] == ["Reservations"]
+            assert "Hidden" not in json.dumps(payload)
+            assert "Private" not in json.dumps(payload)
+            live_names.assert_awaited_once()
+            assert live_names.call_args.args[0].id == "granted"
+
+            folder_response = await client.post("/folders", json={"name": "Travel", "kind": topic["target"]["kind"]})
+            assert folder_response.status_code == 200
+            folder = folder_response.json()
+            rule_response = await client.post("/rules", json={
+                "name": "Travel", "sender_address": topic["senders"], "folder_id": folder["id"],
+            })
+            assert rule_response.status_code == 200
+            rule, = await mail_rule.list_rules()
+            assert rule.sender_address == ["x@gmail.com", "rail@example.org"] and rule.sender_domain == []
+            assert rule.folder_id == folder["id"]
+            assert (await client.post("/setup/topics", json={"recipient": "mistral"})).json() == {"topics": []}
+
+    provider = Mock(prepare=AsyncMock(), complete=AsyncMock(return_value=json.dumps({"topics": [
+        {"name": "Transport", "reason": "Trip bookings", "kind": "folder", "senders": [1, 2, 41]},
+    ]})))
+    live_names = AsyncMock(return_value=({}, []))
+    monkeypatch.setattr(setup_topics, "chat_provider", Mock(return_value=provider))
+    monkeypatch.setattr(setup_topics, "_live_names", live_names)
     asyncio.run(run())

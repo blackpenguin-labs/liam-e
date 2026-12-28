@@ -104,6 +104,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "routine_preview",  # The schedule preview of the routine editor (#305): a POST that stores nothing.
         "mail_setup_preferences",  # Browser-only analysis; POST gates model data transfer and cost.
         "mail_setup_skills_routines",  # Browser-only skill/routine suggestions; POST gates model transfer.
+        "mail_setup_topics",  # Browser-only filing suggestions; POST gates model transfer.
         "push_subscribe",  # Web Push for the owner's own browsers: never an agent action.
         "push_subscription_check",
         "push_details_update",
