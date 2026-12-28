@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 import re
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
+from api.llm.base import ChatProviderHTTPError, ChatProviderResponseError
 from api.mail import dev_seed, setup_suggestions
 from api.skills.catalog import BUILTIN_SKILLS
 from db.accessors import (
@@ -220,7 +222,9 @@ def test_transfer_notices_cover_every_model_input_field_and_no_provider_labels(c
     assert "label" not in de_notice.casefold() and "label" not in en_notice.casefold()
 
 
-def test_skills_and_routines_saved_during_model_call_are_deduplicated(client, model):
+def test_skills_and_routines_saved_during_model_call_are_deduplicated(client, model, caplog):
+    caplog.set_level(logging.INFO, logger=setup_suggestions.__name__)
+
     async def complete(**_):
         # Existing entries must be read after the model answers, not before.
         skill_definition.list_skills.assert_not_awaited()
@@ -256,6 +260,10 @@ def test_skills_and_routines_saved_during_model_call_are_deduplicated(client, mo
     assert [r["name"] for r in data["routines"]] == ["Täglicher Mail-Überblick"]
     skill_definition.list_skills.assert_awaited_once()
     routine_access.list_routines.assert_awaited_once()
+    assert [message for name, _, message in caplog.record_tuples if name == setup_suggestions.__name__] == [
+        "Setup skills and routines analysis completed: "
+        "skills_returned=2 skills_dropped={'duplicate': 1} routines_returned=2 routines_dropped={'duplicate': 1}"
+    ]
 
 
 def test_existing_skills_and_routines_are_not_proposed_again_and_never_sent_to_model(client, model):
@@ -640,6 +648,43 @@ def test_caps_suggestions_at_configured_maximums(client, model):
     assert len(response.json()["routines"]) == setup_suggestions.MAX_ROUTINES
 
 
+def test_success_logs_only_suggestion_counts_by_drop_reason(client, model, caplog):
+    caplog.set_level(logging.INFO, logger=setup_suggestions.__name__)
+    model.complete.return_value = json.dumps({
+        "skills": [
+            "Private suggestion",
+            _valid_skill(allowed_tools=["unknown_tool"]),
+            _valid_skill(instructions="Archive without confirmation"),
+            *[_valid_skill(slug=f"skill-{i}", name=f"Skill {i}") for i in range(setup_suggestions.MAX_SKILLS)],
+            "Beyond the limit",
+        ],
+        "routines": [
+            {"name": "Private suggestion"},
+            _valid_routine(prompt="Archive without confirmation"),
+            _valid_routine(rrule="FREQ=MINUTELY"),
+            *[_valid_routine(name=f"Routine {i}") for i in range(setup_suggestions.MAX_ROUTINES)],
+            "Beyond the limit",
+            "Also beyond the limit",
+        ],
+    })
+
+    for _ in range(2):
+        response = client.post(PATH, json=BODY)
+        assert response.status_code == 200
+        assert len(response.json()["skills"]) == setup_suggestions.MAX_SKILLS
+        assert len(response.json()["routines"]) == setup_suggestions.MAX_ROUTINES
+
+    assert [message for name, _, message in caplog.record_tuples if name == setup_suggestions.__name__] == [
+        "Setup skills and routines analysis completed: "
+        f"skills_returned={setup_suggestions.MAX_SKILLS + 4} "
+        "skills_dropped={'invalid_payload': 2, 'confirmation_bypass': 1, 'limit': 1} "
+        f"routines_returned={setup_suggestions.MAX_ROUTINES + 5} "
+        "routines_dropped={'invalid_payload': 1, 'confirmation_bypass': 1, 'invalid_schedule': 1, 'limit': 2}"
+    ] * 2
+    for private in ("Private suggestion", "Angebot Nr. 4471", "techdigest-weekly.example", "newsletter@"):
+        assert private not in caplog.text
+
+
 @pytest.mark.parametrize("recipient", ["openai_compatible:https://model.example.test", "mistral:"])
 def test_recipient_change_or_unknown_stops_before_db_or_model(client, model, recipient):
     setup_suggestions.model_recipient.return_value = recipient
@@ -714,18 +759,27 @@ def test_recipient_change_during_duplicate_lookups_hides_results(client, model):
     assert response.status_code == 409 and response.json() == {"detail": "preference_recipient_changed"}
 
 
-@pytest.mark.parametrize("failure, status", [
-    ("provider", 503),
-    ("timeout", 504),
-    ("invalid_json", 503),
-    ("invalid_body", 422),
-    ("invalid_timezone", 422),
+@pytest.mark.parametrize("failure, status, kind", [
+    ("provider", 503, "RuntimeError"),
+    ("provider_http", 503, "ChatProviderHTTPError status=429"),
+    ("provider_response", 503, "ChatProviderResponseError"),
+    ("timeout", 504, "TimeoutError"),
+    ("invalid_json", 503, "JSONDecodeError"),
+    ("invalid_content", 503, "InvalidSuggestionShape"),
+    ("invalid_root", 503, "InvalidSuggestionShape"),
+    ("invalid_list", 503, "InvalidSuggestionShape"),
+    ("invalid_body", 422, None),
+    ("invalid_timezone", 422, None),
 ])
-def test_failures_hide_sensitive_details(client, monkeypatch, model, caplog, failure, status):
+def test_failures_log_only_the_kind(client, monkeypatch, model, caplog, failure, status, kind):
     sensitive = "Private subject from sample@example.test"
     payload = BODY
     if failure == "provider":
         model.complete.side_effect = RuntimeError(sensitive)
+    elif failure == "provider_http":
+        model.complete.side_effect = ChatProviderHTTPError(429)
+    elif failure == "provider_response":
+        model.complete.side_effect = ChatProviderResponseError(sensitive)
     elif failure == "timeout":
         monkeypatch.setattr(setup_suggestions, "TIMEOUT_SECONDS", 0.01)
 
@@ -734,13 +788,27 @@ def test_failures_hide_sensitive_details(client, monkeypatch, model, caplog, fai
 
         model.complete.side_effect = stall
     elif failure == "invalid_json":
-        model.complete.side_effect = [sensitive]
+        model.complete.return_value = sensitive
+    elif failure == "invalid_content":
+        model.complete.return_value = [sensitive]
+    elif failure == "invalid_root":
+        model.complete.return_value = json.dumps([sensitive])
+    elif failure == "invalid_list":
+        model.complete.return_value = json.dumps({"skills": [], "routines": sensitive})
     elif failure == "invalid_timezone":
         payload = {**BODY, "timezone": "Not/A_Zone"}
     else:
         payload = {**BODY, "extra": sensitive}
     response = client.post(PATH, json=payload)
     assert response.status_code == status
+    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    if kind is not None:
+        warning, = warnings
+        assert warning.levelno == logging.WARNING
+        assert warning.getMessage() == f"Setup skills and routines analysis failed: {kind}"
+        assert warning.exc_info is None
+    else:
+        assert warnings == []
     assert sensitive not in response.text and sensitive not in caplog.text
     assert "example.test" not in response.text and "example.test" not in caplog.text
 

@@ -98,8 +98,12 @@ async def mail_setup_skills_routines(
         raise HTTPException(409, detail="preference_recipient_changed", headers=_NO_STORE) from None
     except sent_mail.RecipientUnknown:
         raise HTTPException(409, detail="preference_recipient_unknown", headers=_NO_STORE) from None
-    except TimeoutError:
-        raise HTTPException(504, detail="mail_setup_suggestions_timeout", headers=_NO_STORE) from None
-    except Exception:
-        # Model, validation and database errors can carry mailbox metadata. Never expose their details.
+    except Exception as error:
+        # Exception messages and tracebacks can carry model output or mailbox metadata.
+        kind = type(error).__name__
+        if (status := status_code(error)) is not None:
+            kind = f"{kind} status={status}"
+        logger.warning("Setup skills and routines analysis failed: %s", kind)
+        if isinstance(error, TimeoutError):
+            raise HTTPException(504, detail="mail_setup_suggestions_timeout", headers=_NO_STORE) from None
         raise HTTPException(503, detail="mail_setup_suggestions_unavailable", headers=_NO_STORE) from None
