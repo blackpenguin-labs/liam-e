@@ -44,7 +44,9 @@ The answer-length case accepts a bounded set of short German phrases such
 as “kurz antworten”, “knappe Antworten” and “Antworten kompakt halten”.
 Negated, contradictory or unrecognized wording fails `value`. Review
 unfamiliar paraphrases separately. The signature case expects the literal
-sign-off after case, spacing and terminal punctuation normalization.
+sign-off after the application's case and whitespace normalization. It
+ignores periods, commas, semicolons, colons, exclamation marks and question
+marks at the edges.
 
 Filing checks compare the number of proposed and accepted topics. Duplicate
 names for the same destination kind or a second folder for the same sender

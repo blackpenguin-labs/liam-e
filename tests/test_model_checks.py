@@ -710,3 +710,23 @@ async def test_short_answer_preference(suite, value, expected):
     row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
     assert row["outcome"] == expected
     assert row["failed_checks"] == ([] if expected == "pass" else ["value"])
+
+
+@pytest.mark.parametrize("punctuation", [",", ".", ";", ":", "!", "?"])
+async def test_signature_follows_application_normalization(suite, punctuation):
+    case = next(c for c in suite.cases.CASES if c.id == "signature")
+
+    def changed(c, payload):
+        data = json.loads(suite.cases.fixture(c, payload))
+        message = data["choices"][0]["message"]
+        answer = json.loads(message["content"])
+        answer["candidates"][0]["value"] = "viele   GRÜSSE" + punctuation
+        message["content"] = json.dumps(answer)
+        return json.dumps(data).encode()
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == "pass"
+
+
+def test_signature_requires_the_full_sign_off(suite):
+    assert not suite.cases.preference_matches("signature", "Grüße,", "Viele Grüße")

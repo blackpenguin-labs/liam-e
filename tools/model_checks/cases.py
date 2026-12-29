@@ -319,9 +319,9 @@ async def setup_checks(stack, app, case, model):
 
 
 def preference_matches(key, value, expected):
-    normalized = " ".join(value.casefold().split()).strip(" .!")
     if key != "answer_length":
-        return normalized == expected.casefold()
+        return extraction._words(value) == extraction._words(expected)
+    normalized = " ".join(value.casefold().split()).strip(" .!")
     # Full phrases only. A keyword can also appear in a negation or contrast.
     short = r"(?:kurz|knapp|prägnant|kompakt)"
     phrase = rf"{short}(?: und {short})?"
