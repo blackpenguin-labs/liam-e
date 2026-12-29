@@ -927,12 +927,15 @@ async def test_post_model_failure_has_no_empty_answer(store, monkeypatch):
 async def test_reply_draft_ignores_model_to_header(store, monkeypatch):
     from api.mail.agent_tools import execute_tool, TurnContext
     m = MailMessage(account_id=store.account.id, provider_uid='1', sender='Mira Example <mira@example.org>')
+    m.html_status, m.body_html = 'available', '<p>Private HTML</p>'
     store.mail.messages[m.id] = m
     monkeypatch.setattr(send, 'reply_recipients', lambda *args, **kwargs: (['mira@example.org'], ['cc@example.org']))
     outcome = await execute_tool('create_draft', {'mode':'reply', 'reply_to_message_id':m.id, 'to':['Mira Example <mira@example.org>'], 'subject':'Hi', 'body':'Text'}, TurnContext('chat', None, date.today(), account_ids=[store.account.id]))
     assert outcome.proposal_message is not None
     draft = json.loads(outcome.proposal_message.proposal_json)['draft']
     assert draft['to'] == ['mira@example.org'] and draft['cc'] == ['cc@example.org']
+    assert draft['quote_format'] == 'html' and draft['quote_revision']
+    assert 'Private HTML' not in outcome.proposal_message.proposal_json
 
 
 async def test_draft_card_offers_saving_only_where_the_account_can_store_drafts(store, monkeypatch):

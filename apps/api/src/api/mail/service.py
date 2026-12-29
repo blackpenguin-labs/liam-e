@@ -132,6 +132,22 @@ async def valid_access_token(account: MailAccount, tokens: dict[str, Any]) -> st
     return current["access_token"]
 
 
+def login_for_original(connection: imaplib.IMAP4, address: str, password: str) -> None:
+    """Distinguish a refused login from a later failure reading a message or attachment."""
+    try:
+        status, _ = connection.login(address, password)
+    except imaplib.IMAP4.abort:
+        raise
+    except imaplib.IMAP4.error as error:
+        if any(reason in str(error).upper() for reason in ("OVERQUOTA", "RATE LIMIT", "THROTTL", "TOO MANY", "[LIMIT]")):
+            raise
+        raise CredentialError("IMAP login rejected") from None
+    except UnicodeError:
+        raise CredentialError("IMAP login rejected") from None
+    if status != "OK":
+        raise CredentialError("IMAP login rejected")
+
+
 def verify_imap_login(
     *, email_address: str, password: str, host: str, port: int, use_ssl: bool = True
 ) -> None:

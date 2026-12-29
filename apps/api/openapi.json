@@ -8700,6 +8700,16 @@
             "title": "Quote",
             "type": "string"
           },
+          "quote_format": {
+            "default": "plain",
+            "enum": [
+              "plain",
+              "html",
+              "source"
+            ],
+            "title": "Quote Format",
+            "type": "string"
+          },
           "revision": {
             "title": "Revision",
             "type": "string"
@@ -8738,8 +8748,12 @@
               "sent",
               "unconfirmed",
               "failed",
+              "quote_unavailable",
               "attachment_unsupported",
               "credentials_invalid",
+              "provider_timeout",
+              "provider_rate_limited",
+              "quote_read_failed",
               "host_not_allowed"
             ],
             "title": "Status",
@@ -11174,6 +11188,27 @@
           "quote": {
             "title": "Quote",
             "type": "string"
+          },
+          "quote_format": {
+            "default": "plain",
+            "enum": [
+              "plain",
+              "html",
+              "source"
+            ],
+            "title": "Quote Format",
+            "type": "string"
+          },
+          "quote_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quote Revision"
           },
           "reply_to_message_id": {
             "anyOf": [
@@ -19113,6 +19148,83 @@
           }
         },
         "summary": "Read the original headers and source of one message"
+      }
+    },
+    "/api/v1/mail/messages/{message_id}/quote-images": {
+      "get": {
+        "description": "Read only the original. Outlook's actual reply draft exists only after confirmation.",
+        "operationId": "mail_message_quote_images",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "title": "Message Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "title": "Revision",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "proposal_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Proposal Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "enum": [
+                    "omitted",
+                    "checked",
+                    "unknown",
+                    "outlook",
+                    "credentials_invalid",
+                    "provider_timeout",
+                    "provider_rate_limited",
+                    "quote_read_failed",
+                    "host_not_allowed"
+                  ],
+                  "title": "Response Mail Message Quote Images",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Check inline images for an open quote preview"
       }
     },
     "/api/v1/mail/messages/{message_id}/reply": {

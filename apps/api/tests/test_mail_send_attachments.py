@@ -24,7 +24,7 @@ PNG = b"\x89PNG\r\n\x1a\n fake image bytes"
 
 def original(**fields):
     message = MailMessage(
-        account_id="a", provider_uid="provider-id", subject="Nebenkostenabrechnung 2025",
+        account_id="a", provider_uid="provider-id", html_status="absent", subject="Nebenkostenabrechnung 2025",
         sender="Hausverwaltung Kurz <info@hv-kurz.example>", sender_address="info@hv-kurz.example",
         rfc_message_id="original@example.org", references="<older@example.org>", thread_id="thread",
         body_text="Hallo\n\nText", internal_date=datetime(2026, 11, 13, 7, 57, tzinfo=timezone.utc),
@@ -51,8 +51,8 @@ def parts_of(raw: bytes):
 # --- MIME assembly for the SMTP and Gmail transports -----------------------
 
 
-def test_smtp_message_carries_attachments_with_name_type_and_content():
-    message = send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None,
+async def test_smtp_message_carries_attachments_with_name_type_and_content():
+    message = await send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None,
                             attachments=[resolved(), resolved(name="Foto.png", content_type="image/png", data=PNG)])
     assert message.get_content_type() == "multipart/mixed"
     attached = [part for part in message.walk() if part.get_filename()]
@@ -64,8 +64,8 @@ def test_smtp_message_carries_attachments_with_name_type_and_content():
     assert message.get_body(preferencelist=("plain",)).get_content() == "Text\n"
 
 
-def test_smtp_message_without_attachments_stays_plain_text():
-    message = send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None)
+async def test_smtp_message_without_attachments_stays_plain_text():
+    message = await send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None)
     assert message.get_content_type() == "text/plain"
 
 

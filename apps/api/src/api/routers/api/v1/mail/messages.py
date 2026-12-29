@@ -7,7 +7,7 @@ import json
 from urllib.parse import quote, urlsplit
 import logging
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from db.accessors import mail_account as account_access
 from db.accessors import mail_insight as insight_access
@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, replies
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, proposals, providers, quotes, replies
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.mail.uploads import read_uploads
@@ -234,8 +234,12 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
     return MessageActionOut(action_id=action.id, message=list_item(message, colors, insights.get(message.id), filing.get(message.id)))
 
 
-async def _read_message(message_id: str, request: Request | None) -> MailMessage | None:
-    message = await message_access.get_message(message_id)
+async def _read_message(message_id: str, request: Request | None, *, preview: bool = False) -> MailMessage | None:
+    if preview and not (request and agent_caller(request)):
+        # Bind the browser's reply revision to HTML without returning it in the detail.
+        message = await message_access.get_message(message_id, include_html=True)
+    else:
+        message = await message_access.get_message(message_id)
     if request is not None and agent_caller(request) and message is not None and message.folder == "SENT":
         raise agent_operation_refused()
     return message
@@ -300,6 +304,39 @@ async def get_message_html(message_id: str, response: Response) -> MessageHtmlOu
     return MessageHtmlOut(html=message.body_html if message.html_status == "available" else None)
 
 
+@router.get("/{message_id}/quote-images", operation_id="mail_message_quote_images", summary="Check inline images for an open quote preview")
+async def quote_images(message_id: str, revision: str, response: Response,
+                       proposal_id: str | None = None) -> Literal["omitted", "checked", "unknown", "outlook", quotes.ReadFailure]:
+    """Read only the original. Outlook's actual reply draft exists only after confirmation."""
+    response.headers["Cache-Control"] = "no-store"
+    message = await message_access.get_message(message_id, include_html=True)
+    if message is None or message.unverified_connector:
+        return "unknown"
+    account = await account_access.get_account(message.account_id)
+    if account is None or not account.is_active or not original.available(account, message):
+        return "unknown"
+    try:
+        if proposal_id is not None:
+            if revision != quotes.revision(message):
+                return "unknown"
+            quoted = await proposals.preview_quote(proposal_id, account, message)
+            if quoted is None:
+                return "unknown"
+        else:
+            draft = replies.preview(message, account)
+            if draft is None or draft.revision != revision or draft.quote_format == "plain":
+                return "unknown"
+            quoted = quotes.Quote(draft.quote, draft.quote_format)
+        result = await quotes.mime_quote(account, message, quoted)
+    except quotes.QuoteReadError as error:
+        return error.code
+    except quotes.QuoteUnavailable:
+        return "unknown"
+    if result and result.omitted:
+        return "omitted"
+    return "outlook" if account.provider == providers.MICROSOFT else "checked"
+
+
 @router.get("/{message_id}/attachments/{index}", operation_id="mail_message_attachment_get", summary="Download one attachment of a message",
             response_class=Response, responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
 async def get_message_attachment(message_id: str, index: Annotated[int, Path(ge=0)]) -> Response:
@@ -342,7 +379,7 @@ async def get_message(message_id: str, request: Request = None) -> MessageDetail
     per-account mailbox and is never returned, to browser and agent callers alike. The reader
     uses the category to hide the actions the backend refuses in a named folder.
     """
-    message = await _read_message(message_id, request)
+    message = await _read_message(message_id, request, preview=True)
     local_reference = message is None
     if local_reference:
         message = await mail_reference_snapshot.read(message_id)
