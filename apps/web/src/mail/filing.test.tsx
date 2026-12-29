@@ -1,6 +1,6 @@
 // i18n-exempt: synthetic data.
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
 import { FilingMenu } from './FilingMenu'
@@ -247,4 +247,45 @@ test('a failed removal offers no undo', async () => {
   expect(await screen.findByRole('alert')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
   assign.mockRestore()
+})
+
+test('a second change before the reload restores the state after the first one', async () => {
+  const folders = spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'b', name: 'B', kind: 'folder' }, { id: 'c', name: 'C', kind: 'folder' }] } as never)
+  const assign = spyOn(sdk, 'mailFilingAssign').mockResolvedValue({ data: { ok: true } } as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(['message', 'a'], { id: 'a', app_folder_id: 'a', app_label_ids: [] })
+  function Menu() {
+    const { data } = useQuery({ queryKey: ['message', 'a'], queryFn: () => new Promise<MessageListItemOut>(() => {}), staleTime: Infinity })
+    return <FilingMenu ids={['a']} messages={[data!]} />
+  }
+  render(<QueryClientProvider client={client}><MailActionsProvider><Menu /><ActionToast /></MailActionsProvider></QueryClientProvider>)
+  const trigger = await screen.findByRole('button', { name: 'Zuordnen' }) as HTMLButtonElement
+  await waitFor(() => expect(trigger.disabled).toBe(false))
+  for (const name of ['B', 'C']) {
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: `Ordner: ${name}` }))
+    expect(await screen.findByText(`In Ordner „${name}“ gelegt.`)).toBeTruthy()
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Rückgängig' }))
+  await waitFor(() => expect(assign.mock.calls[2]?.[0]?.body).toEqual({ message_ids: ['a'], folder_id: 'b' }))
+  folders.mockRestore(); assign.mockRestore()
+})
+
+test('a refused undo step does not keep the other mails filed', async () => {
+  const folders = spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'f', name: 'Projects', kind: 'folder' }] } as never)
+  const assign = spyOn(sdk, 'mailFilingAssign').mockImplementation((async ({ body }: { body: { folder_id?: string | null } }) => {
+    if (body.folder_id === 'gone') throw new Error('refused')
+    return { data: { ok: true } }
+  }) as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const messages = [{ id: 'a', app_folder_id: 'gone' }, { id: 'b', app_folder_id: null }] as MessageListItemOut[]
+  render(<QueryClientProvider client={client}><MailActionsProvider><FilingMenu ids={['a', 'b']} messages={messages} /><ActionToast /></MailActionsProvider></QueryClientProvider>)
+  const trigger = await screen.findByRole('button', { name: 'Zuordnen' }) as HTMLButtonElement
+  await waitFor(() => expect(trigger.disabled).toBe(false))
+  fireEvent.click(trigger)
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Ordner: Projects' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Rückgängig' }))
+  await waitFor(() => expect(assign.mock.calls[2]?.[0]?.body).toEqual({ message_ids: ['b'], folder_id: null }))
+  expect(await screen.findByText(/nicht vollständig zurücknehmen/)).toBeTruthy()
+  folders.mockRestore(); assign.mockRestore()
 })

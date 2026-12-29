@@ -362,13 +362,13 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
   }
   const filingCount = useRef(0)
   // A newer filing change of a mail drops its older Undo, which would overwrite the newer state.
-  const filed = (messageIds: string[], text: string, revert?: () => Promise<void>) => {
+  const filed = (messageIds: string[], text: string, label: string, revert?: () => Promise<void>) => {
     const touched = new Set(messageIds)
     const rest = entriesRef.current.filter(entry => !(entry.revert && entry.messageIds.some(id => touched.has(id)))
       && (entry.pending || entry.deadline > clock.now()))
     if (!revert || rest.length + reservations.current >= LIMIT) { publish(rest); notify(text, 'success'); return }
     setNotice(null)
-    publish([...rest, { actionId: `filing-${++filingCount.current}`, messageId: messageIds[0]!, messageIds, text, label: text, deadline: clock.now() + 10_000, pending: false, revert }])
+    publish([...rest, { actionId: `filing-${++filingCount.current}`, messageId: messageIds[0]!, messageIds, text, label, deadline: clock.now() + 10_000, pending: false, revert }])
   }
   const undo = (actionId?: string) => {
     const selected = actionId ? entriesRef.current.find(entry => entry.actionId === actionId) : entriesRef.current.at(-1)
@@ -376,7 +376,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
     if (clock.now() >= selected.deadline) { publish(entriesRef.current.filter(entry => entry !== selected)); return Promise.resolve() }
     publish(entriesRef.current.map(entry => entry === selected ? { ...entry, pending: true } : entry))
     if (selected.revert) return selected.revert()
-      .catch(() => { notify(texts.inbox.undoFailed) })
+      .catch((error: Error) => { notify(error.message) })
       .finally(() => { publish(entriesRef.current.filter(entry => entry.actionId !== selected.actionId)) })
     const group = selected.group ?? [{ actionId: selected.actionId, messageId: selected.messageId, changes: selected.changes, previousRead: selected.previousRead, subject: selected.subject }]
     return submitUndo(selected, group)

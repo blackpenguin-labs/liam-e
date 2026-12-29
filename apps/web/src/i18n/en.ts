@@ -134,6 +134,7 @@ export const en = {
     unknown: 'The response is missing. Check whether the item was created before trying again.',
   },
   mailFiling: {
+    undoFailed: 'The filing could not be fully undone. Check folders and labels.',
     movedToFolder: (name: string) => `Moved to folder “${name}”.`, removedFromFolder: 'Removed from folder.',
     labelAdded: (name: string) => `Label “${name}” added.`, labelRemoved: (name: string) => `Label “${name}” removed.`,
     removeFromFolder: (name: string) => `Remove from folder ${name}`, chooseToRemove: 'Choose to remove',
