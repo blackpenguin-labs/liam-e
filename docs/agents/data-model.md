@@ -81,7 +81,7 @@ workers and sync also use the installation lock because a scoped rule can have r
 earlier scope.
 
 - Removed by account ID: `mail_message`, `mail_credential`, `mail_sync_state`, `mail_oauth_intent`,
-  `mail_action`, `mail_unsubscribe_attempt`, `mail_rule_run`, `mail_rule` (only rules of this
+  `mail_action`, `mail_unsubscribe_attempt`, `mail_unsubscribe_verdict`, `mail_rule_run`, `mail_rule` (only rules of this
   account), `mail_job` (payload `account_id`) and, through its foreign key, `mail_reference_snapshot`.
 - Removed by mail ID: `mail_filing` and `mail_label_assignment` of the account's indexed mail and of
   its mail kept only as a reference snapshot; `mail_insight` of its indexed mail and every insight

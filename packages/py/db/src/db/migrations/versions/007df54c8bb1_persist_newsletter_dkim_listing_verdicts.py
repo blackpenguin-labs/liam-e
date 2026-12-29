@@ -1,7 +1,7 @@
 """persist newsletter DKIM listing verdicts
 
 Revision ID: 007df54c8bb1
-Revises: 47153694618b
+Revises: 9a07990fa557
 Create Date: 2026-12-29 10:37:30.140579
 
 """
@@ -13,7 +13,7 @@ from alembic import op
 
 
 revision: str = '007df54c8bb1'
-down_revision: str | Sequence[str] | None = '47153694618b'
+down_revision: str | Sequence[str] | None = '9a07990fa557'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
