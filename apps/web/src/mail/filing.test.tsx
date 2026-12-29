@@ -286,6 +286,6 @@ test('a refused undo step does not keep the other mails filed', async () => {
   fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Ordner: Projects' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Rückgängig' }))
   await waitFor(() => expect(assign.mock.calls[2]?.[0]?.body).toEqual({ message_ids: ['b'], folder_id: null }))
-  expect(await screen.findByText(/nicht vollständig zurücknehmen/)).toBeTruthy()
+  expect(await screen.findByText(/nicht vollständig geklappt/)).toBeTruthy()
   folders.mockRestore(); assign.mockRestore()
 })
