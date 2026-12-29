@@ -1370,6 +1370,26 @@ async def newest_inbox_from_sender(account_id: str, sender_address: str, *, chat
         return await session.scalar(stmt)
 
 
+async def newest_unsubscribe_mails(account_id: str, *, after_sender: str, limit: int) -> list[MailMessage]:
+    """Newest eligible inbox mail per sender, retaining only mails with both headers."""
+    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+    newest = select(MailMessage.id).where(
+        MailMessage.account_id == account_id, MailMessage.folder == "INBOX",
+        MailMessage.sender_address > after_sender, MailMessage.unverified_connector.is_(False),
+    ).ext(distinct_on(MailMessage.sender_address)).order_by(
+        MailMessage.sender_address, date_key.desc(), MailMessage.id.desc(),
+    ).subquery()
+    stmt = select(MailMessage).join(newest, newest.c.id == MailMessage.id).where(
+        MailMessage.list_unsubscribe != "", MailMessage.list_unsubscribe_post != "",
+    ).options(load_only(
+        MailMessage.id, MailMessage.account_id, MailMessage.folder, MailMessage.provider_uid,
+        MailMessage.imap_uidvalidity, MailMessage.rfc_message_id, MailMessage.sender_address, MailMessage.list_unsubscribe,
+        MailMessage.list_unsubscribe_post,
+    )).order_by(MailMessage.sender_address).limit(limit)
+    async with get_session_maker()() as session:
+        return list((await session.scalars(stmt)).all())
+
+
 async def message_ids_from_sender(account_id: str, sender_address: str, *, folder: str = "INBOX") -> list[str]:
     async with get_session_maker()() as session:
         return list((await session.execute(select(MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.sender_address == sender_address.lower(), MailMessage.folder == folder, MailMessage.unverified_connector.is_(False)))).scalars().all())

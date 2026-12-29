@@ -38,6 +38,15 @@ Routine runs (#304) do not go through `mail_job`. They have their own queue (`ro
 their own loop beside this worker, so a model call that takes minutes never holds up a sync
 ([routines.md](routines.md#the-lane)).
 
+When a sync job finishes, the mail worker queues an in-memory newsletter precheck for its account.
+One account runs at a time, starting when the job queue is idle. The precheck runs alongside the
+job loop and stops starting reads while it is busy. It checks only the newest inbox mail per sender
+with a one-click candidate, up to 40 candidates and ten originals per run, with a one-second pause
+after each fetch. Later runs resume from the last sender checked until the scan reaches the end.
+It skips seed accounts and providers without originals. Incomplete checks stay eligible at the
+next successful sync. The precheck shares in-flight reads and the four-check process limit with
+newsletter listings and writes the same display verdicts.
+
 One mail never costs the page it came with. Every provider parser returns its row through
 `sync_types.storable`, which removes the characters no Postgres text value takes (U+0000 and
 half a surrogate pair), caps subject and sender at 2,000 characters and stores a sender address

@@ -18,6 +18,7 @@ from nacl.signing import SigningKey
 
 from api.mail import dkimcheck, newsletters, proposals
 from api.mail.agent_tools import TurnContext, execute_tool
+from api.mail.seed_ids import seed_id
 from api.routers.api.v1.mail.messages import _chat_can_unsubscribe
 
 
@@ -1149,6 +1150,109 @@ def test_report_lists_and_verifies_only_the_first_senders(monkeypatch):
     fetched.clear()
     again, _, _ = run(newsletters.newsletter_report(['a']))
     assert fetched == [] and [(s.method, s.link) for s, _ in again] == [(s.method, s.link) for s, _ in rows]
+
+
+def _precheck_candidates(monkeypatch, addresses):
+    async def newest_unsubscribe_mails(account_id, *, after_sender, limit):
+        page = [address for address in addresses if address > after_sender][:limit]
+        return [await mail_message.newest_inbox_from_sender(account_id, address) for address in page]
+
+    account = MailAccount(id='a', email_address='mail@example.test', provider='google', auth_type='oauth')
+    monkeypatch.setattr(newsletters.mail_account, 'get_account', AsyncMock(return_value=account))
+    monkeypatch.setattr(mail_message, 'newest_unsubscribe_mails', newest_unsubscribe_mails)
+    monkeypatch.setattr(newsletters, 'PRECHECK_INTERVAL', 0)
+    return account
+
+
+def test_precheck_bounds_reads_and_later_listings_reuse_both_verdicts(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 4)
+    _precheck_candidates(monkeypatch, addresses)
+    monkeypatch.setattr(newsletters, 'PRECHECK_FETCH_LIMIT', 2)
+    fetch_raw = newsletters.original.fetch_raw
+
+    async def fetch(account, message, **kwargs):
+        assert kwargs['exact']
+        raw, truncated = await fetch_raw(account, message, **kwargs)
+        return (_raw_message() if message.id == addresses[1] else raw), truncated
+
+    monkeypatch.setattr(newsletters.original, 'fetch_raw', fetch)
+    after_sender = run(newsletters.precheck_sender_originals('a', may_fetch=lambda: True))
+    assert fetched == addresses[:2]
+    for address, method in zip(addresses, ('one_click', 'mailto')):
+        listed, _, _ = run(newsletters.newsletter_report(['a'], address))
+        assert [sender.method for sender, _ in listed] == [method]
+    assert fetched == addresses[:2]
+    run(newsletters.precheck_sender_originals('a', may_fetch=lambda: True, after_sender=after_sender))
+    assert fetched == addresses
+
+
+def test_precheck_shares_inflight_reads_and_capacity_with_listings(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 6)
+    _precheck_candidates(monkeypatch, addresses)
+    monkeypatch.setattr(newsletters, 'PRECHECK_FETCH_LIMIT', 1)
+    fetch_raw = newsletters.original.fetch_raw
+
+    async def scenario():
+        started = asyncio.Queue()
+        release = asyncio.Event()
+        active = 0
+        peak = 0
+
+        async def fetch(account, message, **kwargs):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            started.put_nowait(message.id)
+            try:
+                await release.wait()
+                return await fetch_raw(account, message, **kwargs)
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(newsletters.original, 'fetch_raw', fetch)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(newsletters.precheck_sender_originals('a', may_fetch=lambda: True))
+            assert await started.get() == addresses[0]
+            for address in addresses:
+                group.create_task(newsletters.newsletter_report(['a'], address))
+            for _ in range(newsletters.VERIFY_PARALLEL - 1):
+                assert await started.get() != addresses[0]
+            release.set()
+        assert peak == newsletters.VERIFY_PARALLEL
+        assert sorted(fetched) == addresses
+
+    run(asyncio.wait_for(scenario(), timeout=5))
+
+
+def test_precheck_retries_failed_and_skipped_checks_on_a_later_run(monkeypatch, verdict_store, caplog):
+    addresses, fetched = _listing(monkeypatch, 1)
+    _precheck_candidates(monkeypatch, addresses)
+    fetch_raw = newsletters.original.fetch_raw
+    failing = AsyncMock(side_effect=OSError(f'{SENDER_ADDRESS} {ONE_CLICK_POST} {ONE_CLICK_URL}'))
+    monkeypatch.setattr(newsletters.original, 'fetch_raw', failing)
+    run(newsletters.precheck_sender_originals('a', may_fetch=lambda: False))
+    failing.assert_not_awaited()
+    run(newsletters.precheck_sender_originals('a', may_fetch=lambda: True))
+    failing.assert_awaited_once()
+    assert verdict_store == {}
+    monkeypatch.setattr(newsletters.original, 'fetch_raw', fetch_raw)
+    run(newsletters.precheck_sender_originals('a', may_fetch=lambda: True))
+    run(newsletters.newsletter_report(['a']))
+    assert fetched == addresses
+    assert all(value not in caplog.text for value in (SENDER_ADDRESS, ONE_CLICK_POST, ONE_CLICK_URL))
+
+
+def test_precheck_skips_seed_and_accounts_without_originals(monkeypatch):
+    account = _precheck_candidates(monkeypatch, [])
+    newest = AsyncMock()
+    monkeypatch.setattr(mail_message, 'newest_unsubscribe_mails', newest)
+    run(newsletters.precheck_sender_originals(seed_id('account', 'privat'), may_fetch=lambda: True))
+    newsletters.mail_account.get_account.assert_not_awaited()
+    account.auth_type = newsletters.connectors.CONNECTOR
+    run(newsletters.precheck_sender_originals(account.id, may_fetch=lambda: True))
+    account.auth_type, account.provider = 'oauth', 'unsupported'
+    run(newsletters.precheck_sender_originals(account.id, may_fetch=lambda: True))
+    newest.assert_not_awaited()
 
 
 def test_report_fills_the_list_past_senders_verification_drops(monkeypatch):

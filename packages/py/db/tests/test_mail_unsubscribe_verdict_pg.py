@@ -13,6 +13,36 @@ from db.models.mail_unsubscribe_verdict import MailUnsubscribeVerdict
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
 
 
+async def test_precheck_candidates_are_the_newest_visible_inbox_mail_per_sender(pg_db):
+    account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="owner@example.test")
+    other = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="other@example.test")
+    stamp = datetime(2026, 12, 1, tzinfo=UTC)
+    header = "<https://example.test/unsubscribe>"
+    post = "List-Unsubscribe=One-Click"
+
+    async def insert(uid, sender, day, *, account_id=account.id, folder="INBOX", has_headers=True, unverified=False):
+        return await mail_message.upsert_message(
+            account_id=account_id, folder=folder, provider_uid=uid, sender_address=f"{sender}@example.test",
+            rfc_message_id=f"<{uid}@example.test>", internal_date=stamp + timedelta(days=day),
+            list_unsubscribe=header if has_headers else "", list_unsubscribe_post=post if has_headers else "",
+            unverified_connector=unverified,
+        )
+
+    first = await insert("1", "alpha", 1)
+    await insert("2", "alpha", 2, folder="ARCHIVE")
+    await insert("3", "alpha", 2, unverified=True)
+    await insert("4", "bravo", 1)
+    await insert("5", "bravo", 2, has_headers=False)
+    await insert("6", "charlie", 1, account_id=other.id)
+    second = await insert("7", "delta", 1)
+
+    page = await mail_message.newest_unsubscribe_mails(account.id, after_sender="", limit=1)
+    assert [message.id for message in page] == [first.id]
+    assert page[0].rfc_message_id == first.rfc_message_id
+    page = await mail_message.newest_unsubscribe_mails(account.id, after_sender=first.sender_address, limit=2)
+    assert [message.id for message in page] == [second.id]
+
+
 async def test_verdicts_persist_with_scoped_keys_and_expiry(pg_db, monkeypatch):
     checked_at = datetime(2026, 12, 1, tzinfo=UTC)
     account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")

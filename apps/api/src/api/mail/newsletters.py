@@ -21,7 +21,7 @@ from env.mail_unsubscribe_grace_days import env
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
-from api.mail import actions, connector_write_results as write_result, connectors, dkimcheck, headers, netguard, original, send
+from api.mail import actions, connector_write_results as write_result, connectors, dkimcheck, headers, netguard, original, providers, send
 from api.mail.seed_ids import is_seed_account
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,9 @@ CHAT_FETCH_LIMIT = 60  # originals one chat listing fetches at most
 FETCH_PER_SENDER = 3  # originals a listing fetches for one of several senders
 # Originals fetched at the same time while listing: few, since IMAP providers limit connections.
 VERIFY_PARALLEL = 4
+PRECHECK_FETCH_LIMIT = 10
+PRECHECK_SCAN_LIMIT = 40
+PRECHECK_INTERVAL = 1.0  # seconds between background originals
 # A follow-up chip only needs one usable route; it looks at no more senders than this.
 CHIP_SENDER_LIMIT = 5
 # Bump when DKIM verification or the one-click display rules change.
@@ -209,7 +212,7 @@ async def _check_original_one_click(account: MailAccount | None, message, sender
 
 
 class _NotChecked(Exception):
-    """A listing used up its original fetches: this sender's route stays unknown."""
+    """The check did not run, so the route stays unknown."""
 
 
 @dataclass
@@ -217,8 +220,13 @@ class _Fetches:
     left: int
 
 
+_display_checks: dict[tuple[str, str, str, int], asyncio.Task] = {}
+_active_checks: set[asyncio.Task] = set()
+
+
 async def _listing_one_click(account: MailAccount | None, message, sender_address: str,
-                             budgets: tuple[_Fetches, ...] = ()) -> tuple[dkimcheck.OneClickProof | None, bool]:
+                             budgets: tuple[_Fetches, ...] = (), *,
+                             may_precheck: Callable[[], bool] | None = None) -> tuple[dkimcheck.OneClickProof | None, bool]:
     """Reuse a completed display check while the indexed mail and route still match it."""
     if (account is None or message is None or message.account_id != account.id
             or not original.available(account, message)):
@@ -237,26 +245,93 @@ async def _listing_one_click(account: MailAccount | None, message, sender_addres
             url, message.provider_uid, generation,
         )).encode('ascii')).hexdigest()
         key = (account.id, message.id, fingerprint, VERDICT_RULE_VERSION)
+    elif may_precheck is not None:
+        return None, True  # No reusable identity, so leave this read to an on-demand check.
+
+    async def check():
+        if key is not None:
+            try:
+                kept = await verdicts.get(*key)
+            except (SQLAlchemyError, OSError) as error:
+                logger.warning('unsubscribe_verdict_read_failed %s', type(error).__name__)
+                if may_precheck is not None:
+                    return None, True
+            else:
+                if kept is not None:
+                    return (dkimcheck.OneClickProof(url, dkimcheck.ONE_CLICK_POST_VALUE) if kept else None), False
+        while len(_active_checks) >= VERIFY_PARALLEL:
+            if may_precheck is not None or any(budget.left <= 0 for budget in budgets):
+                raise _NotChecked
+            await asyncio.wait(_active_checks, return_when=asyncio.FIRST_COMPLETED)
+        if (may_precheck is not None and not may_precheck()) or any(budget.left <= 0 for budget in budgets):
+            raise _NotChecked
+        for budget in budgets:
+            budget.left -= 1
+        task = asyncio.current_task()
+        _active_checks.add(task)
         try:
-            kept = await verdicts.get(*key)
-        except (SQLAlchemyError, OSError) as error:
-            logger.warning('unsubscribe_verdict_read_failed %s', type(error).__name__)
-        else:
-            if kept is not None:
-                return (dkimcheck.OneClickProof(url, dkimcheck.ONE_CLICK_POST_VALUE) if kept else None), False
-    if any(budget.left <= 0 for budget in budgets):
-        raise _NotChecked
-    for budget in budgets:
-        budget.left -= 1
-    checked_at = datetime.now(UTC)
-    proof, error = await _check_original_one_click(account, message, sender_address)
-    # A cached positive can only reproduce a URL that the index carries verbatim.
-    if key is not None and not error and (proof is None or proof.url == url):
+            checked_at = datetime.now(UTC)
+            proof, error = await _check_original_one_click(account, message, sender_address)
+            # A cached positive can only reproduce a URL that the index carries verbatim.
+            if key is not None and not error and (proof is None or proof.url == url):
+                try:
+                    await verdicts.put(*key, passed=proof is not None, checked_at=checked_at)
+                except (SQLAlchemyError, OSError) as failure:
+                    logger.warning('unsubscribe_verdict_write_failed %s', type(failure).__name__)
+            return proof, error
+        finally:
+            _active_checks.remove(task)
+
+    while key is not None and (running := _display_checks.get(key)) is not None:
+        if may_precheck is not None:
+            return None, True  # The display check already owns this read.
         try:
-            await verdicts.put(*key, passed=proof is not None, checked_at=checked_at)
-        except (SQLAlchemyError, OSError) as failure:
-            logger.warning('unsubscribe_verdict_write_failed %s', type(failure).__name__)
-    return proof, error
+            return await asyncio.shield(running)
+        except _NotChecked:
+            # The other caller had no budget or the worker yielded to foreground work.
+            if _display_checks.get(key) is running:
+                del _display_checks[key]
+            continue
+
+    def finished(task: asyncio.Task) -> None:
+        if key is not None and _display_checks.get(key) is task:
+            del _display_checks[key]
+        if not task.cancelled():
+            # A disconnected listing may have left this task running without a waiter.
+            task.exception()
+
+    task = asyncio.create_task(check())
+    task.add_done_callback(finished)
+    if key is not None:
+        _display_checks[key] = task
+    return await (task if may_precheck is not None else asyncio.shield(task))
+
+
+async def precheck_sender_originals(account_id: str, *, may_fetch: Callable[[], bool],
+                                    after_sender: str = '') -> str:
+    """Warm display verdicts for the newest inbox mail per sender, returning the scan position."""
+    if is_seed_account(account_id):
+        return ''
+    account = await mail_account.get_account(account_id)
+    if (account is None or not account.is_active or account.auth_type == connectors.CONNECTOR
+            or account.provider not in (*providers.OAUTH_PROVIDERS, providers.IMAP)):
+        return ''
+    messages = await mail_message.newest_unsubscribe_mails(account_id, after_sender=after_sender,
+                                                           limit=PRECHECK_SCAN_LIMIT)
+    budget = _Fetches(PRECHECK_FETCH_LIMIT)
+    for message in messages:
+        if not may_fetch() or budget.left == 0:
+            return after_sender
+        if unsubscribe_method(message.list_unsubscribe, message.list_unsubscribe_post)[0] == 'one_click':
+            before = budget.left
+            try:
+                await _listing_one_click(account, message, message.sender_address, (budget,), may_precheck=may_fetch)
+            except _NotChecked:
+                return after_sender
+            if budget.left < before:
+                await asyncio.sleep(PRECHECK_INTERVAL)
+        after_sender = message.sender_address
+    return after_sender if len(messages) == PRECHECK_SCAN_LIMIT else ''
 
 
 async def _verified_one_click(account: MailAccount | None, message, sender_address: str, *,
