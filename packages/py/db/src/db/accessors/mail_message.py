@@ -12,7 +12,7 @@ from sqlalchemy import (
     Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
     literal_column, not_, or_, select, table, text, tuple_, update,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, distinct_on, insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1272,6 +1272,34 @@ async def delete_duplicate(account_id: str, folder: str, provider_uid: str, *, k
             return False
         await _merge_copy(session, keep, duplicate, verified=True, redirect=False)
         return True
+
+
+async def count_newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None) -> int:
+    """Count inbox account/sender pairs from stored headers and connector promotions."""
+    sender = (MailMessage.account_id, MailMessage.sender_address)
+    # Keep the fixed predicates literal so a generic Postgres plan can use the partial index.
+    inbox = select(*sender).where(MailMessage.folder == literal("INBOX", literal_execute=True),
+                                  MailMessage.sender_address != literal("", literal_execute=True))
+    if account_ids is not None:
+        inbox = inbox.where(MailMessage.account_id.in_(account_ids))
+    if chat_only:
+        inbox = inbox.where(MailMessage.unverified_connector.is_(False))
+    with_header = inbox.where(MailMessage.list_unsubscribe != literal("", literal_execute=True))
+
+    # The promotions fallback only uses the newest visible inbox mail of each connector sender.
+    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+    newest = (inbox.add_columns(MailMessage.labels_json)
+              .join(MailAccount, MailAccount.id == MailMessage.account_id)
+              .where(MailAccount.auth_type == "mistral_connector")
+              .ext(distinct_on(*sender)).order_by(*sender, date_key.desc(), MailMessage.id.desc())
+              .subquery())
+    raw = newest.c.labels_json
+    # Legacy labels are stored as text and may not be valid JSON.
+    labels = case((func.pg_input_is_valid(raw, "jsonb"), cast(raw, JSONB)))
+    promotions = select(newest.c.account_id, newest.c.sender_address).where(labels.contains(["CATEGORY_PROMOTIONS"]))
+    senders = with_header.union(promotions).subquery()
+    async with get_session_maker()() as session:
+        return (await session.execute(select(func.count()).select_from(senders))).scalar_one()
 
 
 async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None,

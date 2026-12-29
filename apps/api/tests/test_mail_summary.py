@@ -63,13 +63,12 @@ def test_sync_all_respects_staleness(client, fake_store):
 
 def test_chat_summary_uses_only_granted_active_accounts(client, fake_store, monkeypatch):
     from unittest.mock import AsyncMock
-    from db.accessors import chat_settings
+    from db.accessors import chat_settings, mail_message
     from db.models.chat_settings import ChatSettings
-    from api.mail import newsletters
     a, b, hidden = (make_account(fake_store, name) for name in ('a', 'b', 'hidden'))
     fake_store.unread = {a.id: 2, b.id: 3, hidden.id: 10}
-    senders = AsyncMock(return_value=[])
-    monkeypatch.setattr(newsletters, 'find_newsletters', senders)
+    senders = AsyncMock(return_value=0)
+    monkeypatch.setattr(mail_message, 'count_newsletter_senders', senders)
     for ids, count in [([a.id, b.id], 5), ([], 0)]:
         monkeypatch.setattr(chat_settings, 'get', AsyncMock(return_value=ChatSettings(account_ids=ids, version=3)))
         response = client.get('/api/v1/mail/summary', params={'chat_scope': True})
