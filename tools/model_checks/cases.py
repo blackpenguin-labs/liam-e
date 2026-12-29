@@ -8,8 +8,10 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from api import llm
 from api.llm.openai_compatible import OpenAICompatibleProvider
 from api.mail import insights, setup_suggestions, setup_topics
+from api.mail.agent import check_merged_round, merge_tool_call_fragments
 from api.mail.agent_tools import TOOLS
 from api.preferences import extraction
 
@@ -21,6 +23,8 @@ ADAPTERS = (
     setup_suggestions.analyse,
     setup_topics.analyse,
     extraction.extract,
+    merge_tool_call_fragments,
+    llm.chat_provider,
 )
 
 
@@ -192,20 +196,22 @@ def unique_object(pairs):
 
 async def tool_checks(provider, case, model):
     tools = [t for t in TOOLS if t["function"]["name"] in ("search_messages", "get_message")]
-    calls = {}
+    calls = []
+    fragments = {}
     messages = [
         {"role": "system", "content": "Use one read-only mail tool. No other action."},
         {"role": "user", "content": case.text},
     ]
     async for part in provider.stream({"model": model, "messages": messages, "tools": tools}):
-        for tc in part.tool_calls or []:
-            item = calls.setdefault(tc.index, ["", "", ""])
-            item[0] += tc.function.name or ""
-            item[1] += tc.function.arguments or ""
-            item[2] += tc.id or ""
-    if set(calls) != {0}:
+        if part.tool_calls:
+            merge_tool_call_fragments(calls, fragments, part.tool_calls)
+    check_merged_round(calls, fragments)
+    if len(calls) != 1:
         return {"single_call": False}
-    name, value, cid = calls[0]
+    call = calls[0]
+    cid = call["id"] or ""
+    name = call["function"]["name"]
+    value = call["function"]["arguments"]
     args = json.loads(value, object_pairs_hook=unique_object)
     return {
         "tool": name == case.expected[0],
@@ -296,7 +302,14 @@ async def setup_checks(stack, app, case, model):
 
 
 async def evaluate(case, target, transport):
-    provider = OpenAICompatibleProvider(base_url=target.url, api_key=target.key, direct=True)
+    provider = OpenAICompatibleProvider(
+        base_url=target.url,
+        api_key=target.key,
+        direct=True,
+        thinking_off=target.thinking_off,
+        token_limit_field=target.token_limit_field,
+        eof_ends_stream=target.eof_ends_stream,
+    )
     provider.transport = transport
     if case.purpose == "tools":
         return await tool_checks(provider, case, target.model)
@@ -338,5 +351,9 @@ def validate_answer(case, payload, answer):
         "preferences": extraction.ExtractionOutput,
     }[case.purpose]
     parsed = validator.model_validate_json(json.dumps(answer), strict=True)
+    # The app tolerates malformed dates, unknown follow-ups and overlong lists
+    # by normalizing or dropping them. Reject data loss in a model contract check.
+    if case.purpose == "insights" and parsed.model_dump(mode="json") != answer:
+        raise ValueError("lossy insight normalization")
     if case.purpose == "topics" and any(t.senders != [1] for t in parsed.topics):
         raise ValueError("unknown or repeated sender")

@@ -33,6 +33,11 @@ or whether people would use a proposed routine. Inspect those separately.
 The insights fixtures define one expected follow-up set per message, so
 review plausible alternatives when a candidate fails only that check.
 
+For insights the suite compares the raw JSON with the validated values.
+An invalid date, an unknown follow-up or a truncated list fails even if the
+application can recover a partial summary. For tools the suite uses the
+application's fragment merger. A text-only answer is a content failure.
+
 ## Measure one candidate
 
 Set `MODEL_CHECK_URL` to an approved OpenAI-compatible base URL including
@@ -45,6 +50,14 @@ A proxy may route or log the synthetic input. A remote endpoint may cost money.
 ```sh
 bash tools/uv.sh run --no-sync python -m tools.model_checks --live --purpose suggestions --repeat 3 --output "$RESULT"
 ```
+
+Live mode follows the application's `LLM_THINKING`, `LLM_MAX_TOKENS_FIELD`
+and `LLM_STREAM_END` settings for the selected endpoint. Include these settings
+in your private comparison record. The request fingerprint captures changes
+to the JSON body. The report also records the stream termination mode.
+For private certificate authorities, set `SSL_CERT_FILE` or `SSL_CERT_DIR`.
+The file takes precedence. Certificate verification stays enabled and
+environment proxies remain disabled.
 
 Set `RESULT` to a new file outside the checkout. The command creates it
 exclusively with owner-only permissions. An interrupted write may leave an
@@ -74,8 +87,9 @@ Omit `--output` to print the report. Exit codes are 0 for all trials passing,
 * A trial allows one outbound request with a 120 second outer deadline and a
   2 MiB response limit. Application timeouts may be shorter. Redirects and
   environment proxies are disabled. The runner blocks a second send, even
-  where the product can retry. Strict framing requires a final finish reason
-  and a stream terminator. This tests first-attempt compatibility.
+  where the product can retry. Tool streams can finish with `stop` or `tool_calls`.
+  Live `LLM_STREAM_END=eof` accepts a stream ending after the finish reason.
+  All other modes require the stream terminator as well.
 * Live timing includes application parsing and network overhead. The median
   includes failed trials and cold starts. Compare paired, correct trials with
   similar cache conditions and inspect the failure counts first. No throughput

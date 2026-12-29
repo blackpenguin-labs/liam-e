@@ -233,3 +233,128 @@ async def test_timeout_and_response_limit(suite, monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", mock.handle_async_request)
     report = await suite.run([case], 1, target)
     assert report["outcomes"] == {"oversize": 1}
+
+
+async def test_live_insight_timeout(suite, monkeypatch):
+    case = next(c for c in suite.cases.CASES if c.id == "no-action")
+
+    async def stalled(*args):
+        raise httpx.ReadTimeout("private-canary")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", stalled)
+    report = await suite.run([case], 1, suite.Target("https://fixture.invalid", "candidate", ""))
+    assert report["outcomes"] == {"timeout": 1}
+    assert "private-canary" not in repr(report)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"deadline": "tomorrow"},
+        {"deadline": "20250203"},
+        {"followups": ["pay_invoice"]},
+        {"followups": None},
+        {"points": ["Segel"] * 4},
+        {"points": ["Segel" * 50]},
+    ],
+)
+async def test_raw_insights(suite, change):
+    case = next(c for c in suite.cases.CASES if c.id == "no-action")
+
+    def invalid(c, payload):
+        data = json.loads(suite.cases.fixture(c, payload))
+        message = data["choices"][0]["message"]
+        message["content"] = json.dumps(json.loads(message["content"]) | change)
+        return json.dumps(data).encode()
+
+    report = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), invalid, 1)
+    assert report["outcome"] == "invalid"
+
+
+@pytest.mark.parametrize("mode,expected", [("text", "content"), ("repeat", "pass"), ("stop", "pass")])
+async def test_application_tool_stream(suite, mode, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "read")
+
+    def changed(c, p):
+        wire = suite.cases.fixture(c, p)
+        frames = [json.loads(line[5:]) for line in wire.splitlines() if line.startswith(b"data: {")]
+        if mode == "repeat":
+            frames[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = "get_message"
+        else:
+            frames[-1]["choices"][0]["finish_reason"] = "stop"
+            if mode == "text":
+                frames[0]["choices"][0]["delta"] = {"content": "No call"}
+                del frames[1]
+        return b"".join(b"data: " + json.dumps(f).encode() + b"\n\n" for f in frames) + b"data: [DONE]\n\n"
+
+    report = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert report["outcome"] == expected
+    if mode == "text":
+        assert report["failed_checks"] == ["single_call"]
+
+
+async def test_live_dialect(suite, monkeypatch):
+    from api import llm
+
+    monkeypatch.setenv("MODEL_CHECK_MODEL", "candidate")
+    monkeypatch.setenv("MODEL_CHECK_URL", "https://fixture.invalid")
+    monkeypatch.setattr(llm.llm_env, "llm_thinking", "template")
+    monkeypatch.setattr(llm.llm_env, "llm_max_tokens_field", "max_completion_tokens")
+    monkeypatch.setattr(llm.llm_env, "llm_stream_end", "eof")
+    target = suite.live_target("compatible")
+    cases = [next(c for c in suite.cases.CASES if c.id == name) for name in ("durable", "read")]
+    payloads = []
+
+    async def reply(_, request):
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        data = suite.cases.fixture(cases[len(payloads) - 1], payload)
+        return httpx.Response(200, content=data.replace(b"data: [DONE]\n\n", b""))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    report = await suite.run(cases, 1, target)
+    assert report["outcomes"] == {"pass": 2}
+    assert payloads[0]["max_completion_tokens"] == 1800 and "max_tokens" not in payloads[0]
+    assert payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert (await suite.run(cases, 1))["outcomes"] == {"pass": 2}
+
+
+@pytest.mark.parametrize("variable", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
+async def test_custom_ca_reaches_outbound_transport(suite, monkeypatch, variable):
+    import ssl
+    import certifi
+
+    ca = certifi.where()
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setenv(variable, ca if variable == "SSL_CERT_FILE" else str(Path(ca).parent))
+    case = next(c for c in suite.cases.CASES if c.id == "durable")
+    captured = []
+    init = httpx.AsyncHTTPTransport.__init__
+
+    def capture(self, *args, **kwargs):
+        captured.append((kwargs["verify"], kwargs["trust_env"]))
+        return init(self, *args, **kwargs)
+
+    async def reply(_, request):
+        return httpx.Response(200, content=suite.cases.fixture(case, json.loads(request.content)))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", capture)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    assert (await suite.run([case], 1, suite.Target("https://fixture.invalid", "candidate", "")))[
+        "outcomes"
+    ] == {"pass": 1}
+    assert len(captured) == 1 and isinstance(captured[0][0], ssl.SSLContext) and captured[0][1] is False
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+async def test_application_sse_framing(suite, separator):
+    case = next(c for c in suite.cases.CASES if c.id == "read")
+
+    def multiline(c, payload):
+        wire = suite.cases.fixture(c, payload)
+        prefix = ('data: {"note":"before' + separator + 'after",\r\ndata: "choices":').encode()
+        return b"\xef\xbb\xbfdata:\r\n\r\n" + wire.replace(b'data: {"choices":', prefix)
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), multiline, 1)
+    assert row["outcome"] == "pass"

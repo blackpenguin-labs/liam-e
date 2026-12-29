@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import ssl
 import statistics
 import time
 from collections import Counter
@@ -16,6 +17,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+
+from api import llm
+from api.llm.openai_compatible import _sse_data
 
 from . import cases
 
@@ -32,6 +36,9 @@ class Target:
     model: str = field(repr=False)
     key: str = field(repr=False)
     protocol: str = "compatible"
+    thinking_off: dict | None = field(default=None, repr=False)
+    token_limit_field: str = "max_tokens"
+    eof_ends_stream: bool = False
 
 
 def live_target(protocol: str) -> Target:
@@ -53,7 +60,15 @@ def live_target(protocol: str) -> Target:
         or httpx.URL(url).host.lower() != parsed.hostname
     ):
         raise ValueError("invalid target")
-    return Target(url, model, key, protocol)
+    return Target(
+        url,
+        model,
+        key,
+        protocol,
+        thinking_off=llm._thinking_off(url),
+        token_limit_field=llm._token_limit_field(url),
+        eof_ends_stream=llm.llm_env.llm_stream_end == "eof",
+    )
 
 
 def strict_object(pairs):
@@ -96,41 +111,61 @@ class Exchange:
             raise ValueError("unexpected request")
         if self.fixture is None:
             self.failure = "transport"
-            async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=110) as client:
-                async with client.stream(
-                    "POST",
-                    request.url,
-                    content=request.content,
-                    headers={
-                        k: v
-                        for k, v in request.headers.items()
-                        if k in {"authorization", "content-type", "accept"}
-                    },
-                ) as reply:
-                    if reply.status_code != 200:
-                        self.failure = "http"
-                        raise ValueError("HTTP status")
-                    raw = bytearray()
-                    async for piece in reply.aiter_bytes(chunk_size=65536):
-                        if len(raw) + len(piece) > LIMIT:
-                            self.failure = "oversize"
-                            raise ValueError("response limit")
-                        raw.extend(piece)
-            data = bytes(raw)
+            try:
+                data = await self.forward(request)
+            except (TimeoutError, httpx.TimeoutException, asyncio.CancelledError):
+                # The adapter may turn a deadline into an ordinary result or
+                # wrap the exception. Preserve the cause before it does so.
+                self.failure = "timeout"
+                raise
         else:
             data = self.fixture(self.case, payload)
         self.failure = "protocol"
-        content_type = self.validate(data, payload)
+        content_type = await self.validate(data, payload)
         self.failure = None
         return httpx.Response(200, headers={"content-type": content_type}, stream=httpx.ByteStream(data))
 
-    def validate(self, data, payload):
+    async def forward(self, request):
+        # Match the direct application's CA selection without enabling environment proxies.
+        cafile = os.environ.get("SSL_CERT_FILE") or None
+        capath = None if cafile else os.environ.get("SSL_CERT_DIR") or None
+        verify = ssl.create_default_context(cafile=cafile, capath=capath) if cafile or capath else True
+        async with httpx.AsyncClient(
+            trust_env=False, follow_redirects=False, timeout=110, verify=verify
+        ) as client:
+            async with client.stream(
+                "POST",
+                request.url,
+                content=request.content,
+                headers={
+                    k: v
+                    for k, v in request.headers.items()
+                    if k in {"authorization", "content-type", "accept"}
+                },
+            ) as reply:
+                if reply.status_code != 200:
+                    self.failure = "http"
+                    raise ValueError("HTTP status")
+                raw = bytearray()
+                async for piece in reply.aiter_bytes(chunk_size=65536):
+                    if len(raw) + len(piece) > LIMIT:
+                        self.failure = "oversize"
+                        raise ValueError("response limit")
+                    raw.extend(piece)
+        return bytes(raw)
+
+    async def validate(self, data, payload):
         streaming = payload.get("stream", False)
         if streaming:
-            events = [s[5:].strip() for s in data.decode().splitlines() if s.startswith("data:")]
-            if not events or events[-1] != "[DONE]":
+            # Use the same event boundaries as the application, including multi-line
+            # events and Unicode separators inside JSON string values.
+            response = httpx.Response(200, content=data)
+            events = [value.strip() async for value in _sse_data(response) if value.strip()]
+            if events and events[-1] == "[DONE]":
+                events.pop()
+            elif not self.target.eof_ends_stream:
                 raise ValueError("incomplete stream")
-            frames = [parse(s) for s in events[:-1]]
+            frames = [parse(s) for s in events]
         else:
             frames = [parse(data)]
         finishes = []
@@ -147,7 +182,7 @@ class Exchange:
                 if choice.get("finish_reason"):
                     finishes.append(choice["finish_reason"])
 
-        if finishes != [self.case.finish]:
+        if finishes != [self.case.finish] and not (self.case.purpose == "tools" and finishes == ["stop"]):
             self.failure = "truncated" if "length" in finishes else "protocol"
             raise ValueError("finish reason")
         if not streaming:
@@ -213,6 +248,7 @@ async def run(selected, repeat, target=None):
         "suite_sha256": version,
         "mode": "live" if target else "fixture",
         "protocol": selected_target.protocol,
+        "stream_end": "eof" if selected_target.eof_ends_stream else "done",
         "planned": len(selected) * repeat,
         "completed": len(rows),
         "outcomes": dict(Counter(r["outcome"] for r in rows)),
