@@ -14,6 +14,8 @@ bash tools/uv.sh run --no-sync python -m tools.model_checks --repeat 2
 bash tools/uv.sh run --no-sync pytest tests/test_model_checks.py -q
 ```
 
+The CLI disables remote workspace secret lookup before importing application
+settings in both modes.
 The suite substitutes in-memory accounts, senders, consent and persistence.
 It never connects to a mailbox, runs a tool, schedules a routine or stores a
 preference. Use the command in its own process because the setup checks
@@ -66,6 +68,16 @@ negotiation, run a separate `--live --schema-first` check. This seeds the
 application's format preference for each trial, still with one send. Strict
 requests and tools keep their usual format. The report records `schema_first`.
 Compare like modes and keep the first-attempt result separate.
+
+The six suggestions and topics cases always request a strict schema first.
+If a server rejects it with HTTP 400 or 422, both modes record `http` even
+if the application could retry with a relaxed schema or `json_object`.
+That result establishes only the incompatibility of the first request.
+
+Suggestions are checked against the requested generation schema before
+application filtering. For example, skill instructions over 480 characters
+are `invalid` even when the application could accept the longer text.
+This check measures adherence to the requested limits.
 
 Set `RESULT` to a new file outside the checkout. The command creates it
 exclusively with owner-only permissions. An interrupted write may leave an

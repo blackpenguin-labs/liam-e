@@ -11,6 +11,7 @@ import pytest
 
 @pytest.fixture
 def suite(monkeypatch):
+    monkeypatch.setenv("MISTRAL_SECRETS_ENABLED", "false")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     from tools.model_checks import runner
 
@@ -322,6 +323,7 @@ async def test_live_dialect(suite, monkeypatch):
 @pytest.mark.parametrize("variable", ["SSL_CERT_FILE", "SSL_CERT_DIR"])
 async def test_custom_ca_reaches_outbound_transport(suite, monkeypatch, variable):
     import ssl
+
     import certifi
 
     ca = certifi.where()
@@ -509,3 +511,48 @@ async def test_invalid_tool_json(suite):
 
     row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), invalid, 1)
     assert row["outcome"] == "invalid"
+
+
+def test_cli_cannot_fetch_workspace_secrets():
+    import subprocess
+
+    # Start before the first settings import. Fail even on a DNS lookup
+    # or an attempted request that the settings layer would otherwise swallow.
+    probe = """
+import runpy
+import sys
+def deny(event, args):
+    if event in {"socket.connect", "socket.getaddrinfo", "urllib.Request"}:
+        raise SystemExit(90)
+sys.addaudithook(deny)
+sys.argv = ["checks", "--purpose", "preferences"]
+runpy.run_module("tools.model_checks", run_name="__main__")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=Path(__file__).resolve().parents[1],
+        env={
+            "MISTRAL_SECRETS_ENABLED": "true",
+            "MISTRAL_API_KEY": "test-only",
+            "MISTRAL_BASE_URL": "https://fixture.invalid",
+            "DEPLOYMENT_PROFILE": "studio",
+        },
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["mode"] == "fixture"
+
+
+@pytest.mark.parametrize("index,expected", [(None, "pass"), (1, "protocol")])
+async def test_non_stream_index(suite, index, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "durable")
+
+    def changed(c, payload):
+        data = json.loads(suite.cases.fixture(c, payload))
+        data["choices"][0]["index"] = index
+        return json.dumps(data).encode()
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == expected

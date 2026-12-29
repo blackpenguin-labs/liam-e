@@ -183,7 +183,7 @@ class Exchange:
                 frame.get("error") is not None
                 or not isinstance(choices, list)
                 or len(choices) != 1
-                or choices[0].get("index", 0) != 0
+                or choices[0].get("index", 0) not in (0, None)
             ):
                 raise ValueError("error envelope")
         finishes = []
