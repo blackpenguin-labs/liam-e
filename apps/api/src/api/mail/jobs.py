@@ -14,7 +14,7 @@ from env.mail import env as mail_env
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabaseTimeout
 
 from api.locales import resolve_locale
-from api.mail import insights, netguard, provider_destinations, sync
+from api.mail import insights, netguard, newsletters, provider_destinations, sync
 from api.notifications import push, triggers
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -250,7 +250,7 @@ def _retry_at(claimed_at: datetime, attempt: int) -> datetime:
     return max(claimed_at, datetime.now(timezone.utc)) + timedelta(seconds=30 * attempt)
 
 
-async def run_once(now: datetime | None = None) -> bool:
+async def run_once(now: datetime | None = None, *, on_synced: Callable[[str], None] | None = None) -> bool:
     now = now or datetime.now(timezone.utc)
     job = await mail_job.claim_next(now, stale_after=timedelta(minutes=mail_env.mail_sync_stale_minutes))
     if job is None:
@@ -272,6 +272,8 @@ async def run_once(now: datetime | None = None) -> bool:
         applied = await mail_job.fail(job.id, attempt, type(error).__name__, retry_at=retry_at)
     else:
         applied = await mail_job.finish(job.id, attempt)
+        if applied and job.kind == "sync" and on_synced is not None:
+            on_synced(payload["account_id"])
     if not applied:
         _logger.warning("Job claim was lost before completion")
     return applied
@@ -300,6 +302,51 @@ async def worker_loop(
     stop: asyncio.Event, *, clock: Callable[[], datetime] | None = None,
     wait: Callable[[asyncio.Event, float], Awaitable[None]] | None = None,
 ) -> None:
+    pending: dict[str, None] = {}
+    positions: dict[str, str] = {}
+    precheck: asyncio.Task | None = None
+    idle = False
+
+    def synced(account_id: str) -> None:
+        pending[account_id] = None
+
+    async def precheck_account(account_id: str) -> None:
+        try:
+            position = await newsletters.precheck_sender_originals(
+                account_id, may_fetch=lambda: idle and not stop.is_set(), after_sender=positions.get(account_id, ""),
+            )
+            if position:
+                positions[account_id] = position
+            else:
+                positions.pop(account_id, None)
+        except Exception as error:
+            _logger.warning("Newsletter precheck failed (%s)", type(error).__name__)
+
+    def start_precheck() -> None:
+        nonlocal precheck, idle
+        idle = True
+        if pending and not stop.is_set() and (precheck is None or precheck.done()):
+            account_id = next(iter(pending))
+            del pending[account_id]
+            precheck = asyncio.create_task(precheck_account(account_id))
+
+    def busy() -> None:
+        nonlocal idle
+        idle = False
+
+    try:
+        await _worker_loop(stop, clock=clock, wait=wait, on_synced=synced, on_idle=start_precheck, on_busy=busy)
+    finally:
+        if precheck is not None:
+            precheck.cancel()
+            await asyncio.gather(precheck, return_exceptions=True)
+
+
+async def _worker_loop(
+    stop: asyncio.Event, *, clock: Callable[[], datetime] | None,
+    wait: Callable[[asyncio.Event, float], Awaitable[None]] | None,
+    on_synced: Callable[[str], None], on_idle: Callable[[], None], on_busy: Callable[[], None],
+) -> None:
     clock = clock or (lambda: datetime.now(timezone.utc))
     wait = wait or _wait_for_stop
     last_poll = None
@@ -308,6 +355,7 @@ async def worker_loop(
     last_expiry_check = None
     last_task_summary_check = None
     while not stop.is_set():
+        on_busy()
         now = clock()
         if poll_due(now, last_filing_cleanup, 60):
             last_filing_cleanup = now
@@ -354,10 +402,12 @@ async def worker_loop(
             except Exception:
                 pass  # Retry on the next tick without exposing provider data.
         try:
-            if await run_once():
+            if await run_once(on_synced=on_synced):
                 continue
         except Exception:
             pass  # Database failures must not terminate the worker.
+        else:
+            on_idle()
         await wait(stop, max(0.01, mail_env.mail_worker_poll_seconds))
 
 

@@ -1345,7 +1345,7 @@ async def test_a_failed_summary_write_is_made_up_by_the_next_worker_check(world)
     ticks = []
     stop = asyncio.Event()
 
-    async def run_once():
+    async def run_once(**_):
         return False
 
     async def wait(stop, timeout):
