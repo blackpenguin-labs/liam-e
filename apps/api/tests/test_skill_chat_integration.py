@@ -411,10 +411,12 @@ async def skill_runtime(monkeypatch):
             return row
         return None
 
-    async def cancel_open(conversation_id: str):
+    async def replace_card(card):
         for row in messages:
-            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+            if row.conversation_id == card.conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
+        messages.append(card)
+        return card
 
     monkeypatch.setattr(skill_definition, "sync_builtin_skills", sync_builtin)
     monkeypatch.setattr(skill_definition, "list_skills", list_skills)
@@ -480,7 +482,7 @@ async def skill_runtime(monkeypatch):
     monkeypatch.setattr(chat_message, "get_message", get_msg)
     monkeypatch.setattr(chat_message, "claim_proposal", claim_prop)
     monkeypatch.setattr(chat_message, "cancel_proposal", cancel_prop)
-    monkeypatch.setattr(chat_message, "cancel_open_proposals", cancel_open)
+    monkeypatch.setattr(chat_message, "replace_with_proposal", replace_card)
 
     draft_uploads: dict[str, object] = {}
     monkeypatch.setattr(mail_draft_attachment, "add", AsyncMock(side_effect=lambda **kw: draft_uploads.setdefault(kw["proposal_id"], kw) or NS(**{**kw, "id": kw["proposal_id"]})))

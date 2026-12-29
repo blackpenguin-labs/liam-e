@@ -1135,20 +1135,22 @@ async def store(fake_store, monkeypatch):
             return row
         return None
 
-    async def cancel_open(conversation_id):
+    async def replace_card(card):
         for row in rows.values():
-            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+            if row.conversation_id == card.conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
                 # Mirrors the accessor: a cancelled card releases its uploads in the same transaction.
                 for key in [key for key, upload in fake_store.draft_attachments.items() if upload.proposal_id == row.id]:
                     del fake_store.draft_attachments[key]
+        rows[card.id] = card
+        return card
 
     async def update(id, **kwargs):
         for key, value in kwargs.items():
             setattr(rows[id], key, value)
         return rows[id]
 
-    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_proposal", cancel), ("cancel_open_proposals", cancel_open), ("set_proposal", update)]:
+    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_proposal", cancel), ("replace_with_proposal", replace_card), ("set_proposal", update)]:
         monkeypatch.setattr(proposals.message_access, name, fn)
     fake_store.rows = rows
     account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="mira@example.org")

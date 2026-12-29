@@ -151,7 +151,7 @@ async def test_mail_rules_skill_turn_proposes_rule_without_rule_word(skill_runti
 
     tool_outputs = [json.loads(m.content) for m in skill_runtime.messages if m.role == "tool"]
     assert len(tool_outputs) == 1
-    assert tool_outputs[0]["status"] == "pending"
+    assert tool_outputs[0]["status"] == "proposed"
 
 
 async def test_mail_asking_for_rule_produces_no_rule_card_without_skill(skill_runtime, monkeypatch):  # noqa: F811

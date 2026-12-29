@@ -51,10 +51,12 @@ async def store(fake_store, monkeypatch):
             return row
         return None
 
-    async def cancel_open(conversation_id):
+    async def replace_card(card):
         for row in rows.values():
-            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+            if row.conversation_id == card.conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
+        rows[card.id] = card
+        return card
 
     async def update(id, *, expected_statuses=None, **kwargs):
         if expected_statuses and rows[id].proposal_status not in expected_statuses:
@@ -63,7 +65,7 @@ async def store(fake_store, monkeypatch):
             setattr(rows[id], key, value)
         return rows[id]
 
-    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_proposal", cancel), ("cancel_open_proposals", cancel_open), ("set_proposal", update)]:
+    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_proposal", cancel), ("replace_with_proposal", replace_card), ("set_proposal", update)]:
         monkeypatch.setattr(proposals.message_access, name, fn)
     account = await fake_store.create_account(provider="gmail", auth_type=connectors.CONNECTOR, email_address="mira@example.org")
     return account

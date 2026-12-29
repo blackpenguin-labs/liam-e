@@ -869,7 +869,11 @@ def _proposal_store(monkeypatch):
 
     monkeypatch.setattr(proposals.message_access, 'add_message', add_message)
     monkeypatch.setattr(proposals.message_access, 'get_message', get_message)
-    monkeypatch.setattr(proposals.message_access, 'cancel_open_proposals', AsyncMock())
+    async def replace_card(card):
+        cards[card.id] = card
+        return card
+
+    monkeypatch.setattr(proposals.message_access, 'replace_with_proposal', replace_card)
     monkeypatch.setattr(proposals.message_access, 'claim_proposal', claim)
     monkeypatch.setattr(proposals.message_access, 'set_proposal', set_proposal)
     monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())

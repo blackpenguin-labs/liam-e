@@ -370,8 +370,8 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         status_code="preparing_proposal",
         description=(
             "Propose a mail action for confirmation. For unsubscribe, pass all requested sender_ids in one call "
-            "(up to 50 senders on the card). skipped_senders lists senders omitted for lack of a usable route or "
-            "because the card is full. A result with status replaced no longer has a card to confirm. "
+            "(up to 50 senders on the card). skipped_senders lists omitted senders with the reason. "
+            "A result with status replaced or cancelled has no card to confirm. "
             "Use message_ids for selected mail "
             "or search for every current match. A search uses the inbox by default, can be limited to one account, "
             "and accepts a text query and/or an exact sender_address. For a named provider folder, specify account_id and provider_folder instead of folder. "

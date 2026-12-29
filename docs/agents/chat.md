@@ -257,13 +257,15 @@ execution are left for a later proposal. Search cards always require an explicit
 permanently delete mail, empty the trash or unsubscribe.
 
 Repeated unsubscribe calls in one turn share a card and keep the first 50 distinct senders
-with usable routes. The tool reports senders omitted for lack of a usable route or because the
-card is full, and chat history displays those omissions even when no card was created. A new
-turn still replaces the earlier pending card. Other mail actions keep separate selections:
-their filters, provider destinations, label changes and confirmation requirements belong to the
-individual proposal. Combining those cards could change what the owner authorizes. When a later
-card takes the open slot, the model sees the earlier tool result as replaced. Tool history
-records proposal creation and uses the card's current status when replaying the result.
+with usable routes. The tool reports missing senders, unusable routes, overflow and additions
+refused because the card closed. Chat history displays these omissions, including on stopped
+answers, and only names addresses resolved by the server. A new turn still replaces the earlier
+pending card. Other mail actions keep separate selections because their filters, provider
+destinations, label changes and confirmation requirements belong to the individual proposal.
+Combining those cards could change what the owner authorizes. When a later card takes the open
+slot, the model sees the earlier tool result as replaced. A card the owner cancelled stays
+cancelled. Tool history records proposal creation and uses the card's current status on replay.
+Older cancelled cards without a recorded cause are replayed as cancelled.
 
 ## Standing approvals
 

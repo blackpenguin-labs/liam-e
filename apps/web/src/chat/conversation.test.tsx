@@ -506,11 +506,15 @@ test('shows skipped unsubscribe senders in history even without a proposal card'
     id: 'm', conversation_id: 'c', role: 'assistant', content: 'Fertig', created_at: '',
     proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '',
     extras: { skipped_unsubscribes: [
-      { sender_id: 'a|news@example.test', reason: 'no_usable_route' },
-      { sender_id: 'a|other@example.test', reason: 'item_limit' },
+      { address: 'news@example.test', reason: 'no_usable_route' },
+      { address: 'other@example.test', reason: 'item_limit' },
+      { reason: 'sender_not_found' },
+      { reason: 'no_usable_route', ...{ sender_id: 'a|unresolved model text' } },
     ] },
   }]
-  expect(await screen.findByText('Kein nutzbarer Weg zum Abbestellen für news@example.test.')).toBeTruthy()
+  expect(await screen.findByText(/Kein nutzbarer Weg zum Abbestellen für news@example.test./)).toBeTruthy()
+  expect(screen.getByText('Ein Absender wurde nicht gefunden.')).toBeTruthy()
+  expect(screen.queryByText(/unresolved model text/)).toBeNull()
   expect(screen.getByText('Die Karte ist voll. Für other@example.test brauchst du eine weitere Karte.')).toBeTruthy()
 })
 

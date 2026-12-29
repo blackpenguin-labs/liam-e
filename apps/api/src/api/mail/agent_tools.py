@@ -442,7 +442,6 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
     # never takes that path: its cards always wait for the click (the claim refuses it as well).
     if not ctx.unattended and proposal.kind != 'unsubscribe':
         row = await proposals.confirm_by_standing_approval(row)
-    ctx.latest_proposal_id = row.id
     payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
     # Only the card's own record of a standing approval says that it ran without a click; a status
@@ -471,48 +470,64 @@ async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome
 
     previous = await chat_message.get_message(ctx.unsubscribe_proposal_id) if ctx.unsubscribe_proposal_id else None
     pending = previous is not None and previous.proposal_status == 'pending'
-    replaced_here = (previous is not None and previous.proposal_status == 'cancelled'
-                     and ctx.latest_proposal_id != previous.id)
-    # Carry an earlier selection into a fresh card if this turn offered an intervening card.
-    # Only a still-pending card can be updated in place.
+    replacement = chat_message.proposal_replacement(previous) if previous is not None else None
+    replaced_here = replacement is not None and replacement.get('context_id') == ctx.context_id
+    # Carry a selection across an intervening card of this turn only. A resolved card
+    # or one displaced by another turn cannot be brought back by a later tool call.
     card = proposals.proposal_view(previous) if pending or replaced_here else None
     items = {item.id: item for item in card.items} if card else {}
-    skipped = {}
+    added: dict[str, str] = {}
+    skipped: dict[str, SkippedUnsubscribeOut] = {}
     for sender_id in sender_ids:
         if sender_id in items:
             continue
-        if len(items) >= UNSUBSCRIBE_ITEM_LIMIT:
-            skipped[sender_id] = SkippedUnsubscribeOut(sender_id=sender_id, reason='item_limit')
-            continue
         sender = await newsletters.sender_by_id(sender_id, chat_only=True)
-        if sender is None or not newsletters.route_usable(sender.method, sender.link):
-            skipped[sender_id] = SkippedUnsubscribeOut(sender_id=sender_id, reason='no_usable_route')
+        if sender is None:
+            skipped[sender_id] = SkippedUnsubscribeOut(reason='sender_not_found')
+            continue
+        address = sender.address[:320]
+        if len(items) >= UNSUBSCRIBE_ITEM_LIMIT:
+            skipped[sender_id] = SkippedUnsubscribeOut(address=address, reason='item_limit')
+            continue
+        if not newsletters.route_usable(sender.method, sender.link):
+            skipped[sender_id] = SkippedUnsubscribeOut(address=address, reason='no_usable_route')
             continue
         subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method, sender.link, locale=ctx.locale)
         items[sender_id] = proposals.ProposalItem(
             id=sender_id, kind='sender', title=sender.display_name, subtitle=subtitle,
             count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method,
             target=sender.link, message_id=getattr(sender, 'message_id', None))
+        added[sender_id] = address
 
-    ctx.skipped_unsubscribes.update(skipped)
-    if not items:
-        outcome = result({'error': 'no_valid_items'})
-    elif pending and len(items) == len(card.items):
-        outcome = result({'proposal_id': previous.id, 'status': 'pending',
-                          'note': 'The existing unsubscribe card still requires confirmation.'},
-                         proposal_message=previous)
+    if ctx.unsubscribe_proposal_id and card is None:
+        outcome = result({'error': 'proposal_not_pending'})
+    elif not items:
+        error = 'sender_not_found' if skipped and all(s.reason == 'sender_not_found' for s in skipped.values()) else 'no_valid_items'
+        outcome = result({'error': error})
+    elif pending and not added:
+        current = await chat_message.get_message(previous.id)
+        outcome = result({'error': 'proposal_not_pending'})
+        if current is not None and current.proposal_status == 'pending':
+            outcome = result({'proposal_id': current.id, 'status': 'pending',
+                              'note': 'The existing unsubscribe card still requires confirmation.'},
+                             proposal_message=current)
     else:
         proposal = proposals.Proposal(kind='unsubscribe', reason=card.reason if pending else arguments.get('reason', ''),
                                       items=list(items.values()))
         outcome = await _proposal(ctx, proposal, pending_card=previous if pending else None)
     payload = json.loads(outcome.content)
+    if payload.get('error') == 'proposal_not_pending':
+        skipped.update({sender_id: SkippedUnsubscribeOut(address=address, reason='proposal_not_pending')
+                        for sender_id, address in added.items()})
+    ctx.skipped_unsubscribes.update(skipped)
     if outcome.proposal_message is not None:
         ctx.unsubscribe_proposal_id = outcome.proposal_message.id
         payload['sender_ids'] = list(items)
         for sender_id in items:
             ctx.skipped_unsubscribes.pop(sender_id, None)
     if skipped:
-        payload['skipped_senders'] = [entry.model_dump() for entry in skipped.values()]
+        payload['skipped_senders'] = [{'sender_id': sender_id, **entry.model_dump()}
+                                      for sender_id, entry in skipped.items()]
     outcome.content = json.dumps(payload, ensure_ascii=False)
     return outcome
 

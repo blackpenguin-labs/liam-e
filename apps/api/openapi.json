@@ -12477,21 +12477,30 @@
       },
       "SkippedUnsubscribeOut": {
         "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          },
           "reason": {
             "enum": [
               "no_usable_route",
-              "item_limit"
+              "item_limit",
+              "sender_not_found",
+              "proposal_not_pending"
             ],
             "title": "Reason",
-            "type": "string"
-          },
-          "sender_id": {
-            "title": "Sender Id",
             "type": "string"
           }
         },
         "required": [
-          "sender_id",
           "reason"
         ],
         "title": "SkippedUnsubscribeOut",

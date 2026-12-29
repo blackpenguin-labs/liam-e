@@ -6788,13 +6788,13 @@ export type SkillWorkflowStep = {
  */
 export type SkippedUnsubscribeOut = {
     /**
+     * Address
+     */
+    address?: string | null;
+    /**
      * Reason
      */
-    reason: 'no_usable_route' | 'item_limit';
-    /**
-     * Sender Id
-     */
-    sender_id: string;
+    reason: 'no_usable_route' | 'item_limit' | 'sender_not_found' | 'proposal_not_pending';
 };
 
 /**

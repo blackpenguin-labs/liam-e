@@ -18,8 +18,8 @@ class CalendarRefOut(BaseModel):
 
 
 class SkippedUnsubscribeOut(BaseModel):
-    sender_id: str
-    reason: Literal['no_usable_route', 'item_limit']
+    reason: Literal['no_usable_route', 'item_limit', 'sender_not_found', 'proposal_not_pending']
+    address: str | None = Field(default=None, max_length=320)
 
 
 class ChatExtrasOut(BaseModel):

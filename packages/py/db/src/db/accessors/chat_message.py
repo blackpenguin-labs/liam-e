@@ -250,7 +250,9 @@ async def open_proposal(conversation_id: str) -> ChatMessage | None:
         return result.scalar_one_or_none()
 
 
-async def _cancel_open_proposals(session: AsyncSession, conversation_id: str) -> int:
+async def _cancel_open_proposals(
+    session: AsyncSession, conversation_id: str, *, replacement: ChatMessage | None = None,
+) -> int:
     from db.accessors import mail_draft_attachment, preference_candidate
     from db.models.preference_candidate import PreferenceCandidate
     await user_preference.lock(session)
@@ -263,12 +265,16 @@ async def _cancel_open_proposals(session: AsyncSession, conversation_id: str) ->
         await preference_candidate.detach(session, candidate)
     result = await session.execute(
         update(ChatMessage).where(ChatMessage.conversation_id == conversation_id, ChatMessage.proposal_status == "pending")
-        .values(proposal_status="cancelled").returning(ChatMessage.id)
+        .values(proposal_status="cancelled").returning(ChatMessage)
     )
-    cancelled = list(result.scalars().all())
+    cancelled = result.scalars().all()
+    if replacement is not None:
+        for card in cancelled:
+            card.extras_json = json.dumps({**_json_object(card.extras_json),
+                                          "replacement": {"context_id": replacement.context_id}})
     # A replaced card is cancelled here; its browser uploads go with it in the same transaction.
     if cancelled:
-        await mail_draft_attachment.delete_for_proposals_in_session(session, cancelled)
+        await mail_draft_attachment.delete_for_proposals_in_session(session, [card.id for card in cancelled])
     return len(cancelled)
 
 
@@ -277,9 +283,16 @@ async def cancel_open_proposals(conversation_id: str) -> int:
         return await _cancel_open_proposals(session, conversation_id)
 
 
+async def replace_with_proposal(card: ChatMessage) -> ChatMessage:
+    async with get_session_maker().begin() as session:
+        await _cancel_open_proposals(session, card.conversation_id, replacement=card)
+        session.add(card)
+        return card
+
+
 async def replace_with_calendar_proposal(card: ChatMessage, source_id: str, connection_ref: str) -> ChatMessage:
     async with get_session_maker().begin() as session:
-        await _cancel_open_proposals(session, card.conversation_id)
+        await _cancel_open_proposals(session, card.conversation_id, replacement=card)
         if not await calendar_proposal_queue.can_offer(session, card.conversation_id, card.context_id, source_id, connection_ref):
             raise calendar_proposal_queue.TargetUnavailable
         session.add(card)
@@ -308,6 +321,12 @@ def _json_object(raw: str) -> dict:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def proposal_replacement(message: ChatMessage) -> dict | None:
+    """An inserted successor marks a replaced card. Older cards have no recorded cause."""
+    replacement = _json_object(message.extras_json).get("replacement")
+    return replacement if message.proposal_status == "cancelled" and isinstance(replacement, dict) else None
 
 
 async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:

@@ -495,10 +495,12 @@ async def store(fake_store, monkeypatch):
             return row
         return None
 
-    async def cancel_open(conversation_id):
+    async def replace_card(card):
         for row in rows.values():
-            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+            if row.conversation_id == card.conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
+        rows[card.id] = card
+        return card
 
     async def open_card(conversation_id):
         return next((row for row in rows.values() if row.conversation_id == conversation_id and row.proposal_status == "pending"), None)
@@ -514,7 +516,7 @@ async def store(fake_store, monkeypatch):
         row.proposal_json, row.proposal_status = proposal_json, proposal_status
         return row
 
-    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_open_proposals", cancel_open),
+    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("replace_with_proposal", replace_card),
                      ("open_proposal", open_card), ("set_proposal", update)]:
         monkeypatch.setattr(proposals.message_access, name, fn)
     fake_store.rows = rows

@@ -498,10 +498,15 @@ export function Conversation({ conversationId }: { conversationId: string }) {
       {speechEnabled && !message.stopped && !message.context?.revoked && message.content.trim() &&
         <SpeechControls messageId={message.id} player={speech} disabled={audioDraftLocked} />}
       {!oldGrant && grantVersion != null && message.context && !message.context.revoked &&
-        (['no_usable_route', 'item_limit'] as const).map(reason => {
-          const senders = message.extras.skipped_unsubscribes?.filter(entry => entry.reason === reason)
-            .map(entry => entry.sender_id.slice(entry.sender_id.indexOf('|') + 1))
-          return senders?.length ? <Notice key={reason} tone="info">{texts.chat.skippedUnsubscribes[reason](senders.join(', '))}</Notice> : null
+        (['no_usable_route', 'item_limit', 'sender_not_found', 'proposal_not_pending'] as const).map(reason => {
+          const entries = message.extras.skipped_unsubscribes?.filter(entry => entry.reason === reason)
+          if (!entries?.length) return null
+          const notice = texts.chat.skippedUnsubscribes[reason]
+          const addresses = entries.flatMap(entry => entry.address ? [entry.address] : [])
+          return <Notice key={reason} tone="info">{addresses.length > 0 && notice.named(addresses.join(', '))}
+            {addresses.length > 0 && addresses.length < entries.length && ' '}
+            {addresses.length < entries.length && notice.unnamed(entries.length - addresses.length)}
+          </Notice>
         })}
       {!oldGrant && grantVersion != null && message.context && !message.context.revoked && message.extras.newsletters?.length ? (
         <NewsletterList rows={message.extras.newsletters} accounts={accounts}

@@ -1116,8 +1116,22 @@ export const de = {
     noAccounts: 'Verbinde ein Konto, dann kann ich deine Mails lesen.', removeReference: 'Bezug entfernen', toEnd: 'Zum Ende',
     loadingReference: 'Mail wird geladen …', referenceError: 'Die Mail konnte nicht geladen werden. Versuch es gleich noch mal.', referenceUnavailable: 'Diese Mail ist in dieser Unterhaltung nicht verfügbar.',
     skippedUnsubscribes: {
-      no_usable_route: (senders: string) => `Kein nutzbarer Weg zum Abbestellen für ${senders}.`,
-      item_limit: (senders: string) => `Die Karte ist voll. Für ${senders} brauchst du eine weitere Karte.`,
+      no_usable_route: {
+        named: (senders: string) => `Kein nutzbarer Weg zum Abbestellen für ${senders}.`,
+        unnamed: (count: number) => count === 1 ? 'Für einen Absender fehlt ein Weg zum Abbestellen.' : `Für ${count} Absender fehlt ein Weg zum Abbestellen.`,
+      },
+      item_limit: {
+        named: (senders: string) => `Die Karte ist voll. Für ${senders} brauchst du eine weitere Karte.`,
+        unnamed: (count: number) => count === 1 ? 'Die Karte ist voll. Ein Absender passt nicht mehr darauf.' : `Die Karte ist voll. ${count} Absender passen nicht mehr darauf.`,
+      },
+      sender_not_found: {
+        named: (senders: string) => `Zu ${senders} fehlen Absenderdaten.`,
+        unnamed: (count: number) => count === 1 ? 'Ein Absender wurde nicht gefunden.' : `${count} Absender wurden nicht gefunden.`,
+      },
+      proposal_not_pending: {
+        named: (senders: string) => `Die Karte ist nicht mehr offen. ${senders} wurden deshalb nicht aufgenommen.`,
+        unnamed: (count: number) => count === 1 ? 'Die Karte ist nicht mehr offen. Ein Absender wurde deshalb nicht aufgenommen.' : `Die Karte ist nicht mehr offen. ${count} Absender wurden deshalb nicht aufgenommen.`,
+      },
     },
     modelTip: 'Modell für diese Unterhaltung wählen',
     modelChoice: 'Modell wählen',
