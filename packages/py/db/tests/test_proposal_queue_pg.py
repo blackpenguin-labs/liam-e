@@ -1,0 +1,305 @@
+"""One owner decision per card, including across local and provider transactions."""
+
+import asyncio
+import json
+import os
+from datetime import date
+
+import pytest
+
+from api.mail import agent, agent_tools, proposals
+from api.mail.chat_schemas import to_message_out
+from api.tasks.proposals import TaskCreateCommand
+from db.accessors import chat_approval, chat_context, chat_message, chat_settings, mail_account, mail_filing, mail_rule
+from db.engine import get_session_maker
+from db.models.chat_context import ChatContext
+from db.models.chat_message import ChatMessage
+
+pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
+
+
+async def turn(text="Suggest rules and a task."):
+    account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="test@example.org")
+    await chat_settings.update(1, [account.id])
+    conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None,
+        revision_id=None, account_id=None, app_prompt_version="test", task_source="all")
+    user = await chat_message.add_message(conversation_id=conversation.id, context_id=context.id,
+                                         role="user", content=text)
+    return agent_tools.TurnContext(conversation.id, None, date.today(), account_ids=[account.id],
+                                   context_id=context.id, source_message_id=user.id, task_scope={"source": "all"})
+
+
+async def rule(ctx, name, **fields):
+    result = await agent_tools.execute_tool("propose_rule", {
+        "name": name, "subject_contains": [name], "mark_read": True, **fields,
+    }, ctx)
+    assert result.proposal_message
+    assert json.loads(result.content)["status"] == result.proposal_message.proposal_status
+    return result.proposal_message
+
+
+async def task(ctx):
+    outcome = await agent_tools._proposal(ctx, proposals.Proposal(kind="task", reason="", items=[],
+        task=TaskCreateCommand(action="create", title="Review", start="2027-01-15", timezone="UTC")))
+    return outcome.proposal_message
+
+
+def test_mixed_turn_and_concurrent_decisions(pg_db):
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        second = await rule(ctx, "Two")
+        await chat_approval.enable("task", 1)
+        third = await task(ctx)
+        assert [first.proposal_status, second.proposal_status, third.proposal_status] == ["pending", "queued", "queued"]
+        visible = agent.visible_messages(await chat_message.list_messages(ctx.conversation_id))
+        assert [row.id for row in visible if row.role == "proposal"] == [first.id]
+        assert to_message_out(visible[-1]).queue_total == 3
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(third.id, selected_ids=[])
+        assert not await chat_message.claim_proposal(third.id, standing_kind="task")
+        assert not await chat_message.cancel_proposal(second.id)
+        assert (await proposals.confirm(first.id, selected_ids=[])).proposal_status == "done"
+        assert [row.name for row in await mail_rule.list_rules()] == ["One"]
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == second.id
+        outcomes = await asyncio.gather(proposals.cancel(second.id), proposals.cancel(second.id), return_exceptions=True)
+        assert sum(isinstance(item, proposals.ProposalStateError) for item in outcomes) == 1
+        pending = to_message_out(await chat_message.open_proposal(ctx.conversation_id))
+        assert (pending.id, pending.queue_position, pending.queue_total) == (third.id, 3, 3)
+        assert not pending.proposal.standing_approval
+        assert (await proposals.confirm(third.id, selected_ids=[])).proposal_status == "done"
+        assert not await chat_message.open_proposal(ctx.conversation_id)
+    asyncio.run(run())
+
+
+def test_deleted_destination_changed_version_and_corrupt_entry_do_not_block_queue(pg_db):
+    async def run():
+        ctx = await turn()
+        folder = await mail_filing.create_destination("Example", "folder")
+        saved = await mail_rule.create(name="Before", subject_contains=["Before"], mark_read=True)
+        first = (await agent_tools.execute_tool("propose_destination_delete", {"destination_id": folder.id}, ctx)).proposal_message
+        await rule(ctx, "Expired", folder_id=folder.id)
+        change = await agent_tools.execute_tool("propose_rule", {
+            "action": "pause", "rule_id": saved.id, "expected_version": saved.version}, ctx)
+        assert change.proposal_message.proposal_status == "queued"
+        await mail_rule.update(saved.id, saved.version, name="After")
+        damaged = await rule(ctx, "Damaged")
+        async with get_session_maker().begin() as session:
+            (await session.get(ChatMessage, damaged.id)).proposal_json = "{"
+        last = await rule(ctx, "Last")
+        result = await proposals.confirm(first.id, selected_ids=[])
+        assert to_message_out(result).skipped_proposals == 3
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == last.id
+        assert (await proposals.confirm(last.id, selected_ids=[])).proposal_status == "done"
+        assert {row.name for row in await mail_rule.list_rules()} == {"Last", "After"}
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["grant", "revocation", "routine"])
+def test_publication_rechecks_access(pg_db, change):
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "First")
+        await rule(ctx, "Second")
+        allowed = await task(ctx)
+        if change == "grant":
+            await chat_settings.update(2, [])
+        else:
+            async with get_session_maker().begin() as session:
+                context = await session.get(ChatContext, ctx.context_id)
+                if change == "routine":
+                    context.routine_run_id = "test-run"
+                else:
+                    context.revoked = True
+        result = to_message_out(await proposals.cancel(first.id))
+        pending = await chat_message.open_proposal(ctx.conversation_id)
+        if change == "routine":
+            assert pending.id == allowed.id and result.skipped_proposals == 1
+            await chat_approval.enable("task", 1)
+            assert not await chat_message.claim_proposal(pending.id, standing_kind="task")
+        else:
+            assert pending is None and result.skipped_proposals == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ending", ["failed", "partial", "done"])
+def test_provider_settlement_waits_for_a_known_result_and_never_resurrects_a_replaced_queue(pg_db, ending):
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "First")
+        second = await rule(ctx, "Second")
+        await task(ctx)
+        assert await chat_message.claim_proposal(first.id)
+        await chat_message.set_proposal(first.id, proposal_json=first.proposal_json, proposal_status="unknown")
+        assert not await chat_message.open_proposal(ctx.conversation_id)
+        await chat_message.set_proposal(first.id, proposal_json=first.proposal_json, proposal_status=ending)
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == second.id
+        assert await chat_message.claim_proposal(second.id)
+        replacement = await proposals.create_proposal(ctx.conversation_id, proposals.proposal_view(first), context_id="later")
+        await proposals.cancel(replacement.id)
+        await chat_message.set_proposal(second.id, proposal_json=second.proposal_json, proposal_status=ending)
+        assert not await chat_message.open_proposal(ctx.conversation_id)
+    asyncio.run(run())
+
+
+def test_interrupted_claim_publishes_next_card_on_the_same_history_read(pg_db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from api.routers.api.v1.chat import history
+
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        second = await rule(ctx, "Two")
+        assert await chat_message.claim_proposal(first.id)
+        monkeypatch.setattr(chat_message._claim_process, "is_gone", AsyncMock(return_value=True))
+        for _ in range(2):
+            messages = await history.history(ctx.conversation_id)
+            assert [(m.id, m.proposal_status) for m in messages if m.role == "proposal"] == [
+                (first.id, "failed"), (second.id, "pending")]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation", ["send", "save_draft"])
+def test_unavailable_provider_does_not_block_draft_or_reopen_it_after_replacement(pg_db, monkeypatch, operation):
+    from unittest.mock import AsyncMock
+
+    from api.mail import provider_destinations, quotes
+    from db.accessors import mail_draft_attachment
+
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        account, = ctx.account_ids
+        read = AsyncMock(side_effect=TimeoutError)
+        monkeypatch.setattr(provider_destinations, "existing_names", read)
+        await agent_tools._proposal(ctx, proposals.Proposal(kind="provider_destination", reason="", items=[],
+            provider_destination=provider_destinations.ProviderDestination(account_id=account, kind="folder", name="New")))
+        draft = (await agent_tools._proposal(ctx, proposals.Proposal(kind="send", reason="", items=[],
+            draft=proposals.SendDraft(account_id=account, mode="new", to=["test@example.org"], cc=[],
+                                      subject="Test", body="Test", quote="", reply_to_message_id=None)))).proposal_message
+        assert to_message_out(await proposals.cancel(first.id)).skipped_proposals == 1
+        read.assert_awaited_once()
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == draft.id
+        await mail_draft_attachment.add(proposal_id=draft.id, name="Note.txt", content_type="text/plain", content=b"Note")
+        await task(ctx)
+
+        async def fail_after_replacement(*args, **kwargs):
+            replacement = await proposals.create_proposal(ctx.conversation_id, proposals.proposal_view(first), context_id="later")
+            await proposals.cancel(replacement.id)
+            raise quotes.QuoteReadError("provider_timeout")
+
+        monkeypatch.setattr(proposals.send, "send_message", fail_after_replacement)
+        monkeypatch.setattr(proposals.drafts, "save_draft", fail_after_replacement)
+        with pytest.raises(proposals.ProposalStateError):
+            if operation == "send":
+                await proposals.confirm(draft.id, selected_ids=[])
+            else:
+                await proposals.save_draft(draft.id)
+        closed = await chat_message.get_message(draft.id)
+        assert to_message_out(closed).proposal_status == "replaced"
+        assert not await chat_message.open_proposal(ctx.conversation_id)
+        assert not await mail_draft_attachment.list_for_proposal(draft.id)
+    asyncio.run(run())
+
+
+def test_queued_forward_rechecks_the_quoted_original_before_publication(pg_db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from db.accessors import mail_message
+
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        monkeypatch.setattr(proposals.drafts, "account_supports_drafts", AsyncMock(return_value=True))
+        cards = []
+        for html in ("<b>Original</b>", "<i>Original</i>"):
+            mail = await mail_message.upsert_message(account_id=ctx.account_ids[0], folder="INBOX", provider_uid="one",
+                body_text="Original", body_html=html, html_status="available", html_version=1)
+            result = await agent_tools.execute_tool("create_draft", {
+                "mode": "forward", "reply_to_message_id": mail.id, "to": ["reader@example.org"], "body": "See below",
+            }, ctx)
+            cards.append(result.proposal_message)
+        stale, current = cards
+        assert proposals.proposal_view(stale).draft.quote_format == "html"
+        assert to_message_out(await proposals.cancel(first.id)).skipped_proposals == 1
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == current.id
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.save_draft(stale.id)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_preference_and_filing_keep_separate_decisions(pg_db, stale):
+    from api.preferences import candidates
+    from db.accessors import mail_message, user_preference
+
+    async def run():
+        ctx = await turn("Remember that I prefer short answers. Suggest rules and file the mail.")
+        first = await rule(ctx, "One")
+        candidate, preference = await candidates.prepare(dict(source_message_id=ctx.source_message_id,
+            key="answer_length", value="Short", scope="*"), ctx)
+        assert preference.proposal_status == "queued"
+        mail = await mail_message.upsert_message(account_id=ctx.account_ids[0], folder="INBOX", provider_uid="one")
+        folder = await mail_filing.create_destination("Work", "folder")
+        item = proposals.ProposalItem(id=mail.id, kind="mail", title="Example", subtitle="")
+        filing = (await agent_tools._proposal(ctx, proposals.Proposal(kind="filing", reason="", items=[item],
+            filing=proposals.FilingCommand(folder_id=folder.id)))).proposal_message
+        if stale:
+            await user_preference.create(key="answer_length", value="Long")
+        ended = to_message_out(await proposals.cancel(first.id))
+        if stale:
+            assert ended.skipped_proposals == 1
+            row, = await candidates.listing(candidate.id)
+            assert row.status == "pending" and row.proposal_id is None
+        else:
+            assert (await chat_message.open_proposal(ctx.conversation_id)).id == preference.id
+            await proposals.cancel(preference.id)
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == filing.id
+        assert (await mail_filing.for_message(mail.id)).folder_id is None
+        await proposals.confirm(filing.id, selected_ids=[mail.id])
+        assert (await mail_filing.for_message(mail.id)).folder_id == folder.id
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_queued_unsubscribe_keeps_its_selection_and_rechecks_each_route(pg_db, monkeypatch, changed):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from api.mail import newsletters
+    from db.accessors import mail_message
+
+    async def run():
+        ctx = await turn()
+        account, = ctx.account_ids
+        mail = await mail_message.upsert_message(account_id=account, folder="INBOX", provider_uid="one")
+        first = await rule(ctx, "One")
+        senders = {f"{account}|{name}@example.org": SimpleNamespace(
+            address=f"{name}@example.org", display_name=name, total=1, unread=0, last_read_at=None,
+            method="link", link=f"https://example.org/{name}") for name in ("news", "events")}
+
+        async def resolve(sender_id, *, chat_only):
+            assert chat_only
+            return senders[sender_id]
+
+        monkeypatch.setattr(newsletters, "sender_by_id", resolve)
+        write = AsyncMock()
+        monkeypatch.setattr(newsletters, "unsubscribe", write)
+        for key in senders:
+            result = await agent_tools.execute_tool("propose_action", dict(kind="unsubscribe", sender_ids=[key]), ctx)
+            assert result.proposal_message.proposal_status == "queued"
+        card = result.proposal_message
+        assert [item.id for item in proposals.proposal_view(card).items] == list(senders)
+        archive = (await agent_tools._proposal(ctx, proposals.Proposal(kind="archive", reason="", items=[
+            proposals.ProposalItem(id=mail.id, kind="mail", title="Example", subtitle="")]))).proposal_message
+        if changed:
+            senders[key].link = "https://example.org/changed"
+        result = await proposals.cancel(first.id)
+        assert to_message_out(result).skipped_proposals == int(changed)
+        if not changed:
+            assert (await chat_message.open_proposal(ctx.conversation_id)).id == card.id
+            await proposals.cancel(card.id)
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == archive.id
+        write.assert_not_awaited()
+    asyncio.run(run())

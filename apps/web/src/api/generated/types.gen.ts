@@ -1002,9 +1002,21 @@ export type ChatMessageOut = {
      */
     proposal_status: string;
     /**
+     * Queue Position
+     */
+    queue_position?: number | null;
+    /**
+     * Queue Total
+     */
+    queue_total?: number | null;
+    /**
      * Role
      */
     role: string;
+    /**
+     * Skipped Proposals
+     */
+    skipped_proposals?: number;
     /**
      * Stopped
      */

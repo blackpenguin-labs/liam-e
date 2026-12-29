@@ -101,3 +101,31 @@ async def test_only_browser_history_attempts_interrupted_card_recovery(client, s
     monkeypatch.setattr(history, "agent_caller", lambda request: False)
     assert client.get("/api/v1/chat/history", params=params).json()[0]["proposal_status"] == "failed"
     recover.assert_awaited_once_with(row)
+
+
+@pytest.mark.anyio
+async def test_unpublished_card_is_hidden_and_preserves_browser_only_access(client, store, monkeypatch):
+    from db.models.chat_message import ChatMessage
+
+    conversation = await store.create(id="queue")
+    card = Proposal(kind="filing", reason=FOLDER_NAME, filing=FilingCommand(folder_id="folder"), items=[_item()])
+    row = ChatMessage(conversation_id=conversation.id, role="proposal", proposal_status="queued",
+                      proposal_json=card.model_dump_json())
+    store.rows.append(row)
+    params = {"conversation_id": conversation.id}
+    assert client.get("/api/v1/chat/history", params=params).json() == []
+    monkeypatch.setattr(history, "agent_caller", lambda request: True)
+    assert client.get("/api/v1/chat/history", params=params).status_code == 403
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["confirm", "cancel", "check", "save-draft", "attachments"])
+async def test_unpublished_card_cannot_be_used_even_by_id(client, store, operation):
+    from db.models.chat_message import ChatMessage
+
+    conversation = await store.create(id="queue")
+    row = ChatMessage(conversation_id=conversation.id, role="proposal", proposal_status="queued", proposal_json="{")
+    store.rows.append(row)
+    response = client.post(f"/api/v1/chat/proposals/{row.id}/{operation}", json={"selected_ids": []})
+    assert response.status_code == 409 and "proposal_not_pending" in response.text
+    assert row.proposal_status == "queued"

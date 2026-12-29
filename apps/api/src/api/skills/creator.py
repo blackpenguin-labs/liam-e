@@ -137,7 +137,7 @@ async def propose_skill(arguments: dict[str, Any], ctx: Any) -> ToolOutcome:
     return _outcome(
         {
             "proposal_id": row.id,
-            "status": "pending",
+            "status": row.proposal_status,
             "note": "Der Nutzer muss die Karte bestätigen. Erst dann ist der Skill gespeichert.",
         },
         proposal_message=row,

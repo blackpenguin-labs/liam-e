@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 async def _guard_google_card(proposal_id: str, request: Request) -> None:
     message = await chat_message.get_message(proposal_id)
+    if message and message.proposal_status in chat_message.UNPUBLISHED:
+        _refuse(proposals.ProposalStateError())
     proposal = proposals.proposal_view(message) if message and message.role == "proposal" else None
     if proposal and proposal.kind == "google_task":
         await require_google_tasks_owner(request)

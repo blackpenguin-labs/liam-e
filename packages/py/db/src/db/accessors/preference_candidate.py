@@ -82,7 +82,9 @@ async def erase(session, row, status='expired'):
     if row.proposal_id:
         card = await session.get(ChatMessage, row.proposal_id)
         if card and card.proposal_status == 'pending':
+            from db.accessors import calendar_proposal_queue
             card.proposal_status = 'cancelled'
+            await calendar_proposal_queue.release(session, card)
             return True
     return False
 
@@ -142,7 +144,7 @@ async def create(session, *, conversation_id, source_message_id, key, scope, val
     return row
 
 
-async def open_card(session, row, *, refresh=False):
+async def open_card(session, row, *, refresh=False, from_turn=False):
     """Never cancel an existing card. The DB partial unique index arbitrates other kinds."""
     await validate(session, row)
     if row.status != 'pending':
@@ -152,19 +154,23 @@ async def open_card(session, row, *, refresh=False):
     if row.proposal_id:
         card = await session.get(ChatMessage, row.proposal_id)
         if card:
-            if card.proposal_status != 'pending':
+            if card.proposal_status not in ('pending', 'queued'):
                 await erase(session, row, 'rejected')
             return card
     existing = (await session.execute(select(ChatMessage).where(
         ChatMessage.conversation_id == row.conversation_id,
-        ChatMessage.proposal_status.in_(['pending', 'running'])
+        ChatMessage.proposal_status.in_(['pending', 'running', 'unknown'])
     ))).scalars().first()
-    if existing:
-        return None
     message = await source(session, row.conversation_id, row.source_message_id, scope=row.scope)
     card = ChatMessage(conversation_id=row.conversation_id, context_id=message.context_id,
         role='proposal', proposal_status='pending', proposal_json=json.dumps({
             'kind': 'preference', 'reason': '', 'items': [], 'preference': {'candidate_id': row.id}}))
+    if existing:
+        from db.accessors import chat_message
+        if not from_turn or not await chat_message.enqueue_in_turn(session, card):
+            return None
+        row.proposal_id = card.id
+        return card
     try:
         async with session.begin_nested():
             session.add(card)

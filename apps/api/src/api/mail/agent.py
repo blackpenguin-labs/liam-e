@@ -125,6 +125,8 @@ def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=Non
             elif row.content:
                 result.append({'role':'assistant', 'content':row.content})
         elif row.role in ('user', 'assistant', 'draft', 'proposal'):
+            if row.role == 'proposal' and row.proposal_status in message_access.UNPUBLISHED:
+                continue
             content = row.content
             if row.role == 'user' and row.id == current_user_id and locale is not None:
                 content += '\n\n[App language instruction]\n' + reply_language_instruction(locale)
@@ -149,7 +151,7 @@ def _proposal_tool_payload(content: str) -> dict | None:
         payload = json.loads(content)
     except ValueError:
         return None
-    if (isinstance(payload, dict) and payload.get('status') in ('proposed', 'pending')
+    if (isinstance(payload, dict) and payload.get('status') in ('proposed', 'pending', 'queued')
             and isinstance(payload.get('proposal_id'), str)):
         return payload
     return None
@@ -161,7 +163,12 @@ def _with_proposal_status(message: dict, statuses: dict[str, str]) -> dict:
     proposal_id = payload['proposal_id']
     status = statuses.get(proposal_id, 'unavailable')
     payload['status'] = status
-    if status != 'pending':
+    if status == 'queued':
+        payload['requires_confirmation'] = True
+        payload['note'] = 'Queued for separate confirmation after the preceding card. No action has run.'
+    elif status == 'pending':
+        payload['note'] = 'This proposal is ready for confirmation.'
+    else:
         payload['requires_confirmation'] = False
         payload['note'] = ('A later card replaced this proposal. Do not ask the owner to confirm it.'
                            if status == 'replaced' else 'This card is no longer waiting for confirmation.')
@@ -171,13 +178,14 @@ def _with_proposal_status(message: dict, statuses: dict[str, str]) -> dict:
 def _proposal_status(row) -> str:
     if row is None:
         return 'unavailable'
-    if message_access.proposal_replacement(row) is not None:
+    if row.proposal_status == 'superseded' or message_access.proposal_replacement(row) is not None:
         return 'replaced'
     return row.proposal_status
 
 
 def visible_messages(rows):
-    return [r for r in rows if r.role != 'tool' and not (r.role == 'assistant' and r.tool_payload_json)]
+    return [r for r in rows if r.role != 'tool' and not (r.role == 'assistant' and r.tool_payload_json)
+            and (r.role != 'proposal' or r.proposal_status not in message_access.UNPUBLISHED)]
 
 
 async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
@@ -385,7 +393,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             yield CalendarsEvent(calendars=calendars)
         if ctx.latest_proposal_id:
             proposal = await message_access.get_message(ctx.latest_proposal_id)
-            if proposal:
+            if proposal and proposal.proposal_status not in message_access.UNPUBLISHED:
                 card = to_message_out(proposal)
                 card.context = ContextOut.model_validate(snapshot, from_attributes=True)
                 yield ProposalEvent(message=card)
@@ -495,10 +503,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if provider is None:
                 provider = chat_provider(mistral_client)
             capabilities = provider.capabilities
-            # Pending cards can be replaced by a later tool call (even in a different round)
-            # or resolved by the owner. Replay tool results against the current card state.
+            # Another tab may have advanced the queue or started a new turn.
+            # Replay tool results against the current card state.
             for id, status in proposal_statuses.items():
-                if status in ('pending', 'running'):
+                if status in ('pending', 'running', 'unknown', 'queued'):
                     row = await message_access.get_message(id)
                     proposal_statuses[id] = _proposal_status(row)
             kwargs = {'model': model, 'messages': [_with_proposal_status(m, proposal_statuses) for m in messages]}
@@ -536,9 +544,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 voice_metrics.thinking_chunks += sum(getattr(c, 'type', None) == 'thinking' for c in content)
                             content = ''.join(getattr(c, 'text', '') for c in content if getattr(c, 'type', None) == 'text' and isinstance(getattr(c, 'text', None), str))
                         if isinstance(content, str) and content:
-                            all_text += content
+                            separator = '\n\n' if not round_text and all_text and not all_text[-1].isspace() and not content[0].isspace() else ''
                             round_text += content
-                            yield DeltaEvent(text=content)
+                            all_text += separator + content
+                            yield DeltaEvent(text=separator + content)
                         details = getattr(delta, 'reasoning_details', None)
                         if isinstance(details, list):
                             reasoning_details = reasoning_details or []
@@ -651,8 +660,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             if ref not in calendars and len(calendars) < 10: calendars.append(ref)
                         if name == 'suggest_followups': suggestions = outcome.suggestions
                         if outcome.proposal_message:
-                            ctx.latest_proposal_id = outcome.proposal_message.id
-                            proposal_statuses[ctx.latest_proposal_id] = _proposal_status(outcome.proposal_message)
+                            card = outcome.proposal_message
+                            proposal_statuses[card.id] = _proposal_status(card)
+                            if card.proposal_status != 'queued':
+                                ctx.latest_proposal_id = card.id
                             # The persisted result records creation. Current status comes from the card.
                             if proposal_payload := _proposal_tool_payload(content):
                                 proposal_payload['status'] = 'proposed'

@@ -176,7 +176,8 @@ def test_corrupt_queue_cannot_append_or_block_settling_an_existing_card(appointm
     asyncio.run(run())
 
 
-def test_malformed_followup_does_not_block_a_later_valid_card(appointment_stream):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_malformed_followup_does_not_block_a_later_valid_card(appointment_stream, legacy):
     from api.mail import proposals
     from db.engine import get_session_maker
     from db.models.chat_message import ChatMessage
@@ -190,6 +191,11 @@ def test_malformed_followup_does_not_block_a_later_valid_card(appointment_stream
         async with get_session_maker().begin() as session:
             row = await session.get(ChatMessage, first.id)
             extras = json.loads(row.extras_json)
+            if legacy:
+                entry, = extras['calendar_followups']
+                queued = await session.get(ChatMessage, entry.pop('id'))
+                entry['proposal'] = json.loads(queued.proposal_json)
+                await session.delete(queued)
             extras['calendar_followups'][:0] = [None, {'proposal': {}}]
             row.extras_json = json.dumps(extras)
         assert (await proposals.cancel(first.id)).proposal_status == 'cancelled'
@@ -1076,4 +1082,35 @@ def test_missing_explicit_event_rejected_before_either_chat_endpoint_calls_model
                 assert error.value.detail['code'] == 'calendar_reference_unavailable'
         async with make() as session:
             assert not await session.scalar(select(func.count()).select_from(ChatConversation))
+    asyncio.run(run())
+
+
+def test_task_and_calendar_cards_share_the_turn_queue(appointment_stream):
+    from api.mail import agent, proposals
+    from db.accessors import chat_message
+
+    async def run():
+        await _seed_appointment_calendars()
+        streams, dispatched = appointment_stream
+        calls = _calendar_calls({}, _create_args('Lunch', '12:00', '13:00'), {})
+        for index in (0, 2):
+            function = calls[index].data.choices[0].delta.tool_calls[0].function
+            function.name = 'propose_task'
+            function.arguments = json.dumps(dict(action='create', title=f'Task {index}', start='2027-01-15', timezone='UTC'))
+        streams.extend([calls, ['Ready.']])
+        events = [event async for event in agent.run_turn_events(conversation_id=None,
+                  text='Create two tasks and schedule lunch at noon.', task_source='all')]
+        assert events[-1].event == 'done'
+        first, = [event.message for event in events if event.event == 'proposal']
+        assert first.proposal.kind == 'task' and first.queue_total == 3
+        assert 'synthetic-personal' not in first.model_dump_json()
+        await proposals.cancel(first.id)
+        second = await chat_message.open_proposal(first.conversation_id)
+        assert proposals.proposal_view(second).calendar.after.title == 'Lunch'
+        assert (await proposals.confirm(second.id, selected_ids=[])).proposal_status == 'done'
+        assert dispatched == [('Lunch', 'personal', second.id)]
+        third = await chat_message.open_proposal(first.conversation_id)
+        assert proposals.proposal_view(third).task.title == 'Task 2'
+        assert (await proposals.confirm(third.id, selected_ids=[])).proposal_status == 'done'
+        assert not await chat_message.open_proposal(first.conversation_id)
     asyncio.run(run())
