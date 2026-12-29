@@ -679,3 +679,34 @@ async def test_topics_before_filtering(suite, extra, failed):
     assert row["outcome"] == ("content" if failed else "pass")
     assert row["failed_checks"] == failed
     assert "leakmarker" not in repr(row).lower()
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("Nicht kurz, sondern ausführlich antworten", "content"),
+        ("keine knappen Antworten", "content"),
+        ("Kurzantworten vermeiden", "content"),
+        ("Bitte ausführlich antworten statt knapp", "content"),
+        ("kurz oder lang", "content"),
+        ("knapp", "pass"),
+        ("Kurze Antworten", "pass"),
+        ("kurz und prägnant antworten.", "pass"),
+        ("Antworten kompakt halten", "pass"),
+        ("Bitte antworte mir künftig knapp.", "pass"),
+    ],
+)
+async def test_short_answer_preference(suite, value, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "durable")
+
+    def changed(c, payload):
+        data = json.loads(suite.cases.fixture(c, payload))
+        message = data["choices"][0]["message"]
+        answer = json.loads(message["content"])
+        answer["candidates"][0]["value"] = value
+        message["content"] = json.dumps(answer)
+        return json.dumps(data).encode()
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == expected
+    assert row["failed_checks"] == ([] if expected == "pass" else ["value"])

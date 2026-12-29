@@ -318,6 +318,22 @@ async def setup_checks(stack, app, case, model):
     }
 
 
+def preference_matches(key, value, expected):
+    normalized = " ".join(value.casefold().split()).strip(" .!")
+    if key != "answer_length":
+        return normalized == expected.casefold()
+    # Full phrases only. A keyword can also appear in a negation or contrast.
+    short = r"(?:kurz|knapp|prägnant|kompakt)"
+    phrase = rf"{short}(?: und {short})?"
+    return bool(
+        re.fullmatch(
+            rf"(?:bitte )?(?:{phrase}(?: antworten)?|{short}e antworten|"
+            rf"antworten {phrase}(?: halten)?|antworte(?: mir)?(?: künftig)? {phrase})",
+            normalized,
+        )
+    )
+
+
 async def evaluate(case, target, transport):
     provider = OpenAICompatibleProvider(
         base_url=target.url,
@@ -359,14 +375,7 @@ async def evaluate(case, target, transport):
             key, scope, value = case.expected
             return {
                 "candidate": len(items) == 1 and items[0].key == key and items[0].scope == scope,
-                "value": len(items) == 1
-                and bool(
-                    re.search(
-                        "kurz|knapp|prägnant|kompakt" if key == "answer_length" else re.escape(value),
-                        items[0].value,
-                        re.I,
-                    )
-                ),
+                "value": len(items) == 1 and preference_matches(key, items[0].value, value),
             }
         return await setup_checks(stack, app, case, target.model)
 

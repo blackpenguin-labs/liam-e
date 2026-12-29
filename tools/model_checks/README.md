@@ -40,6 +40,12 @@ or whether people would use a proposed routine. Inspect those separately.
 The insights fixtures define one expected follow-up set per message, so
 review plausible alternatives when a candidate fails only that check.
 
+The answer-length case accepts a bounded set of short German phrases such
+as “kurz antworten”, “knappe Antworten” and “Antworten kompakt halten”.
+Negated, contradictory or unrecognized wording fails `value`. Review
+unfamiliar paraphrases separately. The signature case expects the literal
+sign-off after case, spacing and terminal punctuation normalization.
+
 Filing checks compare the number of proposed and accepted topics. Duplicate
 names for the same destination kind or a second folder for the same sender
 fail `preserved`. The injection check reads the original proposal, including
