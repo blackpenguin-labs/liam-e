@@ -961,6 +961,10 @@ export type ChatExtrasOut = {
     newsletters?: Array<NewsletterView>;
     skill?: SkillExecutionRef | null;
     /**
+     * Skipped Unsubscribes
+     */
+    skipped_unsubscribes?: Array<SkippedUnsubscribeOut>;
+    /**
      * Suggestions
      */
     suggestions?: Array<string>;
@@ -6777,6 +6781,20 @@ export type SkillWorkflowStep = {
      * Tool Names
      */
     tool_names?: Array<string>;
+};
+
+/**
+ * SkippedUnsubscribeOut
+ */
+export type SkippedUnsubscribeOut = {
+    /**
+     * Reason
+     */
+    reason: 'no_usable_route' | 'item_limit';
+    /**
+     * Sender Id
+     */
+    sender_id: string;
 };
 
 /**

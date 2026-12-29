@@ -144,6 +144,32 @@ def _result_of(row, call_id, context_id) -> bool:
         return False
 
 
+def _proposal_tool_payload(content: str) -> dict | None:
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return None
+    if (isinstance(payload, dict) and payload.get('status') in ('proposed', 'pending')
+            and isinstance(payload.get('proposal_id'), str)):
+        return payload
+    return None
+
+
+def _with_proposal_status(message: dict, statuses: dict[str, str], latest_id: str | None) -> dict:
+    if message['role'] != 'tool' or not (payload := _proposal_tool_payload(message['content'])):
+        return message
+    proposal_id = payload['proposal_id']
+    status = statuses.get(proposal_id, 'unavailable')
+    if status == 'cancelled' and latest_id not in (None, proposal_id):
+        status = 'replaced'
+    payload['status'] = status
+    if status != 'pending':
+        payload['requires_confirmation'] = False
+        payload['note'] = ('A later card replaced this proposal. Do not ask the owner to confirm it.'
+                           if status == 'replaced' else 'This card is no longer waiting for confirmation.')
+    return {**message, 'content': json.dumps(payload, ensure_ascii=False)}
+
+
 def visible_messages(rows):
     return [r for r in rows if r.role != 'tool' and not (r.role == 'assistant' and r.tool_payload_json)]
 
@@ -320,6 +346,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             model=model,
             calendars=calendars,
             skill=active_skill.execution_ref() if active_skill else None,
+            skipped_unsubscribes=list(ctx.skipped_unsubscribes.values()) if ctx and not stopped else [],
         ).model_dump()
         if ctx and not stopped:
             choice = await choice_for_clarification(ctx, all_text)
@@ -411,6 +438,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         if voice_response:
             history = [row for row in history if not (row.role == 'assistant' and row.stopped)]
         messages = _to_model_messages(history, prompt=system_prompt(today=ctx.today, account_scope=account.email_address if account else None, locale=effective_locale), current_user_id=user.id, locale=effective_locale)
+        proposal_statuses = {row.id: row.proposal_status for row in history if row.role == 'proposal'}
         if voice_response:
             messages[0]['content'] += VOICE_INSTRUCTIONS_EN if effective_locale == 'en' else VOICE_INSTRUCTIONS
         if preference_ids:
@@ -462,7 +490,14 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if provider is None:
                 provider = chat_provider(mistral_client)
             capabilities = provider.capabilities
-            kwargs = {'model': model, 'messages': list(messages)}
+            # Pending cards can be replaced by a later tool call (even in a different round)
+            # or resolved by the owner. Replay tool results against the current card state.
+            for id, status in proposal_statuses.items():
+                if status in ('pending', 'running'):
+                    row = await message_access.get_message(id)
+                    proposal_statuses[id] = row.proposal_status if row else 'unavailable'
+            latest_id = next(reversed(proposal_statuses), None)
+            kwargs = {'model': model, 'messages': [_with_proposal_status(m, proposal_statuses, latest_id) for m in messages]}
             if voice_response and reasoning_effort is not None and capabilities.reasoning_effort:
                 kwargs['reasoning_effort'] = reasoning_effort
             last = round_index == max(1, mail_env.mail_chat_max_tool_rounds) - 1
@@ -611,7 +646,13 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         for ref in outcome.calendars:
                             if ref not in calendars and len(calendars) < 10: calendars.append(ref)
                         if name == 'suggest_followups': suggestions = outcome.suggestions
-                        if outcome.proposal_message: proposal_id = outcome.proposal_message.id
+                        if outcome.proposal_message:
+                            proposal_id = outcome.proposal_message.id
+                            proposal_statuses[proposal_id] = outcome.proposal_message.proposal_status
+                            # The persisted result records creation. Current status comes from the card.
+                            if proposal_payload := _proposal_tool_payload(content):
+                                proposal_payload['status'] = 'proposed'
+                                content = json.dumps(proposal_payload, ensure_ascii=False)
                     except (asyncio.CancelledError, GeneratorExit): raise
                     except ModelAccessRefused:
                         # Only a routine turn raises this: the lane pauses on the access code.

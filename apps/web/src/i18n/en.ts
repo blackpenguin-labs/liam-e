@@ -1121,6 +1121,10 @@ export const en = {
     loadingSummary: 'Loading accounts …', summaryError: 'Accounts couldn’t be loaded. Try again in a moment.',
     noAccounts: 'Connect an account so I can read your email.', removeReference: 'Remove reference', toEnd: 'Go to the end',
     loadingReference: 'Loading email …', referenceError: 'The email couldn’t be loaded. Try again in a moment.', referenceUnavailable: 'This email isn’t available in this conversation.',
+    skippedUnsubscribes: {
+      no_usable_route: (senders: string) => `No usable unsubscribe method for ${senders}.`,
+      item_limit: (senders: string) => `The card is full. You’ll need another card for ${senders}.`,
+    },
     modelTip: 'Choose a model for this conversation',
     modelChoice: 'Choose a model',
     modelRecommended: (name: string) => `${name} · recommended`,

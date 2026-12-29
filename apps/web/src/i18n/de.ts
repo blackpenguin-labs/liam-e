@@ -1115,6 +1115,10 @@ export const de = {
     loadingSummary: 'Konten werden geladen …', summaryError: 'Die Konten konnten nicht geladen werden. Versuch es gleich noch mal.',
     noAccounts: 'Verbinde ein Konto, dann kann ich deine Mails lesen.', removeReference: 'Bezug entfernen', toEnd: 'Zum Ende',
     loadingReference: 'Mail wird geladen …', referenceError: 'Die Mail konnte nicht geladen werden. Versuch es gleich noch mal.', referenceUnavailable: 'Diese Mail ist in dieser Unterhaltung nicht verfügbar.',
+    skippedUnsubscribes: {
+      no_usable_route: (senders: string) => `Kein nutzbarer Weg zum Abbestellen für ${senders}.`,
+      item_limit: (senders: string) => `Die Karte ist voll. Für ${senders} brauchst du eine weitere Karte.`,
+    },
     modelTip: 'Modell für diese Unterhaltung wählen',
     modelChoice: 'Modell wählen',
     modelRecommended: (name: string) => `${name} · empfohlen`,

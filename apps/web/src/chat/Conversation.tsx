@@ -497,6 +497,12 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     return <>{message.context && <PreferenceContext context={message.context} />}{usedSkillLabel && <div><Tag tone="on-surface" icon="sparkle">{usedSkillLabel}</Tag></div>}{message.id === firstRevokedId && <Notice tone="info" action={followUps ? restartAction : undefined}>{revokedText}</Notice>}<ChatMessage role="assistant" model={modelLabel(message.extras.model)} stopped={message.stopped}><SafeMarkdown text={message.content} /></ChatMessage>
       {speechEnabled && !message.stopped && !message.context?.revoked && message.content.trim() &&
         <SpeechControls messageId={message.id} player={speech} disabled={audioDraftLocked} />}
+      {!oldGrant && grantVersion != null && message.context && !message.context.revoked &&
+        (['no_usable_route', 'item_limit'] as const).map(reason => {
+          const senders = message.extras.skipped_unsubscribes?.filter(entry => entry.reason === reason)
+            .map(entry => entry.sender_id.slice(entry.sender_id.indexOf('|') + 1))
+          return senders?.length ? <Notice key={reason} tone="info">{texts.chat.skippedUnsubscribes[reason](senders.join(', '))}</Notice> : null
+        })}
       {!oldGrant && grantVersion != null && message.context && !message.context.revoked && message.extras.newsletters?.length ? (
         <NewsletterList rows={message.extras.newsletters} accounts={accounts}
           onRequest={message === lastAssistant && !message.extras.skill && !live && !draft.disabled

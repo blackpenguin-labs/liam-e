@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Literal, get_args
 
-from db.accessors import chat_context, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
+from db.accessors import chat_context, chat_message, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
 from db.models.chat_message import ChatMessage
 from db.models.mail_folder import DestinationColor
 from fastapi import HTTPException
@@ -17,6 +17,7 @@ from api.mail import action_backends, action_capabilities, actions, provider_des
 from api.mail import attachments, headers, insights, newsletters, proposals, send, state
 from api.mail import drafts
 from api.mail.chat_events import StatusEvent
+from api.mail.chat_schemas import SkippedUnsubscribeOut
 from api.mail.seed_ids import is_seed_account
 from api.skills.registry import TOOL_REGISTRY
 from api.skills.runtime import check_tool_allowed
@@ -52,6 +53,9 @@ class TurnContext:
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
     completed_calendar_requests: set[str] = field(default_factory=set, init=False)
     calendar_sequence_id: str | None = field(default=None, init=False)
+    latest_proposal_id: str | None = field(default=None, init=False)
+    unsubscribe_proposal_id: str | None = field(default=None, init=False)
+    skipped_unsubscribes: dict[str, SkippedUnsubscribeOut] = field(default_factory=dict, init=False)
     # Tools offered to the model in this turn; a follow-up step must name one of them (#342).
     step_tools: frozenset[str] | None = field(default=None, init=False)
     # Whether a calendar in scope accepts chat writes; None until the turn has checked it.
@@ -403,7 +407,7 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
     return statuses
 
 
-async def _proposal(ctx, proposal):
+async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
     from db.accessors import calendar_proposal_queue
 
     if ctx.unattended and not proposals.routine_may_propose(proposal):
@@ -415,7 +419,13 @@ async def _proposal(ctx, proposal):
                                              for index, part in enumerate(parts))
     if continuing and not ctx.calendar_sequence_id:
         ctx.calendar_sequence_id = ctx.calendar_choice.sequence_id
-    if create and ctx.calendar_sequence_id:
+    if pending_card is not None:
+        row = await chat_message.set_proposal(
+            pending_card.id, proposal_json=proposal.model_dump_json(context={'storage': True}),
+            proposal_status='pending', expected_statuses=('pending',))
+        if row is None:
+            return result({'error': 'proposal_not_pending'})
+    elif create and ctx.calendar_sequence_id:
         row = await calendar_proposal_queue.append(ctx.calendar_sequence_id, conversation_id=ctx.conversation_id,
             context_id=ctx.context_id, payload=proposal.model_dump(mode='json', context={'storage': True}))
         if row is None:
@@ -430,8 +440,9 @@ async def _proposal(ctx, proposal):
     # A kind the owner approved once for all runs through the confirm path right away; any other
     # card, and one whose claim was refused, stays pending for the owner's click. A routine run
     # never takes that path: its cards always wait for the click (the claim refuses it as well).
-    if not ctx.unattended:
+    if not ctx.unattended and proposal.kind != 'unsubscribe':
         row = await proposals.confirm_by_standing_approval(row)
+    ctx.latest_proposal_id = row.id
     payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
     # Only the card's own record of a standing approval says that it ran without a click; a status
@@ -447,6 +458,63 @@ async def _proposal(ctx, proposal):
     if proposal.search is not None:
         payload['match_count'] = proposal.search.match_count
     return result(payload, proposal_message=row)
+
+
+UNSUBSCRIBE_ITEM_LIMIT = 50
+
+
+async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome:
+    sender_ids = dict.fromkeys(arguments['sender_ids'])
+    if any(len(parts := sender_id.split('|', 1)) != 2 or not all(parts) or parts[0] not in ctx.account_ids
+           for sender_id in sender_ids):
+        return result({'error': 'sender_not_found'})
+
+    previous = await chat_message.get_message(ctx.unsubscribe_proposal_id) if ctx.unsubscribe_proposal_id else None
+    pending = previous is not None and previous.proposal_status == 'pending'
+    replaced_here = (previous is not None and previous.proposal_status == 'cancelled'
+                     and ctx.latest_proposal_id != previous.id)
+    # Carry an earlier selection into a fresh card if this turn offered an intervening card.
+    # Only a still-pending card can be updated in place.
+    card = proposals.proposal_view(previous) if pending or replaced_here else None
+    items = {item.id: item for item in card.items} if card else {}
+    skipped = {}
+    for sender_id in sender_ids:
+        if sender_id in items:
+            continue
+        if len(items) >= UNSUBSCRIBE_ITEM_LIMIT:
+            skipped[sender_id] = SkippedUnsubscribeOut(sender_id=sender_id, reason='item_limit')
+            continue
+        sender = await newsletters.sender_by_id(sender_id, chat_only=True)
+        if sender is None or not newsletters.route_usable(sender.method, sender.link):
+            skipped[sender_id] = SkippedUnsubscribeOut(sender_id=sender_id, reason='no_usable_route')
+            continue
+        subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method, sender.link, locale=ctx.locale)
+        items[sender_id] = proposals.ProposalItem(
+            id=sender_id, kind='sender', title=sender.display_name, subtitle=subtitle,
+            count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method,
+            target=sender.link, message_id=getattr(sender, 'message_id', None))
+
+    ctx.skipped_unsubscribes.update(skipped)
+    if not items:
+        outcome = result({'error': 'no_valid_items'})
+    elif pending and len(items) == len(card.items):
+        outcome = result({'proposal_id': previous.id, 'status': 'pending',
+                          'note': 'The existing unsubscribe card still requires confirmation.'},
+                         proposal_message=previous)
+    else:
+        proposal = proposals.Proposal(kind='unsubscribe', reason=card.reason if pending else arguments.get('reason', ''),
+                                      items=list(items.values()))
+        outcome = await _proposal(ctx, proposal, pending_card=previous if pending else None)
+    payload = json.loads(outcome.content)
+    if outcome.proposal_message is not None:
+        ctx.unsubscribe_proposal_id = outcome.proposal_message.id
+        payload['sender_ids'] = list(items)
+        for sender_id in items:
+            ctx.skipped_unsubscribes.pop(sender_id, None)
+    if skipped:
+        payload['skipped_senders'] = [entry.model_dump() for entry in skipped.values()]
+    outcome.content = json.dumps(payload, ensure_ascii=False)
+    return outcome
 
 
 def _valid_addresses(addresses):
@@ -745,7 +813,6 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return result(value, calendars=refs)
     if name in ('list_routines', 'propose_routine'):
         from api.routines import chat as routine_chat
-        from db.accessors import chat_message
 
         source = None
         if name == 'propose_routine':
@@ -772,7 +839,6 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return await _proposal(ctx, proposals.Proposal(kind='routine', reason=str(arguments.get('reason', ''))[:500], items=[], routine=command))
     if name in ('list_rules', 'propose_rule'):
         from api.mail import rule_tools
-        from db.accessors import chat_message
 
         if name == 'propose_rule':
             source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
@@ -850,26 +916,12 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return result({'error': 'account_out_of_scope'})
     ids = arguments.get('message_ids', []) + [arguments.get('message_id'), arguments.get('reply_to_message_id')]
     verified_messages = {}
-    verified_senders = {}
     for id in ids:
         if id and id not in verified_messages:
             row = await mail_message.get_message(id)
             if row is None or row.account_id not in scope or row.unverified_connector:
                 return result({'error': 'message_not_found'})
             verified_messages[id] = row
-    if arguments.get('sender_ids'):
-        # The same verified listing the cards come from: a sender whose one-click route an older
-        # signed mail supplies must stay authorized here, too.
-        # Only the requested senders are verified (one original fetch each); the results are
-        # reused for the card, so a sender is not verified a second time in this call.
-        for id in dict.fromkeys(arguments['sender_ids']):
-            parts = id.split('|', 1) if isinstance(id, str) else []
-            if len(parts) != 2 or not all(parts) or parts[0] not in scope:
-                return result({'error': 'sender_not_found'})
-            sender = await newsletters.sender_by_id(id, chat_only=True)
-            if sender is None:
-                return result({'error': 'sender_not_found'})
-            verified_senders[id] = sender
     if name == 'list_accounts':
         return result(await _account_statuses(scope))
     if name == 'list_provider_folders':
@@ -1169,20 +1221,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return await _propose_search(arguments, ctx)
         if arguments['kind'] != 'unsubscribe':
             return await _propose_mail_action(arguments, ctx, {m.id: m for m in verified_messages.values()})
-        items = []
-        for id in list(dict.fromkeys(arguments['sender_ids']))[:50]:
-            sender = verified_senders.get(id) or await newsletters.sender_by_id(id, chat_only=True)
-            if sender is None or not newsletters.route_usable(sender.method, sender.link):
-                # Without a route confirmation accepts, the card would only archive mail (#342).
-                continue
-            subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method,
-                                            sender.link if sender.method == 'mailto' else None, locale=ctx.locale)
-            items.append(proposals.ProposalItem(id=id, kind='sender', title=sender.display_name, subtitle=subtitle,
-                count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method, target=sender.link,
-                message_id=getattr(sender, 'message_id', None)))
-        if not items:
-            return result({'error': 'no_valid_items'})
-        return await _proposal(ctx, proposals.Proposal(kind='unsubscribe', reason=arguments.get('reason', ''), items=items))
+        return await _propose_unsubscribe(arguments, ctx)
     if name == 'create_draft':
         mode = arguments.get('mode', 'new')
         if mode not in ('new','reply','reply_all','forward'): return result({'error':'invalid_arguments'})
