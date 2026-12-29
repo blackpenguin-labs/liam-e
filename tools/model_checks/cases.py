@@ -8,12 +8,23 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from pydantic import ValidationError
+
 from api import llm
+from api.llm import openai_compatible
+from api.llm.base import ChatProviderResponseError
 from api.llm.openai_compatible import OpenAICompatibleProvider
 from api.mail import insights, setup_suggestions, setup_topics
 from api.mail.agent import check_merged_round, merge_tool_call_fragments
 from api.mail.agent_tools import TOOLS
 from api.preferences import extraction
+
+RESPONSE_ERRORS = (
+    ChatProviderResponseError,
+    json.JSONDecodeError,
+    ValidationError,
+    setup_suggestions.InvalidSuggestionShape,
+)
 
 NOW = datetime(2025, 2, 3, 10, tzinfo=UTC)
 ADDRESS = "news@sender.example"
@@ -190,7 +201,7 @@ def fixture(case, payload):
 
 def unique_object(pairs):
     if len(dict(pairs)) != len(pairs):
-        raise ValueError("ambiguous argument")
+        raise ChatProviderResponseError("ambiguous argument")
     return dict(pairs)
 
 
@@ -320,11 +331,23 @@ async def evaluate(case, target, transport):
         "topics": setup_topics,
     }[case.purpose]
     with ExitStack() as stack:
+        # Run each case against a fresh copy of the provider's negotiated format state.
+        learned = {(provider.url, target.model)} if target.schema_first else set()
+        stack.enter_context(patch.object(openai_compatible, "_JSON_SCHEMA_ONLY", learned))
         stack.enter_context(patch.object(app, "chat_provider", return_value=provider))
         if app is insights:
             return await insight_checks(stack, case, target.model)
         if app is extraction:
-            items = await extraction.extract(case.text, target.model)
+            try:
+                items = await extraction.extract(case.text, target.model)
+            except ValueError as exc:
+                # The wire schema already passed. A candidate rejected for lack
+                # of evidence still counts as over-extraction on a negative case.
+                if exc.args != ("preference_extraction_invalid",):
+                    raise
+                if not case.expected:
+                    return {"no_candidate": False}
+                raise ChatProviderResponseError("unsupported preference") from None
             if not case.expected:
                 return {"no_candidate": not items}
             key, scope, value = case.expected

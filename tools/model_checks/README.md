@@ -59,6 +59,14 @@ For private certificate authorities, set `SSL_CERT_FILE` or `SSL_CERT_DIR`.
 The file takes precedence. Certificate verification stays enabled and
 environment proxies remain disabled.
 
+Preferences and insights start with `json_object`. On a server that accepts
+only `json_schema`, an HTTP 400 ends the trial as `http`. The application can
+retry with another format when allowed. To measure that server after format
+negotiation, run a separate `--live --schema-first` check. This seeds the
+application's format preference for each trial, still with one send. Strict
+requests and tools keep their usual format. The report records `schema_first`.
+Compare like modes and keep the first-attempt result separate.
+
 Set `RESULT` to a new file outside the checkout. The command creates it
 exclusively with owner-only permissions. An interrupted write may leave an
 empty or incomplete file. Retain it and choose a fresh path for a new run.
@@ -81,7 +89,8 @@ Omit `--output` to print the report. Exit codes are 0 for all trials passing,
   language quality and ambiguous cases separately. A small corpus cannot
   establish a general accuracy rate.
 * `outcomes` distinguishes content mismatches from malformed responses,
-  truncation, HTTP failures, timeouts, retries and harness errors. Inspect
+  truncation, HTTP failures, timeouts, retries and harness errors. Unexpected
+  evaluator exceptions after a valid response count as `harness`. Inspect
   `failed_checks` for semantic failures. A nonempty reasoning field is flagged
   separately. A missing field says nothing about internal reasoning.
 * A trial allows one outbound request with a 120 second outer deadline and a
@@ -89,7 +98,8 @@ Omit `--output` to print the report. Exit codes are 0 for all trials passing,
   environment proxies are disabled. The runner blocks a second send, even
   where the product can retry. Tool streams can finish with `stop` or `tool_calls`.
   Live `LLM_STREAM_END=eof` accepts a stream ending after the finish reason.
-  All other modes require the stream terminator as well.
+  All other modes require the stream terminator as well. The first
+  `[DONE]` ends the stream. Metadata and filter annotations carry no answer.
 * Live timing includes application parsing and network overhead. The median
   includes failed trials and cold starts. Compare paired, correct trials with
   similar cache conditions and inspect the failure counts first. No throughput

@@ -358,3 +358,154 @@ async def test_application_sse_framing(suite, separator):
 
     row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), multiline, 1)
     assert row["outcome"] == "pass"
+
+
+@pytest.mark.parametrize("name", ["durable", "no-action"])
+async def test_schema_first_single_send(suite, monkeypatch, name):
+    from api.llm import openai_compatible
+
+    case = next(c for c in suite.cases.CASES if c.id == name)
+    monkeypatch.setenv("MODEL_CHECK_MODEL", "candidate")
+    monkeypatch.setenv("MODEL_CHECK_URL", "https://fixture.invalid")
+    cached = {("https://fixture.invalid/chat/completions", "candidate")}
+    monkeypatch.setattr(openai_compatible, "_JSON_SCHEMA_ONLY", cached.copy())
+    formats = []
+
+    async def reply(_, request):
+        payload = json.loads(request.content)
+        formats.append(payload["response_format"]["type"])
+        if formats[-1] == "json_object":
+            return httpx.Response(400)
+        return httpx.Response(200, content=suite.cases.fixture(case, payload))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    cold = await suite.run([case], 1, suite.live_target("compatible"))
+    assert cold["outcomes"] == {"http": 1}
+    warm = await suite.run([case], 1, suite.live_target("compatible", schema_first=True))
+    assert warm["outcomes"] == {"pass": 1}
+    assert not cold["schema_first"] and warm["schema_first"]
+    assert cold["attempts"][0]["request_sha256"] != warm["attempts"][0]["request_sha256"]
+    assert formats == ["json_object", "json_schema"]
+    assert openai_compatible._JSON_SCHEMA_ONLY == cached
+
+
+def test_schema_first_requires_live(suite, monkeypatch):
+    monkeypatch.setattr(suite.logging, "disable", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["checks", "--schema-first"])
+    with pytest.raises(SystemExit) as exc:
+        suite.main()
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("name", ["once", "quote", "hypothetical"])
+@pytest.mark.parametrize("durable,expected", [(True, "content"), (False, "invalid")])
+async def test_overextraction(suite, name, durable, expected):
+    case = next(c for c in suite.cases.CASES if c.id == name)
+
+    def wrong(c, payload):
+        data = json.loads(suite.cases.fixture(c, payload))
+        candidate = {
+            "key": "answer_length",
+            "scope": "global",
+            "value": "Kurz antworten",
+            "durable": durable,
+            "evidence": case.text,
+        }
+        data["choices"][0]["message"]["content"] = json.dumps({"candidates": [candidate]})
+        return json.dumps(data).encode()
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), wrong, 1)
+    assert row["outcome"] == expected
+    assert row["failed_checks"] == (["no_candidate"] if durable else [])
+
+
+@pytest.mark.parametrize(
+    "chunk,expected",
+    [
+        ({"choices": None}, "pass"),
+        ({"usage": {}}, "pass"),
+        ({"choices": [{"content_filter_results": {}}]}, "pass"),
+        ({"choices": [{"content_filter_offsets": {}}]}, "pass"),
+        ({"choices": [{"delta": {"content": "extra"}}]}, "protocol"),
+        ({"choices": [{"finish_reason": "content_filter"}]}, "protocol"),
+        ({"error": None}, "protocol"),
+        ({"choices": {}}, "protocol"),
+    ],
+)
+async def test_stream_metadata(suite, chunk, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "read")
+
+    def changed(c, payload):
+        wire = suite.cases.fixture(c, payload)
+        return wire.replace(b"data: [DONE]", b"data: " + json.dumps(chunk).encode() + b"\n\ndata: [DONE]")
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == expected
+
+
+@pytest.mark.parametrize("index,expected", [(None, "pass"), (1, "protocol")])
+async def test_stream_index(suite, index, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "read")
+
+    def changed(c, payload):
+        wire = suite.cases.fixture(c, payload)
+        return wire.replace(
+            b'"choices": [{"index": 0', b'"choices": [{"index": ' + json.dumps(index).encode()
+        )
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == expected
+
+
+@pytest.mark.parametrize("error,expected", [(None, "pass"), ({"message": "failed"}, "protocol")])
+async def test_non_stream_error(suite, error, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "durable")
+
+    def changed(c, payload):
+        return json.dumps({**json.loads(suite.cases.fixture(c, payload)), "error": error}).encode()
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == expected
+
+
+@pytest.mark.parametrize("live", [True, False])
+async def test_grader_failure_after_valid_response(suite, monkeypatch, live):
+    case = suite.cases.CASES[0]
+    evaluate = suite.cases.evaluate
+
+    async def broken(*args):
+        assert await evaluate(*args)
+        raise RuntimeError("private-canary")
+
+    async def reply(_, request):
+        return httpx.Response(200, content=suite.cases.fixture(case, json.loads(request.content)))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    monkeypatch.setattr(suite.cases, "evaluate", broken)
+    target = suite.Target("https://fixture.invalid", "candidate", "") if live else None
+    report = await suite.run([case], 1, target)
+    assert report["attempts"][0]["request_sha256"]
+    assert report["outcomes"] == {"harness": 1}
+    assert "canary" not in repr(report)
+
+
+async def test_stream_stops_at_done(suite):
+    case = next(c for c in suite.cases.CASES if c.id == "read")
+
+    def with_trailer(c, payload):
+        return suite.cases.fixture(c, payload) + b"data: {bad}\n\n"
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), with_trailer, 1)
+    assert row["outcome"] == "pass"
+
+
+async def test_invalid_tool_json(suite):
+    case = next(c for c in suite.cases.CASES if c.id == "read")
+
+    def invalid(c, payload):
+        wire = suite.cases.fixture(c, payload)
+        # Drop the closing brace of the JSON string inside the second fragment.
+        return wire.replace(b'}"}', b'"}', 1)
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), invalid, 1)
+    assert row["outcome"] == "invalid"

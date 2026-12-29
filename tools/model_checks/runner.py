@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from api import llm
-from api.llm.openai_compatible import _sse_data
+from api.llm.openai_compatible import _annotation_only, _sse_data, _stream_choice
 
 from . import cases
 
@@ -39,9 +39,10 @@ class Target:
     thinking_off: dict | None = field(default=None, repr=False)
     token_limit_field: str = "max_tokens"
     eof_ends_stream: bool = False
+    schema_first: bool = False
 
 
-def live_target(protocol: str) -> Target:
+def live_target(protocol: str, *, schema_first: bool = False) -> Target:
     url = os.environ.get("MODEL_CHECK_URL", "").rstrip("/")
     model = os.environ.get("MODEL_CHECK_MODEL", "").strip()
     key = os.environ.get("MODEL_CHECK_KEY", "")
@@ -65,6 +66,7 @@ def live_target(protocol: str) -> Target:
         model,
         key,
         protocol,
+        schema_first=schema_first,
         thinking_off=llm._thinking_off(url),
         token_limit_field=llm._token_limit_field(url),
         eof_ends_stream=llm.llm_env.llm_stream_end == "eof",
@@ -160,34 +162,47 @@ class Exchange:
             # Use the same event boundaries as the application, including multi-line
             # events and Unicode separators inside JSON string values.
             response = httpx.Response(200, content=data)
-            events = [value.strip() async for value in _sse_data(response) if value.strip()]
-            if events and events[-1] == "[DONE]":
-                events.pop()
-            elif not self.target.eof_ends_stream:
-                raise ValueError("incomplete stream")
-            frames = [parse(s) for s in events]
+            choices = []
+            async for value in _sse_data(response):
+                event = value.strip()
+                if not event:
+                    continue
+                if event == "[DONE]":
+                    break
+                parse(event)  # Keep the suite's additional ban on non-finite constants.
+                _, choice = _stream_choice(event)
+                if choice is not None and not _annotation_only(choice):
+                    choices.append(choice)
+            else:
+                if not self.target.eof_ends_stream:
+                    raise ValueError("incomplete stream")
         else:
-            frames = [parse(data)]
-        finishes = []
-        for frame in frames:
-            if "error" in frame or len(frame["choices"]) > 1:
+            frame = parse(data)
+            choices = frame.get("choices")
+            if (
+                frame.get("error") is not None
+                or not isinstance(choices, list)
+                or len(choices) != 1
+                or choices[0].get("index", 0) != 0
+            ):
                 raise ValueError("error envelope")
-            for choice in frame["choices"]:
-                if finishes or choice.get("index", 0) != 0:
-                    raise ValueError("unexpected choice")
-                part = choice.get("delta" if streaming else "message") or {}
-                if part.get("refusal"):
-                    raise ValueError("refusal")
-                self.reasoning |= bool(part.get("reasoning") or part.get("reasoning_content"))
-                if choice.get("finish_reason"):
-                    finishes.append(choice["finish_reason"])
+        finishes = []
+        for choice in choices:
+            if finishes:
+                raise ValueError("unexpected choice")
+            part = choice.get("delta" if streaming else "message") or {}
+            if part.get("refusal"):
+                raise ValueError("refusal")
+            self.reasoning |= bool(part.get("reasoning") or part.get("reasoning_content"))
+            if choice.get("finish_reason"):
+                finishes.append(choice["finish_reason"])
 
         if finishes != [self.case.finish] and not (self.case.purpose == "tools" and finishes == ["stop"]):
             self.failure = "truncated" if "length" in finishes else "protocol"
             raise ValueError("finish reason")
         if not streaming:
             self.failure = "invalid"
-            answer = parse(frames[0]["choices"][0]["message"]["content"])
+            answer = parse(choices[0]["message"]["content"])
             cases.validate_answer(self.case, payload, answer)
         return "text/event-stream" if streaming else "application/json"
 
@@ -205,8 +220,12 @@ async def trial(case, target, fixture, repetition):
             outcome = "pass" if all(checks.values()) else "content"
     except (TimeoutError, httpx.TimeoutException):
         outcome = "timeout"
-    except Exception:  # noqa: BLE001 - Provider and validation exceptions may include private data.
+    except cases.RESPONSE_ERRORS:
         outcome = exchange.failure or ("invalid" if exchange.request_hash else "harness")
+    except Exception:  # noqa: BLE001 - Provider and validation exceptions may include private data.
+        # A completed exchange is no evidence that an unexpected grader failure
+        # was caused by the model.
+        outcome = exchange.failure or "harness"
     if exchange.failure and outcome not in ("timeout", "harness"):
         outcome = exchange.failure
     return {
@@ -248,6 +267,7 @@ async def run(selected, repeat, target=None):
         "suite_sha256": version,
         "mode": "live" if target else "fixture",
         "protocol": selected_target.protocol,
+        "schema_first": selected_target.schema_first,
         "stream_end": "eof" if selected_target.eof_ends_stream else "done",
         "planned": len(selected) * repeat,
         "completed": len(rows),
@@ -266,13 +286,18 @@ def private_file(path, flags):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--schema-first", action="store_true", help="Simulate a learned JSON schema preference in live mode."
+    )
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--purpose", choices=sorted({c.purpose for c in cases.CASES}))
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     try:
-        target = live_target("compatible") if args.live else None
+        if args.schema_first and not args.live:
+            parser.error("--schema-first requires --live")
+        target = live_target("compatible", schema_first=args.schema_first) if args.live else None
         selected = [c for c in cases.CASES if not args.purpose or args.purpose == c.purpose]
         if not 1 <= args.repeat <= 20:
             raise ValueError("repeat")
