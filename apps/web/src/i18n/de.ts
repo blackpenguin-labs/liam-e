@@ -128,6 +128,7 @@ export const de = {
     unknown: 'Die Antwort fehlt. Prüfe, ob der Eintrag angelegt wurde, bevor du es erneut versuchst.',
   },
   mailFiling: {
+    undoFailed: 'Die Zuordnung ließ sich nicht vollständig zurücknehmen. Prüfe Ordner und Labels.',
     movedToFolder: (name: string) => `In Ordner „${name}“ gelegt.`, removedFromFolder: 'Aus dem Ordner entfernt.',
     labelAdded: (name: string) => `Label „${name}“ gesetzt.`, labelRemoved: (name: string) => `Label „${name}“ entfernt.`,
     removeFromFolder: (name: string) => `Aus Ordner ${name} entfernen`, chooseToRemove: 'Zum Entfernen wählen',
