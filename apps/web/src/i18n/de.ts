@@ -128,6 +128,9 @@ export const de = {
     unknown: 'Die Antwort fehlt. Prüfe, ob der Eintrag angelegt wurde, bevor du es erneut versuchst.',
   },
   mailFiling: {
+    movedToFolder: (name: string) => `In Ordner „${name}“ gelegt.`, removedFromFolder: 'Aus dem Ordner entfernt.',
+    labelAdded: (name: string) => `Label „${name}“ gesetzt.`, labelRemoved: (name: string) => `Label „${name}“ entfernt.`,
+    removeFromFolder: (name: string) => `Aus Ordner ${name} entfernen`, chooseToRemove: 'Zum Entfernen wählen',
     folders: 'Ordner und Labels', rules: 'Mailregeln', folder: 'Ordner', label: 'Label', name: 'Name', kind: 'Art',
     color: 'Farbe', colors: { none: 'Keine Farbe', moss: 'Moos', olive: 'Olive', teal: 'Petrol', lake: 'See', denim: 'Jeansblau', indigo: 'Indigo', plum: 'Pflaume', berry: 'Beere' },
     add: 'Anlegen', rename: 'Umbenennen', remove: 'Löschen', save: 'Speichern', cancel: 'Abbrechen',

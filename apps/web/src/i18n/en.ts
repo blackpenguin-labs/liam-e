@@ -134,6 +134,9 @@ export const en = {
     unknown: 'The response is missing. Check whether the item was created before trying again.',
   },
   mailFiling: {
+    movedToFolder: (name: string) => `Moved to folder “${name}”.`, removedFromFolder: 'Removed from folder.',
+    labelAdded: (name: string) => `Label “${name}” added.`, labelRemoved: (name: string) => `Label “${name}” removed.`,
+    removeFromFolder: (name: string) => `Remove from folder ${name}`, chooseToRemove: 'Choose to remove',
     folders: 'Folders and labels', rules: 'Mail rules', folder: 'Folder', label: 'Label', name: 'Name', kind: 'Type',
     color: 'Colour', colors: { none: 'No colour', moss: 'Moss', olive: 'Olive', teal: 'Teal', lake: 'Lake', denim: 'Denim', indigo: 'Indigo', plum: 'Plum', berry: 'Berry' },
     add: 'Add', rename: 'Rename', remove: 'Delete', save: 'Save', cancel: 'Cancel',
