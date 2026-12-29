@@ -1,9 +1,7 @@
 // i18n-exempt: API keys and query keys.
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
-import { mailFilingAssign } from '../api/generated/sdk.gen'
 import type { FilingIn, MessageListItemOut } from '../api/generated/types.gen'
-import { unwrap } from '../api/unwrap'
 import { Button, IconButton, Menu, Notice, Tooltip, type MenuItem } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { useFilingUndo } from './useFilingUndo'
@@ -15,7 +13,7 @@ export type FilingRequest = { kind: 'folder' | 'label'; serial: number }
 // `create` adds the opened mail's „Neu“ group (new folder, label or rule) below the destinations, so one menu files.
 export function FilingMenu({ ids, messages = [], onDone, compact = false, iconSize = 'lg', request, showShortcuts = false, create = [] }: { ids: string[]; messages?: MessageListItemOut[]; onDone?: () => void; compact?: boolean; iconSize?: 'md' | 'lg'; request?: FilingRequest; showShortcuts?: boolean; create?: MenuItem[] }) {
   const { texts, locale } = useI18n(), t = texts.mailFiling
-  const query = useQuery(foldersQuery()), client = useQueryClient(), offerUndo = useFilingUndo()
+  const query = useQuery(foldersQuery()), filing = useFilingUndo()
   const [busy, setBusy] = useState(false), [error, setError] = useState(false), [done, setDone] = useState(false)
   const [mode, setMode] = useState<'all' | 'folder' | 'label'>('all')
   useEffect(() => { if (request) setMode(request.kind) }, [request])
@@ -23,10 +21,8 @@ export function FilingMenu({ ids, messages = [], onDone, compact = false, iconSi
     if (!ids.length || busy) return
     setBusy(true); setError(false); setDone(false)
     try {
-      await unwrap(mailFilingAssign({ body: { message_ids: ids, ...change }, throwOnError: true }))
-      void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['message'] }); void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] })
+      await filing.assign(ids, messages, change, text)
       setDone(true)
-      offerUndo(ids, messages, change, text)
       onDone?.()
     } catch { setError(true) } finally { setBusy(false) }
   }

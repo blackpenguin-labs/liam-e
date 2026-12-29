@@ -24,7 +24,7 @@ type GroupItem = { actionId: string; messageId: string; changes: Change[]; previ
 type Entry = { actionId: string; messageId: string; partial?: boolean; wrap?: boolean; text: string; label: string; deadline: number; pending: boolean }
 type ActionEntry = Entry & GroupItem & { kind: Kind; group?: GroupItem[]; revert?: undefined }
 // Filing has no action record on the server: its Undo writes the previous folder and labels back.
-type FilingEntry = Entry & { messageIds: string[]; revert: () => Promise<void> }
+type FilingEntry = Entry & { messageIds: string[]; revert: (isCurrent: () => boolean) => Promise<void> }
 export type UndoEntry = ActionEntry | FilingEntry
 const LIMIT = 20
 const rateLimit = z.object({ detail: z.object({ retryable: z.literal(true) }) })
@@ -362,7 +362,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
   }
   const filingCount = useRef(0)
   // A newer filing change of a mail drops its older Undo, which would overwrite the newer state.
-  const filed = (messageIds: string[], text: string, label: string, revert?: () => Promise<void>) => {
+  const filed = (messageIds: string[], text: string, label: string, revert?: FilingEntry['revert']) => {
     const touched = new Set(messageIds)
     const rest = entriesRef.current.filter(entry => !(entry.revert && entry.messageIds.some(id => touched.has(id)))
       && (entry.pending || entry.deadline > clock.now()))
@@ -375,7 +375,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
     if (!selected || selected.pending) return Promise.resolve()
     if (clock.now() >= selected.deadline) { publish(entriesRef.current.filter(entry => entry !== selected)); return Promise.resolve() }
     publish(entriesRef.current.map(entry => entry === selected ? { ...entry, pending: true } : entry))
-    if (selected.revert) return selected.revert()
+    if (selected.revert) return selected.revert(() => entriesRef.current.some(entry => entry.actionId === selected.actionId))
       .catch((error: Error) => { notify(error.message) })
       .finally(() => { publish(entriesRef.current.filter(entry => entry.actionId !== selected.actionId)) })
     const group = selected.group ?? [{ actionId: selected.actionId, messageId: selected.messageId, changes: selected.changes, previousRead: selected.previousRead, subject: selected.subject }]
