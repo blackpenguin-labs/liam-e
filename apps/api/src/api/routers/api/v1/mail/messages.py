@@ -269,9 +269,7 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
     whose newest inbox mail has no usable route, offers no unsubscribe (#341)."""
     if local_reference or not message.list_unsubscribe or message.folder != "INBOX" or not message.sender_address:
         return False
-    sender = await newsletters.sender_by_id(f"{message.account_id}|{message.sender_address}", chat_only=True)
-    # A route that confirmation would refuse offers nothing to unsubscribe with.
-    return sender is not None and newsletters.route_usable(sender.method, sender.link)
+    return await newsletters.sender_has_usable_route(message.account_id, message.sender_address)
 
 
 @router.get("/{message_id}/original", operation_id="mail_message_original", summary="Read the original headers and source of one message")

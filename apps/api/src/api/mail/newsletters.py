@@ -2,22 +2,24 @@
 
 import asyncio
 import functools
+import hashlib
 import ipaddress
 import json
 import logging
-import time
 import unicodedata
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Callable, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpcore
 import httpx
 from db.accessors import mail_account, mail_message, mail_unsubscribe_attempt as attempts
+from db.accessors import mail_unsubscribe_verdict as verdicts
 from db.models.mail_account import MailAccount
 from env.mail_unsubscribe_grace_days import env
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
 
 from api.mail import actions, connector_write_results as write_result, connectors, dkimcheck, headers, netguard, original, send
 from api.mail.seed_ids import is_seed_account
@@ -34,10 +36,8 @@ FETCH_PER_SENDER = 3  # originals a listing fetches for one of several senders
 VERIFY_PARALLEL = 4
 # A follow-up chip only needs one usable route; it looks at no more senders than this.
 CHIP_SENDER_LIMIT = 5
-# A listing keeps a verdict on one mail's original this long. Proposing and confirming never read it.
-VERDICT_TTL_SECONDS = 3600
-VERDICT_CACHE_SIZE = 1000
-_verdicts: dict[tuple[str, str, str], tuple[float, dkimcheck.OneClickProof | None]] = {}
+# Bump when DKIM verification or the one-click display rules change.
+VERDICT_RULE_VERSION = 1
 
 
 @dataclass
@@ -218,26 +218,44 @@ class _Fetches:
 
 
 async def _listing_one_click(account: MailAccount | None, message, sender_address: str,
-                             budgets: tuple[_Fetches, ...]) -> tuple[dkimcheck.OneClickProof | None, bool]:
-    """``_check_original_one_click`` for listings: a verdict (passed or failed) is reused for an
-    hour, because the mail itself never changes. A check that could not run is never kept. Only
-    a real fetch counts against ``budgets``, so a later listing gets further."""
-    if account is None or message is None or not original.available(account, message):
+                             budgets: tuple[_Fetches, ...] = ()) -> tuple[dkimcheck.OneClickProof | None, bool]:
+    """Reuse a completed display check while the indexed mail and route still match it."""
+    if (account is None or message is None or message.account_id != account.id
+            or not original.available(account, message)):
         return None, True
-    key = (account.id, message.id, sender_address)
-    kept = _verdicts.get(key)
-    if kept and time.monotonic() - kept[0] < VERDICT_TTL_SECONDS:
-        return kept[1], False
+    method, url = unsubscribe_method(message.list_unsubscribe, message.list_unsubscribe_post)
+    generation = message.imap_uidvalidity
+    if account.provider == 'imap' and generation is None:
+        try:
+            generation = await mail_message.legacy_imap_uidvalidity(message)
+        except (SQLAlchemyError, OSError) as error:
+            logger.warning('unsubscribe_verdict_generation_failed %s', type(error).__name__)
+    key = None
+    if method == 'one_click' and url is not None and (account.provider != 'imap' or generation):
+        fingerprint = hashlib.sha256(json.dumps((
+            sender_address, message.list_unsubscribe, message.list_unsubscribe_post,
+            url, message.provider_uid, generation,
+        )).encode('ascii')).hexdigest()
+        key = (account.id, message.id, fingerprint, VERDICT_RULE_VERSION)
+        try:
+            kept = await verdicts.get(*key)
+        except (SQLAlchemyError, OSError) as error:
+            logger.warning('unsubscribe_verdict_read_failed %s', type(error).__name__)
+        else:
+            if kept is not None:
+                return (dkimcheck.OneClickProof(url, dkimcheck.ONE_CLICK_POST_VALUE) if kept else None), False
     if any(budget.left <= 0 for budget in budgets):
         raise _NotChecked
     for budget in budgets:
         budget.left -= 1
+    checked_at = datetime.now(UTC)
     proof, error = await _check_original_one_click(account, message, sender_address)
-    if not error:
-        _verdicts.pop(key, None)
-        while len(_verdicts) >= VERDICT_CACHE_SIZE:
-            del _verdicts[next(iter(_verdicts))]
-        _verdicts[key] = (time.monotonic(), proof)
+    # A cached positive can only reproduce a URL that the index carries verbatim.
+    if key is not None and not error and (proof is None or proof.url == url):
+        try:
+            await verdicts.put(*key, passed=proof is not None, checked_at=checked_at)
+        except (SQLAlchemyError, OSError) as failure:
+            logger.warning('unsubscribe_verdict_write_failed %s', type(failure).__name__)
     return proof, error
 
 
@@ -350,6 +368,18 @@ async def has_usable_route(account_ids: list[str]) -> bool:
             continue
         if route_usable(method, link):
             return True
+    return False
+
+
+async def sender_has_usable_route(account_id: str, sender_address: str) -> bool:
+    """Resolve the route for the mail detail using the same display verdicts as the listing."""
+    rows, accounts = await _sender_rows(chat_only=True, account_ids=[account_id], sender_address=sender_address)
+    for row in rows:
+        if row.sender_address == sender_address:
+            method, link, _, _ = await _resolve_route(
+                accounts.get(row.account_id), row, chat_only=True, check=_listing_one_click,
+            )
+            return route_usable(method, link)
     return False
 
 
