@@ -15,7 +15,12 @@ from api.llm import openai_compatible
 from api.llm.base import ChatProviderResponseError
 from api.llm.openai_compatible import OpenAICompatibleProvider
 from api.mail import insights, setup_suggestions, setup_topics
-from api.mail.agent import check_merged_round, merge_tool_call_fragments
+from api.mail.agent import (
+    check_merged_round,
+    check_tool_round,
+    declared_parameters,
+    merge_tool_call_fragments,
+)
 from api.mail.agent_tools import TOOLS
 from api.preferences import extraction
 
@@ -199,12 +204,6 @@ def fixture(case, payload):
     ).encode()
 
 
-def unique_object(pairs):
-    if len(dict(pairs)) != len(pairs):
-        raise ChatProviderResponseError("ambiguous argument")
-    return dict(pairs)
-
-
 async def tool_checks(provider, case, model):
     tools = [t for t in TOOLS if t["function"]["name"] in ("search_messages", "get_message")]
     calls = []
@@ -220,13 +219,14 @@ async def tool_checks(provider, case, model):
     if len(calls) != 1:
         return {"single_call": False}
     call = calls[0]
-    cid = call["id"] or ""
-    name = call["function"]["name"]
-    value = call["function"]["arguments"]
-    args = json.loads(value, object_pairs_hook=unique_object)
+    if call["function"]["name"] != case.expected[0]:
+        return {"tool": False}
+    # The agent supplies absent call IDs after validation. Only the name and
+    # arguments are needed to grade this round without executing the tool.
+    check_tool_round(calls, declared=declared_parameters)
+    args = json.loads(call["function"]["arguments"] or "{}")
     return {
-        "tool": name == case.expected[0],
-        "call_id": bool(cid.strip()),
+        "tool": True,
         "arguments": json.dumps(args, sort_keys=True) == json.dumps(case.expected[1], sort_keys=True),
     }
 

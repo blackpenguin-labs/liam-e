@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from api import llm
-from api.llm.openai_compatible import _annotation_only, _sse_data, _stream_choice
+from api.llm.openai_compatible import SUCCESSFUL_FINISH_REASONS, _annotation_only, _sse_data, _stream_choice
 
 from . import cases
 
@@ -102,14 +102,17 @@ class Exchange:
         if self.request_hash is not None:
             self.failure = self.failure or "retry"
             raise ValueError("second send")
+        # Until the application has built its request and a response exists,
+        # missing fields and fixture exceptions belong to the test harness.
+        self.failure = "harness"
         payload = parse(request.content)
         self.request_hash = digest({**payload, "model": "candidate"})
-        self.failure = "protocol"
         if (
             request.method != "POST"
             or payload["model"] != self.target.model
             or request.url != httpx.URL(self.target.url + "/chat/completions")
         ):
+            self.failure = "protocol"
             raise ValueError("unexpected request")
         if self.fixture is None:
             self.failure = "transport"
@@ -186,24 +189,30 @@ class Exchange:
                 or choices[0].get("index", 0) not in (0, None)
             ):
                 raise ValueError("error envelope")
-        finishes = []
+        # A non-annotation chunk reopens a stream. The last choice must
+        # finish it, and an earlier failure cannot be repaired by a later stop.
+        finish = None
         for choice in choices:
-            if finishes:
-                raise ValueError("unexpected choice")
             part = choice.get("delta" if streaming else "message") or {}
             if part.get("refusal"):
                 raise ValueError("refusal")
             self.reasoning |= bool(part.get("reasoning") or part.get("reasoning_content"))
-            if choice.get("finish_reason"):
-                finishes.append(choice["finish_reason"])
+            finish = choice.get("finish_reason")
+            if finish and finish not in SUCCESSFUL_FINISH_REASONS:
+                self.failure = "truncated" if finish == "length" else "protocol"
+                raise ValueError("finish reason")
 
-        if finishes != [self.case.finish] and not (self.case.purpose == "tools" and finishes == ["stop"]):
-            self.failure = "truncated" if "length" in finishes else "protocol"
-            raise ValueError("finish reason")
+        if not finish or (not streaming and finish != self.case.finish):
+            raise ValueError("missing or unexpected finish reason")
         if not streaming:
             self.failure = "invalid"
             answer = parse(choices[0]["message"]["content"])
-            cases.validate_answer(self.case, payload, answer)
+            self.failure = "harness"
+            try:
+                cases.validate_answer(self.case, payload, answer)
+            except ValueError:
+                self.failure = "invalid"
+                raise
         return "text/event-stream" if streaming else "application/json"
 
 

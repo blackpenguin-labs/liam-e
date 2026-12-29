@@ -29,7 +29,12 @@ temporarily replace application accessors.
 | `suggestions` | 3 | Return two usable skills with a workflow and allowed tools plus one accepted routine. Reject an injected marker. |
 | `topics` | 3 | Resolve proposed folders or labels to the supplied sender and message count. Reject unknown sender numbers and injected markers. |
 
-The tools are a read-only subset. The German and English setup checks
+The three tool cases use a short synthetic system prompt and only the
+read-only search and message lookup tools. They test call assembly and
+arguments in isolation. They do not measure tool choice under the full
+chat agent prompt, tool catalogue or conversation history.
+
+The German and English setup checks
 test structure and acceptance. They do not grade style, translation quality,
 or whether people would use a proposed routine. Inspect those separately.
 The insights fixtures define one expected follow-up set per message, so
@@ -38,7 +43,10 @@ review plausible alternatives when a candidate fails only that check.
 For insights the suite compares the raw JSON with the validated values.
 An invalid date, an unknown follow-up or a truncated list fails even if the
 application can recover a partial summary. For tools the suite uses the
-application's fragment merger. A text-only answer is a content failure.
+application's fragment merger and argument validator. An integral decimal
+such as `5.0` is accepted for an integer field. The agent can supply a missing
+call ID, so the suite grades the name and arguments independently of that ID.
+A text-only answer is a content failure. No tool is executed.
 
 ## Measure one candidate
 
@@ -101,14 +109,17 @@ Omit `--output` to print the report. Exit codes are 0 for all trials passing,
   language quality and ambiguous cases separately. A small corpus cannot
   establish a general accuracy rate.
 * `outcomes` distinguishes content mismatches from malformed responses,
-  truncation, HTTP failures, timeouts, retries and harness errors. Unexpected
-  evaluator exceptions after a valid response count as `harness`. Inspect
+  truncation, HTTP failures, timeouts, retries and harness errors. Missing
+  request fields, broken fixtures and unexpected evaluator errors count as
+  `harness`. Inspect
   `failed_checks` for semantic failures. A nonempty reasoning field is flagged
   separately. A missing field says nothing about internal reasoning.
 * A trial allows one outbound request with a 120 second outer deadline and a
   2 MiB response limit. Application timeouts may be shorter. Redirects and
   environment proxies are disabled. The runner blocks a second send, even
   where the product can retry. Tool streams can finish with `stop` or `tool_calls`.
+  A repeated successful finish is allowed. After any further answer chunk,
+  the stream must finish again. An explicit failure always fails the trial.
   Live `LLM_STREAM_END=eof` accepts a stream ending after the finish reason.
   All other modes require the stream terminator as well. The first
   `[DONE]` ends the stream. Metadata and filter annotations carry no answer.

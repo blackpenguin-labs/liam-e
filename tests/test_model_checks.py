@@ -430,6 +430,9 @@ async def test_overextraction(suite, name, durable, expected):
         ({"choices": [{"content_filter_offsets": {}}]}, "pass"),
         ({"choices": [{"delta": {"content": "extra"}}]}, "protocol"),
         ({"choices": [{"finish_reason": "content_filter"}]}, "protocol"),
+        ({"choices": [{"delta": {}, "finish_reason": "stop"}]}, "pass"),
+        ({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}, "pass"),
+        ({"choices": [{"delta": {}, "finish_reason": "length"}]}, "truncated"),
         ({"error": None}, "protocol"),
         ({"choices": {}}, "protocol"),
     ],
@@ -556,3 +559,95 @@ async def test_non_stream_index(suite, index, expected):
 
     row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
     assert row["outcome"] == expected
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("missing_id", "pass"),
+        ("integer_decimal", "pass"),
+        ("fraction", "invalid"),
+        ("string", "invalid"),
+        ("wrong_limit", "content"),
+        ("extra_key", "invalid"),
+        ("duplicate", "invalid"),
+    ],
+)
+async def test_application_tool_arguments(suite, change, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "search")
+
+    def changed(c, payload):
+        wire = suite.cases.fixture(c, payload)
+        frames = [json.loads(line[5:]) for line in wire.splitlines() if line.startswith(b"data: {")]
+        first, last = [frame["choices"][0]["delta"]["tool_calls"][0] for frame in frames[:2]]
+        if change == "missing_id":
+            del first["id"]
+        else:
+            args = dict(c.expected[1])
+            if change == "extra_key":
+                args["unknown"] = True
+            elif change != "duplicate":
+                limits = {"integer_decimal": 5.0, "fraction": 5.1, "string": "5", "wrong_limit": 6}
+                args["limit"] = limits[change]
+            encoded = json.dumps(args)
+            if change == "duplicate":
+                encoded = encoded[:-1] + ', "limit": 5}'
+            first["function"]["arguments"] = encoded[:6]
+            last["function"]["arguments"] = encoded[6:]
+        return b"".join(b"data: " + json.dumps(f).encode() + b"\n\n" for f in frames) + b"data: [DONE]\n\n"
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == expected
+    if change == "wrong_limit":
+        assert row["failed_checks"] == ["arguments"]
+
+
+@pytest.mark.parametrize("first,expected", [("length", "truncated"), ("content_filter", "protocol")])
+async def test_later_success_cannot_rescue_failed_stream(suite, first, expected):
+    case = next(c for c in suite.cases.CASES if c.id == "read")
+
+    def changed(c, payload):
+        wire = suite.cases.fixture(c, payload)
+        failed = {"choices": [{"delta": {}, "finish_reason": first}]}
+        return b"data: " + json.dumps(failed).encode() + b"\n\n" + wire
+
+    row = await suite.trial(case, suite.Target("https://fixture.invalid", "candidate", ""), changed, 1)
+    assert row["outcome"] == expected
+
+
+@pytest.mark.parametrize("stage", ["request", "fixture", "validator"])
+async def test_contract_drift_is_harness_failure(suite, monkeypatch, stage):
+    case = next(c for c in suite.cases.CASES if c.purpose == "preferences")
+    target = suite.Target("https://fixture.invalid", "candidate", "")
+
+    def drift(*args):
+        raise KeyError("private-canary")
+
+    if stage == "request":
+        exchange = suite.Exchange(case, target, suite.cases.fixture)
+        request = httpx.Request("POST", target.url + "/chat/completions", json={})
+        with pytest.raises((KeyError, ValueError)):
+            await exchange.dispatch(request)
+        assert exchange.failure == "harness"
+    else:
+        monkeypatch.setattr(suite.cases, "validate_answer" if stage == "validator" else "fixture", drift)
+        report = await suite.run([case], 1)
+        assert report["outcomes"] == {"harness": 1}
+        assert "canary" not in repr(report)
+
+
+def test_cli_suppresses_logs(suite, monkeypatch, caplog):
+    previous = suite.logging.root.manager.disable
+
+    async def noisy(*args):
+        suite.logging.critical("private-canary")
+        return {"case_count": 1, "passed_all_trials": 1}
+
+    monkeypatch.setattr(sys, "argv", ["checks"])
+    monkeypatch.setattr(suite, "run", noisy)
+    try:
+        assert suite.main() == 0
+        assert not suite.logging.getLogger().isEnabledFor(suite.logging.CRITICAL)
+        assert "private-canary" not in caplog.text
+    finally:
+        suite.logging.disable(previous)
