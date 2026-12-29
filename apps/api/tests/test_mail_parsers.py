@@ -437,3 +437,158 @@ def test_html_to_text_keeps_preformatted_lines():
 def test_parse_rfc822_reads_text_with_unknown_charset():
     raw = b'From: a@example.org\r\nContent-Type: text/plain; charset="x-unknown"\r\n\r\nHallo Welt'
     assert sync_imap.parse_rfc822(raw, max_body_chars=100)['body_text'] == 'Hallo Welt'
+
+
+# What the mail index cannot hold as it is (#524): U+0000, half a surrogate pair, a subject or From
+# header of any length, and an "address" longer than an address can be.
+NUL, HALF = "\x00", "\ud83d"
+
+
+def _rfc822(subject, sender, body, snippet):
+    head = f"From: {sender}\r\nSubject: {subject}\r\nMessage-ID: <id{NUL}@example.org>\r\n"
+    return sync_imap.parse_rfc822((head + f"Content-Type: text/plain; charset=utf-8\r\n\r\n{body}").encode(), max_body_chars=10_000)
+
+
+def _gmail(subject, sender, body, snippet):
+    return sync_gmail.parse_message({"id": "1", "threadId": "t1", "snippet": snippet, "payload": {
+        "mimeType": "text/plain", "headers": [{"name": "From", "value": sender}, {"name": "Subject", "value": subject}],
+        "body": {"data": base64.urlsafe_b64encode(body.encode()).decode()}}}, max_body_chars=10_000)
+
+
+def _graph(subject, sender, body, snippet):
+    return sync_graph.parse_message({"id": "1", "subject": subject, "from": {"emailAddress": {"address": sender}},
+                                     "body": {"contentType": "html", "content": f"<p>{body}</p>"}}, folder="INBOX", max_body_chars=10_000)
+
+
+def _connector(subject, sender, body, snippet):
+    return sync_connector.parse_message({"id": "1", "subject": subject, "sender": sender, "snippet": snippet,
+                                         "plaintextBody": body, "htmlBody": f"<p>{body}</p>"}, thread_id="t", folder="INBOX", max_body_chars=10_000)
+
+
+PARSERS = {"imap": _rfc822, "gmail": _gmail, "graph": _graph, "connector": _connector}
+# Raw IMAP bytes cannot carry half a surrogate pair: the mail parser already replaces such bytes.
+UNSTORABLE = [(provider, char) for provider in PARSERS for char in (NUL, HALF) if (provider, char) != ("imap", HALF)]
+
+
+def _strings(row):
+    return {key: value for key, value in row.items() if isinstance(value, str)}
+
+
+@pytest.mark.parametrize(("provider", "char"), UNSTORABLE, ids=lambda value: value if value in PARSERS else f"U+{ord(value):04X}")
+def test_every_parser_removes_characters_the_database_rejects(provider, char):
+    row = PARSERS[provider](f"Quar{char}terly re{char}port", f"Sen{char}der <sender@example.org>", f"First{NUL} line", f"First{char} line")
+    assert (row["subject"], row["sender"], row["sender_address"]) == ("Quarterly report", "Sender <sender@example.org>", "sender@example.org")
+    assert (row["body_text"], row["snippet"]) == ("First line", "First line")
+    if provider in ("graph", "connector"):
+        assert row["body_html"] == "<p>First line</p>"
+    assert not [key for key, value in _strings(row).items() if sync_types._UNSTORABLE.search(value)]
+
+
+@pytest.mark.parametrize("provider", PARSERS)
+def test_every_parser_caps_subject_and_sender(provider):
+    row = PARSERS[provider]("S" * 5_000, "N" * 5_000 + " <sender@example.org>", "Body", "Body")
+    assert row["subject"] == "S" * sync_types.MAX_HEADER_CHARS
+    assert row["sender"] == "N" * sync_types.MAX_HEADER_CHARS
+    # The address is read from the whole header, before the cap.
+    assert row["sender_address"] == "sender@example.org"
+
+
+@pytest.mark.parametrize("provider", PARSERS)
+def test_every_parser_stores_no_address_longer_than_an_address(provider):
+    longest = "a" * 64 + "@" + "b" * 251 + ".org"
+    assert len(longest) == sync_types.MAX_ADDRESS_CHARS
+    assert PARSERS[provider]("Subject", longest, "Body", "Body")["sender_address"] == longest
+    row = PARSERS[provider]("Subject", "a" + longest, "Body", "Body")
+    assert row["sender_address"] == ""
+    assert row["sender"] == "a" + longest  # what the mail claimed stays readable
+
+
+@pytest.mark.parametrize("provider", PARSERS)
+def test_every_parser_keeps_an_ordinary_mail_unchanged(provider):
+    subject, sender, body = "Größe der Lieferung 東京 🙂", "Erika Beispiel <erika@example.org>", "Zeile eins\nZeile zwei 🙂"
+    row = PARSERS[provider](subject, sender, body, "Zeile eins Zeile zwei 🙂")
+    assert (row["subject"], row["sender"], row["sender_address"]) == (subject, sender, "erika@example.org")
+    assert row["body_text"] == (body if provider != "graph" else "Zeile eins Zeile zwei 🙂")
+    assert row["snippet"] == "Zeile eins Zeile zwei 🙂"
+    assert row.get("provider_uid") == (None if provider == "imap" else "1")
+
+
+def test_storable_leaves_the_provider_ids_alone():
+    ids = {"folder": "INBOX", "provider_uid": f"a{NUL}b", "imap_uidvalidity": "7", "thread_id": f"t{HALF}1"}
+    row = sync_types.storable({**ids, "subject": f"a{NUL}b", "is_read": False})
+    assert row == {**ids, "subject": "ab", "is_read": False}
+
+
+def _provider_thread(provider, thread):
+    """The thread id a provider's own answer names, as its parser returns it."""
+    if provider == "gmail":
+        return sync_gmail.parse_message({"id": "1", "threadId": thread, "payload": {}}, max_body_chars=100)["thread_id"]
+    if provider == "graph":
+        return sync_graph.parse_message({"id": "1", "conversationId": thread}, folder="INBOX", max_body_chars=100)["thread_id"]
+    return sync_connector.parse_message({"id": "1"}, thread_id=thread, folder="INBOX", max_body_chars=100)["thread_id"]
+
+
+@pytest.mark.parametrize("provider", ["gmail", "graph", "connector"])
+@pytest.mark.parametrize("thread", ["AAQkAGI2-thread_1=", f"thread{NUL}1", f"thread{HALF}1"], ids=["ordinary", "U+0000", "U+D83D"])
+def test_a_thread_id_from_the_provider_is_never_changed(provider, thread):
+    # It goes back to the provider (a reread by thread, a reply): a cleaned id would name another thread.
+    assert _provider_thread(provider, thread) == thread
+
+
+def _imap_thread(message_id):
+    raw = f"From: sender@example.org\r\nMessage-ID: {message_id}\r\n\r\nBody".encode()
+    row = sync_imap.parse_rfc822(raw, max_body_chars=100)
+    return row["thread_id"], row["rfc_message_id"]
+
+
+def test_an_imap_mail_is_linked_by_its_message_id_unless_the_index_cannot_hold_it():
+    assert _imap_thread("<thread-1@example.org>") == ("<thread-1@example.org>", "<thread-1@example.org>")
+    # No link and no Message-ID instead of changed ones.
+    assert _imap_thread(f"<thread{NUL}1@example.org>") == ("", "")
+
+
+def _stated_ids(provider, message_id, references):
+    """The Message-ID and References headers of a mail, as the provider's parser returns them."""
+    if provider == "imap":
+        raw = f"From: sender@example.org\r\nMessage-ID: {message_id}\r\nReferences: {references}\r\n\r\nBody".encode()
+        row = sync_imap.parse_rfc822(raw, max_body_chars=100)
+    elif provider == "gmail":
+        headers = [{"name": "Message-ID", "value": message_id}, {"name": "References", "value": references}]
+        row = sync_gmail.parse_message({"id": "1", "payload": {"headers": headers}}, max_body_chars=100)
+    else:
+        headers = [{"name": "Message-ID", "value": message_id}, {"name": "References", "value": references}]
+        row = sync_graph.parse_message({"id": "1", "internetMessageHeaders": headers}, folder="INBOX", max_body_chars=100)
+    return row["rfc_message_id"], row["references"]
+
+
+# The connector returns no headers, so its rows state no id of their own.
+@pytest.mark.parametrize("provider", ["imap", "gmail", "graph"])
+def test_an_id_the_mail_states_is_stored_as_it_came_or_not_at_all(provider):
+    ordinary = ("<m1@example.org>", "<m0@example.org> <m00@example.org>")
+    assert _stated_ids(provider, *ordinary) == ordinary
+    # Cleaned, "<m{NUL}1@...>" would read "<m1@...>": the id of another mail.
+    chars = [NUL] if provider == "imap" else [NUL, HALF]
+    for char in chars:
+        assert _stated_ids(provider, f"<m{char}1@example.org>", ordinary[1]) == ("", ordinary[1])
+        assert _stated_ids(provider, ordinary[0], f"<m{char}0@example.org> <m00@example.org>") == (ordinary[0], "")
+
+
+def test_storable_drops_a_stated_id_only_when_the_index_cannot_hold_it():
+    row = sync_types.storable({"rfc_message_id": f"<a{NUL}b@example.org>", "references": "<ab@example.org>", "subject": "Subject"})
+    assert row == {"rfc_message_id": "", "references": "<ab@example.org>", "subject": "Subject"}
+    assert sync_types.storable({"subject": "Subject"}) == {"subject": "Subject"}
+    # A value that is no text is no id either.
+    assert sync_types.storable({"rfc_message_id": None})["rfc_message_id"] == ""
+
+
+def test_a_text_storable_removed_a_character_from_is_no_longer_proven_whole():
+    whole = {"subject": "Subject", "body_text": "Body", "body_html": "<p>Body</p>", "body_complete": True}
+    assert sync_types.storable(dict(whole)) == whole
+    # Without the character, the text reads like the whole text of another mail.
+    for char in (NUL, HALF):
+        assert sync_types.storable({**whole, "body_text": f"Bo{char}dy"}) == {**whole, "body_complete": False}
+    # The proof speaks for the text alone.
+    assert sync_types.storable({**whole, "subject": f"Sub{NUL}ject", "body_html": f"<p>Bo{HALF}dy</p>"}) == whole
+    # A row without the proof gains none, and a parser that states none gets no such key.
+    assert sync_types.storable({**whole, "body_complete": False})["body_complete"] is False
+    assert sync_types.storable({"body_text": f"Bo{NUL}dy"}) == {"body_text": "Body"}

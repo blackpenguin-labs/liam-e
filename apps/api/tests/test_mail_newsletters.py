@@ -23,6 +23,13 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture(autouse=True)
+def _no_kept_verdicts():
+    newsletters._verdicts.clear()
+    yield
+    newsletters._verdicts.clear()
+
+
 def sender(method, link, error_code=None, message_id='m1'):
     return newsletters.NewsletterSender('a|news@beispiel-shop.test', 'a', 'news@beispiel-shop.test', 'Shop', 2, 1, None, method, link, error_code, message_id)
 
@@ -233,15 +240,11 @@ def test_mailto_sends_through_the_account(monkeypatch):
     send.assert_awaited_once_with(account, to=['news@beispiel-shop.test'], subject='Stop', body='Please')
 
 
-def test_done_archives_all_inbox_mails_of_sender(monkeypatch):
-    pem, dns = _key_and_dns()
-    _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
-    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', AsyncMock(return_value=204))
+def test_archive_sender_archives_all_inbox_mails_of_sender(monkeypatch):
     monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=['1', '2']))
     archive = AsyncMock(side_effect=[SimpleNamespace(id='x'), SimpleNamespace(id='y')])
     monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
-    outcome = run(newsletters.unsubscribe(sender('one_click', ONE_CLICK_URL), SimpleNamespace(id='a')))
-    assert outcome.archived_action_ids == ['x', 'y']
+    assert run(newsletters.archive_sender('a', SENDER_ADDRESS)) == ['x', 'y']
     assert archive.await_count == 2
 
 
@@ -306,8 +309,13 @@ def test_find_newsletters_ignores_category_updates_on_connector_accounts(monkeyp
 
 
 def test_summary_counts_newsletter_senders(client, fake_store, monkeypatch):
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[sender('none', None)]))
-    assert client.get('/api/v1/mail/summary').json()['newsletter_senders'] == 1
+    count = AsyncMock(return_value=3)
+    listing = AsyncMock(side_effect=AssertionError('The summary must only query the count'))
+    monkeypatch.setattr(mail_message, 'count_newsletter_senders', count)
+    monkeypatch.setattr(mail_message, 'newsletter_senders', listing)
+    assert client.get('/api/v1/mail/summary').json()['newsletter_senders'] == 3
+    count.assert_awaited_once_with(account_ids=None, chat_only=False)
+    listing.assert_not_awaited()
 
 
 # --- RFC 8058: one-click requires a valid DKIM signature over both unsubscribe headers ---
@@ -571,14 +579,10 @@ def test_unsubscribe_posts_one_click_after_valid_dkim_without_redirects(monkeypa
     _dkim_env(monkeypatch, _sign(pem, _raw_message()), dns=dns)
     post = AsyncMock(return_value=204)
     monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
-    monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=['1']))
-    archive = AsyncMock(return_value=SimpleNamespace(id='x'))
-    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
     outcome = run(newsletters.unsubscribe(sender('one_click', ONE_CLICK_URL), SimpleNamespace(id='a')))
     assert outcome.status == 'done'
     # Only the verified URL is posted, with the signed directive, and redirects are not followed.
     post.assert_awaited_once_with(ONE_CLICK_URL, data=ONE_CLICK_POST, max_redirects=0)
-    archive.assert_awaited_once_with('1', 'archive')
 
 
 def test_unsubscribe_rejects_when_the_reread_original_offers_a_different_url(monkeypatch):
@@ -870,7 +874,11 @@ def _proposal_store(monkeypatch):
 
     monkeypatch.setattr(proposals.message_access, 'add_message', add_message)
     monkeypatch.setattr(proposals.message_access, 'get_message', get_message)
-    monkeypatch.setattr(proposals.message_access, 'cancel_open_proposals', AsyncMock())
+    async def replace_card(card):
+        cards[card.id] = card
+        return card
+
+    monkeypatch.setattr(proposals.message_access, 'replace_with_proposal', replace_card)
     monkeypatch.setattr(proposals.message_access, 'claim_proposal', claim)
     monkeypatch.setattr(proposals.message_access, 'set_proposal', set_proposal)
     monkeypatch.setattr(proposals.draft_attachment_access, 'delete_for_proposal', AsyncMock())
@@ -973,3 +981,240 @@ def test_sender_by_id_keeps_error_state_for_an_imap_row_without_mailbox_generati
     send.assert_not_called()
     archive.assert_not_called()
     ids.assert_not_called()
+
+
+def test_proposing_one_of_ten_senders_fetches_only_that_originals(monkeypatch, fake_store):
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+    _dkim_env(monkeypatch, originals={'m1': [signed], 'm2': [signed]}, dns=dns)
+    _proposal_store(monkeypatch)
+    rows = [NewsletterRow('a', f'n{i}@beispiel-shop.test', f'N{i} <n{i}@beispiel-shop.test>', 2, 1, None,
+                          f'<{ONE_CLICK_URL}>', 'List-Unsubscribe=One-Click', '[]', older_headers=(), older_mails=())
+            for i in range(9)]
+    rows.append(NewsletterRow('a', SENDER_ADDRESS, f'Shop <{SENDER_ADDRESS}>', 2, 1, None,
+                              f'<{ONE_CLICK_URL}>', 'List-Unsubscribe=One-Click', '[]', older_headers=(), older_mails=()))
+
+    async def newsletter_senders(*, account_ids=None, chat_only=False, sender_address=None):
+        return [r for r in rows if sender_address is None or r.sender_address == sender_address]
+
+    monkeypatch.setattr(mail_message, 'newsletter_senders', newsletter_senders)
+    fetched = []
+    inner = newsletters.original.fetch_raw
+
+    async def counting(account, message, **kwargs):
+        fetched.append(message.id)
+        return await inner(account, message, **kwargs)
+
+    monkeypatch.setattr(newsletters.original, 'fetch_raw', counting)
+    ctx = TurnContext('conv-1', None, date(2026, 12, 22), account_ids=['a'], context_id='ctx-1')
+    outcome = run(execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'a|{SENDER_ADDRESS}'], 'reason': 'Alt'}, ctx))
+    assert outcome.proposal_message is not None
+    assert len(fetched) == 1
+
+
+def test_exact_gmail_original_above_the_cap_is_not_downloaded(monkeypatch):
+    from api.mail import original
+
+    requests = []
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, path, params=None):
+            requests.append(params["format"])
+            return SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"sizeEstimate": original.MAX_EXACT_BYTES + 1})
+
+    monkeypatch.setattr(original.httpx, 'AsyncClient', Client)
+    monkeypatch.setattr(original, 'available', lambda account, message: True)
+    monkeypatch.setattr(original, '_headers', AsyncMock(return_value={}))
+    account = SimpleNamespace(provider=original.providers.GOOGLE, id='a')
+    raw, truncated = run(original.fetch_raw(account, SimpleNamespace(provider_uid='1'), max_bytes=original.MAX_EXACT_BYTES, exact=True))
+    assert (raw, truncated) == (b'', True)
+    assert requests == ['minimal']
+
+
+def test_newest_inbox_from_sender_limits_the_query_to_one_row(monkeypatch):
+    seen = []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def scalar(self, stmt):
+            seen.append(stmt)
+
+    monkeypatch.setattr(mail_message, 'get_session_maker', lambda: (lambda: Session()))
+    assert run(mail_message.newest_inbox_from_sender('a', SENDER_ADDRESS, chat_only=True)) is None
+    assert seen[0]._limit == 1
+
+
+# --- The chat listing is bounded and reuses verdicts (#570). ---
+
+
+def _listing(monkeypatch, count: int, *, history=None, fetch_error: Exception | None = None, unproven: int = 0,
+             older: int = 1, older_header: str = f'<{ONE_CLICK_URL}>'):
+    """``count`` one-click senders, largest first, each with its own signed newest mail."""
+    pem, dns = _key_and_dns()
+    signed = _sign(pem, _raw_message())
+    header = f'<{ONE_CLICK_URL}>, <mailto:ab@beispiel-shop.test>'
+    addresses = [f'news{index:02d}@beispiel-shop.test' for index in range(count)]
+    rows = [NewsletterRow('a', address, f'Shop {index:02d} <{address}>', count - index, 0, None, header, ONE_CLICK_POST, '[]')
+            for index, address in enumerate(addresses)]
+    messages = {address: SimpleNamespace(id=address, account_id='a', folder='INBOX', provider_uid=address) for address in addresses}
+    fetched: list[str] = []
+
+    async def newest(account_id, address, **kwargs):
+        return messages[address]
+
+    async def get_message(message_id, *args, **kwargs):
+        return messages.get(message_id)
+
+    async def fetch_raw(account, message, **kwargs):
+        fetched.append(message.id)
+        if fetch_error is not None:
+            raise fetch_error
+        return (_raw_message() if message.id.startswith('old') else signed), False
+
+    # The ``unproven`` largest senders name a route only in an older, unsigned mail.
+    dropped = []
+    for index in range(unproven):
+        ids = [f'old{index:02d}-{mail:02d}' for mail in range(older)]
+        messages.update({id: SimpleNamespace(id=id, account_id='a', folder='INBOX', provider_uid=id) for id in ids})
+        dropped.append(NewsletterRow('a', f'old{index:02d}@beispiel-shop.test', 'Old', 1000 - index, 0, None, '', '', '[]',
+                                     ((older_header, ONE_CLICK_POST),) * older, tuple((id, id, 'INBOX') for id in ids)))
+    rows = dropped + rows
+    monkeypatch.setattr(dkimcheck, '_dns_txt', dns)
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=rows))
+    monkeypatch.setattr(mail_message, 'newest_inbox_from_sender', newest)
+    monkeypatch.setattr(mail_message, 'get_message', get_message)
+    monkeypatch.setattr(newsletters.mail_account, 'list_accounts',
+                        AsyncMock(return_value=[SimpleNamespace(id='a', auth_type='oauth', provider='google')]))
+    monkeypatch.setattr(newsletters.attempts, 'history', AsyncMock(return_value=history or {}))
+    monkeypatch.setattr(newsletters.original, 'available', lambda account, message: True)
+    monkeypatch.setattr(newsletters.original, 'fetch_raw', fetch_raw)
+    return addresses, fetched
+
+
+def test_report_lists_and_verifies_only_the_first_senders(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 30)
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == addresses[:20] and more == 10
+    assert sorted(fetched) == addresses[:20]
+    # The DKIM checks of these synthetic senders fail alignment or pass alike; either is a verdict.
+    fetched.clear()
+    again, _, _ = run(newsletters.newsletter_report(['a']))
+    assert fetched == [] and [(s.method, s.link) for s, _ in again] == [(s.method, s.link) for s, _ in rows]
+
+
+def test_report_fills_the_list_past_senders_verification_drops(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 30, unproven=20)
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == addresses[:20] and more == 10
+    assert len(fetched) == newsletters.CHAT_CHECK_LIMIT
+
+
+def test_report_counts_no_dropped_sender_as_more(monkeypatch):
+    _addresses, fetched = _listing(monkeypatch, 0, unproven=21)
+    assert run(newsletters.newsletter_report(['a'])) == ([], 0, 0)
+    assert len(fetched) == 21
+
+
+def test_report_counts_unchecked_senders_apart(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 30, unproven=35)
+    rows, more, unchecked = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == addresses[:5] and (more, unchecked) == (25, 0)
+    assert len(fetched) == newsletters.CHAT_CHECK_LIMIT
+    _listing(monkeypatch, 0, unproven=50)
+    newsletters._verdicts.clear()
+    assert run(newsletters.newsletter_report(['a'])) == ([], 0, 10)
+
+
+def test_report_bounds_originals_across_older_mails(monkeypatch):
+    _addresses, fetched = _listing(monkeypatch, 0, unproven=40, older=20)
+    rows, more, unchecked = run(newsletters.newsletter_report(['a']))
+    assert rows == [] and more == 0 and unchecked == 40
+    assert len(fetched) == newsletters.CHAT_FETCH_LIMIT
+    # Kept verdicts cost nothing, so asking again gets further.
+    seen = set(fetched)
+    fetched.clear()
+    run(newsletters.newsletter_report(['a']))
+    assert len(fetched) == newsletters.CHAT_FETCH_LIMIT and not seen & set(fetched)
+
+
+def test_report_counts_older_mailto_routes_as_newsletters(monkeypatch):
+    _addresses, fetched = _listing(monkeypatch, 0, unproven=30, older_header='<mailto:ab@beispiel-shop.test>')
+    rows, more, unchecked = run(newsletters.newsletter_report(['a']))
+    assert (len(rows), more, unchecked) == (20, 10, 0) and fetched == []
+
+
+def test_report_keeps_certain_newsletters_when_fetches_run_out(monkeypatch):
+    monkeypatch.setattr(newsletters, 'CHAT_FETCH_LIMIT', 5)
+    addresses, fetched = _listing(monkeypatch, 30)
+    rows, more, unchecked = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == addresses[:20] and (more, unchecked) == (10, 0)
+    assert len(fetched) == 5
+    unverified = [(s.method, s.link) for s, _ in rows if s.error_code == 'unsubscribe_unverified']
+    assert unverified == [('none', None)] * 15
+
+
+def test_report_counts_a_sender_whose_check_failed_as_unchecked(monkeypatch):
+    _listing(monkeypatch, 0, unproven=1, fetch_error=OSError('provider down'))
+    for query in (None, 'old00'):
+        assert run(newsletters.newsletter_report(['a'], query)) == ([], 0, 1)
+
+
+def test_report_checks_every_older_mail_of_the_one_sender_asked_for(monkeypatch):
+    _addresses, fetched = _listing(monkeypatch, 0, unproven=3, older=20)
+    assert run(newsletters.newsletter_report(['a'], 'old01')) == ([], 0, 0)
+    assert len(fetched) == 20
+
+
+def test_report_finds_an_unlisted_sender_by_name(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 30)
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a'], 'shop 27'))
+    assert [s.address for s, _ in rows] == [addresses[27]] and more == 0
+    assert fetched == [addresses[27]]
+
+
+def test_report_lists_still_sending_first_and_unsubscribed_last(monkeypatch):
+    done = SimpleNamespace(outcome='done', completed_at=datetime(2025, 1, 1, tzinfo=UTC), latest_mail_at=None, message_id=None)
+    ignored = SimpleNamespace(outcome='done', completed_at=datetime(2025, 1, 1, tzinfo=UTC),
+                              latest_mail_at=datetime(2025, 6, 1, tzinfo=UTC), message_id=None)
+    history = {('a', 'news00@beispiel-shop.test'): done, ('a', 'news29@beispiel-shop.test'): ignored}
+    addresses, _ = _listing(monkeypatch, 30, history=history)
+    rows, more, _unchecked = run(newsletters.newsletter_report(['a']))
+    assert [s.address for s, _ in rows] == [addresses[29], *addresses[1:20]] and more == 10
+    assert rows[0][1].still_sending
+
+
+def test_report_does_not_keep_a_check_that_could_not_run(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 1, fetch_error=OSError('provider down'))
+    for _ in range(2):
+        rows, _more, _unchecked = run(newsletters.newsletter_report(['a']))
+        assert [(s.method, s.error_code) for s, _ in rows] == [('none', 'unsubscribe_unverified')]
+    assert fetched == addresses * 2
+
+
+def test_confirmation_resolves_fresh_right_after_a_listing(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 1)
+    run(newsletters.newsletter_report(['a']))
+    fetched.clear()
+    run(newsletters.sender_by_id(f'a|{addresses[0]}', chat_only=True))
+    assert fetched and set(fetched) == set(addresses)
+
+
+def test_usable_route_check_stops_at_the_first_route(monkeypatch):
+    addresses, fetched = _listing(monkeypatch, 30)
+    assert run(newsletters.has_usable_route(['a'])) is True
+    assert fetched == addresses[:1]

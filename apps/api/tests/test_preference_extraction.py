@@ -1,6 +1,7 @@
 """Model behavior is mocked; no historical conversations or external calls."""
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -48,12 +49,45 @@ def test_model_cannot_bypass_durability_and_quote_gate(case):
 @pytest.mark.parametrize('patch', [
     {'durable': False}, {'durable': 1}, {'durable': 'true'},
     {'key': 'signature', 'scope': 'global'}, {'evidence': 'invented'},
+    {'evidence': 'Ich möchte künftig kurze Antworten.'},
     {'origin': 'explicit'}, {'value': ' '},
 ])
 def test_schema_requires_an_own_durable_wish(patch):
     item = {**CASES[0]['candidates'][0], **patch}
     with pytest.raises(ValueError):
         ex.validate_output(json.dumps({'candidates': [item]}), CASES[0]['text'])
+
+
+def test_prompt_and_schema_require_verbatim_evidence_with_valid_example():
+    evidence = ex.EXTRACTION_SCHEMA['schema']['$defs']['ExtractedCandidate']['properties']['evidence']
+    description = evidence['description']
+    for phrase in (
+        'continuous span',
+        'character for character',
+        'words that make the wish durable',
+        'Do not paraphrase, translate, or add quotation marks',
+    ):
+        assert phrase in description
+
+    prompt = ' '.join(ex.SYSTEM.split())
+    for phrase in (
+        'character for character',
+        'continuous span',
+        'words that make the wish durable',
+        'any punctuation within the span',
+        'Do not paraphrase, translate, or add quotation marks',
+        'omit the candidate',
+    ):
+        assert phrase in prompt
+
+    match = re.search(r'^Example user message:\s*(.+)\nExample JSON:\n(\{.+\})$', ex.SYSTEM, re.MULTILINE)
+    assert match is not None
+    example_text, example_json = match.groups()
+    (candidate,) = ex.validate_output(example_json, example_text)
+    assert candidate.key == 'answer_length'
+    assert candidate.scope == 'global'
+    assert candidate.evidence == example_text
+    assert candidate.value != candidate.evidence
 
 
 @pytest.mark.parametrize('index,value', [(2, 'Hallo'), (3, 'Beste Grüße')])

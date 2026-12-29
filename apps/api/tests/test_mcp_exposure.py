@@ -77,6 +77,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "mail_rule_apply",
         "mail_rules_preview",
         "mail_message_action",
+        "mail_message_reply",
         "mail_messages_bulk_action",
         "mail_sync_all",
         "settings_ui_update",
@@ -86,12 +87,31 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "chat_task_settings_update",  # The default task access of new conversations stays the owner's.
         "calendar_settings_update",
         "mcp_settings_update",
+        "mcp_client_revoke",
         "agent_access_disable",  # The owner's switch for outside agent access (#197).
         "agent_access_enable",
         "audio_settings_disable",  # The owner's audio switches (#228).
         "audio_settings_enable",
         "chat_approval_disable",  # The owner's standing approvals for chat proposals.
         "chat_approval_enable",
+        "notification_read",  # The owner's notifications: browser-only, never an agent action.
+        "notifications_read_all",
+        "notification_settings_update",  # Which notifications the owner turned on: browser-only, never an agent action.
+        "routine_create",  # Routines (#304): browser-only, never created or started by an agent.
+        "routine_update",
+        "routine_delete",
+        "routine_pause",
+        "routine_resume",
+        "routine_run_now",
+        "routine_preview",  # The schedule preview of the routine editor (#305): a POST that stores nothing.
+        "mail_setup_preferences",  # Browser-only analysis; POST gates model data transfer and cost.
+        "mail_setup_skills_routines",  # Browser-only skill/routine suggestions; POST gates model transfer.
+        "mail_setup_topics",  # Browser-only filing suggestions; POST gates model transfer.
+        "push_subscribe",  # Web Push for the owner's own browsers: never an agent action.
+        "push_subscription_check",
+        "push_details_update",
+        "push_unsubscribe",
+        "push_test",
         "google_tasks_export_preview",
         "google_tasks_export_create",
         "google_tasks_export_check",
@@ -109,6 +129,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "tasks_preview",
         "tasks_reconcile",
         "tasks_update",
+        "tasks_note_update",
         "tasks_occurrence_complete",
         "tasks_occurrence_reopen",
         "tasks_occurrence_skip",

@@ -148,10 +148,12 @@ trusts the CA named by `SSL_CERT_FILE` (or, when that is unset, `SSL_CERT_DIR`),
 (insights, preference extraction) sends `response_format: json_object`; a server that answers 400
 (LM Studio accepts only `json_schema` or `text`) gets the same request once more in the other format
 (the caller's own output schema, `INSIGHT_SCHEMA` or `EXTRACTION_SCHEMA`, so the server's grammar
-enforces the shape; insights also send a token limit, `INSIGHT_MAX_TOKENS` (800), so a degenerate answer fails as
-`length` instead of running on (on a server slower than about seven tokens per second it can
-still reach the 120 s read timeout first); a 400 makes the next attempt ask without a limit,
-after the grant check (a one-time retry that leaves both attempts for a valid answer), since vLLM refuses a reservation that does not fit the remaining context), and the process remembers the schema per URL and model (dropped again when the schema is refused).
+enforces the shape). Insights send a positive output token limit, `MAIL_INSIGHT_MAX_TOKENS` (default
+800, read at process startup). For slow models, lower it so prompt processing and generation up to
+the limit fit within the 120 s read timeout, while leaving room for a valid summary. A completion
+that reaches the limit and reports `length` fails without storing an insight.
+A 400 makes the next attempt ask without a limit,
+after the grant check (a one-time retry that leaves both attempts for a valid answer), since vLLM refuses a reservation that does not fit the remaining context. The process remembers the schema per URL and model (dropped again when the schema is refused).
 That second send happens only when the caller passes `resend_allowed` and it still returns True:
 insights re-check the chat grant (`chat_context.is_live`), extraction re-checks its claim; without
 it the 400 is raised. Checked live against LM Studio with
@@ -160,12 +162,32 @@ An access refusal (401, 402, 403) is `model_access` / `insight_model_access` und
 `model_server_access` / `insight_model_server_access` under an OpenAI-compatible server, so the
 recovery text names the right place to fix it.
 
+### Skill and routine suggestions during setup
+
+The setup analysis asks for two short one-step skills and one read-only routine within 2,200
+output tokens and 30 seconds. On the OpenAI-compatible path it requests a strict JSON schema first.
+The optional `thinking_budget` of 128 is specific to this request. It is omitted with explicit
+thinking-off settings or the `max_completion_tokens` dialect. The native Mistral request continues
+to use JSON object mode. If the server refuses the strict request (400 or 422), the adapter may
+try JSON object mode and a simplified schema once each without the budget. A known schema-only
+server gets the simplified schema first. Only a further 400 or 422 permits the other format.
+Each retry requires a fresh check of the recipient and chat grant. All attempts share the
+30-second deadline and leave the normal JSON format cache unchanged.
+
+The prompt and schema list each skill's tools before the workflow step. The server still checks
+every tool and rejects any step that references a tool outside the skill's selection. Tool lists
+are never expanded to repair a proposal. Duplicates, invalid entries and surplus proposals are
+omitted. Only aggregate counts go into the response or log. A truncated answer fails as
+`mail_setup_suggestions_truncated` even if a JSON prefix parses. The browser never creates a
+skill or routine during analysis.
+
 ## Server-side skill runtime (#84)
 
 Executable tools are registered only in trusted server application code (`api/skills/registry.py`,
 `api/mail/agent_tools.py`). Built-in skills (`api/skills/catalog.py`, currently `daily_briefing`
 with the domain aggregation tool `collect_daily_briefing` in `api/skills/briefing.py`, and
-`skill_creator`) and custom
+`skill_creator`, and the everyday skills `mail_rules`, `folders_labels`, `inbox_cleanup`,
+`newsletters`, `replies` and `plan_from_mail`, which use only existing tools) and custom
 skills live in `skill_definition`/`skill_revision` and reference registered tools explicitly.
 Turns activate a skill only when `skill_id` or `skill_revision_id` is passed on that turn request
 (turn-scoped, never sticky to later turns or other chats); `chat_context` records `skill_id`,
@@ -188,6 +210,24 @@ and `skill_creator` are reserved. The web offers the creator only as the „Skil
 action, which starts a new conversation; built-in skill names are localized by slug. A created
 skill is an ordinary custom skill and may use its read tools within the turn's scopes.
 
+Routines (#305): `list_routines` and `propose_routine` store or read routines for the owner's own
+turns only; both are not `authorable`, and a routine run gets neither. `propose_routine` stores a
+`routine` card that is never approvable and that agent callers cannot read in the history. The
+card needs a routine word or a recurrence word in the current user message, or the name of the
+saved routine it changes together with an action word; this is a word gate like the one for rules,
+and what the message asks for is the model's decision. A routine the turn lists, proposes or
+confirms stays inside the turn's accounts, calendars and task scope
+([routines.md](routines.md#web-and-chat)).
+
+Everyday built-in skills (#306): `propose_rule` normally needs a word for "rule" in the current
+user message (`_mentions_rule`). A turn that runs the active built-in `mail_rules` skill counts as
+that explicit request (`_rule_skill_active` in `api/mail/agent_tools.py` rechecks the stored row's
+origin, slug and status); the server-resolved skill binding decides, never mail text. Every other
+turn keeps the word check. The sync keeps an existing custom skill with one of the built-in slugs
+untouched. A custom skill that only shares a built-in's name stays a separate entry; the `/` menu
+shows each entry's `/slug`, so the two stay distinguishable. A skill lasts one turn, so the
+instructions tell the model that follow-ups continue in the standard chat.
+
 ## Chat mail access (#80)
 
 The single owner selects active mail accounts at `/settings/chat`. The initial grant is empty,
@@ -204,6 +244,28 @@ that already succeeded can finish. The browser sends the revision seen in its sc
 summary (or the settings API) with every chat request. History shows the restart action when a grant has changed. Changing the grant stops active or loading speech. An old reply is ineligible for speech synthesis. Quick actions, draft entry points and task account choices use
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
+
+## Actions on search matches
+
+`propose_action` and `propose_filing` accept a `search` target in place of IDs. The card stores
+the scoped accounts, source folder, text query and optional exact sender address with a count and
+up to five examples. Seed accounts and unverified connector mail are excluded. Confirmation uses
+`selected_ids: []` and `acknowledge: "search"`, claims the card under the saved grant, and takes the
+current set of matching IDs. It rechecks each batch of up to 50 against the stored search, records
+progress on the card, and reports failed batches alongside successful changes. New matches during
+execution are left for a later proposal. Search cards always require an explicit click and cannot
+permanently delete mail, empty the trash or unsubscribe.
+
+Repeated unsubscribe calls in one turn share a card and keep the first 50 distinct senders
+with usable routes. The tool reports missing senders, unusable routes, overflow and additions
+refused because the card closed. Chat history displays these omissions, including on stopped
+answers, and only names addresses resolved by the server. A new turn still replaces the earlier
+pending card. Other mail actions keep separate selections because their filters, provider
+destinations, label changes and confirmation requirements belong to the individual proposal.
+Combining those cards could change what the owner authorizes. When a later card takes the open
+slot, the model sees the earlier tool result as replaced. A card the owner cancelled stays
+cancelled. Tool history records proposal creation and uses the card's current status on replay.
+Older cancelled cards without a recorded cause are replayed as cancelled.
 
 ## Standing approvals
 
@@ -248,6 +310,71 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   as failed with the code `interrupted`, and the card is `partial` (or `done` when the last mail
   was under way) with its `undo_action_ids`. The result is stored even when the cancellation
   arrives again meanwhile, so a card never stays `running` or reads `failed` with changed mails.
+  A cancelled send ends as `failed` with `send_unconfirmed`.
+- **Every confirmation ends its own card.** A confirmation that commits its claim before it acts
+  (send, save draft, mail actions one by one, unsubscribe and its manual step, search, a provider
+  folder or label, calendar, Google Tasks) stores its result through one helper,
+  `proposals._Ending`. Whichever way the work leaves (a result, an error, a cancellation, a
+  cancellation that arrives again while the result is stored, or one that arrived while the claim
+  committed, see `_claimed`), the card's final write runs to its end. A search and a manual
+  unsubscribe step are not stopped by a cancelled request at all; they run on (`_uninterrupted`).
+  What a path cannot know it stores as unknown, never as done: `interrupted` for a folder or
+  label, for a mail whose action broke off without a record, for the mails a search that broke
+  off had not handled and for a search that broke off before it knew its matches (that card is
+  `failed`, never an empty `done`), `send_unconfirmed`, `draft_save_unconfirmed`, a calendar card
+  as `unknown` (as `failed` with `calendar_unavailable` when it has no write record), a Google
+  Tasks card as `unknown`. Google Tasks commits its claim together with the receipt, so its card
+  is ended only while it still runs under this confirmation's own `claimed_at`: a claim that was
+  rolled back leaves the card pending, and a card another request runs is not touched. A filing
+  search commits each batch together with the card's count. However a batch breaks off (an error
+  or a stop, at that commit or right after it), the search reads the stored card before it writes
+  to it again, so the card keeps a batch that went through and does not list it as failed
+  (`_keep_stored_progress`). If the read fails, the search stops and leaves the stored checkpoint
+  running. After a lost undo commit response, a mail action looks up its new undo row by ID. The
+  card receives a confirmed ID or records `interrupted` for that mail. A search runs each mail
+  to its end like a card's own mails, also when the search itself is stopped. Archiving after an
+  unsubscribe or a manual step hands each ID to the card as it is made (`archived` in
+  `newsletters.archive_sender`). A stop of the manual step waits for its archiving. A delivered
+  unsubscribe counts as done even if its archiving stops. The final write is tried once because
+  a write that reports a failure may have gone through all the same. A card it settled or reopened
+  (a refused draft save, an unsubscribe card with a manual step) may be
+  claimed again by then. A failed one is logged as `proposal_end_failed` with the card ID, the
+  kind and the error class. A card it leaves `running` follows the recovery and hint below.
+  A refused draft save looks before that one write whether a newer card holds the conversation's open slot, and
+  then ends as cancelled instead of reopening; a reopening the database refuses all the same is
+  such a failed write and is not followed by a second one. A claim that commits while its
+  acknowledgement is lost also leaves a `running` card for the same recovery and hint.
+  Confirmations that claim and change in one transaction (task, filing, rule, preference, skill,
+  routine) need none of this: a rollback leaves the card pending.
+- **Still running after 15 minutes.** A claim stores `claimed_at`. The web app shows a card of any
+  kind that is still `running` 15 minutes later with a hint that the outcome is unknown
+  (`useRunningLong` in `ProposalCard.tsx`); a search keeps its progress line, a calendar or Google
+  Tasks card its own check. The time counts from `claimed_at` and from nothing later: progress of
+  a search does not start it again. A row from before `claimed_at` counts from `created_at`. The
+  tab that sent the confirmation or the draft save counts from its click until the card shows
+  its claim, for every kind, also while the card still reads pending because the request has not
+  answered; the hint then stands below the card. When that request ends without an answer of the
+  server (no response, or an error without a code), the tab reads the card's stored status again
+  (`checkStoredStatus`), after a draft save as after a confirmation: a card claimed on the server
+  then shows as running and counts from its `claimed_at`. A calendar card offers its own check
+  instead. On an open page a timer shows the hint the moment the time is up. It also asks for the
+  card once more, because the page stops asking after a minute, and does not wait for that
+  answer. Browser history reads settle a running claim using its recorded process identity.
+  In the same Linux PID namespace, process start time distinguishes an exited process from a
+  reused PID. Across containers, each claiming process holds a dedicated Postgres session advisory
+  lock. When local process identity is unavailable, recovery records the first time it sees the
+  lock missing and checks again after a 30-second grace period. A live process visible through
+  procfs remains protected even if its database session is lost. Across namespaces a connection
+  loss that outlasts the grace period can still be indistinguishable from a process exit.
+  A legacy claim without either form of evidence stays running. Recovery compares the exact
+  observed claim and stored progress before writing. It keeps confirmed progress and
+  undo references, reports sends and draft saves as unconfirmed, and leaves calendar and Google
+  Tasks receipts available for their own check. It never repeats a provider action. Every card
+  carries the `claimed_at` of its last claim, whatever its status. An answer a tab still holds gives way to
+  a history row with a newer `claimed_at` (`canApplyResult`): an unsubscribe card that settled
+  with a manual step and was claimed again elsewhere shows as running and gets the hint, also
+  when its count of finished senders is the same. A cached running card also yields to a draft
+  save that reopens under the same claim or a search checkpoint that advances within it.
 - **Approvable kinds.** With undo: the mail actions (`archive`, `trash`, `mark_read`,
   `mark_unread`, `restore`, `move`, `label`, `spam`, `flag`, `unflag`). Without undo: `filing`,
   `task`, `google_task` and `calendar`. `proposals.APPROVABLE_KINDS` is the one list; the settings
@@ -308,11 +435,25 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   so they can neither start a turn nor confirm nor set an approval. `/api/agent-read/` and
   `/api/mcp` serve read tools only. The outside access switch has no effect on approvals in either
   direction.
+- **Never in a routine turn.** The turn of a routine run (#304) is started by the worker, not by
+  the owner, so no approval applies to it: `_proposal` does not call
+  `confirm_by_standing_approval` for a context that carries `routine_run_id`, and
+  `claim_proposal_in_session` refuses a `standing_kind` claim for a card of such a context. The
+  card stays pending until the owner clicks ([routines.md](routines.md#what-a-routine-turn-may-do)).
+  Such a turn also stores only the card kinds in `proposals.ROUTINE_PROPOSAL_KINDS`: no rule,
+  preference, skill or Google Tasks card, and none that changes an app folder or label
+  ([routines.md](routines.md#what-a-routine-turn-may-propose)).
 
 ## Follow-up suggestions
 
 `suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`
 narrows the `tool` enum to the tools offered in that turn (display tools excluded) and stores them on
 `TurnContext.step_tools`; the handler drops a step whose tool is not among them, a question, a repeat and
-legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. The server cannot check that a step's text matches its tool; as a backstop to the prompt rule it drops steps that ask for payments, calls, websites or links, an unsubscribe step unless a sender in scope has a route confirmation accepts (`newsletters.route_usable`), and a step whose words name a core action (draft, task, calendar, unsubscribe, filing) must name a tool that performs it; archive, delete and spam need `propose_action`, since `propose_filing` only files into app folders and labels. An unsubscribe card leaves out senders without a usable route. A clicked chip is sent as the next user message, with exactly the skill revision of the turn that offered it; the chip is hidden while that revision is not the skill's active one or the owner has chosen another skill. The web also hides question
+legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. The server cannot check that a step's text matches its tool; as a backstop to the prompt rule it drops steps that ask for payments, calls, websites or links, an unsubscribe step unless a sender in scope has a route confirmation accepts (`newsletters.route_usable`), and a step whose words name a core action (draft, task, calendar, unsubscribe, filing) must name a tool that performs it; archive, delete and spam need `propose_action`, since `propose_filing` only files into app folders and labels. An unsubscribe card leaves out senders without a usable route. A clicked chip is sent as the next user message, with exactly the skill revision of the turn that offered it — except for the six one-turn built-in skills (`mail_rules`, `folders_labels`, `inbox_cleanup`, `newsletters`, `replies`, `plan_from_mail`), whose chips omit the skill and continue in the standard chat; the chip is hidden while that revision is not the skill's active one or the owner has ended the skill or chosen another skill. The web also hides question
 chips saved with older answers.
+
+A round that wrote answer text, calls only `suggest_followups`, with or without `show_mails`, and
+sets `answer_complete` to `true` ends the turn: the agent runs those calls, saves the answer and
+sends `done` without another model call, which would keep the finished answer shown as running
+until it returned. Without the flag the text may only introduce what the next round writes, so the
+turn continues.

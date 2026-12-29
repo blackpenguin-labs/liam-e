@@ -124,7 +124,8 @@ function GoogleConnectionForm({ current }: { current: ConnectionOut }) {
       <fieldset className="le-chat-account-list" disabled={busy || stale}>
         <legend>{t.importLists}</legend>
         {choices.data.map(item => <label key={item.id}>
-          <input type="checkbox" checked={selected.import_list_ids.includes(item.id)} onChange={event =>
+          {/* ds/ has no checkbox component; a native checkbox with the ds `le-check` style keeps its label and keyboard behaviour. */}
+          <input className="le-check" type="checkbox" checked={selected.import_list_ids.includes(item.id)} onChange={event =>
             update({ import_list_ids: event.target.checked
               ? [...selected.import_list_ids, item.id]
               : selected.import_list_ids.filter(id => id !== item.id) })}

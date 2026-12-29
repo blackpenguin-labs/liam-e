@@ -161,9 +161,12 @@ most 15 seconds runtime. There is no scheduler and no retry. A process terminati
 an already stored claim remains consumed nonetheless.
 
 Extractor version 1 requires at most three strictly validated entries with field, scope, value,
-explicit permanence and a verbatim quotation from exactly this message. A conservative text filter
-requires a permanence signal and rejects, among other things, quotations and hypothetical and
-conditional wording. This is not proof of semantic correctness and may miss genuine wishes. A
+explicit permanence and a verbatim quotation from exactly this message. Both the prompt and the
+JSON schema describe evidence as a continuous, character-for-character span containing the
+permanence wording. The prompt shows how to copy evidence while summarizing the answer-length
+value. A conservative text filter requires a permanence signal and rejects, among other things,
+quotations and hypothetical and conditional wording. This is not proof of semantic correctness
+and may miss genuine wishes. A
 foreign mail pasted without quotation marks or quote markers is indistinguishable; its request may
 appear as an unconfirmed suggestion that only the owner can confirm. Suggestions remain unconfirmed.
 Salutation and signature require the exactly selected existing mail account, read by the server

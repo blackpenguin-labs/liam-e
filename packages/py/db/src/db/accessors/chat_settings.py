@@ -6,7 +6,6 @@ from sqlalchemy import select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.accessors import mail_message, user_preference
-from db.models._common import utcnow
 from db.accessors.prompt_template import StaleVersion
 from db.engine import get_session_maker
 from db.models.chat_context import ChatContext
@@ -14,7 +13,7 @@ from db.models.chat_settings import ChatSettings
 from db.models.mail_account import MailAccount, inbox_only
 from db.models.mail_message import MailMessage
 from db.models.mail_insight import MailInsight
-from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
+from db.models.mail_sync_state import AUTH_EXPIRED, CONNECTOR_CURSOR_PREFIX, MailSyncState
 from db.models.prompt_template import OWNER_SCOPE
 
 
@@ -33,6 +32,19 @@ async def in_session(session: AsyncSession) -> ChatSettings:
 async def get() -> ChatSettings:
     async with get_session_maker()() as session:
         return await in_session(session)
+
+
+async def granted_ids() -> list[str]:
+    """The granted accounts a new turn could read right now."""
+    _, ids = await granted_scope()
+    return ids
+
+
+async def granted_scope() -> tuple[int, list[str]]:
+    """Include the grant revision so callers can detect a revoke followed by a re-grant."""
+    async with get_session_maker()() as session:
+        settings = await in_session(session)
+        return settings.version, await active_ids(session, settings.account_ids)
 
 
 ChatEligibility = Literal["eligible", "inactive", "inbox_only", "awaiting_verification"]
@@ -100,6 +112,13 @@ async def permits_context(session: AsyncSession, context: ChatContext | None) ->
     ids = await active_ids(session, settings.account_ids)
     if focus is not None:
         return focus in ids and scope.get("account_ids") == [focus]
+    if "limit" in scope:
+        # The turn of a routine run: its stored accounts are a ceiling within the grant, so it may
+        # hold fewer accounts than the grant and never one outside it.
+        limit = scope["limit"]
+        if not isinstance(limit, list):
+            return False
+        ids = [account_id for account_id in ids if account_id in limit]
     return scope.get("account_ids") == ids
 
 
@@ -139,8 +158,8 @@ async def invalidate_connector(account_id: str, generation: int | None = None, *
             state.connector_proof_revision += 1
             state.connector_deferred_threads = []
             state.connector_verified = False
-            state.status, state.last_error = "error", "auth_expired"
-            state.last_sync_at = state.updated_at = utcnow()
+            state.backfill_cursor = ""
+            state.record_error(AUTH_EXPIRED)
             await session.execute(sql_update(MailMessage).where(MailMessage.account_id == account_id).values(
                 unverified_connector=True, connector_alias_ids=[]))
         await remove_account(session, account_id)

@@ -15,7 +15,7 @@ import re
 from types import SimpleNamespace
 from typing import Any
 
-from api.llm.base import ChatProviderResponseError, ProviderCapabilities
+from api.llm.base import ChatCompletionTruncated, ChatProviderResponseError, ProviderCapabilities
 
 SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "tool_calls"})
 # Mistral models refuse tool call ids that are not nine ASCII letters or digits.
@@ -119,7 +119,7 @@ class MistralChatProvider:
                 raise ChatProviderResponseError("Stream ended without a finish reason")
 
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
-                       max_tokens: int | None = None, resend_allowed=None, json_schema=None) -> Any:
+                       max_tokens: int | None = None, resend_allowed=None, json_schema=None, thinking_budget=None) -> Any:
         kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if json_object:
             kwargs["response_format"] = {"type": "json_object"}
@@ -127,7 +127,10 @@ class MistralChatProvider:
             kwargs["max_tokens"] = max_tokens
         response = await self.client.chat.complete_async(**kwargs)
         choice = response.choices[0]
-        if _reason(getattr(choice, "finish_reason", None)) not in SUCCESSFUL_FINISH_REASONS:
+        reason = _reason(getattr(choice, "finish_reason", None))
+        if reason in ("length", "model_length"):
+            raise ChatCompletionTruncated("Completion finished unsuccessfully")
+        if reason not in SUCCESSFUL_FINISH_REASONS:
             raise ChatProviderResponseError("Completion finished unsuccessfully")
         return choice.message.content
 

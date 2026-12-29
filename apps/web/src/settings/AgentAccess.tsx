@@ -13,6 +13,7 @@ import {
   enableAgentAccess,
   type AgentAccessOut,
 } from './agentAccessApi'
+import { McpClients } from './McpClients'
 import { McpAccountSettings } from './McpAccountSettings'
 import { PreferenceDialog } from './Preferences'
 import './settings.css'
@@ -37,7 +38,7 @@ function identityUnconfirmed(cause: unknown): boolean {
   return typeof body === 'object' && body !== null && (body as { detail?: unknown }).detail === 'caller_identity_unavailable'
 }
 
-function mapAccessError(cause: unknown, texts: ReturnType<typeof useI18n>['texts']): Outcome {
+function mapAccessError(cause: unknown, texts: ReturnType<typeof useI18n>['texts'], selfhosted = false): Outcome {
   const t = texts.agentAccess
   const status = cause instanceof AgentAccessError ? cause.status : undefined
   const code = errorCode(cause)
@@ -47,14 +48,19 @@ function mapAccessError(cause: unknown, texts: ReturnType<typeof useI18n>['texts
   if (code === 'agent_access_unavailable' || status === 503) return { tone: 'danger', text: t.errorUnavailable }
   if (status === 409) return { tone: 'danger', text: t.errorConflict, reload: true }
   if (status === 403 || status === 401 || code === 'agent_access_owner_required') {
-    return { tone: 'danger', text: t.errorOwner }
+    return { tone: 'danger', text: selfhosted ? t.localOwner : t.errorOwner }
   }
   return { tone: 'danger', text: apiErrorMessage(cause, texts, t.errorUnavailable) }
 }
 
 /** „Zugriff von außen“: the switch first, then the mail accounts an MCP client may read (#219). */
 export function AccessSettings() {
-  return <><AgentAccess /><McpAccountSettings /></>
+  const query = useQuery(agentAccessQuery())
+  return <>
+    <AgentAccess />
+    {query.data && <McpAccountSettings selfhosted={query.data.selfhosted} />}
+    {query.data?.selfhosted && query.data.enabled && <McpClients key={query.data.revision} />}
+  </>
 }
 
 /**
@@ -88,7 +94,7 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
       await updateCache(next)
       setOutcome({ tone: 'success', text: t.turnedOff })
     } catch (cause) {
-      setOutcome(mapAccessError(cause, texts))
+      setOutcome(mapAccessError(cause, texts, query.data?.selfhosted))
     } finally {
       lock.current = false; setBusy(false)
     }
@@ -124,7 +130,7 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
       await updateCache(next)
       setOutcome({ tone: 'success', text: t.turnedOn })
     } catch (cause) {
-      setOutcome(mapAccessError(cause, texts))
+      setOutcome(mapAccessError(cause, texts, query.data?.selfhosted))
     } finally {
       setConfirmRevision(null); lock.current = false; setBusy(false)
     }
@@ -133,15 +139,15 @@ export function AgentAccess({ pollIntervalMs = AGENT_ACCESS_POLL_MS }: { pollInt
   const unbound = !state.enabled && !state.owner_bound
   // The page heading already names this area, so the section repeats it only as its accessible name.
   return <section className="le-access" aria-label={t.title}>
-    <p className="le-access-description">{t.description}</p>
+    <p className="le-access-description">{state.selfhosted ? t.selfhosted : t.description}</p>
     <Switch className="le-access-card" checked={state.enabled} label={t.switchLabel} description={<span className="le-num">{statusText}</span>}
       hint={unbound ? t.errorUnbound : undefined} disabled={busy || unbound} busy={busy}
       onChange={next => { if (next) setConfirmRevision(state.revision); else void disable() }} />
-    {state.enabled && !state.verifier_configured && <Notice tone="info" live={false}>{t.noConnection}</Notice>}
+    {!state.selfhosted && state.enabled && !state.verifier_configured && <Notice tone="info" live={false}>{t.noConnection}</Notice>}
     {outcomeNotice}
-    <p className="le-access-limits">{t.limits}</p>
+    <p className="le-access-limits">{state.selfhosted ? t.localLimits : t.limits}</p>
     {confirmRevision !== null && <PreferenceDialog title={t.confirmTitle} close={() => { if (!busy) setConfirmRevision(null) }}>
-      <p>{t.confirmBody}</p>
+      <p>{state.selfhosted ? t.localConfirm : t.confirmBody}</p>
       <div className="le-dialog-actions">
         <Button variant="secondary" disabled={busy} onClick={() => setConfirmRevision(null)}>{t.confirmCancel}</Button>
         <Button variant="primary" disabled={busy} onClick={() => { void enable() }}>{t.turnOn}</Button>

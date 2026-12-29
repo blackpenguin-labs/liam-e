@@ -6,7 +6,7 @@
 .le-google-choice .le-input { grid-column: 1; grid-row: 1; width: var(--space-4); height: var(--space-4); min-height: var(--space-4); padding: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .le-google-choice .le-hint { grid-column: 2; }
 .le-calendar { display: flex; min-height: 0; flex: 1; overflow: hidden; }
-.le-calendar-agenda, .le-calendar-detail { min-width: 0; overflow-y: auto; padding: var(--space-5); flex: 1; }
+.le-calendar-agenda, .le-calendar-detail { position: relative; min-width: 0; overflow-y: auto; padding: var(--space-5); flex: 1; }
 .le-calendar-agenda > *, .le-calendar-detail > * { margin-bottom: var(--space-4); }
 .le-calendar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .le-calendar-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
@@ -26,20 +26,20 @@
 .le-calendar-detail > .le-link { display: inline-flex; align-items: center; }
 .le-calendar-back { display: inline-flex; align-items: center; }
 .le-calendar-placeholder { background: var(--surface-soft); border-radius: var(--radius-sm); height: var(--space-8); }
-.le-calendar-grid-page { min-width: 0; flex: 1; overflow: auto; padding: var(--space-5); }
+.le-calendar-grid-page { position: relative; min-width: 0; flex: 1; overflow: auto; padding: var(--space-5); }
 .le-calendar-grid-page > * { margin-bottom: var(--space-3); }
 .le-source-dot { display: inline-block; width: 8px; height: 8px; border-radius: var(--radius-pill); margin-right: var(--space-1); }
 .le-source-dot--1 { background: var(--acc-1); }
 .le-source-dot--2 { background: var(--acc-2); }
 .le-source-dot--3 { background: var(--acc-3); }
 .le-source-dot--4 { background: var(--acc-4); }
-.le-month-grid { border: 1px solid var(--line); }
+.le-month-grid { position: relative; border: 1px solid var(--line); }
 .le-month-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: auto repeat(3, minmax(24px, auto)) auto; }
 .le-month-cell { min-width: 0; border: 1px solid var(--line); }
 .le-month-cell--outside { background: var(--surface-soft); }
-.le-month-date { max-width: 100%; min-width: 0; z-index: 1; }
+.le-month-date { max-width: 100%; min-width: 0; z-index: var(--le-z-raised); }
 .le-month-event, .le-time-all-day { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent); background: var(--accent-soft); }
-.le-month-event, .le-month-more { z-index: 1; }
+.le-month-event, .le-month-more { z-index: var(--le-z-raised); }
 .le-month-mobile-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .le-month-mobile .le-month-date { display: flex; flex-direction: column; justify-content: center; gap: 0; }
 .le-month-date--outside { color: var(--ink-muted); }
@@ -49,10 +49,10 @@
 .le-day-strip .le-chip { flex: 1 0 auto; }
 .le-time-days, .le-time-columns { display: grid; }
 .le-time-days > div { min-width: 0; border: 1px solid var(--line); }
-.le-time-scroll { overflow: auto; min-height: 0; flex: 1; }
+.le-time-scroll { position: relative; overflow: auto; min-height: 0; flex: 1; }
 .le-time-column { position: relative; min-width: 0; border: 1px solid var(--line); }
 .le-time-slot { position: absolute; left: 0; width: 100%; height: 48px; justify-content: flex-start; border-top: 1px solid var(--line); }
-.le-time-event { position: absolute; z-index: 1; overflow: hidden; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent); border-radius: var(--radius-sm); }
+.le-time-event { position: absolute; z-index: var(--le-z-raised); overflow: hidden; color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent); border-radius: var(--radius-sm); }
 .le-time-now { position: absolute; left: 0; right: 0; border-top: 2px solid var(--danger); pointer-events: none; }
 @media (pointer: coarse) { .le-month-event, .le-time-all-day, .le-time-event { min-height: var(--control-height-lg); min-width: var(--control-height-lg); } }
 /* On the accounts page the sources are cards like the accounts above them. */
@@ -84,7 +84,7 @@
 .le-calendar-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
 .le-calendar-period { margin: 0; min-width: 0; }
 .le-calendar-switch { display: flex; margin-left: auto; border: 1px solid var(--control-border); border-radius: var(--radius-pill); overflow: hidden; flex-shrink: 0; }
-.le-calendar-switch .le-btn { border-radius: 0; min-height: 32px; padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
+.le-calendar-switch .le-btn { border-radius: 0; min-height: var(--control-height-sm); padding: var(--space-1) var(--space-3); font-size: var(--font-size-small); }
 .le-calendar-switch .le-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .le-calendar-switch .le-btn + .le-btn { border-left: 1px solid var(--line); }
 .le-calendar-sources-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
@@ -102,7 +102,7 @@
 .le-time-all-days { border-bottom: 1px solid var(--line); align-items: start; }
 .le-time-all-label { color: var(--ink-muted); font-size: var(--font-size-caption); min-width: 0; overflow-wrap: anywhere; hyphens: manual; padding-inline: var(--space-1); }
 .le-time-all-day { color: var(--ink); font-size: var(--font-size-caption); padding: var(--space-1); text-decoration: none; }
-.le-time-scroll { overflow: auto; min-height: 0; flex: 1; }
+.le-time-scroll { position: relative; overflow: auto; min-height: 0; flex: 1; }
 .le-time-gutter { position: relative; }
 .le-time-hour { position: absolute; right: var(--space-2); transform: translateY(-50%); color: var(--ink-muted); font-size: var(--font-size-caption); }
 .le-time-column { border: 0; border-left: 1px solid var(--line); }
@@ -111,12 +111,12 @@
 .le-time-event { color: var(--ink); border-radius: 0; padding: 0 var(--space-1); text-decoration: none; font-size: var(--font-size-small); }
 .le-time-event span, .le-time-event strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-time-event span { color: var(--ink-muted); font-size: var(--font-size-caption); }
-.le-time-now { z-index: 2; }
+.le-time-now { z-index: var(--le-z-overlap); }
 .le-time-now::before { content: ''; position: absolute; left: -4px; top: -5px; width: 8px; height: 8px; background: var(--danger); border-radius: var(--radius-pill); }
 .le-month-grid { overflow-y: auto; min-height: 0; flex: 1; }
 .le-month-weekdays { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); color: var(--ink-muted); font-size: var(--font-size-caption); text-align: center; }
 .le-month-week { min-height: 112px; grid-template-rows: 32px repeat(3, 20px) 20px; }
-.le-month-date.le-btn { justify-self: start; min-width: 32px; min-height: 32px; padding: 0; font-size: var(--font-size-small); }
+.le-month-date.le-btn { justify-self: start; min-width: var(--control-height-sm); min-height: var(--control-height-sm); padding: 0; font-size: var(--font-size-small); }
 .le-month-event { display: flex; align-items: center; gap: var(--space-1); padding: 0 var(--space-1); color: var(--ink); background: transparent; font-size: var(--font-size-caption); text-decoration: none; }
 .le-month-event-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .le-month-more.le-btn { justify-self: start; min-height: 20px; padding: 0 var(--space-1); font-size: var(--font-size-caption); }

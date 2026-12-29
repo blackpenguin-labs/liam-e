@@ -65,7 +65,11 @@ def test_alias_and_current_id_dispatch_one_action_and_one_undo(client, bulk_stor
     assert list(store.actions) == [rows[0]["action_id"]]
     backend.apply.assert_awaited_once()
     assert client.post("/api/v1/mail/actions/undo", json={"action_ids": list(store.actions)}).json()["restored"] == list(store.actions)
-    backend.revert.assert_awaited_once()
+    if kind == "mark_read":
+        assert [call.args[1] for call in backend.apply.await_args_list] == ["mark_read", "mark_unread"]
+        backend.revert.assert_not_awaited()
+    else:
+        backend.revert.assert_awaited_once()
 
 
 def test_provider_failure_does_not_stop_other_items(client, bulk_store):
@@ -158,7 +162,7 @@ def test_gmail_studio_capabilities_block_mixed_bulk_and_legacy_undo(client, bulk
     action = MailAction(id='old-undo', account_id=account.id, message_id=target.id, kind='trash', previous_json='{}')
     store.actions[action.id] = action
     capabilities = {a['id']: a['action_capabilities'] for a in client.get('/api/v1/mail/accounts').json()}
-    assert capabilities[account.id] == dict.fromkeys(('archive','trash','restore','spam','mark_read','mark_unread','flag','unflag','move','label','create_destination','rename_destination','delete_destination'), False)
+    assert capabilities[account.id] == dict.fromkeys(('archive','trash','restore','spam','mark_read','mark_unread','flag','unflag','move','label','create_destination','rename_destination','delete_destination','delete'), False)
     assert capabilities['a']['trash']
     for path, body in [
         ('/api/v1/mail/messages/actions', {'message_ids': ['one', target.id], 'kind': 'trash'}),

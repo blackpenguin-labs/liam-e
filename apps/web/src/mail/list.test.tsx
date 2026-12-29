@@ -45,6 +45,24 @@ const settle = () => act(async () => { await new Promise(resolve => setTimeout(r
 // Waits until a removal's follow-up refetches are done, then lets their renders settle.
 const settleFetches = async (client: QueryClient) => { await waitFor(() => expect(client.isFetching()).toBe(0)); await settle() }
 
+test('a long URL query and an oversized search edit are capped before loading mail', async () => {
+  const { client, list, router } = setup('row', `/mail?q=${'x'.repeat(501)}&unread=true`)
+  const input = await screen.findByRole('searchbox', { name: 'Suchen' }) as HTMLInputElement
+  await waitFor(() => expect(list.mock.calls[0]?.[0]?.query?.q).toBe('x'.repeat(500)))
+  expect(new URLSearchParams(router.state.location.searchStr).get('q')).toBe('x'.repeat(500))
+  expect(input.value).toBe('x'.repeat(500))
+
+  const edited = `${'y'.repeat(499)}😀`
+  await act(async () => {
+    fireEvent.change(input, { target: { value: `${edited}y` } })
+    await new Promise(resolve => setTimeout(resolve, 300))
+  })
+  await waitFor(() => expect(list.mock.lastCall?.[0]?.query?.q).toBe(edited))
+  expect(input.value).toBe(edited)
+  expect(router.state.location.search.unread).toBe(true)
+  await settleFetches(client)
+})
+
 test('shortcut overview is visible by button and the question-mark key', async () => {
   setup('row')
   await screen.findByText('Termin')
@@ -639,6 +657,19 @@ test('named provider folders filter the list per account, unsupported accounts s
   fireEvent.click(await screen.findByRole('button', { name: 'April' }))
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Posteingang' }))
   await waitFor(() => expect(router.state.location.searchStr).not.toContain('provider_folder='))
+  await settleFetches(client)
+})
+
+test('an indexed provider folder with no known name stays selectable without showing its key', async () => {
+  const { client, list } = setup('row', '/mail', false, false, false, false, false, 1280, {
+    a: [{ key: 'PROVIDER:opaque-one', name: '' }, { key: 'PROVIDER:opaque-two', name: '' }],
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Anbieter-Ordner' }))
+  expect(await screen.findByRole('menuitemradio', { name: 'Ordner ohne verfügbaren Namen · 1' })).toBeTruthy()
+  fireEvent.click(screen.getByRole('menuitemradio', { name: 'Ordner ohne verfügbaren Namen · 2' }))
+  expect(await screen.findByRole('heading', { name: 'Ordner ohne verfügbaren Namen · 2' })).toBeTruthy()
+  expect(screen.queryByText(/opaque-/u)).toBeNull()
+  await waitFor(() => expect(list.mock.calls.some(([options]) => options?.query?.folder === 'PROVIDER:opaque-two' && options?.query?.account_id?.[0] === 'a')).toBe(true))
   await settleFetches(client)
 })
 

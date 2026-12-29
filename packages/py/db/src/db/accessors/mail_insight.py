@@ -32,8 +32,8 @@ async def store_if_missing(message_id: str, *, points: list[str], deadline: date
                  summarized: str | None = None, locale: str | None = None) -> MailInsight | None:
     """Keep the first insight for a language; replace it when the requested locale changes.
 
-    With `summarized`, keep the mail row locked and store only if the body still matches.
-    A body change in flight returns None so the caller can summarize the new text.
+    Hold the live mail row lock until the insight is committed. When `summarized` is
+    supplied, return None if the body changed so the caller can summarize the new text.
     """
     row = MailInsight(message_id=message_id, points_json=json.dumps(points), deadline=deadline, needs_reply=needs_reply, followups_json=json.dumps(followups), model=model, locale=locale)
     statement = insert(MailInsight).values(**row.model_dump())
@@ -45,10 +45,10 @@ async def store_if_missing(message_id: str, *, points: list[str], deadline: date
             'followups_json': row.followups_json, 'model': row.model, 'locale': locale, 'created_at': row.created_at,
         }, where=MailInsight.locale.is_distinct_from(locale)).returning(MailInsight)
     async with get_session_maker()() as session:
-        if summarized is not None:
-            current = (await session.execute(select(MailMessage.body_text).where(MailMessage.id == message_id).with_for_update(read=True))).scalar_one_or_none()
-            if current != summarized:
-                return None
+        current = (await session.execute(select(MailMessage.body_text).where(
+            MailMessage.id == message_id).with_for_update(read=True))).scalar_one_or_none()
+        if current is None or (summarized is not None and current != summarized):
+            return None
         result = (await session.execute(stmt)).scalar_one_or_none()
         if result is None:
             result = (await session.execute(select(MailInsight).where(MailInsight.message_id == message_id))).scalar_one_or_none()

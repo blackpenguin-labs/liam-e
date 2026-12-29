@@ -1,0 +1,509 @@
+"""One historical page or one check of loaded mail per account and turn, independent of the live inbox worker."""
+
+import asyncio
+import json
+import logging
+from dataclasses import asdict, dataclass, field, fields
+from datetime import UTC, datetime, timedelta
+
+import httpx
+from db.accessors import mail_account, mail_message, mail_sync_state
+from db.models.mail_account import MailAccount, gmail_studio, inbox_only
+from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
+from env.mail import env as mail_env
+from env.mail_backfill_days import env
+
+from api.mail import connector_mailbox, connector_throttle, providers, sync_connector, sync_gmail, sync_graph, sync_imap
+from api.mail.seed_ids import is_seed_account
+from api.mail.sync_types import BODY_VERSION, HistoryCursorExpired, HistoryPage, HistoryRequest
+
+logger = logging.getLogger(__name__)
+PAGE_DELAY = timedelta(seconds=30)
+# After a failure the account's import pauses this long. The failed step itself waits twice as
+# long after each further failure in a row, up to RETRY_DELAY_MAX.
+RETRY_DELAY = timedelta(minutes=5)
+RETRY_DELAY_MAX = timedelta(hours=6)
+# Failures of one step in a row after which the account status shows the import as failing.
+VISIBLE_FAILURES = 3
+PAGE_TIMEOUT = 120
+SPAN_DAYS = {"30d": 30, "90d": 90, "1y": 365, "5y": 1825, "all": None}
+# Loaded archive and sent mail is checked against the provider once per interval, in batches.
+# A check that is due begins on the account's next turn, also beside a listing that still
+# continues (`Progress.begin_due`).
+CHECK_INTERVAL = timedelta(hours=24)
+CHECK_FOLDERS = ("SENT", "ARCHIVE")
+CHECK = "check:"
+# Graph lists archive and sent mail by its date, and a move into the folder leaves that date as
+# it was. A later round, which lists only the time since the round before, never meets such a
+# mail. Once per interval the whole span is therefore listed again (a sweep): IDs and dates
+# only, and the content of the mail the index does not hold yet. A sweep is a step of its own
+# beside the round's pages, like a check, so it never holds back the next round.
+SWEEP_INTERVAL = timedelta(hours=24)
+SWEEP = "sweep:"
+# Rows per check: IMAP reads one FLAGS range, the others ask once per mail or thread.
+IMAP_CHECK_ROWS = 2_000
+CHECK_ROWS = 50
+CONNECTOR_CHECK_ROWS = 20
+
+
+def supported(account: MailAccount) -> bool:
+    if not account.is_active or is_seed_account(account.id):
+        return False
+    if gmail_studio(account):
+        return not inbox_only(account)
+    return (account.provider, account.auth_type) in {
+        (providers.GOOGLE, "oauth2"), (providers.MICROSOFT, "oauth2"), (providers.IMAP, "imap_password"),
+    }
+
+
+def available(account: MailAccount, state: MailSyncState | None) -> bool:
+    if not supported(account):
+        return False
+    return not gmail_studio(account) or (
+        state is not None and state.connector_verified and state.connector_cursor.startswith(CONNECTOR_CURSOR_PREFIX)
+    )
+
+
+def effective_days(account: MailAccount) -> int | None:
+    """Zero stops the import. None means no lower date bound."""
+    if not env.mail_backfill_days or not account.backfill_enabled:
+        return 0
+    if account.backfill_span is None:
+        return env.mail_backfill_days
+    return SPAN_DAYS.get(account.backfill_span, 0)
+
+
+def _round_seconds() -> int:
+    return max(5, mail_env.mail_sync_interval_minutes) * 60
+
+
+def _error_code(error: Exception) -> str:
+    """An account status code for a failing import. Never ``auth_expired``: the live poll owns the sign-in."""
+    if isinstance(error, (OSError, TimeoutError, httpx.TimeoutException, httpx.ConnectError)):
+        return "unreachable"
+    return "provider_error"
+
+
+@dataclass
+class Progress:
+    days: int | None
+    since: int | None
+    until: int
+    # Insertion order rotates long listings behind the other folders after each page.
+    pages: dict[str, str]
+    watermarks: dict[str, str] = field(default_factory=dict)
+    next_watermarks: dict[str, str] = field(default_factory=dict)
+    # The running check of loaded mail: per folder the ID of the last checked row. ``checked``
+    # is when that pass began, in Unix seconds like every time below.
+    checks: dict[str, str] = field(default_factory=dict)
+    checked: int = 0
+    # A listing's own [since, until) if it differs from the round's window.
+    windows: dict[str, list[int | None]] = field(default_factory=dict)
+    # Per step (a folder, or SWEEP or CHECK plus a folder): failures in a row, and the earliest retry.
+    failures: dict[str, int] = field(default_factory=dict)
+    retry: dict[str, int] = field(default_factory=dict)
+    # Per listing (a folder, or SWEEP plus a folder): how often the provider refused its
+    # continuation since it last reached its end. The pages a restarted listing reads again do
+    # not clear it.
+    expired: dict[str, int] = field(default_factory=dict)
+    # The account status shows this code while a step has failed VISIBLE_FAILURES times in a row,
+    # or a listing has expired that often.
+    error: str = ""
+    # When this round began. The next one may begin one round interval later.
+    started: int = 0
+    # Graph only, the running sweep: per folder the continuation of its listing, the
+    # [since, until) all of them list, and when the sweep began. A checkpoint from before these
+    # fields is swept from its next turn on.
+    sweeps: dict[str, str] = field(default_factory=dict)
+    sweep_window: list[int | None] = field(default_factory=list)
+    swept: int = 0
+    # Whether the last step behind the pages was a check. A sweep and a check take turns, so
+    # neither waits for the end of the other in a large mailbox.
+    check_ran: bool = False
+    # Whether the last step was a history page. A page and a step behind the pages take turns
+    # too: every round begins with fresh pages, and a worker that reaches the account only as
+    # often as a round has pages would otherwise never get to a sweep or a check.
+    page_ran: bool = False
+    # Upper bound retained for Gmail inbox scans after an import span change.
+    gmail_inbox_until: int | None = None
+
+    @classmethod
+    def load(cls, saved: str) -> "Progress | None":
+        if not saved:
+            return None
+        known = {item.name for item in fields(cls)}
+        return cls(**{key: value for key, value in json.loads(saved).items() if key in known})
+
+    @classmethod
+    def resume(cls, saved: str, account: MailAccount, now: datetime, last_sync_at: datetime | None = None,
+               *, gmail_poll_started: datetime | None = None) -> "Progress":
+        days = effective_days(account)
+        previous = cls.load(saved)
+        stamp = int(now.timestamp())
+        poll_boundary = gmail_poll_started or last_sync_at
+        upper = int(min(now, poll_boundary).timestamp()) if poll_boundary else stamp
+        gmail_inbox_until = None
+        if account.provider == providers.GOOGLE:
+            if previous is None:
+                # A live poll saves its start. Older sync states without an import checkpoint
+                # still need to list up to their last sync.
+                gmail_inbox_until = upper
+            else:
+                gmail_inbox_until = previous.gmail_inbox_until
+                if gmail_inbox_until is None:
+                    # Preserve a legacy inbox listing's window. Once that window is gone,
+                    # the current round may already extend into mail owned by the delta.
+                    gmail_inbox_until = (previous.window("INBOX")[1] if "INBOX" in previous.pages
+                                         else int(min(now, account.created_at).timestamp()))
+                previous.gmail_inbox_until = gmail_inbox_until
+        if previous and previous.days != days:
+            if gmail_inbox_until is not None:
+                upper = min(upper, previous.until)
+            previous = None
+        inbox_until = min(upper, gmail_inbox_until) if gmail_inbox_until is not None else upper
+        since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
+        graph = account.provider == providers.MICROSOFT
+        if previous and previous.steps():
+            # A round ends with its pages. A page that keeps failing, a sweep or a long check of
+            # loaded mail holds the next round back for one round interval only.
+            page_due = any(previous.retry.get(folder, 0) <= stamp for folder in previous.pages)
+            if page_due or stamp < previous.started + _round_seconds():
+                # A listing can go on for longer than a day, and one whose continuation keeps
+                # expiring starts over each time. A check or a sweep that is due does not wait
+                # for the end of the round: it is queued here and takes the next turn, before
+                # the listing continues.
+                if previous.begin_due(since, stamp, graph=graph):
+                    previous.page_ran = True
+                return previous
+        if days == 0:
+            # Keep only the Gmail poll boundary, with no pending history pages.
+            return cls(0, None, upper, {}, gmail_inbox_until=gmail_inbox_until)
+        folders = ["SENT", "ARCHIVE"]
+        # Graph delta and the bound connector's initial scan already page through INBOX.
+        gmail_inbox = gmail_inbox_until is not None and (since is None or since < inbox_until)
+        if not previous and (account.provider == providers.IMAP or gmail_inbox):
+            folders.insert(0, "INBOX")
+        else:
+            upper = stamp
+        span = since
+        if previous and account.provider != providers.IMAP:
+            since = max(since, previous.until - 1) if since is not None else previous.until - 1
+        # The first round lists the whole span itself.
+        current = cls(days, since, upper, dict.fromkeys(folders, ""),
+                      dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp, swept=stamp,
+                      gmail_inbox_until=gmail_inbox_until)
+        if not previous and gmail_inbox and inbox_until != upper:
+            current.windows["INBOX"] = [since, inbox_until]
+        if previous:
+            current.carry(previous)
+            current.begin_due(span, stamp, graph=graph)
+        return current
+
+    def carry(self, previous: "Progress") -> None:
+        """Take over what the previous round left open."""
+        for folder, cursor in previous.pages.items():
+            # Behind the fresh folders, in its own window and position.
+            self.pages.pop(folder, None)
+            self.pages[folder] = cursor
+            self.windows[folder] = previous.windows.get(folder, [previous.since, previous.until])
+            for kept, old in ((self.watermarks, previous.watermarks), (self.next_watermarks, previous.next_watermarks)):
+                kept.pop(folder, None)
+                if folder in old:
+                    kept[folder] = old[folder]
+        self.checks, self.checked = dict(previous.checks), previous.checked
+        self.sweeps, self.sweep_window, self.swept = dict(previous.sweeps), list(previous.sweep_window), previous.swept
+        self.check_ran, self.page_ran = previous.check_ran, previous.page_ran
+        open_steps = set(self.steps())
+        self.failures = {step: count for step, count in previous.failures.items() if step in open_steps}
+        self.retry = {step: after for step, after in previous.retry.items() if step in open_steps}
+        self.expired = {step: count for step, count in previous.expired.items() if step in open_steps}
+        self.error = previous.error if self._standing() else ""
+
+    def begin_due(self, since: int | None, stamp: int, *, graph: bool) -> bool:
+        """Begin the check of loaded mail, and for Graph the sweep of the whole span from
+        ``since``, when its interval has passed and none is running. Whether one began."""
+        began = False
+        if not self.checks and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
+            self.checks, self.checked, began = dict.fromkeys(CHECK_FOLDERS, ""), stamp, True
+        if graph and not self.sweeps and stamp - self.swept >= SWEEP_INTERVAL.total_seconds():
+            self.sweeps, self.sweep_window, self.swept, began = dict.fromkeys(CHECK_FOLDERS, ""), [since, stamp], stamp, True
+        return began
+
+    def encode(self) -> str:
+        return json.dumps(asdict(self))
+
+    def steps(self) -> list[str]:
+        """What is still open, in the order of its turn.
+
+        History pages come first unless a page ran last: then the steps behind them do, so they
+        run at least every second turn. Of those, the sweep and the checks of loaded mail, the
+        kind that did not run last comes first.
+        """
+        behind = [[CHECK + folder for folder in self.checks], [SWEEP + folder for folder in self.sweeps]]
+        first, second = reversed(behind) if self.check_ran else behind
+        return [*first, *second, *self.pages] if self.page_ran else [*self.pages, *first, *second]
+
+    def _queue(self, step: str) -> tuple[dict[str, str], str]:
+        """The steps of this step's kind, and the folder it stands for."""
+        for prefix, queue in ((SWEEP, self.sweeps), (CHECK, self.checks)):
+            if step.startswith(prefix):
+                return queue, step.removeprefix(prefix)
+        return self.pages, step
+
+    def next_step(self, stamp: int) -> str | None:
+        """Take the first step that may run now and move it behind the others of its kind."""
+        step = next((step for step in self.steps() if self.retry.get(step, 0) <= stamp), None)
+        if step is not None:
+            queue, folder = self._queue(step)
+            queue[folder] = queue.pop(folder)
+            self.page_ran = queue is self.pages
+            if not self.page_ran:
+                self.check_ran = queue is self.checks
+        return step
+
+    def window(self, folder: str) -> tuple[int | None, int]:
+        since, until = self.windows.get(folder, (self.since, self.until))
+        return since, until
+
+    def wake(self, stamp: int) -> int:
+        """When the worker next has something to do: a step that may run, or the next round."""
+        pause = stamp + int(PAGE_DELAY.total_seconds())
+        if not self.steps():
+            return stamp + _round_seconds()
+        return min(max(self.started + _round_seconds(), pause),
+                   *(max(self.retry.get(step, 0), pause) for step in self.steps()))
+
+    def _standing(self) -> bool:
+        return any(count >= VISIBLE_FAILURES for count in (*self.failures.values(), *self.expired.values()))
+
+    def _wait(self, step: str, stamp: int, count: int, code: str) -> None:
+        delay = min(RETRY_DELAY * 2 ** min(count - 1, 16), RETRY_DELAY_MAX)
+        self.retry[step] = stamp + int(delay.total_seconds())
+        if count >= VISIBLE_FAILURES:
+            self.error = code
+
+    def failed(self, step: str, stamp: int, code: str) -> None:
+        count = self.failures[step] = self.failures.get(step, 0) + 1
+        self._wait(step, stamp, count, code)
+
+    def restart(self, step: str, stamp: int) -> None:
+        """The provider refused the continuation: the listing (a page or a sweep step) starts again in its window.
+
+        A listing that expires again and again would otherwise start over without end. Each
+        restart waits like a failed step, longer each time, and the account status shows it
+        from the third one on. Only the end of the listing clears the count.
+        """
+        queue, folder = self._queue(step)
+        queue[folder] = ""
+        count = self.expired[step] = self.expired.get(step, 0) + 1
+        self._wait(step, stamp, count, "provider_error")
+
+    def succeeded(self, step: str) -> None:
+        self.failures.pop(step, None)
+        self.retry.pop(step, None)
+        if not self._standing():
+            self.error = ""
+
+    def advance(self, folder: str, page: HistoryPage, *, catch_up: bool = False) -> None:
+        if page.cursor and page.cursor == self.pages[folder]:
+            raise ValueError("Repeated history page")
+        if page.watermark and (not self.pages[folder] or
+                               page.watermark.partition(":")[0] != self.pages[folder].partition(":")[0]):
+            self.next_watermarks[folder] = page.watermark
+        if page.cursor:
+            self.pages[folder] = page.cursor
+            return
+        del self.pages[folder]
+        self.expired.pop(folder, None)
+        window = self.windows.pop(folder, None)
+        # A listing that outlived its round ended at an older moment. A provider that lists by
+        # date continues from there, so nothing between the two rounds is skipped.
+        if catch_up and window and folder in CHECK_FOLDERS and window[1] < self.until:
+            self.windows[folder] = [window[1] - 1, self.until]
+            self.pages[folder] = ""
+
+    def swept_page(self, folder: str, page: HistoryPage) -> None:
+        """A page of the sweep went through: continue its listing, or end it."""
+        if page.cursor and page.cursor == self.sweeps[folder]:
+            raise ValueError("Repeated history page")
+        if page.cursor:
+            self.sweeps[folder] = page.cursor
+            return
+        del self.sweeps[folder]
+        self.expired.pop(SWEEP + folder, None)
+
+    def checked_rows(self, folder: str, rows: list[tuple[str, str, str]], limit: int) -> None:
+        if len(rows) < limit:
+            del self.checks[folder]
+        else:
+            self.checks[folder] = rows[-1][0]
+
+
+async def _fetch(account: MailAccount, state: MailSyncState, progress: Progress, request: HistoryRequest) -> HistoryPage:
+    if gmail_studio(account):
+        with connector_throttle.sync(account.id):
+            async with connector_mailbox.bound_mailbox(
+                account, cursor=state.connector_cursor, generation=state.connector_generation, observed=state, check_after=True,
+            ):
+                return await sync_connector.fetch_history(account, request)
+    if account.provider == providers.IMAP:
+        return await sync_imap.fetch_history(account, request, state.cursor, progress.watermarks.get(request.folder, ""))
+    provider = sync_gmail if account.provider == providers.GOOGLE else sync_graph
+    return await provider.fetch_history(account, request)
+
+
+async def _dead_archive_uids(account: MailAccount, page: HistoryPage) -> set[str]:
+    """Graph: the IDs of stored archive rows, among those an archive copy of ``page`` may belong to, that Graph no longer has there.
+
+    Graph gives a mail a new ID when it moves. An archive row from the live poll still holds the
+    old inbox ID, and one from an owner action holds an ID that works until the mail moves
+    again. Only a row whose ID is gone may take the copy as its own mail
+    (`mail_message.insert_history`); a row whose ID still names a mail keeps it, and the copy
+    gets its own row. A page without such a row costs no request.
+    """
+    if account.provider != providers.MICROSOFT:
+        return set()
+    uids = await mail_message.unproven_archive_uids(account.id, page.rows, body_version=BODY_VERSION)
+    return await sync_graph.gone_from(account, "ARCHIVE", uids) if uids else set()
+
+
+def _check_rows(account: MailAccount) -> int:
+    if gmail_studio(account):
+        return CONNECTOR_CHECK_ROWS
+    return IMAP_CHECK_ROWS if account.provider == providers.IMAP else CHECK_ROWS
+
+
+async def _gone(account: MailAccount, state: MailSyncState, folder: str, rows: list[tuple[str, str, str]]) -> set[str]:
+    """The provider IDs among ``rows`` whose mail the provider proves gone from ``folder``.
+
+    Every provider answers from IDs, flags or labels and reads no mail content. An ID without an
+    answer keeps its row, also when the question failed for that one mail or its thread: Gmail
+    or Graph refused it, a Studio connector refused the thread or listed a member without an ID
+    that can be used, an IMAP server answered with an item that cannot be placed
+    (`sync_types.one_mail`). The check still counts as done for these rows. A failure that
+    concerns the whole account (`sync_types.concerns_account`) fails the whole check, which is
+    then retried.
+    """
+    if not rows:
+        return set()
+    if gmail_studio(account):
+        threads: dict[str, set[str]] = {}
+        for _, uid, thread_id in rows:
+            if thread_id:
+                threads.setdefault(thread_id, set()).add(uid)
+        with connector_throttle.sync(account.id):
+            async with connector_mailbox.bound_mailbox(
+                account, cursor=state.connector_cursor, generation=state.connector_generation, observed=state, check_after=True,
+            ):
+                return await sync_connector.gone_from(account, folder, threads)
+    provider = {providers.IMAP: sync_imap, providers.GOOGLE: sync_gmail}.get(account.provider, sync_graph)
+    return await provider.gone_from(account, folder, [uid for _, uid, _ in rows])
+
+
+async def run_page(account: MailAccount) -> None:
+    if not supported(account) or effective_days(account) == 0:
+        return
+    now = datetime.now(UTC)
+    state = await mail_sync_state.claim_backfill(account, now, now + timedelta(minutes=3))
+    if state is None:
+        return
+    retry = step = None
+    try:
+        if not available(account, state):
+            raise mail_sync_state.StaleMailSync
+        progress = Progress.resume(state.backfill_cursor, account, now, state.last_sync_at)
+        step = progress.next_step(int(now.timestamp()))
+        if step is None:
+            # Every open step waits for its retry, and the next round is not due yet.
+            await mail_sync_state.defer_backfill(state, datetime.fromtimestamp(progress.wake(int(now.timestamp())), UTC))
+            return
+        # Save the original continuation at the back of the queue even if the step
+        # times out, repeats its cursor or fails during publication.
+        retry = Progress.load(progress.encode())
+        if step.startswith(CHECK):
+            folder, limit = step.removeprefix(CHECK), _check_rows(account)
+            rows = await mail_message.loaded_rows(account.id, folder, after=progress.checks[folder], limit=limit)
+            async with asyncio.timeout(PAGE_TIMEOUT):
+                gone = await _gone(account, state, folder, rows)
+            async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
+                await mail_message.drop_gone(session, account.id, [folder], gone)
+                progress.checked_rows(folder, rows, limit)
+                progress.succeeded(step)
+                locked.backfill_cursor = progress.encode()
+                locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)
+            return
+        sweep, folder = step.startswith(SWEEP), step.removeprefix(SWEEP)
+        since, until = progress.sweep_window if sweep else progress.window(folder)
+        request = HistoryRequest(folder, since, until, max(1, min(25, mail_env.mail_sync_page_size)),
+                                 mail_env.mail_sync_max_body_chars, (progress.sweeps if sweep else progress.pages)[folder],
+                                 sweep=sweep)
+        dead: set[str] = set()
+        try:
+            async with asyncio.timeout(PAGE_TIMEOUT):
+                page = await _fetch(account, state, progress, request)
+                dead = await _dead_archive_uids(account, page)
+        except HistoryCursorExpired:
+            # A provider may expire a continuation. Restart just that listing in its original window.
+            progress.restart(step, int(datetime.now(UTC).timestamp()))
+            page = None
+        refused: list[str] = []
+        async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
+            if page is not None:
+                if sweep:
+                    progress.swept_page(folder, page)
+                else:
+                    progress.advance(folder, page, catch_up=account.provider != providers.IMAP)
+                if page.generation:
+                    await mail_message.retire_imap_generation(session, account.id, folder, page.generation)
+                refused = await mail_message.insert_history(session, account.id, page.rows,
+                                                            imap=account.provider == providers.IMAP, body_version=BODY_VERSION,
+                                                            dead=dead)
+                progress.succeeded(step)
+            locked.backfill_cursor = progress.encode()
+            locked.backfill_after = datetime.fromtimestamp(progress.wake(int(datetime.now(UTC).timestamp())), UTC)
+        # After the commit: the page and its continuation are stored without these mails.
+        for reason in page.skipped if page is not None else ():
+            logger.warning("Mail history: mail skipped, it could not be read (%s)", reason)
+        for reason in refused:
+            logger.warning("Mail history: mail skipped, the index cannot hold it (%s)", reason)
+    except mail_sync_state.StaleMailSync:
+        await mail_sync_state.defer_backfill(state, datetime.now(UTC) + PAGE_DELAY)
+    except Exception as error:
+        # The live poll owns sign-in status. Even a provider's 403 quota refusal only pauses history.
+        delay = RETRY_DELAY
+        if isinstance(error, httpx.HTTPStatusError):
+            seconds = connector_throttle._retry_after(error.response.headers.get("Retry-After"))
+            delay = max(delay, timedelta(seconds=min(seconds, 86400 * 365)))
+        failed_at = datetime.now(UTC)
+        until = failed_at + delay
+        if retry is not None and step is not None:
+            stamp = int(failed_at.timestamp())
+            retry.failed(step, stamp, _error_code(error))
+            # The other steps go on after the pause. With none left, wait for this step's own retry.
+            until = max(until, datetime.fromtimestamp(retry.wake(stamp), UTC))
+        await mail_sync_state.defer_backfill(state, until, cursor=retry.encode() if retry is not None else None)
+        logger.warning("Mail history step deferred: %s", type(error).__name__)
+
+
+def import_error(state: MailSyncState | None) -> str:
+    """The code of a history step that keeps failing, for the account status; empty otherwise."""
+    try:
+        progress = Progress.load(getattr(state, "backfill_cursor", "") or "")
+    except (TypeError, ValueError):
+        return ""
+    return progress.error if progress else ""
+
+
+async def backfill_loop(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            for account in await mail_account.list_accounts():
+                if stop.is_set():
+                    return
+                await run_page(account)
+        except Exception as error:
+            logger.warning("Mail history scheduling failed: %s", type(error).__name__)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=10)
+        except TimeoutError:
+            pass

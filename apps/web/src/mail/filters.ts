@@ -1,6 +1,11 @@
 import { z } from 'zod'
 import type { MailMessagesListData } from '../api/generated/types.gen'
 
+const MAIL_SEARCH_MAX_LENGTH = 500
+// The API counts Unicode code points. HTML maxLength counts UTF-16 code units.
+export const limitMailSearch = (value: string): string =>
+  Array.from(value).slice(0, MAIL_SEARCH_MAX_LENGTH).join('')
+
 // A named provider folder key is PROVIDER: plus the Graph folder ID or IMAP wire name (#361).
 export const PROVIDER_FOLDER_PREFIX = 'PROVIDER:'
 // Mail in a named provider folder: the backend refuses archive, trash and spam there, so the
@@ -16,7 +21,7 @@ export const inboxSearchSchema = z.object({
   unread: z.boolean().optional().catch(undefined),
   important: z.boolean().optional().catch(undefined),
   attachments: z.boolean().optional().catch(undefined),
-  q: z.string().optional().catch(undefined),
+  q: z.string().transform(limitMailSearch).optional().catch(undefined),
   app_folder: z.string().optional().catch(undefined),
   app_label: z.string().optional().catch(undefined),
   // The key of a named provider folder (PROVIDER:…); folder keys are only unique per account,

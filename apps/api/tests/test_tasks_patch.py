@@ -46,3 +46,4 @@ def test_patch_response_and_distinct_errors(client, patch_access):
     assert client.patch('/api/v1/tasks/s', json={**body, 'scope': 'all'}).status_code == 422
     assert client.patch('/api/v1/tasks/s', json={**body, 'expected_occurrence_version': 0}).status_code == 422
     assert client.patch('/api/v1/tasks/s', json={**body, 'title': 'Unsupported'}).status_code == 422
+    assert client.patch('/api/v1/tasks/s', json={**body, 'description': 'Unsupported'}).status_code == 422

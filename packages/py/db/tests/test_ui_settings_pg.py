@@ -28,6 +28,22 @@ def test_parallel_first_reads_create_exactly_one_row(pg_db):
     asyncio.run(run())
 
 
+def test_read_only_settings_return_defaults_without_initializing(pg_db):
+    async def run():
+        from sqlalchemy import select
+        from db.accessors import ui_settings as settings
+        from db.engine import get_session_maker
+        from db.models.ui_settings import UiSettings
+
+        assert (await settings.read()).locale == 'browser'
+        async with get_session_maker()() as session:
+            assert await session.scalar(select(UiSettings)) is None
+        await settings.update(1, locale='en')
+        assert (await settings.read()).locale == 'en'
+
+    asyncio.run(run())
+
+
 def test_parallel_updates_of_the_same_revision_lose_none(pg_db):
     async def run():
         from db.accessors import ui_settings as settings

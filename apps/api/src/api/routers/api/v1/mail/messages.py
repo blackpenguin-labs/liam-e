@@ -4,7 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import logging
 from datetime import UTC, datetime
 from typing import Annotated
@@ -16,21 +16,23 @@ from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from pydantic import ValidationError
 
-from api.errors import refuse
+from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, connector_throttle, connector_write_results as write_result, insights, newsletters, original
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, replies
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
+from api.mail.uploads import read_uploads
 from api.mcp.exposure import agent_caller, agent_operation_refused
 from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActionOut, BulkMessageActionResult, FolderCategory, InsightOut, MessageActionIn, MessageActionOut, MessageDetailOut, MessageHtmlOut, MessageListItemOut, MessageOriginalOut, MessagePageOut, ProviderRateLimitOut
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "TRASH"})
+BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "SENT", "TRASH"})
 
 
 def valid_folder(folder: str) -> bool:
@@ -45,7 +47,7 @@ def valid_folder(folder: str) -> bool:
 
 # The message detail reduces the indexed folder to a category: a raw PROVIDER: key is a private
 # per-account name and is never returned to any caller (agent callers included).
-FOLDER_CATEGORIES = {"INBOX": "inbox", "IMAP_DELETED": "inbox", "ARCHIVE": "archive", IMAP_RETIRED: "archive", "TRASH": "trash", "SPAM": "spam"}
+FOLDER_CATEGORIES = {"INBOX": "inbox", "IMAP_DELETED": "inbox", "ARCHIVE": "archive", "SENT": "sent", IMAP_RETIRED: "archive", "TRASH": "trash", "SPAM": "spam"}
 
 
 def folder_category(folder: str) -> FolderCategory:
@@ -87,7 +89,6 @@ def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight
     )
 
 
-@router.get("", operation_id="mail_messages_list", summary="List the synced inbox")
 async def list_messages(
     request: Request,
     cursor: str = "",
@@ -96,26 +97,24 @@ async def list_messages(
     unread: bool = False,
     important: bool = False,
     attachments: bool = False,
-    q: str = "",
+    q: Annotated[str, Query(max_length=500)] = "",
     folder: str = "INBOX",
     app_folder_id: str | None = None,
     app_label_id: str | None = None,
 ) -> MessagePageOut:
     """List messages with filters and an opaque cursor for the next page.
 
-    ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
+    ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider
     folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
-    exactly one ``account_id`` because folder keys are only unique per account. Named folder
-    keys are private per-account names, so that filter stays browser-only: agent callers keep
-    the built-in folders.
+    exactly one ``account_id`` because folder keys are only unique per account. Sent mail
+    and named folder filters are browser-only.
     """
     if not valid_folder(folder):
         raise refuse(422, "folder_invalid", "Dieser Ordner ist ungültig.")
-    if folder.startswith(PROVIDER_FOLDER):
-        if agent_caller(request):
-            raise agent_operation_refused()
-        if len(account_id) != 1:
-            raise refuse(422, "folder_account_required", "Für einen Anbieter-Ordner wird genau ein Konto benötigt.")
+    if (folder == "SENT" or folder.startswith(PROVIDER_FOLDER)) and agent_caller(request):
+        raise agent_operation_refused()
+    if folder.startswith(PROVIDER_FOLDER) and len(account_id) != 1:
+        raise refuse(422, "folder_account_required", "Für einen Anbieter-Ordner wird genau ein Konto benötigt.")
     before = decode_cursor(cursor) if cursor else None
     messages = await message_access.list_page(
         folder=folder, account_ids=account_id or None, unread_only=unread,
@@ -131,6 +130,13 @@ async def list_messages(
         items=[list_item(message, colors, insights.get(message.id), filings.get(message.id)) for message in messages],
         next_cursor=encode_cursor(messages[-1]) if len(messages) == limit else None,
     )
+
+
+router.add_api_route(
+    "", list_messages, methods=["GET"], operation_id="mail_messages_list",
+    summary="List indexed messages by folder",
+    route_class_override=quiet_validation_route("mail_message_list_invalid", "Prüfe die Such- und Filterangaben."),
+)
 
 
 @router.post("/actions", operation_id="mail_messages_bulk_action", summary="Apply an undoable action to messages")
@@ -228,10 +234,20 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
     return MessageActionOut(action_id=action.id, message=list_item(message, colors, insights.get(message.id), filing.get(message.id)))
 
 
+async def _read_message(message_id: str, request: Request | None) -> MailMessage | None:
+    message = await message_access.get_message(message_id)
+    if request is not None and agent_caller(request) and message is not None and message.folder == "SENT":
+        raise agent_operation_refused()
+    return message
+
+
 @router.get("/{message_id}/insight", operation_id="mail_message_insight", summary="Get a concise mail insight")
-async def message_insight(message_id: str, locale: Locale | None = None) -> InsightOut:
+async def message_insight(message_id: str, locale: Locale | None = None, request: Request = None) -> InsightOut:
     """Return the cached insight or generate it for this message."""
     try:
+        # Cached insights can be returned without loading the mail, including through an alias.
+        if request is not None and agent_caller(request) and await _read_message(message_id, request) is None:
+            raise insights.MessageNotFound
         row = await insights.get_or_compute(message_id, locale=locale)
     except insights.MessageNotFound:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.") from None
@@ -259,9 +275,9 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
 
 
 @router.get("/{message_id}/original", operation_id="mail_message_original", summary="Read the original headers and source of one message")
-async def message_original(message_id: str) -> MessageOriginalOut:
+async def message_original(message_id: str, request: Request = None) -> MessageOriginalOut:
     """Fetch the original without storing it or changing its read status."""
-    message = await message_access.get_message(message_id)
+    message = await _read_message(message_id, request)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     account = await account_access.get_account(message.account_id)
@@ -286,15 +302,49 @@ async def get_message_html(message_id: str, response: Response) -> MessageHtmlOu
     return MessageHtmlOut(html=message.body_html if message.html_status == "available" else None)
 
 
+@router.get("/{message_id}/attachments/{index}", operation_id="mail_message_attachment_get", summary="Download one attachment of a message",
+            response_class=Response, responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
+async def get_message_attachment(message_id: str, index: Annotated[int, Path(ge=0)]) -> Response:
+    """Fetch one attachment from the provider, without storing it or changing the read status.
+
+    Browser-only. The bytes come from a stranger: the content type follows the leading bytes,
+    never the sender's declaration, and the response is never rendered on this origin.
+    """
+    message = await message_access.get_message(message_id)
+    if message is None:
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
+    entries = json.loads(message.attachments_json or "[]")
+    if index >= len(entries):
+        raise refuse(404, "attachment_not_found", "Diesen Anhang gibt es nicht.")
+    account = await account_access.get_account(message.account_id)
+    # Attachments are readable exactly where the original message is.
+    if not original.available(account, message):
+        raise refuse(409, "attachment_download_unsupported", "Bei dieser Mail lassen sich Anhänge nicht abrufen.")
+    name = str(entries[index].get("name") or "")
+    try:
+        result = await attachments.fetch_original(account, message, index=index, name=name, download=True)
+    except attachments.AttachmentsUnsupportedError:
+        raise refuse(409, "attachment_download_unsupported", "Bei dieser Mail lassen sich Anhänge nicht abrufen.") from None
+    except attachments.AttachmentUnavailableError:
+        raise refuse(409, "attachment_unretrievable", "Der Anhang lässt sich nicht abrufen.") from None
+    except Exception as error:
+        logger.warning("Attachment fetch failed: %s", type(error).__name__)
+        raise refuse(502, "provider_failed", "Der Anhang ließ sich beim Anbieter nicht abrufen. Versuch es gleich noch mal.") from None
+    return Response(content=result.data, media_type=attachments.viewable_type(result.data), headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(attachments.sanitize_name(result.name), safe='')}",
+        "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox", "Cache-Control": "no-store",
+    })
+
+
 @router.get("/{message_id}", operation_id="mail_message_get", summary="Read one synced message in full")
-async def get_message(message_id: str) -> MessageDetailOut:
+async def get_message(message_id: str, request: Request = None) -> MessageDetailOut:
     """Return one indexed message or 404 if it does not exist.
 
     The detail carries the folder only as its category: a raw ``PROVIDER:`` key names a private
     per-account mailbox and is never returned, to browser and agent callers alike. The reader
     uses the category to hide the actions the backend refuses in a named folder.
     """
-    message = await message_access.get_message(message_id)
+    message = await _read_message(message_id, request)
     local_reference = message is None
     if local_reference:
         message = await mail_reference_snapshot.read(message_id)
@@ -312,5 +362,24 @@ async def get_message(message_id: str) -> MessageDetailOut:
         body_text=message.body_text, attachments=json.loads(message.attachments_json),
         thread_id=message.thread_id, can_unsubscribe=await _chat_can_unsubscribe(message, local_reference),
         can_show_original=not local_reference and original.available(account, message), local_reference_only=local_reference,
+        reply=None if local_reference or (request and agent_caller(request)) else replies.preview(message, account),
         chat_reference=not local_reference and not message.unverified_connector,
     )
+
+
+_REPLY_FORM = replies.ReplyRequest.model_json_schema()
+_REPLY_FORM["properties"]["files"] = {"type": "array", "items": {"type": "string", "format": "binary"}}
+
+
+@router.post("/{message_id}/reply", operation_id="mail_message_reply", summary="Send an owner-written reply",
+             openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {"schema": _REPLY_FORM}}}})
+async def reply(message_id: str, request: Request) -> replies.ReplyResult:
+    """Browser only. A request ID identifies one confirmed send, including all its retries."""
+    fields, uploads = await read_uploads(request, field_count=4, field_bytes=400_000)
+    try:
+        body = replies.ReplyRequest.model_validate(fields)
+    except ValidationError:
+        raise refuse(422, "reply_invalid", "Prüfe deine Antwort.") from None
+    if not body.body.strip():
+        raise refuse(422, "reply_invalid", "Schreib zuerst eine Antwort.")
+    return await replies.submit(message_id, body, [attachments.ResolvedAttachment(*upload) for upload in uploads])

@@ -64,6 +64,41 @@ def test_builtin_sync_concurrency_and_custom_revision_conflicts(pg_db):
     asyncio.run(run())
 
 
+def test_everyday_builtin_sync_is_idempotent_keeps_switch_and_custom_slug(pg_db):
+    async def run():
+        from api.skills.catalog import BUILTIN_SKILLS, ensure_builtin_skills
+        from db.accessors import skill_definition as s, skill_revision as r
+
+        slugs = {"mail_rules", "folders_labels", "inbox_cleanup", "newsletters", "replies", "plan_from_mail"}
+        # The owner's own skill already holds one of the new slugs before the first sync.
+        custom = await s.create_custom_skill(
+            slug="newsletters", name="Eigene Newsletter", description="Desc", instructions="Step 1",
+            workflow_steps_json="[]", allowed_tools_json='["search_messages"]',
+        )
+        await ensure_builtin_skills()
+        kept = await s.get_skill("newsletters")
+        assert kept.id == custom.id and kept.origin == "custom" and kept.name == "Eigene Newsletter"
+
+        rules = await s.get_skill("mail_rules")
+        assert rules.origin == "builtin" and rules.status == "active"
+        assert slugs <= {skill.slug for skill in await s.list_skills()}
+        await s.change_skill(rules.id, rules.version, status="disabled")
+        before = {slug: (await s.get_skill(slug)) for slug in slugs}
+
+        # A restart synchronizes again: no new revision and no re-enabled skill.
+        await ensure_builtin_skills()
+        for spec in BUILTIN_SKILLS:
+            if spec.slug in slugs - {"newsletters"}:
+                again = await s.get_skill(spec.slug)
+                assert again.revision_id == before[spec.slug].revision_id
+                assert again.version == before[spec.slug].version
+                assert len(await r.list_revisions(again.id)) == 1
+        assert (await s.get_skill("mail_rules")).status == "disabled"
+        assert len(await r.list_revisions(custom.id)) == 1
+
+    asyncio.run(run())
+
+
 def test_skill_turn_binding_revocation_tombstones_and_proposal_claims(pg_db):
     async def run():
         from db.accessors import chat_context as c

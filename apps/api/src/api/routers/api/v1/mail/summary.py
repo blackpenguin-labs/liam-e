@@ -7,7 +7,7 @@ from db.accessors import chat_settings, mail_account, mail_job, mail_message, ma
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from api.mail import action_capabilities, newsletters, state
+from api.mail import action_capabilities, state
 from api.mail.action_capabilities import MailActionCapabilities
 
 router = APIRouter()
@@ -39,7 +39,8 @@ class MailSummaryOut(BaseModel):
 async def account_summary(account, colors: dict[str, int], unread: dict[str, int], sync_state) -> AccountSummaryOut:
     job = await mail_job.latest_for_account(account.id, kind="sync", open_only=True)
     status = state.account_status(account, sync_state, job)
-    return AccountSummaryOut(id=account.id, display_name=account.display_name, email_address=account.email_address, provider=account.provider, connection=state.connection(account), action_capabilities=action_capabilities.for_account(account, sync_state), provider_actions_blocked=action_capabilities.blocked(account, sync_state), color_index=colors[account.id], unread=unread.get(account.id, 0), state=status.state, error_code=status.error_code, last_sync_at=status.last_sync_at)
+    capabilities = await action_capabilities.for_account(account, sync_state)
+    return AccountSummaryOut(id=account.id, display_name=account.display_name, email_address=account.email_address, provider=account.provider, connection=state.connection(account), action_capabilities=capabilities, provider_actions_blocked=action_capabilities.blocked(account, sync_state), color_index=colors[account.id], unread=unread.get(account.id, 0), state=status.state, error_code=status.error_code, last_sync_at=status.last_sync_at)
 
 
 @router.get("", operation_id="mail_summary")
@@ -57,5 +58,5 @@ async def mail_summary(chat_scope: bool = False) -> MailSummaryOut:
     unread = await mail_message.count_unread(folder="INBOX", account_ids=ids, chat_only=chat_scope)
     summaries = [await account_summary(a, colors, unread, await mail_sync_state.get_state(a.id)) for a in accounts]
     dates = [a.last_sync_at for a in summaries if a.last_sync_at is not None]
-    senders = await newsletters.find_newsletters(account_ids=ids, chat_only=chat_scope)
-    return MailSummaryOut(mail_scope_version=version, unread_total=sum(a.unread for a in summaries), accounts=summaries, last_sync_at=max(dates, default=None), newsletter_senders=len(senders))
+    sender_count = await mail_message.count_newsletter_senders(account_ids=ids, chat_only=chat_scope)
+    return MailSummaryOut(mail_scope_version=version, unread_total=sum(a.unread for a in summaries), accounts=summaries, last_sync_at=max(dates, default=None), newsletter_senders=sender_count)

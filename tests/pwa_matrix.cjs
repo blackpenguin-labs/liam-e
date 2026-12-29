@@ -10,7 +10,6 @@ const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
 const { setTimeout: sleep } = require("node:timers/promises");
-const { chromium } = require("playwright");
 
 const WORKSPACE = path.resolve(__dirname, "..");
 const OUTPUT_DIR = path.join(WORKSPACE, "apps/web/.output");
@@ -35,6 +34,34 @@ const SYNC_ARRIVAL_WAIT_MS = 10000;
 const SW_UPDATE_WAIT_MS = 15000;
 const SW_CONTROLLER_WAIT_MS = 15000;
 const SYNC_RESPONSE_WAIT_MS = 10000;
+
+function formatControllerChangeFailure(tab1Change, workers1, tab2Change, workers2, v2RequestsAtWaitEnd) {
+  const changeDetail = (tab, name, workers) =>
+    `${name}: ${tab.changed ? "controller changed" : tab.updateFailure || (tab.candidateRedundant ? "candidate became redundant" : `no controllerchange within ${tab.waited} ms`)} (registration workers ${JSON.stringify(workers)})`;
+  return `${changeDetail(tab1Change, "tab 1", workers1)}; ${changeDetail(tab2Change, "tab 2", workers2)}; v2 worker requests at end of wait: ${v2RequestsAtWaitEnd}`;
+}
+
+function describeTabWorkers(tab, timeoutMs = 500) {
+  return tab.evaluate(async ms => {
+    const describe = worker => {
+      if (!worker) return Promise.resolve(null);
+      return new Promise(resolve => {
+        const channel = new MessageChannel();
+        const finish = ver => { clearTimeout(timer); channel.port1.close(); resolve(`${worker.state}/${ver}`); };
+        const timer = setTimeout(() => finish("unknown"), ms);
+        channel.port1.onmessage = e => finish(e.data === "v1" || e.data === "v2" ? e.data : "unknown");
+        try { worker.postMessage("matrix-version", [channel.port2]); } catch { finish("unknown"); }
+      });
+    };
+    const diagnostics = (async () => {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (!reg) return null;
+      const [installing, waiting, active] = await Promise.all([describe(reg.installing), describe(reg.waiting), describe(reg.active)]);
+      return { installing, waiting, active };
+    })();
+    return Promise.race([diagnostics, new Promise(resolve => setTimeout(() => resolve("unknown"), Math.max(ms * 2, 1000)))]);
+  }, timeoutMs).catch(() => "unknown");
+}
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -286,7 +313,13 @@ function createSyntheticApiHandler() {
       return json(200, [{ id: IDS.pref1, key: "answer_length", scope: "*", value: "Kurz", status: "active", source: "manual", revision_id: "00000000-0000-4000-8000-000000000611", version: 1, confirmed_at: now }]);
     }
     if (p === "/api/v1/preferences/candidates") return json(200, []);
-    if (p === "/api/v1/skills") return json(200, []);
+    if (p === "/api/v1/skills") return json(200, [{
+      id: "skill-test", slug: "test_skill", origin: "custom", status: "active",
+      name: "Synthetisches Morgen-Briefing fuer den Posteingang", description: "Synthetic skill", version: 1, revision_id: "skill-rev-test",
+      instructions: "Synthetic instructions", content_hash: "synthetic", updated_at: now,
+      workflow_steps: [{ id: "step", title: "Test step", description: "Synthetic step", tool_names: [] }],
+      allowed_tools: [],
+    }]);
     if (p === "/api/v1/audio/capabilities") return json(200, { stt: { status: "disabled", formats: [] }, tts: { status: "disabled", formats: [] } });
     if (p === "/api/v1/calendar/sources") {
       return json(200, [{
@@ -417,6 +450,7 @@ function createSyntheticApiHandler() {
 }
 
 async function run() {
+  const { chromium } = require("playwright");
   assert.ok(fs.existsSync(path.join(OUTPUT_DIR, "server/index.mjs")), "apps/web/.output missing; run bunx nx run web:build first");
 
   const assetsDir = path.join(OUTPUT_DIR, "public/assets");
@@ -449,6 +483,9 @@ async function run() {
   const webPort = await freePort();
   const proxyPort = await freePort();
   let version = "v1";
+  // Only Case 6 tags /service-worker.js with a diagnostic version handler; Cases 1-5 and 7 serve
+  // Nitro's unmodified built response verbatim so headers and content are checked as built.
+  let swTag = null;
   let v2WorkerRequests = 0;
 
   const nitro = startNitro(path.join(OUTPUT_DIR, "server/index.mjs"), webPort);
@@ -457,37 +494,49 @@ async function run() {
   const proxy = http.createServer((req, res) => {
     if (req.url === "/api" || req.url.startsWith("/api/")) return apiHandler(req, res);
 
-    if (version === "v2" && req.url === "/service-worker.js") {
-      v2WorkerRequests++;
-      const body = v1SwText + "\n/* matrix-v2 */\nself.addEventListener(\"message\", e => { if (e.data === \"matrix-version\" && e.ports[0]) e.ports[0].postMessage(\"v2\"); });\n";
-      res.writeHead(200, {
-        "Content-Type": "text/javascript; charset=utf-8",
-        "Cache-Control": "no-cache",
-        "Content-Length": Buffer.byteLength(body),
-      });
-      res.end(body);
-      return;
-    }
+    const reqVersion = version;
+    const reqSwTag = req.url === "/service-worker.js" ? swTag : null;
+    if (reqSwTag === "v2") v2WorkerRequests++;
+
     const assetName = req.url.startsWith("/assets/") ? req.url.slice("/assets/".length) : null;
-    if (version === "v2" && assetName && v2Names.has(assetName)) {
+    if (reqVersion === "v2" && assetName && v2Names.has(assetName)) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("stale v1 chunk gone in v2");
       return;
     }
 
     let upstreamPath = req.url;
-    if (version === "v2" && assetName && v1Names.has(assetName)) {
+    if (reqVersion === "v2" && assetName && v1Names.has(assetName)) {
       upstreamPath = `/assets/${v1Names.get(assetName)}`;
     }
 
     const fwdHeaders = { ...req.headers };
-    if (version === "v2") delete fwdHeaders["accept-encoding"];
+    if (reqVersion === "v2" || reqSwTag !== null) {
+      delete fwdHeaders["accept-encoding"];
+      delete fwdHeaders["if-none-match"];
+      delete fwdHeaders["if-modified-since"];
+    }
 
     const upstream = http.request(
       { host: "127.0.0.1", port: webPort, method: req.method, path: upstreamPath, headers: fwdHeaders },
       incoming => {
         const ct = incoming.headers["content-type"] || "";
-        if (version === "v2" && (ct.includes("text/html") || ct.includes("javascript"))) {
+        if (reqSwTag !== null) {
+          const chunks = [];
+          incoming.on("data", c => chunks.push(c));
+          incoming.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8") +
+              `\n/* matrix-${reqSwTag} */\nself.addEventListener("message", e => { if (e.data === "matrix-version" && e.ports[0]) e.ports[0].postMessage("${reqSwTag}"); });\n`;
+            const headers = { ...incoming.headers, "content-length": String(Buffer.byteLength(text)) };
+            delete headers["content-encoding"];
+            delete headers["etag"];
+            delete headers["last-modified"];
+            res.writeHead(incoming.statusCode, headers);
+            res.end(text);
+          });
+          return;
+        }
+        if (reqVersion === "v2" && (ct.includes("text/html") || ct.includes("javascript"))) {
           const chunks = [];
           incoming.on("data", c => chunks.push(c));
           incoming.on("end", () => {
@@ -521,6 +570,7 @@ async function run() {
     assert.equal(swHeadRes.status, 200);
     assert.ok((swHeadRes.headers.get("content-type") || "").includes("javascript"));
     assert.equal(swHeadRes.headers.get("cache-control"), "no-cache");
+    assert.equal(await swHeadRes.text(), v1SwText, "case 1 must check Nitro's unmodified built service worker");
 
     const manifestRes = await fetch(`${origin}/manifest.webmanifest`);
     assert.equal(manifestRes.status, 200);
@@ -557,6 +607,57 @@ async function run() {
     page.setDefaultTimeout(10000);
     await page.goto(`${origin}/`, { waitUntil: "networkidle" });
 
+    // A real layout at the narrowest phone width catches selectors that no longer match the chips.
+    await page.setViewportSize({ width: 320, height: 844 });
+    const composer = page.locator(".le-composer textarea");
+    await composer.fill("/test_skill");
+    await page.getByRole("option", { name: /Synthetisches Morgen-Briefing/ }).click();
+    const actions = page.locator(".le-composer-active-actions");
+    const short = actions.locator(".le-steps-short");
+    const full = actions.locator(".le-steps-full");
+    await short.waitFor({ state: "visible" });
+    assert.equal(await short.innerText(), "1");
+    assert.equal(await full.isVisible(), false, "full steps label is hidden at 320 px");
+    const chips = actions.locator("button.le-chip");
+    assert.equal(await chips.count(), 2);
+    const first = await chips.nth(0).boundingBox();
+    const second = await chips.nth(1).boundingBox();
+    assert.ok(first && second && Math.abs(first.y - second.y) < 1 && first.x + first.width <= second.x + 1,
+      "duration and steps chips share a row at 320 px");
+
+    // Rendered proof for #282: at 640 px and wider the banner uses its single-row grid, restores
+    // the full steps label, and keeps both chips on one row beside the tag and close button.
+    // Wait for the tablet sidebar to mount after the 640 px breakpoint change and capture all four
+    // boxes in one frame so the resize re-render cannot land between separate boundingBox() calls.
+    await page.setViewportSize({ width: 640, height: 844 });
+    await Promise.all([
+      full.waitFor({ state: "visible" }),
+      page.locator(".le-app > .le-side").waitFor({ state: "visible" }),
+    ]);
+    assert.equal(await short.isVisible(), false, "compact steps label is hidden at 640 px");
+    const { tagWide, firstWide, secondWide, closeWide } = await page.evaluate(() => {
+      const box = el => {
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      };
+      const rowChips = document.querySelectorAll(".le-composer-active-actions button.le-chip");
+      return {
+        tagWide: box(document.querySelector(".le-composer-active-row > .le-tag")),
+        firstWide: box(rowChips[0]),
+        secondWide: box(rowChips[1]),
+        closeWide: box(document.querySelector(".le-composer-active-close")),
+      };
+    });
+    assert.ok(firstWide && secondWide && Math.abs(firstWide.y - secondWide.y) < 1 && firstWide.x + firstWide.width <= secondWide.x + 1,
+      "duration and steps chips share a row at 640 px");
+    assert.ok(tagWide && closeWide && tagWide.x + tagWide.width <= firstWide.x + 1 && secondWide.x + secondWide.width <= closeWide.x + 1,
+      "tag, chips and close button share the desktop row at 640 px");
+
+    await page.reload({ waitUntil: "networkidle" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    pass("Composer skill chips fit on one row at 320 px and 640 px");
+
     const cdp = await context.newCDPSession(page);
     const cdpManifest = await cdp.send("Page.getAppManifest");
     assert.deepEqual(cdpManifest.errors, []);
@@ -577,6 +678,9 @@ async function run() {
     assert.equal(swReg.updateViaCache, "none");
     assert.equal(swReg.scriptURL, `${origin}/service-worker.js`);
     assert.equal(swReg.controller, true);
+    // Negative check (#286): the unmodified built worker has no matrix-version handler, so the
+    // diagnostic probe must report it as "unknown", never mislabel a non-responding worker as "v1".
+    assert.deepEqual(await describeTabWorkers(page, 150), { installing: null, waiting: null, active: "activated/unknown" });
     pass("2 SW registration, scope & immediate claim");
 
     // 3. Home-screen start, theme before paint & locale
@@ -713,6 +817,9 @@ async function run() {
       await rowAction("Archivieren");
       const recent = page.getByRole("button", { name: "Letzte Aktionen (2)" });
       await recent.waitFor();
+      // The toast rises in with a scale (`le-rise`), which makes its box a little smaller while it
+      // runs: measure only after every animation on it has ended.
+      await page.evaluate(() => Promise.all(document.querySelector(".le-inbox-toast").getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => undefined))));
       const recentHit = await recent.boundingBox();
       assert.ok(recentHit && recentHit.width >= 44 - 0.01 && recentHit.height >= 44 - 0.01, `recent-actions hit area ${recentHit ? `${recentHit.width} x ${recentHit.height}` : "missing"} (${theme})`);
       assert.equal(await takesTaps('.le-inbox-toast .le-link[aria-haspopup="menu"]'), true, `recent-actions takes taps over its full height (${theme})`);
@@ -731,180 +838,178 @@ async function run() {
     pass("5b Notice links: label on the text line, 44 px hit area taking taps, menu clear of it, light and dark");
 
     // 6. Update v1 -> v2 across multiple open tabs (SW skipWaiting + no reload during typing/requests + stale chunk recovery)
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${origin}/`, { waitUntil: "networkidle" });
-    const draftText = "Unvollendeter Entwurf waehrend SW-Update";
-    await page.locator(".le-composer textarea").fill(draftText);
-
-    const secondTab = await context.newPage();
-    secondTab.setDefaultTimeout(10000);
-    await secondTab.goto(`${origin}/mail`, { waitUntil: "networkidle" });
-    await secondTab.getByRole("button", { name: "Suchen" }).click();
-    await secondTab.locator(".le-inbox-search input").fill("Synthetik");
-    await secondTab.waitForURL(url => url.searchParams.get("q") === "Synthetik");
-
-    let tab1Loads = 0;
-    let tab2Loads = 0;
-    page.on("load", () => { tab1Loads++; });
-    secondTab.on("load", () => { tab2Loads++; });
-
-    // Each tab listens from before the update, so controllerchange cannot fire unobserved. The
-    // bounded wait for it starts only once the browser has requested the v2 worker.
-    // The first worker that starts installing is the v2 candidate. If it turns redundant before the
-    // controller changes, its install failed, and the update check fails with it (#236).
-    const armTab = (tab, token) => tab.evaluate(async aliveToken => {
-      window.__stayAliveToken = aliveToken;
-      let changed = false;
-      window.__swChanged = new Promise(resolve => {
-        navigator.serviceWorker.addEventListener("controllerchange", () => { changed = true; resolve(true); }, { once: true });
-      });
-      window.__swCandidate = null;
-      const reg = await navigator.serviceWorker.getRegistration();
-      window.__swCandidateRedundant = new Promise(resolve => {
-        const watch = worker => {
-          if (!worker || window.__swCandidate) return;
-          window.__swCandidate = worker;
-          const check = () => { if (worker.state === "redundant" && !changed) resolve("redundant"); };
-          worker.addEventListener("statechange", check);
-          check();
-        };
-        if (!reg) return;
-        reg.addEventListener("updatefound", () => watch(reg.installing));
-        watch(reg.installing || reg.waiting);
-      });
-    }, token);
-    await Promise.all([armTab(page, "tab-1-alive"), armTab(secondTab, "tab-2-alive")]);
-
-    // The sync request stays open from before the update until both tabs have the v2 controller,
-    // however long the update takes. The proxy switches to v2 only once the request has arrived, so
-    // no update, not even one Chromium starts on its own, can serve v2 before the request is open.
-    const syncHold = apiHandler.holdSync();
-    // Settles to the status or to the error, never rejects: if a later step fails, the browser closes
-    // under the open fetch, and an unhandled rejection would hide that step's own message.
-    const inFlightSync = page.evaluate(() =>
-      fetch("/api/v1/mail/sync?hold=1", { method: "POST" }).then(r => ({ ok: r.ok, status: r.status }))
-    ).catch(error => ({ error: error.message }));
-    const syncArrived = await Promise.race([syncHold.arrived.then(() => true), sleep(SYNC_ARRIVAL_WAIT_MS, false, { ref: false })]);
-    assert.equal(syncArrived, true, `the in-flight sync request did not reach the API within ${SYNC_ARRIVAL_WAIT_MS} ms`);
-    assert.equal(v2WorkerRequests, 0, "the proxy served the v2 service worker before the sync request was open");
-    version = "v2";
-    // Chromium runs its own update check after navigations. If one is still fetching the v1 worker,
-    // update() joins that job and resolves without requesting v2, so no tab would get a new
-    // controller (#208). Repeat update() until the proxy has served v2 to the browser.
-    const updateDeadline = Date.now() + SW_UPDATE_WAIT_MS;
-    for (let calls = 0; v2WorkerRequests === 0; calls++) {
-      const remaining = updateDeadline - Date.now();
-      assert.ok(remaining > 0, `the browser requested no v2 service worker within ${SW_UPDATE_WAIT_MS} ms (${calls} update() calls)`);
-      // The check's outcome stays on the page: if the timer wins while it is still pending, the
-      // controller wait below still fails on its later rejection.
-      await page.evaluate(ms => navigator.serviceWorker.getRegistration().then(reg => {
-        if (!reg) throw new Error("no service worker registration");
-        window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
-        return Promise.race([
-          window.__swUpdate.then(result => { if (!result.ok) throw new Error(`update() rejected: ${result.message}`); }),
-          new Promise(resolve => setTimeout(resolve, ms)),
-        ]);
-      }), remaining);
-    }
-    // A request counted above can come from an update check that never installs v2 (for example one
-    // that joined an older job). So tab 1 keeps calling update() until a candidate worker starts
-    // installing, and only until then: a candidate that turns redundant before the controller changes
-    // (a failed install) fails the check instead of being retried away (#236). Every wait stays
-    // bounded. On a timeout the message reports each tab's registration workers.
-    const v2RequestsBeforeWait = v2WorkerRequests;
-    const controllerChange = (tab, retryUpdate) => tab.evaluate(async ({ ms, retry }) => {
-      const started = performance.now();
-      let done = false;
-      const changedPromise = window.__swChanged.then(value => { done = true; return value; });
-      // Only an update check that resolves without producing a candidate is retried (#208, #236).
-      // A rejected check fails the case, and no new check starts while one is still pending.
-      let failUpdate;
-      const updateRejected = new Promise(resolve => { failUpdate = resolve; });
-      // Every check, including one still pending from before this wait, is awaited before the next
-      // one starts, and its rejection fails the case.
-      const retryLoop = async () => {
-        while (retry && !done && performance.now() - started < ms) {
-          if (window.__swUpdate) {
-            const result = await window.__swUpdate;
-            if (!result.ok) {
-              if (!done) failUpdate(`update-rejected: ${result.message}`);
-              return;
-            }
-          }
-          if (done || window.__swCandidate) return;
-          const reg = await navigator.serviceWorker.getRegistration();
-          if (reg && !reg.installing && !reg.waiting && !window.__swCandidate) {
-            window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
-          }
-          await new Promise(resolve => setTimeout(resolve, 500));
-        }
-      };
-      retryLoop();
-      const outcome = await Promise.race([
-        changedPromise,
-        window.__swCandidateRedundant,
-        updateRejected,
-        new Promise(resolve => setTimeout(() => resolve(false), ms)),
-      ]);
-      done = true;
-      const changed = outcome === true;
-      const candidateRedundant = outcome === "redundant";
-      const updateFailure = typeof outcome === "string" && outcome.startsWith("update-rejected") ? outcome : null;
-      const describe = async worker => {
-        if (!worker) return null;
-        // Ask the worker itself: only the v2 script answers, so a v1 worker reports "v1" after the
-        // short timeout. Fetching the script URL would return whatever the proxy serves now.
-        const script = await new Promise(resolve => {
-          const channel = new MessageChannel();
-          channel.port1.onmessage = e => resolve(e.data);
-          setTimeout(() => resolve("v1"), 500);
-          try { worker.postMessage("matrix-version", [channel.port2]); } catch { resolve("unknown"); }
-        });
-        return `${worker.state}/${script}`;
-      };
-      const reg = await navigator.serviceWorker.getRegistration();
-      const workers = reg
-        ? { installing: await describe(reg.installing), waiting: await describe(reg.waiting), active: await describe(reg.active) }
-        : null;
-      return { changed, candidateRedundant, updateFailure, waited: Math.round(performance.now() - started), workers };
-    }, { ms: SW_CONTROLLER_WAIT_MS, retry: retryUpdate });
-    const [tab1Change, tab2Change] = await Promise.all([controllerChange(page, true), controllerChange(secondTab, false)]);
-    const changeDetail = (tab, name) =>
-      (tab.updateFailure
-        ? `${name}: a retried update() check rejected before any controllerchange (${tab.updateFailure}) `
-        : tab.candidateRedundant
-        ? `${name}: the v2 candidate worker became redundant before any controllerchange (failed install) `
-        : `${name} received no controllerchange within ${tab.waited} ms after the browser requested the v2 worker `) +
-      `(registration workers ${JSON.stringify(tab.workers)}, v2 worker requests before the wait ${v2RequestsBeforeWait})`;
-    assert.equal(tab1Change.changed, true, changeDetail(tab1Change, "tab 1"));
-    assert.equal(tab2Change.changed, true, changeDetail(tab2Change, "tab 2"));
-    syncHold.release();
-    const syncResult = await Promise.race([inFlightSync, sleep(SYNC_RESPONSE_WAIT_MS, null, { ref: false })]);
-    assert.deepEqual(syncResult, { ok: true, status: 200 }, `the in-flight sync request did not complete with 200 within ${SYNC_RESPONSE_WAIT_MS} ms after its release`);
-    assert.equal(tab1Loads, 0, "tab 1 must not auto-reload while typing");
-    assert.equal(tab2Loads, 0, "tab 2 must not auto-reload while searching");
-    assert.equal(await page.evaluate(() => window.__stayAliveToken), "tab-1-alive");
-    assert.equal(await secondTab.evaluate(() => window.__stayAliveToken), "tab-2-alive");
-    assert.equal(await page.locator(".le-composer textarea").inputValue(), draftText);
-    assert.equal(await secondTab.locator(".le-inbox-search input").inputValue(), "Synthetik");
-    const regAfterUpdate = await page.evaluate(async () => {
-      const reg = await navigator.serviceWorker.getRegistration();
-      if (reg?.active && reg.active.state !== "activated") {
-        await new Promise(resolve => {
-          const timer = setTimeout(resolve, 2000);
-          reg.active.addEventListener("statechange", () => {
-            if (reg.active?.state === "activated") {
-              clearTimeout(timer);
-              resolve();
-            }
-          });
-        });
-      }
-      return { waiting: reg?.waiting?.state ?? null, active: reg?.active?.state ?? null };
+    // Uses its own browser context with tagged v1/v2 workers so Cases 1-5 and 7 keep the unmodified built SW.
+    swTag = "v1";
+    const swUpdateCtx = await browser.newContext({
+      locale: "de-DE",
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      serviceWorkers: "allow",
     });
-    assert.equal(regAfterUpdate.waiting, null);
-    assert.equal(regAfterUpdate.active, "activated");
-    await secondTab.close();
+    try {
+      const firstTab = await swUpdateCtx.newPage();
+      firstTab.setDefaultTimeout(10000);
+      await firstTab.goto(`${origin}/`, { waitUntil: "networkidle" });
+      await firstTab.evaluate(() => navigator.serviceWorker.ready);
+      assert.deepEqual(await describeTabWorkers(firstTab), { installing: null, waiting: null, active: "activated/v1" });
+      const draftText = "Unvollendeter Entwurf waehrend SW-Update";
+      await firstTab.locator(".le-composer textarea").fill(draftText);
+
+      const secondTab = await swUpdateCtx.newPage();
+      secondTab.setDefaultTimeout(10000);
+      await secondTab.goto(`${origin}/mail`, { waitUntil: "networkidle" });
+      await secondTab.getByRole("button", { name: "Suchen" }).click();
+      await secondTab.locator(".le-inbox-search input").fill("Synthetik");
+      await secondTab.waitForURL(url => url.searchParams.get("q") === "Synthetik");
+
+      let tab1Loads = 0;
+      let tab2Loads = 0;
+      firstTab.on("load", () => { tab1Loads++; });
+      secondTab.on("load", () => { tab2Loads++; });
+
+      // Each tab listens from before the update, so controllerchange cannot fire unobserved. The
+      // bounded wait for it starts only once the browser has requested the v2 worker.
+      // The first worker that starts installing is the v2 candidate. If it turns redundant before the
+      // controller changes, its install failed, and the update check fails with it (#236).
+      const armTab = (tab, token) => tab.evaluate(async aliveToken => {
+        window.__stayAliveToken = aliveToken;
+        let changed = false;
+        window.__swChanged = new Promise(resolve => {
+          navigator.serviceWorker.addEventListener("controllerchange", () => { changed = true; resolve(true); }, { once: true });
+        });
+        window.__swCandidate = null;
+        const reg = await navigator.serviceWorker.getRegistration();
+        window.__swCandidateRedundant = new Promise(resolve => {
+          const watch = worker => {
+            if (!worker || window.__swCandidate) return;
+            window.__swCandidate = worker;
+            const check = () => { if (worker.state === "redundant" && !changed) resolve("redundant"); };
+            worker.addEventListener("statechange", check);
+            check();
+          };
+          if (!reg) return;
+          reg.addEventListener("updatefound", () => watch(reg.installing));
+          watch(reg.installing || reg.waiting);
+        });
+      }, token);
+      await Promise.all([armTab(firstTab, "tab-1-alive"), armTab(secondTab, "tab-2-alive")]);
+
+      // The sync request stays open from before the update until both tabs have the v2 controller,
+      // however long the update takes. The proxy switches to v2 only once the request has arrived, so
+      // no update, not even one Chromium starts on its own, can serve v2 before the request is open.
+      const syncHold = apiHandler.holdSync();
+      // Settles to the status or to the error, never rejects: if a later step fails, the browser closes
+      // under the open fetch, and an unhandled rejection would hide that step's own message.
+      const inFlightSync = firstTab.evaluate(() =>
+        fetch("/api/v1/mail/sync?hold=1", { method: "POST" }).then(r => ({ ok: r.ok, status: r.status }))
+      ).catch(error => ({ error: error.message }));
+      const syncArrived = await Promise.race([syncHold.arrived.then(() => true), sleep(SYNC_ARRIVAL_WAIT_MS, false, { ref: false })]);
+      assert.equal(syncArrived, true, `the in-flight sync request did not reach the API within ${SYNC_ARRIVAL_WAIT_MS} ms`);
+      assert.equal(v2WorkerRequests, 0, "the proxy served the v2 service worker before the sync request was open");
+      version = "v2";
+      swTag = "v2";
+      // Chromium runs its own update check after navigations. If one is still fetching the v1 worker,
+      // update() joins that job and resolves without requesting v2, so no tab would get a new
+      // controller (#208). Repeat update() until the proxy has served v2 to the browser.
+      const updateDeadline = Date.now() + SW_UPDATE_WAIT_MS;
+      for (let calls = 0; v2WorkerRequests === 0; calls++) {
+        const remaining = updateDeadline - Date.now();
+        assert.ok(remaining > 0, `the browser requested no v2 service worker within ${SW_UPDATE_WAIT_MS} ms (${calls} update() calls)`);
+        // The check's outcome stays on the page: if the timer wins while it is still pending, the
+        // controller wait below still fails on its later rejection.
+        await firstTab.evaluate(ms => navigator.serviceWorker.getRegistration().then(reg => {
+          if (!reg) throw new Error("no service worker registration");
+          window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
+          return Promise.race([
+            window.__swUpdate.then(result => { if (!result.ok) throw new Error(`update() rejected: ${result.message}`); }),
+            new Promise(resolve => setTimeout(resolve, ms)),
+          ]);
+        }), remaining);
+      }
+      // A request counted above can come from an update check that never installs v2 (for example one
+      // that joined an older job). So tab 1 keeps calling update() until a candidate worker starts
+      // installing, and only until then: a candidate that turns redundant before the controller changes
+      // (a failed install) fails the check instead of being retried away (#236). Every wait stays
+      // bounded. On a timeout the message reports each tab's registration workers.
+      const controllerChange = (tab, retryUpdate) => tab.evaluate(async ({ ms, retry }) => {
+        const started = performance.now();
+        let done = false;
+        const changedPromise = window.__swChanged.then(value => { done = true; return value; });
+        // Only an update check that resolves without producing a candidate is retried (#208, #236).
+        // A rejected check fails the case, and no new check starts while one is still pending.
+        let failUpdate;
+        const updateRejected = new Promise(resolve => { failUpdate = resolve; });
+        // Every check, including one still pending from before this wait, is awaited before the next
+        // one starts, and its rejection fails the case.
+        const retryLoop = async () => {
+          while (retry && !done && performance.now() - started < ms) {
+            if (window.__swUpdate) {
+              const result = await window.__swUpdate;
+              if (!result.ok) {
+                if (!done) failUpdate(`update-rejected: ${result.message}`);
+                return;
+              }
+            }
+            if (done || window.__swCandidate) return;
+            const reg = await navigator.serviceWorker.getRegistration();
+            if (reg && !reg.installing && !reg.waiting && !window.__swCandidate) {
+              window.__swUpdate = reg.update().then(() => ({ ok: true }), error => ({ ok: false, message: error?.message ?? String(error) }));
+            }
+            await new Promise(resolve => setTimeout(resolve, 500));
+          }
+        };
+        retryLoop();
+        const outcome = await Promise.race([
+          changedPromise,
+          window.__swCandidateRedundant,
+          updateRejected,
+          new Promise(resolve => setTimeout(() => resolve(false), ms)),
+        ]);
+        done = true;
+        const changed = outcome === true;
+        const candidateRedundant = outcome === "redundant";
+        const updateFailure = typeof outcome === "string" && outcome.startsWith("update-rejected") ? outcome : null;
+        return { changed, candidateRedundant, updateFailure, waited: Math.round(performance.now() - started) };
+      }, { ms: SW_CONTROLLER_WAIT_MS, retry: retryUpdate });
+      const [tab1Change, tab2Change] = await Promise.all([controllerChange(firstTab, true), controllerChange(secondTab, false)]);
+      const v2RequestsAtWaitEnd = v2WorkerRequests;
+      if (!tab1Change.changed || !tab2Change.changed) {
+        // Diagnostics must not prevent the original failure from being reported.
+        const [workers1, workers2] = await Promise.all([describeTabWorkers(firstTab), describeTabWorkers(secondTab)]);
+        assert.fail(formatControllerChangeFailure(tab1Change, workers1, tab2Change, workers2, v2RequestsAtWaitEnd));
+      }
+      syncHold.release();
+      const syncResult = await Promise.race([inFlightSync, sleep(SYNC_RESPONSE_WAIT_MS, null, { ref: false })]);
+      assert.deepEqual(syncResult, { ok: true, status: 200 }, `the in-flight sync request did not complete with 200 within ${SYNC_RESPONSE_WAIT_MS} ms after its release`);
+      assert.equal(tab1Loads, 0, "tab 1 must not auto-reload while typing");
+      assert.equal(tab2Loads, 0, "tab 2 must not auto-reload while searching");
+      assert.equal(await firstTab.evaluate(() => window.__stayAliveToken), "tab-1-alive");
+      assert.equal(await secondTab.evaluate(() => window.__stayAliveToken), "tab-2-alive");
+      assert.equal(await firstTab.locator(".le-composer textarea").inputValue(), draftText);
+      assert.equal(await secondTab.locator(".le-inbox-search input").inputValue(), "Synthetik");
+      const regAfterUpdate = await firstTab.evaluate(async () => {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg?.active && reg.active.state !== "activated") {
+          await new Promise(resolve => {
+            const timer = setTimeout(resolve, 2000);
+            reg.active.addEventListener("statechange", () => {
+              if (reg.active?.state === "activated") {
+                clearTimeout(timer);
+                resolve();
+              }
+            });
+          });
+        }
+        return { waiting: reg?.waiting?.state ?? null, active: reg?.active?.state ?? null };
+      });
+      assert.equal(regAfterUpdate.waiting, null);
+      assert.equal(regAfterUpdate.active, "activated");
+      assert.deepEqual(await describeTabWorkers(firstTab), { installing: null, waiting: null, active: "activated/v2" });
+    } finally {
+      swTag = null;
+      await swUpdateCtx.close();
+    }
 
     version = "v1";
     const ctxUpdate = await browser.newContext({ locale: "de-DE", viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, serviceWorkers: "allow" });
@@ -995,7 +1100,11 @@ async function run() {
   }
 }
 
-run().then(() => process.exit(0)).catch(err => {
-  console.error(err);
-  process.exit(1);
-});
+module.exports = { describeTabWorkers, formatControllerChangeFailure };
+
+if (require.main === module) {
+  run().then(() => process.exit(0)).catch(err => {
+    console.error(err);
+    process.exit(1);
+  });
+}

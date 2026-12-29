@@ -11,10 +11,12 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as AudioDeviceTestRouteImport } from './routes/audio-device-test'
+import { Route as McpConsentRouteImport } from './routes/mcp-consent'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppAccountsRouteImport } from './routes/_app/accounts'
 import { Route as AppCalendarRouteImport } from './routes/_app/calendar'
 import { Route as AppMailRouteImport } from './routes/_app/mail'
+import { Route as AppNotificationsRouteImport } from './routes/_app/notifications'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppTasksRouteImport } from './routes/_app/tasks'
 import { Route as AppCalendarIndexRouteImport } from './routes/_app/calendar/index'
@@ -35,15 +37,20 @@ import { Route as AppSettingsLanguageIndexRouteImport } from './routes/_app/sett
 import { Route as AppSettingsMcpIndexRouteImport } from './routes/_app/settings/mcp/index'
 import { Route as AppSettingsModelsIndexRouteImport } from './routes/_app/settings/models/index'
 import { Route as AppSettingsNotesIndexRouteImport } from './routes/_app/settings/notes/index'
+import { Route as AppSettingsNotificationsIndexRouteImport } from './routes/_app/settings/notifications/index'
 import { Route as AppSettingsPreferencesIndexRouteImport } from './routes/_app/settings/preferences/index'
 import { Route as AppSettingsPreferencesPreferenceIdRouteImport } from './routes/_app/settings/preferences/$preferenceId'
 import { Route as AppSettingsPreferencesNewRouteImport } from './routes/_app/settings/preferences/new'
 import { Route as AppSettingsPromptsIndexRouteImport } from './routes/_app/settings/prompts/index'
 import { Route as AppSettingsPromptsPromptIdRouteImport } from './routes/_app/settings/prompts/$promptId'
 import { Route as AppSettingsPromptsNewRouteImport } from './routes/_app/settings/prompts/new'
+import { Route as AppSettingsRoutinesIndexRouteImport } from './routes/_app/settings/routines/index'
+import { Route as AppSettingsRoutinesRoutineIdRouteImport } from './routes/_app/settings/routines/$routineId'
+import { Route as AppSettingsRoutinesNewRouteImport } from './routes/_app/settings/routines/new'
 import { Route as AppSettingsRulesIndexRouteImport } from './routes/_app/settings/rules/index'
 import { Route as AppSettingsRulesRuleIdRouteImport } from './routes/_app/settings/rules/$ruleId'
 import { Route as AppSettingsRulesNewRouteImport } from './routes/_app/settings/rules/new'
+import { Route as AppSettingsSetupIndexRouteImport } from './routes/_app/settings/setup/index'
 import { Route as AppSettingsSkillsIndexRouteImport } from './routes/_app/settings/skills/index'
 import { Route as AppSettingsTasksIndexRouteImport } from './routes/_app/settings/tasks/index'
 
@@ -54,6 +61,11 @@ const AppRoute = AppRouteImport.update({
 const AudioDeviceTestRoute = AudioDeviceTestRouteImport.update({
   id: '/audio-device-test',
   path: '/audio-device-test',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const McpConsentRoute = McpConsentRouteImport.update({
+  id: '/mcp-consent',
+  path: '/mcp-consent',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AppIndexRoute = AppIndexRouteImport.update({
@@ -74,6 +86,11 @@ const AppCalendarRoute = AppCalendarRouteImport.update({
 const AppMailRoute = AppMailRouteImport.update({
   id: '/mail',
   path: '/mail',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppNotificationsRoute = AppNotificationsRouteImport.update({
+  id: '/notifications',
+  path: '/notifications',
   getParentRoute: () => AppRoute,
 } as any)
 const AppSettingsRoute = AppSettingsRouteImport.update({
@@ -179,6 +196,12 @@ const AppSettingsNotesIndexRoute = AppSettingsNotesIndexRouteImport.update({
   path: '/notes/',
   getParentRoute: () => AppSettingsRoute,
 } as any)
+const AppSettingsNotificationsIndexRoute =
+  AppSettingsNotificationsIndexRouteImport.update({
+    id: '/notifications/',
+    path: '/notifications/',
+    getParentRoute: () => AppSettingsRoute,
+  } as any)
 const AppSettingsPreferencesIndexRoute =
   AppSettingsPreferencesIndexRouteImport.update({
     id: '/preferences/',
@@ -213,6 +236,23 @@ const AppSettingsPromptsNewRoute = AppSettingsPromptsNewRouteImport.update({
   path: '/prompts/new',
   getParentRoute: () => AppSettingsRoute,
 } as any)
+const AppSettingsRoutinesIndexRoute =
+  AppSettingsRoutinesIndexRouteImport.update({
+    id: '/routines/',
+    path: '/routines/',
+    getParentRoute: () => AppSettingsRoute,
+  } as any)
+const AppSettingsRoutinesRoutineIdRoute =
+  AppSettingsRoutinesRoutineIdRouteImport.update({
+    id: '/routines/$routineId',
+    path: '/routines/$routineId',
+    getParentRoute: () => AppSettingsRoute,
+  } as any)
+const AppSettingsRoutinesNewRoute = AppSettingsRoutinesNewRouteImport.update({
+  id: '/routines/new',
+  path: '/routines/new',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 const AppSettingsRulesIndexRoute = AppSettingsRulesIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -228,6 +268,11 @@ const AppSettingsRulesNewRoute = AppSettingsRulesNewRouteImport.update({
   path: '/new',
   getParentRoute: () => AppSettingsRulesRouteRoute,
 } as any)
+const AppSettingsSetupIndexRoute = AppSettingsSetupIndexRouteImport.update({
+  id: '/setup/',
+  path: '/setup/',
+  getParentRoute: () => AppSettingsRoute,
+} as any)
 const AppSettingsSkillsIndexRoute = AppSettingsSkillsIndexRouteImport.update({
   id: '/skills/',
   path: '/skills/',
@@ -242,9 +287,11 @@ const AppSettingsTasksIndexRoute = AppSettingsTasksIndexRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/audio-device-test': typeof AudioDeviceTestRoute
+  '/mcp-consent': typeof McpConsentRoute
   '/accounts': typeof AppAccountsRoute
   '/calendar': typeof AppCalendarRouteWithChildren
   '/mail': typeof AppMailRouteWithChildren
+  '/notifications': typeof AppNotificationsRoute
   '/settings': typeof AppSettingsRouteWithChildren
   '/tasks': typeof AppTasksRouteWithChildren
   '/settings/rules': typeof AppSettingsRulesRouteRouteWithChildren
@@ -259,6 +306,8 @@ export interface FileRoutesByFullPath {
   '/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/settings/routines/$routineId': typeof AppSettingsRoutinesRoutineIdRoute
+  '/settings/routines/new': typeof AppSettingsRoutinesNewRoute
   '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access/': typeof AppSettingsAccessIndexRoute
@@ -271,15 +320,20 @@ export interface FileRoutesByFullPath {
   '/settings/mcp/': typeof AppSettingsMcpIndexRoute
   '/settings/models/': typeof AppSettingsModelsIndexRoute
   '/settings/notes/': typeof AppSettingsNotesIndexRoute
+  '/settings/notifications/': typeof AppSettingsNotificationsIndexRoute
   '/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts/': typeof AppSettingsPromptsIndexRoute
+  '/settings/routines/': typeof AppSettingsRoutinesIndexRoute
   '/settings/rules/': typeof AppSettingsRulesIndexRoute
+  '/settings/setup/': typeof AppSettingsSetupIndexRoute
   '/settings/skills/': typeof AppSettingsSkillsIndexRoute
   '/settings/tasks/': typeof AppSettingsTasksIndexRoute
 }
 export interface FileRoutesByTo {
   '/audio-device-test': typeof AudioDeviceTestRoute
+  '/mcp-consent': typeof McpConsentRoute
   '/accounts': typeof AppAccountsRoute
+  '/notifications': typeof AppNotificationsRoute
   '/tasks': typeof AppTasksRouteWithChildren
   '/': typeof AppIndexRoute
   '/calendar/$occurrenceId': typeof AppCalendarOccurrenceIdRoute
@@ -293,6 +347,8 @@ export interface FileRoutesByTo {
   '/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/settings/routines/$routineId': typeof AppSettingsRoutinesRoutineIdRoute
+  '/settings/routines/new': typeof AppSettingsRoutinesNewRoute
   '/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/settings/access': typeof AppSettingsAccessIndexRoute
@@ -305,9 +361,12 @@ export interface FileRoutesByTo {
   '/settings/mcp': typeof AppSettingsMcpIndexRoute
   '/settings/models': typeof AppSettingsModelsIndexRoute
   '/settings/notes': typeof AppSettingsNotesIndexRoute
+  '/settings/notifications': typeof AppSettingsNotificationsIndexRoute
   '/settings/preferences': typeof AppSettingsPreferencesIndexRoute
   '/settings/prompts': typeof AppSettingsPromptsIndexRoute
+  '/settings/routines': typeof AppSettingsRoutinesIndexRoute
   '/settings/rules': typeof AppSettingsRulesIndexRoute
+  '/settings/setup': typeof AppSettingsSetupIndexRoute
   '/settings/skills': typeof AppSettingsSkillsIndexRoute
   '/settings/tasks': typeof AppSettingsTasksIndexRoute
 }
@@ -315,9 +374,11 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_app': typeof AppRouteWithChildren
   '/audio-device-test': typeof AudioDeviceTestRoute
+  '/mcp-consent': typeof McpConsentRoute
   '/_app/accounts': typeof AppAccountsRoute
   '/_app/calendar': typeof AppCalendarRouteWithChildren
   '/_app/mail': typeof AppMailRouteWithChildren
+  '/_app/notifications': typeof AppNotificationsRoute
   '/_app/settings': typeof AppSettingsRouteWithChildren
   '/_app/tasks': typeof AppTasksRouteWithChildren
   '/_app/': typeof AppIndexRoute
@@ -333,6 +394,8 @@ export interface FileRoutesById {
   '/_app/settings/preferences/new': typeof AppSettingsPreferencesNewRoute
   '/_app/settings/prompts/$promptId': typeof AppSettingsPromptsPromptIdRoute
   '/_app/settings/prompts/new': typeof AppSettingsPromptsNewRoute
+  '/_app/settings/routines/$routineId': typeof AppSettingsRoutinesRoutineIdRoute
+  '/_app/settings/routines/new': typeof AppSettingsRoutinesNewRoute
   '/_app/settings/rules/$ruleId': typeof AppSettingsRulesRuleIdRoute
   '/_app/settings/rules/new': typeof AppSettingsRulesNewRoute
   '/_app/settings/access/': typeof AppSettingsAccessIndexRoute
@@ -345,9 +408,12 @@ export interface FileRoutesById {
   '/_app/settings/mcp/': typeof AppSettingsMcpIndexRoute
   '/_app/settings/models/': typeof AppSettingsModelsIndexRoute
   '/_app/settings/notes/': typeof AppSettingsNotesIndexRoute
+  '/_app/settings/notifications/': typeof AppSettingsNotificationsIndexRoute
   '/_app/settings/preferences/': typeof AppSettingsPreferencesIndexRoute
   '/_app/settings/prompts/': typeof AppSettingsPromptsIndexRoute
+  '/_app/settings/routines/': typeof AppSettingsRoutinesIndexRoute
   '/_app/settings/rules/': typeof AppSettingsRulesIndexRoute
+  '/_app/settings/setup/': typeof AppSettingsSetupIndexRoute
   '/_app/settings/skills/': typeof AppSettingsSkillsIndexRoute
   '/_app/settings/tasks/': typeof AppSettingsTasksIndexRoute
 }
@@ -356,9 +422,11 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/audio-device-test'
+    | '/mcp-consent'
     | '/accounts'
     | '/calendar'
     | '/mail'
+    | '/notifications'
     | '/settings'
     | '/tasks'
     | '/settings/rules'
@@ -373,6 +441,8 @@ export interface FileRouteTypes {
     | '/settings/preferences/new'
     | '/settings/prompts/$promptId'
     | '/settings/prompts/new'
+    | '/settings/routines/$routineId'
+    | '/settings/routines/new'
     | '/settings/rules/$ruleId'
     | '/settings/rules/new'
     | '/settings/access/'
@@ -385,15 +455,20 @@ export interface FileRouteTypes {
     | '/settings/mcp/'
     | '/settings/models/'
     | '/settings/notes/'
+    | '/settings/notifications/'
     | '/settings/preferences/'
     | '/settings/prompts/'
+    | '/settings/routines/'
     | '/settings/rules/'
+    | '/settings/setup/'
     | '/settings/skills/'
     | '/settings/tasks/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/audio-device-test'
+    | '/mcp-consent'
     | '/accounts'
+    | '/notifications'
     | '/tasks'
     | '/'
     | '/calendar/$occurrenceId'
@@ -407,6 +482,8 @@ export interface FileRouteTypes {
     | '/settings/preferences/new'
     | '/settings/prompts/$promptId'
     | '/settings/prompts/new'
+    | '/settings/routines/$routineId'
+    | '/settings/routines/new'
     | '/settings/rules/$ruleId'
     | '/settings/rules/new'
     | '/settings/access'
@@ -419,18 +496,23 @@ export interface FileRouteTypes {
     | '/settings/mcp'
     | '/settings/models'
     | '/settings/notes'
+    | '/settings/notifications'
     | '/settings/preferences'
     | '/settings/prompts'
+    | '/settings/routines'
     | '/settings/rules'
+    | '/settings/setup'
     | '/settings/skills'
     | '/settings/tasks'
   id:
     | '__root__'
     | '/_app'
     | '/audio-device-test'
+    | '/mcp-consent'
     | '/_app/accounts'
     | '/_app/calendar'
     | '/_app/mail'
+    | '/_app/notifications'
     | '/_app/settings'
     | '/_app/tasks'
     | '/_app/'
@@ -446,6 +528,8 @@ export interface FileRouteTypes {
     | '/_app/settings/preferences/new'
     | '/_app/settings/prompts/$promptId'
     | '/_app/settings/prompts/new'
+    | '/_app/settings/routines/$routineId'
+    | '/_app/settings/routines/new'
     | '/_app/settings/rules/$ruleId'
     | '/_app/settings/rules/new'
     | '/_app/settings/access/'
@@ -458,9 +542,12 @@ export interface FileRouteTypes {
     | '/_app/settings/mcp/'
     | '/_app/settings/models/'
     | '/_app/settings/notes/'
+    | '/_app/settings/notifications/'
     | '/_app/settings/preferences/'
     | '/_app/settings/prompts/'
+    | '/_app/settings/routines/'
     | '/_app/settings/rules/'
+    | '/_app/settings/setup/'
     | '/_app/settings/skills/'
     | '/_app/settings/tasks/'
   fileRoutesById: FileRoutesById
@@ -468,6 +555,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   AppRoute: typeof AppRouteWithChildren
   AudioDeviceTestRoute: typeof AudioDeviceTestRoute
+  McpConsentRoute: typeof McpConsentRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -484,6 +572,13 @@ declare module '@tanstack/react-router' {
       path: '/audio-device-test'
       fullPath: '/audio-device-test'
       preLoaderRoute: typeof AudioDeviceTestRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/mcp-consent': {
+      id: '/mcp-consent'
+      path: '/mcp-consent'
+      fullPath: '/mcp-consent'
+      preLoaderRoute: typeof McpConsentRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_app/': {
@@ -512,6 +607,13 @@ declare module '@tanstack/react-router' {
       path: '/mail'
       fullPath: '/mail'
       preLoaderRoute: typeof AppMailRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/notifications': {
+      id: '/_app/notifications'
+      path: '/notifications'
+      fullPath: '/notifications'
+      preLoaderRoute: typeof AppNotificationsRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/settings': {
@@ -654,6 +756,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsNotesIndexRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/notifications/': {
+      id: '/_app/settings/notifications/'
+      path: '/notifications'
+      fullPath: '/settings/notifications/'
+      preLoaderRoute: typeof AppSettingsNotificationsIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/settings/preferences/': {
       id: '/_app/settings/preferences/'
       path: '/preferences'
@@ -696,6 +805,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsPromptsNewRouteImport
       parentRoute: typeof AppSettingsRoute
     }
+    '/_app/settings/routines/': {
+      id: '/_app/settings/routines/'
+      path: '/routines'
+      fullPath: '/settings/routines/'
+      preLoaderRoute: typeof AppSettingsRoutinesIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/routines/$routineId': {
+      id: '/_app/settings/routines/$routineId'
+      path: '/routines/$routineId'
+      fullPath: '/settings/routines/$routineId'
+      preLoaderRoute: typeof AppSettingsRoutinesRoutineIdRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
+    '/_app/settings/routines/new': {
+      id: '/_app/settings/routines/new'
+      path: '/routines/new'
+      fullPath: '/settings/routines/new'
+      preLoaderRoute: typeof AppSettingsRoutinesNewRouteImport
+      parentRoute: typeof AppSettingsRoute
+    }
     '/_app/settings/rules/': {
       id: '/_app/settings/rules/'
       path: '/'
@@ -716,6 +846,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/settings/rules/new'
       preLoaderRoute: typeof AppSettingsRulesNewRouteImport
       parentRoute: typeof AppSettingsRulesRouteRoute
+    }
+    '/_app/settings/setup/': {
+      id: '/_app/settings/setup/'
+      path: '/setup'
+      fullPath: '/settings/setup/'
+      preLoaderRoute: typeof AppSettingsSetupIndexRouteImport
+      parentRoute: typeof AppSettingsRoute
     }
     '/_app/settings/skills/': {
       id: '/_app/settings/skills/'
@@ -785,6 +922,8 @@ interface AppSettingsRouteChildren {
   AppSettingsPreferencesNewRoute: typeof AppSettingsPreferencesNewRoute
   AppSettingsPromptsPromptIdRoute: typeof AppSettingsPromptsPromptIdRoute
   AppSettingsPromptsNewRoute: typeof AppSettingsPromptsNewRoute
+  AppSettingsRoutinesRoutineIdRoute: typeof AppSettingsRoutinesRoutineIdRoute
+  AppSettingsRoutinesNewRoute: typeof AppSettingsRoutinesNewRoute
   AppSettingsAccessIndexRoute: typeof AppSettingsAccessIndexRoute
   AppSettingsAudioIndexRoute: typeof AppSettingsAudioIndexRoute
   AppSettingsCalendarIndexRoute: typeof AppSettingsCalendarIndexRoute
@@ -795,8 +934,11 @@ interface AppSettingsRouteChildren {
   AppSettingsMcpIndexRoute: typeof AppSettingsMcpIndexRoute
   AppSettingsModelsIndexRoute: typeof AppSettingsModelsIndexRoute
   AppSettingsNotesIndexRoute: typeof AppSettingsNotesIndexRoute
+  AppSettingsNotificationsIndexRoute: typeof AppSettingsNotificationsIndexRoute
   AppSettingsPreferencesIndexRoute: typeof AppSettingsPreferencesIndexRoute
   AppSettingsPromptsIndexRoute: typeof AppSettingsPromptsIndexRoute
+  AppSettingsRoutinesIndexRoute: typeof AppSettingsRoutinesIndexRoute
+  AppSettingsSetupIndexRoute: typeof AppSettingsSetupIndexRoute
   AppSettingsSkillsIndexRoute: typeof AppSettingsSkillsIndexRoute
   AppSettingsTasksIndexRoute: typeof AppSettingsTasksIndexRoute
 }
@@ -809,6 +951,8 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsPreferencesNewRoute: AppSettingsPreferencesNewRoute,
   AppSettingsPromptsPromptIdRoute: AppSettingsPromptsPromptIdRoute,
   AppSettingsPromptsNewRoute: AppSettingsPromptsNewRoute,
+  AppSettingsRoutinesRoutineIdRoute: AppSettingsRoutinesRoutineIdRoute,
+  AppSettingsRoutinesNewRoute: AppSettingsRoutinesNewRoute,
   AppSettingsAccessIndexRoute: AppSettingsAccessIndexRoute,
   AppSettingsAudioIndexRoute: AppSettingsAudioIndexRoute,
   AppSettingsCalendarIndexRoute: AppSettingsCalendarIndexRoute,
@@ -819,8 +963,11 @@ const AppSettingsRouteChildren: AppSettingsRouteChildren = {
   AppSettingsMcpIndexRoute: AppSettingsMcpIndexRoute,
   AppSettingsModelsIndexRoute: AppSettingsModelsIndexRoute,
   AppSettingsNotesIndexRoute: AppSettingsNotesIndexRoute,
+  AppSettingsNotificationsIndexRoute: AppSettingsNotificationsIndexRoute,
   AppSettingsPreferencesIndexRoute: AppSettingsPreferencesIndexRoute,
   AppSettingsPromptsIndexRoute: AppSettingsPromptsIndexRoute,
+  AppSettingsRoutinesIndexRoute: AppSettingsRoutinesIndexRoute,
+  AppSettingsSetupIndexRoute: AppSettingsSetupIndexRoute,
   AppSettingsSkillsIndexRoute: AppSettingsSkillsIndexRoute,
   AppSettingsTasksIndexRoute: AppSettingsTasksIndexRoute,
 }
@@ -845,6 +992,7 @@ interface AppRouteChildren {
   AppAccountsRoute: typeof AppAccountsRoute
   AppCalendarRoute: typeof AppCalendarRouteWithChildren
   AppMailRoute: typeof AppMailRouteWithChildren
+  AppNotificationsRoute: typeof AppNotificationsRoute
   AppSettingsRoute: typeof AppSettingsRouteWithChildren
   AppTasksRoute: typeof AppTasksRouteWithChildren
   AppIndexRoute: typeof AppIndexRoute
@@ -855,6 +1003,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppAccountsRoute: AppAccountsRoute,
   AppCalendarRoute: AppCalendarRouteWithChildren,
   AppMailRoute: AppMailRouteWithChildren,
+  AppNotificationsRoute: AppNotificationsRoute,
   AppSettingsRoute: AppSettingsRouteWithChildren,
   AppTasksRoute: AppTasksRouteWithChildren,
   AppIndexRoute: AppIndexRoute,
@@ -866,6 +1015,7 @@ const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
 const rootRouteChildren: RootRouteChildren = {
   AppRoute: AppRouteWithChildren,
   AudioDeviceTestRoute: AudioDeviceTestRoute,
+  McpConsentRoute: McpConsentRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

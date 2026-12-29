@@ -1,13 +1,40 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from db.models.mail_account import MailAccount
 from db.models.mail_sync_state import MailSyncState
+from sqlalchemy.exc import DBAPIError
 
 from api.mail import jobs
 from api.mail.sync_types import SyncResult
 from api.lifespan.startup import mail_worker
+
+
+@pytest.mark.parametrize("error,attempts", [
+    (httpx.ReadTimeout("Temporary"), 3),
+    (httpx.HTTPStatusError("Rate limited", request=None, response=httpx.Response(429)), 3),
+    (DBAPIError(None, None, Exception(), connection_invalidated=True), 3),
+    (httpx.HTTPStatusError("Forbidden", request=None, response=httpx.Response(403)), 1),
+    (PermissionError("Access denied"), 1),
+    (ValueError("Invalid lookup"), 1),
+])
+async def test_folder_cleanup_retries_only_temporary_errors(fake_store, monkeypatch, caplog, error, attempts):
+    recover = AsyncMock(side_effect=error)
+    monkeypatch.setattr(jobs.provider_destinations, "reconcile_folder_delete", recover)
+    kind = jobs.provider_destinations.FOLDER_DELETE_CLEANUP
+    job = await fake_store.enqueue(kind, {"account_id": "account", "folder_ids": ["folder"]}, dedupe_key=kind)
+
+    for attempt in range(1, attempts + 1):
+        assert await jobs.run_once(job.run_after)
+        assert job.attempts == attempt
+        assert job.last_error == "folder_delete_cleanup_failed"
+        assert job.status == ("queued" if attempt < attempts else "failed")
+    assert not await jobs.run_once(job.run_after + timedelta(days=1))
+    assert recover.await_count == attempts
+    assert f"Folder delete cleanup failed ({type(error).__name__})" in caplog.messages
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +43,14 @@ def fake_filing_cleanup(monkeypatch):
     async def cleanup(now):
         pass
     monkeypatch.setattr(mail_filing_usage, 'cleanup', cleanup)
+    from db.accessors import mail_sync_state, notification
+    async def cleanup_notifications(now, **_):
+        pass
+    monkeypatch.setattr(notification, 'cleanup', cleanup_notifications)
+    # The worker's expiry check and cleanup read the sign-in episodes; tests without a store have none.
+    async def no_episodes(**_):
+        return {}
+    monkeypatch.setattr(mail_sync_state, 'sign_in_epochs', no_episodes)
 
 
 def account(store, name):
@@ -46,6 +81,65 @@ async def test_worker_periodically_cleans_filing_history(monkeypatch):
     monkeypatch.setattr(jobs.mail_env, 'mail_sync_interval_minutes', 0)
     await jobs.worker_loop(stop, clock=lambda: now, wait=wait)
     assert calls == [t0, t0 + timedelta(minutes=60)]
+
+
+@pytest.mark.anyio
+async def test_worker_periodically_removes_old_read_notifications(monkeypatch):
+    from db.accessors import mail_sync_state, notification
+    t0 = datetime.now(timezone.utc)
+    now = t0
+    calls = []
+    stop = asyncio.Event()
+    async def episodes(**_):
+        return {'acct-1': 4}
+    async def cleanup(at, keep_keys):
+        # The current episode of every account keeps its entry: the worker names those keys.
+        assert keep_keys == {'account_auth_expired:acct-1:4'}
+        calls.append(at)
+    async def run_once():
+        return False
+    async def wait(stop, timeout):
+        nonlocal now
+        if now == t0:
+            now = t0 + timedelta(minutes=60)
+        else:
+            stop.set()
+    monkeypatch.setattr(mail_sync_state, 'sign_in_epochs', episodes)
+    monkeypatch.setattr(notification, 'cleanup', cleanup)
+    monkeypatch.setattr(jobs, 'run_once', run_once)
+    monkeypatch.setattr(jobs.mail_env, 'mail_sync_interval_minutes', 0)
+    await jobs.worker_loop(stop, clock=lambda: now, wait=wait)
+    assert calls == [t0, t0 + timedelta(minutes=60)]
+
+
+@pytest.mark.anyio
+async def test_worker_checks_expired_sign_ins_every_minute_without_any_sync(monkeypatch, fake_store):
+    """The periodic check stores what no call site stored: here an expiry no sync reported, with
+    sync polling switched off and a first write that fails."""
+    row = account(fake_store, "expired")
+    fake_store.states[row.id] = MailSyncState(account_id=row.id, status="error", last_error="auth_expired", auth_epoch=2)
+    fake_store.notification_failure = RuntimeError("down")
+    t0 = datetime.now(timezone.utc)
+    now = t0
+    ticks = []
+    stop = asyncio.Event()
+    async def run_once():
+        return False
+    async def wait(stop, timeout):
+        nonlocal now
+        ticks.append(len(fake_store.notifications))
+        fake_store.notification_failure = None
+        if len(ticks) == 4:
+            stop.set()
+        # Half a minute per tick: every second tick is due.
+        now += timedelta(seconds=30)
+    monkeypatch.setattr(jobs, 'run_once', run_once)
+    monkeypatch.setattr(jobs.mail_env, 'mail_sync_interval_minutes', 0)
+    await jobs.worker_loop(stop, clock=lambda: now, wait=wait)
+    # The first write failed, the tick half a minute later was not due, the next one stored it once.
+    assert ticks == [0, 0, 1, 1]
+    assert list(fake_store.notifications) == [f'account_auth_expired:{row.id}:2']
+    assert not fake_store.jobs
 
 
 @pytest.mark.anyio
@@ -141,7 +235,8 @@ async def test_failed_sync_poll_succeeds_on_retry(fake_store, monkeypatch):
     assert job.status == "queued"
     assert await jobs.run_once(job.run_after)
     assert job.status == "done"
-    assert [j.kind for j in fake_store.jobs.values()] == ["sync", "insights"]
+    # The insight job for new mail is stored by the sync itself, in its transaction, not by this job.
+    assert [j.kind for j in fake_store.jobs.values()] == ["sync"]
 
 
 @pytest.mark.anyio

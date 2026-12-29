@@ -32,7 +32,7 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   history = []
   requestBody = {}
   summary = { mail_scope_version: 4, accounts: [{ id: 'a', display_name: 'Privat', email_address: 'ich@example.com', provider: 'gmail', color_index: 0, state: 'ok' } as MailSummaryOut['accounts'][number]], unread_total: 0, newsletter_senders: 0, last_sync_at: null }
-  window.matchMedia = ((query: string) => ({ matches: query !== '(max-width: 639px)', addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: query !== '(max-width: 639px)' && query !== '(pointer: coarse)', addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   globalThis.fetch = ((_url: unknown, init: RequestInit) => { signal = init.signal!; requestBody = JSON.parse(String(init.body)) as Record<string, unknown>; return Promise.resolve(new Response(new ReadableStream({ start(c) { stream = c } }))) }) as typeof fetch
   spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'calendarSettingsGet').mockResolvedValue({ data: { version: 1, default_source_id: null } } as never)
@@ -43,12 +43,14 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   spyOn(sdk, 'chatModelsList').mockImplementation((async () => ({ data: [] })) as never)
   // No owner is bound, so open cards offer no standing approval and look as they always did.
   spyOn(sdk, 'chatApprovalsGet').mockImplementation((async () => ({ data: { kinds: [], revision: 1, changed_at: null, owner_bound: false }, response: { ok: true } })) as never)
+  spyOn(sdk, 'googleTasksGet').mockResolvedValue({ data: { binding_id: 'binding', needs_reconnect: false } } as never)
   spyOn(sdk, 'chatTaskSettingsGet').mockImplementation((async () => ({ data: taskDefault })) as never)
   spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: [{ id: 'c', title: 'Test', model: 'm1', version: 5, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: selection ? [selection] : ['a'], selection }), created_at: '', updated_at: '' }] })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
   function VoiceTrigger() {
     const { send } = useChatSession()
-    return <button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {} } })}>Test voice turn</button>
+    return <><button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', voice_response: true }, { voiceAudio: { push() {}, end: async () => ({ playback: 'complete' as const }), fail() {} } })}>Test voice turn</button>
+      <button onClick={() => void send({ text: 'Hallo', conversation_id: 'c', skill_id: 'skill-rules', skill_revision_id: 'rev-1' })}>Test skill turn</button></>
   }
   const root = createRootRoute({ component: () => <I18nProvider locale={locale}><QueryClientProvider client={client}><ChatSessionProvider>{voiceTrigger && <VoiceTrigger />}<Outlet /></ChatSessionProvider></QueryClientProvider></I18nProvider> })
   const start = createRoute({ getParentRoute: () => root, path: '/', validateSearch: StartRoute.options.validateSearch, component: StartRoute.options.component })
@@ -89,6 +91,22 @@ test('a new conversation sends the saved task default and Google Tasks switch', 
   expect(requestBody).toMatchObject({ account_id: null, task_source: 'unlinked', google_tasks_enabled: true, expected_mail_scope_version: 4 })
   expect(requestBody.task_source_account_id).toBeUndefined()
   expect(requestBody.conversation_id).toBeUndefined()
+})
+
+test.each([null, 'binding'])('the composer leaves Google Tasks off when unavailable (%s)', async binding => {
+  taskDefault = { ...noTasks, google_tasks_enabled: true }
+  setup()
+  spyOn(sdk, 'googleTasksGet').mockResolvedValue({ data: { binding_id: binding, needs_reconnect: !!binding } } as never)
+  await send()
+  expect(requestBody.google_tasks_enabled).toBe(false)
+})
+
+test('a failed Google Tasks status request keeps the saved default on for the first turn', async () => {
+  taskDefault = { ...noTasks, google_tasks_enabled: true }
+  setup()
+  spyOn(sdk, 'googleTasksGet').mockRejectedValue({ detail: { code: 'settings_unavailable' } } as never)
+  await send()
+  expect(requestBody.google_tasks_enabled).toBe(true)
 })
 
 test('a new conversation without a saved default sends no tasks and no Google Tasks', async () => {
@@ -145,6 +163,7 @@ test('negative case: with a mail account in focus a default of personal tasks on
 
 test('a default that cannot be loaded sends no tasks', async () => {
   setup()
+  spyOn(sdk, 'googleTasksGet').mockResolvedValue({ data: { binding_id: 'binding', needs_reconnect: false } } as never)
   spyOn(sdk, 'chatTaskSettingsGet').mockRejectedValue({ detail: { code: 'settings_unavailable' } } as never)
   await send()
   expect(requestBody).toMatchObject({ text: 'Meine Frage', task_source: 'none', google_tasks_enabled: false })
@@ -316,6 +335,23 @@ test('after a reload a saved skill chip stays hidden, since an ended skill looks
   expect(screen.queryByRole('button', { name: 'Skill speichern' })).toBeNull()
 })
 
+for (const [slug, resent] of [['mail_rules', false], ['daily_briefing', true]] as const) {
+  test(`a follow-up suggestion after a ${slug} turn ${resent ? 'repeats' : 'does not repeat'} the skill`, async () => {
+    const { client } = setup('/chat/c', false, null, true)
+    await screen.findByRole('button', { name: 'Senden' })
+    const skill = { id: 'skill-rules', origin: 'builtin', revision_id: 'rev-1', slug, status: 'active', name: 'Skill', description: '', instructions: '', allowed_tools: [], content_hash: '', version: 1 }
+    act(() => { client.setQueryData(skillsQuery().queryKey, [skill] as never) })
+    fireEvent.click(screen.getByRole('button', { name: 'Test skill turn' }))
+    await waitFor(() => expect(requestBody.skill_id).toBe('skill-rules'))
+    await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'suggestions', items: ['Weiter fragen'] }); frame({ event: 'done', conversation_id: 'c', message_id: 'm', stopped: false }) })
+    fireEvent.click(await screen.findByRole('button', { name: 'Weiter fragen' }))
+    await waitFor(() => expect(requestBody.text).toBe('Weiter fragen'))
+    if (resent) expect(requestBody.skill_id).toBe('skill-rules')
+    else expect(requestBody.skill_id).toBeUndefined()
+    expect(requestBody.skill_revision_id).toBe(resent ? 'rev-1' : undefined)
+  })
+}
+
 test('reload restores the saved account for the composer', async () => {
   setup('/chat/c', false, 'a')
   await screen.findByRole('button', { name: 'Senden' })
@@ -462,6 +498,24 @@ test.each(['error', 'stop'] as const)('a card a standing approval carried out ke
   for (const key of ['summary', 'messages', 'message']) expect(invalidate).toHaveBeenCalledWith({ queryKey: [key] })
   fireEvent.click(screen.getByRole('button', { name: 'Rückgängig' }))
   await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['undo-ran'] }, throwOnError: true }))
+})
+
+test('shows skipped unsubscribe senders in history even without a proposal card', async () => {
+  setup('/chat/c')
+  history = [{
+    id: 'm', conversation_id: 'c', role: 'assistant', content: 'Fertig', created_at: '',
+    proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '',
+    extras: { skipped_unsubscribes: [
+      { address: 'news@example.test', reason: 'no_usable_route' },
+      { address: 'other@example.test', reason: 'item_limit' },
+      { reason: 'sender_not_found' },
+      { reason: 'no_usable_route', ...{ sender_id: 'a|unresolved model text' } },
+    ] },
+  }]
+  expect(await screen.findByText(/Kein nutzbarer Weg zum Abbestellen für news@example.test./)).toBeTruthy()
+  expect(screen.getByText('Ein Absender wurde nicht gefunden.')).toBeTruthy()
+  expect(screen.queryByText(/unresolved model text/)).toBeNull()
+  expect(screen.getByText('Die Karte ist voll. Für other@example.test brauchst du eine weitere Karte.')).toBeTruthy()
 })
 
 test('selection survives the live proposal being replaced by history', async () => {
@@ -739,6 +793,132 @@ test('a newly readable calendar requires a fresh chat and keeps the previous tur
   expect(requestBody.account_id).toBe('a')
   expect(requestBody.history).toBeUndefined()
   expect(prior.context.calendar_scope_json).toBe('[]')
+})
+
+// A routine stores its own calendar selection, so its turn may read fewer calendars than the chat can.
+const twoCalendars = ['work', 'home'].map(id => ({ id, name: id, is_active: true, chat_access: 'read_only' }))
+const routineAnswer = (context: object) => ({ ...historyRow('answer', 'assistant', { suggestions: ['Weiter fragen'], mails: ['cited-mail'] }), context }) as ChatMessageOut
+async function showWithCalendars(context: object, readable = twoCalendars) {
+  spyOn(sdk, 'chatMailReferenceGet').mockImplementation((async () => ({ data: { id: 'cited-mail', account_id: 'a', color_index: 0, sender_name: 'Absender', subject: 'Zitierte Mail', internal_date: null, deadline: null, is_flagged: false } })) as never)
+  const rendered = setup('/chat/c')
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: readable } as never)
+  await screen.findByRole('button', { name: 'Senden' })
+  act(() => {
+    rendered.client.setQueryData(['calendar', 'sources'], readable)
+    rendered.client.setQueryData(['history', 'c'], [routineAnswer(context), { ...historyRow('card', 'proposal'), context }])
+  })
+  return rendered
+}
+
+// The server refuses a typed turn in such a conversation: it would read the whole selection.
+test.each([
+  ['reads one of two readable calendars', { ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' }],
+  ['is limited to its stored accounts', { ...currentContext, account_scope_json: '{"selection":null,"account_ids":["a"],"limit":["a"]}', calendar_scope_json: '["work","home"]', routine_run_id: 'run' }],
+])('a routine result that %s keeps its references and cards and offers a new conversation for follow-ups', async (_label, context) => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...historyRow('card', 'proposal'), context, proposal_status: 'done' } })) as never)
+  const { router } = await showWithCalendars(context)
+  // It is no changed grant: the cited mail opens and the pending card can be decided.
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  expect(screen.queryByText(de.chat.referenceUnavailable)).toBeNull()
+  expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
+  expect(screen.queryByText(de.chatAccounts.restart)).toBeNull()
+  // Nothing that would send a typed turn is offered.
+  expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByPlaceholderText('Frag etwas zu deinen Mails …')).toBeNull()
+  expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(true)
+  const archive = de.proposal.confirm.archive(1)
+  await waitFor(() => expect((screen.getByRole('button', { name: archive }) as HTMLButtonElement).disabled).toBe(false))
+  fireEvent.click(screen.getByRole('button', { name: archive }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+  const notice = screen.getByText(de.taskChat.scopeConflict).closest('[role="status"]') as HTMLElement
+  fireEvent.click(within(notice).getByRole('button', { name: 'Neue Unterhaltung' }))
+  await waitFor(() => expect(router.state.location.pathname).toBe('/'))
+})
+
+test('negative case: a routine result that read everything the chat can read is continued like any conversation', async () => {
+  await showWithCalendars({ ...currentContext, calendar_scope_json: '["home","work"]', routine_run_id: 'run' })
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(false)
+  expect(screen.queryByText(de.taskChat.scopeConflict)).toBeNull()
+  expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
+})
+
+// Whether a typed turn is possible depends on the readable calendars. Until they are known, the
+// server might refuse the turn, so nothing that sends one is offered.
+async function showWhileCalendarsLoad(context: object) {
+  spyOn(sdk, 'chatMailReferenceGet').mockImplementation((async () => ({ data: { id: 'cited-mail', account_id: 'a', color_index: 0, sender_name: 'Absender', subject: 'Zitierte Mail', internal_date: null, deadline: null, is_flagged: false } })) as never)
+  const { client } = setup('/chat/c')
+  await screen.findByRole('button', { name: 'Senden' })
+  let fail!: (error: Error) => void
+  const list = spyOn(sdk, 'calendarSourcesList').mockImplementation((() => new Promise((_resolve, reject) => { fail = reject })) as never)
+  history = [routineAnswer(context)]
+  act(() => {
+    client.setQueryData(['history', 'c'], history)
+    void client.resetQueries({ queryKey: ['calendar', 'sources'] })
+  })
+  await waitFor(() => expect(list).toHaveBeenCalled())
+  return { list, fail: () => act(async () => { fail(new Error('synthetic failure')) }) }
+}
+
+test('a routine result offers no typed turn while its calendar scope is loading or could not be loaded', async () => {
+  const { list, fail } = await showWhileCalendarsLoad({ ...currentContext, calendar_scope_json: '["home","work"]', routine_run_id: 'run' })
+  const nothingToSend = () => {
+    expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+    expect(screen.queryByPlaceholderText('Frag etwas zu deinen Mails …')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+    expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(true)
+  }
+  // Loading: the cited mail still opens, and nothing claims the scope changed.
+  expect(await screen.findByText(de.calendar.loading)).toBeTruthy()
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  nothingToSend()
+  expect(screen.queryByText(de.taskChat.scopeConflict)).toBeNull()
+  expect(screen.queryByText(de.calendarSettings.restart)).toBeNull()
+  // Failed: still nothing to send, and the list can be loaded again.
+  await fail()
+  const notice = (await screen.findByText(de.calendar.error)).closest('[role="status"], [role="alert"]') as HTMLElement
+  nothingToSend()
+  list.mockResolvedValue({ data: twoCalendars } as never)
+  fireEvent.click(within(notice).getByRole('button', { name: de.calendar.retry }))
+  // Known and equal to what the chat reads: the conversation is continued like any other.
+  expect(await screen.findByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
+  expect((screen.getByRole('button', { name: de.mail.draftReply }) as HTMLButtonElement).disabled).toBe(false)
+  expect(screen.queryByText(de.calendar.error)).toBeNull()
+})
+
+test('a routine result whose calendar scope turns out narrower stays closed after loading', async () => {
+  const { list, fail } = await showWhileCalendarsLoad({ ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' })
+  await fail()
+  const notice = (await screen.findByText(de.calendar.error)).closest('[role="status"], [role="alert"]') as HTMLElement
+  list.mockResolvedValue({ data: twoCalendars } as never)
+  fireEvent.click(within(notice).getByRole('button', { name: de.calendar.retry }))
+  expect(await screen.findByText(de.taskChat.scopeConflict)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+})
+
+test('negative case: a typed conversation keeps its composer while the calendars load', async () => {
+  await showWhileCalendarsLoad({ ...currentContext, calendar_scope_json: '[]' })
+  expect(await screen.findByText('Zitierte Mail')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Senden' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Weiter fragen' })).toBeTruthy()
+  expect(screen.queryByText(de.calendar.loading)).toBeNull()
+})
+
+test.each([
+  ['a typed turn with fewer calendars than the chat can read', { ...currentContext, calendar_scope_json: '["work"]' }, twoCalendars],
+  ['a routine result whose own calendar is gone', { ...currentContext, calendar_scope_json: '["work"]', routine_run_id: 'run' }, twoCalendars.slice(1)],
+])('negative case: %s is still a changed grant', async (_label, context, readable) => {
+  await showWithCalendars(context, readable)
+  expect(await screen.findByText(de.calendarSettings.restart)).toBeTruthy()
+  expect(await screen.findByText(de.chat.referenceUnavailable)).toBeTruthy()
+  expect(screen.queryByText('Zitierte Mail')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Weiter fragen' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Senden' })).toBeNull()
 })
 
 test('revoked context during an answer offers a fresh conversation', async () => {

@@ -10,6 +10,8 @@ for an unfinished window. Window boundaries overlap by one second.
 import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,24 +25,93 @@ from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
 from api.mail import connectors
-from api.mail.sync_types import HTML_VERSION, Reread, SyncChanges, attachments, body_text, html_body, common, inbox_labels
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
 
 
 logger = logging.getLogger(__name__)
+
+# The page of changes a connector answer is being parsed for. The places where such an answer
+# enters (`_thread_page`, `_indexed_message`) mark it incomplete when they leave
+# out an entry whose ID cannot be used (`_left_out`). Empty for the history import and the body
+# re-read, which only add.
+_page: ContextVar[SyncChanges | None] = ContextVar("connector_sync_page", default=None)
+
+
+@contextmanager
+def _parsing_for(changes: SyncChanges):
+    token = _page.set(changes)
+    try:
+        yield changes
+    finally:
+        _page.reset(token)
+
+
+# The flag of the running poll (`flagging`): whether an answer left an entry out. Unlike the page,
+# it outlives a read that fails or starts over after the entry was seen.
+_poll: ContextVar[PollFlag | None] = ContextVar("connector_sync_poll", default=None)
+
+
+@contextmanager
+def flagging(flag: PollFlag):
+    """Set ``flag`` when a connector answer parsed inside leaves an entry out, also when the read
+    that parsed it fails afterwards, or starts over, and returns no page. Inside another such
+    block, the outer flag is set as well."""
+    outer = _poll.get()
+    token = _poll.set(flag)
+    try:
+        yield flag
+    finally:
+        _poll.reset(token)
+        if flag.incomplete and outer is not None:
+            outer.left_out()
+
+
+def _left_out() -> None:
+    """An entry of the answer being parsed was left out because its ID cannot be used: the page it
+    is parsed for is incomplete (`SyncChanges.incomplete`), and so is the poll."""
+    if (changes := _page.get()) is not None:
+        changes.incomplete = True
+    if (flag := _poll.get()) is not None:
+        flag.left_out()
+    logger.warning("Connector answer: entry skipped, no usable provider ID")
 
 
 async def _thread_page(provider: str, args: dict) -> tuple[list[dict], str]:
     page = await connectors.call_read_tool_json(provider, "search_threads", args)
     threads = page.get("threads") if isinstance(page, dict) else None
-    if not isinstance(threads, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str)
-                                               and row["id"] for row in threads):
+    if not isinstance(threads, list) or (_page.get() is None and not all(
+            isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in threads)):
+        # Outside a live page (the history import) a listing with such an entry is read again.
         raise ValueError("Incomplete connector thread listing")
     token = page.get("nextPageToken")
     if token is None:
         token = ""
     if not isinstance(token, str):
         raise ValueError("Invalid connector page token")
-    return threads, token
+    # A thread without an ID that a request or query can carry (no object, no ID, an empty one, no
+    # text, or text the database refuses) only skips its entry, before the thread is read,
+    # compared or stored.
+    usable = [row for row in threads if isinstance(row, dict) and usable_id(row.get("id"))]
+    # A listed member is checked here as well, before its thread is read in full: that read may
+    # fail or return nothing, and the listing would then pass for complete.
+    # A member that states no ID at all (`_no_member_id`) is skipped without that mark.
+    if len(usable) < len(threads) or not all(_usable_members(row, skip_absent=True) for row in usable):
+        _left_out()
+    return usable, token
+
+
+def _no_member_id(row: object) -> bool:
+    """Whether a thread member is an object that states no message ID (`absent_id`). It is skipped
+    and the poll stays complete; nothing is inferred from it."""
+    return isinstance(row, dict) and absent_id(row.get("id"))
+
+
+def _usable_members(thread: dict, *, skip_absent: bool = False) -> bool:
+    """Whether every member a listing names for a thread has an ID a query can carry.
+    ``skip_absent`` passes over the members that state no ID at all."""
+    rows = thread.get("messages")
+    return not isinstance(rows, list) or all(
+        (skip_absent and _no_member_id(row)) or (isinstance(row, dict) and usable_id(row.get("id"))) for row in rows)
 
 
 async def _search(provider: str, query: str) -> list[dict[str, Any]]:
@@ -91,11 +162,17 @@ async def fetch_changes(
         checkpoint = deepcopy(current)
         checkpoint.cursor = "initial:" + json.dumps([current.cursor, previous_token])
         await before_history(checkpoint)
+    # The historical read may start over after an expired continuation, or fail and be deferred.
+    # An entry it left out before that keeps the poll incomplete either way. The mail it read
+    # before that is dropped with its page.
+    scanned = PollFlag()
     try:
-        history = await _history_page(account, cursor, limit, max_body_chars)
+        with flagging(scanned):
+            history = await _history_page(account, cursor, limit, max_body_chars)
     except (ValueError, KeyError, TypeError, httpx.HTTPError) as error:
         if isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (401, 403):
             raise
+        scanned.mark(current)
         # Keep this exact historical page for retry. The caller still verifies the mailbox
         # identity after this return and fences publication of the independent delta.
         logger.warning("Connector history page deferred: %s", type(error).__name__)
@@ -106,6 +183,7 @@ async def fetch_changes(
     current.initial_deferred_threads.update(history.deferred_threads)
     current.initial_deferred_threads.update(history.restored_members)
     merge_observations(current, history)
+    scanned.mark(current)
     if history.cursor.startswith("initial:"):
         _, token = json.loads(history.cursor.removeprefix("initial:"))
         current.cursor = "initial:" + json.dumps([current.cursor, token])
@@ -141,6 +219,7 @@ def merge_observations(current: SyncChanges, later: SyncChanges) -> None:
     current.read_updates.update(later.read_updates)
     current.flag_updates.update(later.flag_updates)
     current.deferred_threads.extend(later.deferred_threads)
+    current.incomplete = current.incomplete or later.incomplete
     for thread, labels in later.restored_members.items():
         current.restored_members.setdefault(thread, {}).update(labels)
 
@@ -155,7 +234,15 @@ async def _thread_messages(provider: str, thread_id: str):
         return [] if error.response.status_code == 404 else None
     except (ValueError, TypeError, httpx.TransportError):
         return None
-    if not isinstance(thread, dict) or thread.get("id", thread_id) != thread_id:
+    if not isinstance(thread, dict):
+        return None
+    if not usable_id(thread.get("id")):
+        # The answer does not say which thread it holds (no ID, an empty one, no text, or text
+        # the database refuses): its members are not taken for those of the thread asked for,
+        # and the poll is incomplete.
+        _left_out()
+        return None
+    if thread["id"] != thread_id:
         return None
     messages = thread.get("messages")
     return messages if isinstance(messages, list) else None
@@ -305,6 +392,12 @@ async def _history_page(account, cursor, limit, max_body_chars):
 
 
 async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body_chars: int) -> SyncChanges:
+    with _parsing_for(SyncChanges()) as changes:
+        await _read_page(account, changes, cursor=cursor, limit=limit, max_body_chars=max_body_chars)
+    return changes
+
+
+async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str, limit: int, max_body_chars: int) -> None:
     parts = cursor.split(":")
     valid = len(parts) in (1, 3) and all(part.isdigit() for part in parts)
     newest = int(parts[0]) if valid else 0
@@ -313,7 +406,6 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
         _, page_token = json.loads(cursor.removeprefix("initial:"))
     gap = (int(parts[1]), int(parts[2])) if valid and len(parts) == 3 else None
     # Provider UIDs keep their local IDs, including legacy rows referenced by tasks and history.
-    changes = SyncChanges()
     if connectors.mailbox_credential.get() is not None:
         known = await message_access.known_uids(account.id, "INBOX", verified_only=True)
     else:
@@ -378,7 +470,7 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
     if not valid and not done:
         # Finish the current page before saving its opaque successor. Equal timestamps do not skip rows.
         changes.cursor = "initial:" + json.dumps([newest, page_token])
-        return changes
+        return
     if valid and not done and frontier is not None:
         gap = (gap[0] if gap else old_newest, frontier)
     if gap and gap[1] < gap[0]:
@@ -401,7 +493,8 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
         indexed = set(known) | {row["provider_uid"] for row in changes.upserts}
         candidates = [uid for uid, (_, labels) in listed_members.items()
                       if uid not in indexed and (not isinstance(labels, list) or inbox_labels(labels))]
-        bare_threads = [thread_id for thread_id, members in members_by_thread.items() if members == {}]
+        bare_threads = [thread_id for thread_id, members in members_by_thread.items()
+                        if members == {} and not members.partial]
         cutoff = datetime.now(UTC) - timedelta(days=14)
         for uid, stored_thread in await message_access.archived_connector_members(account.id, candidates, bare_threads, cutoff):
             thread_id, labels = listed_members.get(uid, (stored_thread, None))
@@ -429,13 +522,23 @@ async def _fetch_page(account: MailAccount, *, cursor: str, limit: int, max_body
             else:
                 fallback[uid] = message.thread_id
         if fallback:
-            unread = {thread["id"] for thread in await _search(account.provider, "is:unread in:inbox newer_than:14d")}
-            changes.read_updates.update({uid: thread_id not in unread for uid, thread_id in fallback.items()})
-    return changes
+            with _parsing_for(SyncChanges()) as search:
+                unread = {thread["id"] for thread in await _search(account.provider, "is:unread in:inbox newer_than:14d")}
+            changes.incomplete = changes.incomplete or search.incomplete
+            # A search that left an entry out names its unread threads but proves no other thread
+            # read: the left-out entry may be one of them, and its mail keeps the stored state.
+            changes.read_updates.update({uid: thread_id not in unread for uid, thread_id in fallback.items()
+                                         if thread_id in unread or not search.incomplete})
 
 
 def _indexed_message(row, thread_id, max_body_chars):
-    if not isinstance(row, dict) or not row.get("id"):
+    if _no_member_id(row):
+        # The member states no message ID: it is skipped and the poll stays complete.
+        return None
+    if not isinstance(row, dict) or not usable_id(row.get("id")):
+        # A message ID that no query can carry (no text, or text the database refuses): the
+        # member is not stored and not taken for moved.
+        _left_out()
         return None
     try:
         parsed = parse_message({"htmlBody": None, **row}, thread_id=thread_id, folder="INBOX", max_body_chars=max_body_chars)
@@ -444,13 +547,28 @@ def _indexed_message(row, thread_id, max_body_chars):
     return parsed if parsed["internal_date"] is not None else None
 
 
-def _member_labels(thread: dict) -> dict[str, Any] | None:
+class _Members(dict):
+    """The labels a listing gives for the members of one thread, by message ID.
+
+    ``partial``: the listing also named a member without an ID that a query can carry. The labels
+    of the other members still hold for exactly those members, but the list no longer says which
+    members the thread has: nothing is inferred from its size or from a member it lacks."""
+
+    partial = False
+
+
+def _member_labels(thread: dict) -> _Members | None:
     rows = thread.get("messages")
     if rows is None:
-        return {}
-    if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"] for row in rows):
+        return _Members()
+    if not isinstance(rows, list):
         return None
-    return {row["id"]: row.get("labelIds") for row in rows}
+    members = _Members({row["id"]: row.get("labelIds") for row in rows
+                        if isinstance(row, dict) and usable_id(row.get("id"))})
+    # `_thread_page` marked the page incomplete when it parsed the listing, unless every member
+    # it skipped states no ID at all. The list is partial either way.
+    members.partial = not _usable_members(thread)
+    return members
 
 
 def _label_fields(labels: list) -> dict[str, Any]:
@@ -467,6 +585,9 @@ def _apply_inbox_evidence(message, labels, thread_size, members) -> bool | None:
     if isinstance(matched_labels, list):
         message.update(_label_fields(matched_labels))
         return inbox_labels(matched_labels)
+    if getattr(members, "partial", False):
+        # The member without a usable ID may be this very mail, or the thread's only inbox mail.
+        return None
     if thread_size == 1 and (not members or set(members) == {uid}):
         message.update(labels_json=None, is_read=None, is_flagged=None)
         return True
@@ -517,7 +638,12 @@ async def _message_in_inbox(provider, thread_id, message, labels, thread_size, e
 
 async def retry_threads(account: MailAccount, thread_ids: list[str], max_body_chars: int, *, restored_members=None) -> SyncChanges:
     """Direct reads by thread ID need current inbox evidence before restoring messages."""
-    recovered = SyncChanges()
+    with _parsing_for(SyncChanges()) as recovered:
+        await _retry_threads(account, recovered, thread_ids, max_body_chars, restored_members)
+    return recovered
+
+
+async def _retry_threads(account: MailAccount, recovered: SyncChanges, thread_ids: list[str], max_body_chars: int, restored_members) -> None:
     recheck = {}
     for thread_id in thread_ids:
         messages = await _thread_messages(account.provider, thread_id)
@@ -566,7 +692,6 @@ async def retry_threads(account: MailAccount, thread_ids: list[str], max_body_ch
                 recovered.upserts.append(parsed)
             else:
                 recovered.moved_from_inbox(uid, labels)
-    return recovered
 
 
 async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max_body_chars: int) -> Reread:
@@ -600,9 +725,126 @@ def parse_message(message: dict[str, Any], *, thread_id: str, folder: str, max_b
     except ValueError:
         date = None
     files = attachments(message.get('attachments') or [])
-    return {**common(sender, {}), 'folder': folder, 'provider_uid': message['id'],
+    return storable({**common(sender, {}), 'folder': folder, 'provider_uid': message['id'],
             'thread_id': thread_id, 'subject': message.get('subject') or '', 'sender': sender,
             'recipients_json': json.dumps(message.get('toRecipients') or []), 'cc_json': json.dumps(message.get('ccRecipients') or []),
             'snippet': ' '.join((message.get('snippet') or body).split())[:500], 'body_text': body, 'body_html': html, 'html_status': html_status if 'htmlBody' in message else 'pending', 'html_version': HTML_VERSION if 'htmlBody' in message else None,
             'internal_date': date, 'has_attachments': bool(message.get('attachmentIds') or files),
-            'attachments_json': json.dumps(files), **_label_fields(labels)}
+            'attachments_json': json.dumps(files), **_label_fields(labels)})
+
+
+async def gone_from(account: MailAccount, folder: str, threads: dict[str, set[str]]) -> set[str]:
+    """Which loaded archive or sent mails, given per thread, the mailbox has deleted or moved to trash or spam.
+
+    Called only inside the pinned, verified mailbox. One ``MINIMAL`` thread read per thread: labels,
+    no content. Proof is a thread the connector answers ``404`` for, or a mail it lists with the
+    TRASH or SPAM label. A mail missing from the members of a thread that still exists proves
+    nothing and keeps its row: the answer may be a partial member list, and nothing in it says
+    that it is complete. A permanently deleted mail of a thread that still exists therefore
+    stays in the index; the connector offers no read of a single mail that could prove it gone.
+
+    A thread whose read fails for a reason of its own only leaves itself out (`one_mail`): the
+    connector refuses it (``400``, for example), or answers with something that is no member
+    list of that thread (another thread, no members). Nothing is known about its mails, which
+    keep their rows, and the threads after it still count. The same holds for a member without
+    an ID that can be used: it names no mail, the mail it stands for keeps its row, and the
+    other members of the thread still count. A log line gives the reason for each such thread
+    and member and nothing of the answer. A failure that concerns the whole account
+    (`sync_types.concerns_account`) fails the check, which is then retried.
+    """
+    gone: set[str] = set()
+    unknown: list[str] = []
+    for thread_id, uids in threads.items():
+        with one_mail(unknown, connector=True):
+            try:
+                thread = await connectors.call_read_tool_json(account.provider, "get_thread",
+                                                              {"threadId": thread_id, "messageFormat": "MINIMAL"})
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code != 404:
+                    raise
+                gone.update(uids)
+                continue
+            listed = thread.get("messages") if isinstance(thread, dict) and thread.get("id") == thread_id else None
+            if not isinstance(listed, list) or not listed:
+                raise ValueError("Incomplete connector thread")
+            members: dict[str, Any] = {}
+            for item in listed:
+                with one_mail(unknown):
+                    members[_member_id(item)] = item.get("labelIds")
+            for uid in uids:
+                labels = members.get(uid)
+                if isinstance(labels, list) and {"TRASH", "SPAM"}.intersection(label for label in labels if isinstance(label, str)):
+                    gone.add(uid)
+    if unknown:
+        logger.warning("Connector history: thread or thread member without a usable answer proves nothing (%s)",
+                       ", ".join(sorted(unknown)))
+    return gone
+
+
+def _member_id(item) -> str:
+    """The ID of one entry of a thread's member list. Raises for an entry that has none a mail
+    could be found by: the entry is no object, or its ID is missing, empty or no text."""
+    if not isinstance(item["id"], str) or not item["id"]:
+        raise ValueError("Connector message without an ID")
+    return item["id"]
+
+
+async def _history_thread(provider: str, thread_id: str) -> list:
+    """The members of one thread of a history page, with their content. A thread that is gone
+    since the listing (``404``) has none. Raises for every other refusal, and for an answer
+    that is no member list of that thread."""
+    try:
+        thread = await connectors.call_read_tool_json(provider, "get_thread",
+                                                      {"threadId": thread_id, "messageFormat": "FULL_CONTENT"})
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code != 404:
+            raise
+        return []
+    if not isinstance(thread, dict) or thread.get("id", thread_id) != thread_id or not isinstance(thread.get("messages"), list):
+        raise ValueError("Incomplete history thread")
+    return thread["messages"]
+
+
+async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
+    """Called only inside the pinned, verified mailbox. A matching thread is not a matching mail.
+
+    A thread whose read fails for a reason of its own only leaves itself out, with all its
+    mails (`one_mail`): the connector refuses it (``400``, for example), or answers with
+    something that is no member list of that thread. So does a member of a thread answer that
+    has no ID or cannot be parsed. A failure that concerns the whole account
+    (`sync_types.concerns_account`) fails the page, which is then read again.
+    """
+    args = {"query": request.gmail_query(), "pageSize": min(request.limit, 10)}
+    if request.cursor:
+        args["pageToken"] = request.cursor
+    with request.listing():
+        threads, cursor = await _thread_page(account.provider, args)
+    if len(threads) > args["pageSize"]:
+        raise ValueError("Oversized connector history page")
+    page = HistoryPage(cursor=cursor)
+    for thread in threads:
+        # No row of the thread is kept before the last loop, so a thread that fails leaves none.
+        with one_mail(page.skipped, connector=True):
+            thread_id = thread["id"]
+            messages = await _history_thread(account.provider, thread_id)
+            members = _member_labels(thread) or {}
+            listed = []
+            for item in messages:
+                # Before the labels of the members are looked up by their IDs.
+                with one_mail(page.skipped):
+                    _member_id(item)
+                    listed.append(item)
+            missing = {item["id"] for item in listed if item.get("labelIds") is None and members.get(item["id"]) is None}
+            if missing:
+                members.update(await connectors.thread_labels(account.provider, thread_id, missing, minimal_only=True))
+            for item in listed:
+                with one_mail(page.skipped):
+                    labels = item.get("labelIds")
+                    if labels is None:
+                        labels = members.get(item["id"])
+                    if not isinstance(labels, list) or not request.matches_labels(labels):
+                        continue
+                    row = parse_message({"htmlBody": None, **item}, thread_id=thread_id, folder="INBOX", max_body_chars=request.max_body_chars)
+                    if request.contains(row["internal_date"]):
+                        page.rows.append({**row, **_label_fields(labels), "folder": request.folder})
+    return page

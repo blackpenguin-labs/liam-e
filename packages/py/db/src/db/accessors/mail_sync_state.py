@@ -5,13 +5,13 @@ from datetime import datetime
 from typing import Literal
 from uuid import uuid4
 
-from sqlalchemy import case, select, text, update
+from sqlalchemy import case, or_, select, text, update
 from db.accessors import user_preference
 
 from db.engine import get_session_maker
 from db.models._common import utcnow
 from db.models.mail_account import MailAccount
-from db.models.mail_sync_state import MailSyncState
+from db.models.mail_sync_state import AUTH_EXPIRED, MailSyncState
 
 
 async def get_state(account_id: str) -> MailSyncState | None:
@@ -60,6 +60,7 @@ async def save_state(
         if cursor is not None:
             if not cursor and state.cursor:
                 state.rules_initial_import = ""
+                state.backfill_cursor = ""
             state.cursor = cursor
         state.status = status
         state.last_error = last_error
@@ -101,12 +102,31 @@ def same_connector_attempt(state: MailSyncState, previous: MailSyncState) -> boo
             and state.connector_cursor == previous.connector_cursor)
 
 
+def same_sign_in_state(state: MailSyncState, observed: MailSyncState) -> bool:
+    """Whether ``state`` still matches the sync state a connector sign-in proof was based on."""
+    return (
+        state.id == observed.id
+        and state.account_id == observed.account_id
+        and state.auth_epoch == observed.auth_epoch
+        and state.sign_in_expired == observed.sign_in_expired
+        and state.status == observed.status
+        and state.last_error == observed.last_error
+        and state.connector_generation == observed.connector_generation
+        and state.connector_proof_revision == observed.connector_proof_revision
+        and state.connector_verified == observed.connector_verified
+        and state.connector_cursor == observed.connector_cursor
+        and state.last_sync_at == observed.last_sync_at
+        and state.updated_at == observed.updated_at
+    )
+
+
 @asynccontextmanager
-async def sync_transaction(account_id: str, previous: MailSyncState | None, *, verified: bool, connector: bool = True):
+async def sync_transaction(account_id: str, previous: MailSyncState | None, *, verified: bool):
     """Publish a still-current poll atomically. Only a proven connector can mark rows verified."""
     async with get_session_maker().begin() as session:
-        if connector:
-            await user_preference.lock(session)
+        # A poll can record runs for global rules while another transaction is changing
+        # their scope or removing a scoped rule with historical runs on this account.
+        await user_preference.lock(session)
         account = await session.get(MailAccount, account_id, with_for_update=True)
         state = (await session.execute(select(MailSyncState).where(
             MailSyncState.account_id == account_id).with_for_update())).scalar_one_or_none()
@@ -122,10 +142,62 @@ async def fail_poll(account_id: str, previous: MailSyncState, code: str) -> None
     """Only the still-current sync attempt may publish its error."""
     try:
         async with sync_transaction(account_id, previous, verified=False) as (_, state):
-            state.status, state.last_error = "error", code
-            state.last_sync_at = state.updated_at = utcnow()
+            state.record_error(code)
     except StaleMailSync:
         return
+
+
+async def end_sign_in_episode(
+    session, account_id: str, *, observed: MailSyncState | None = None
+) -> bool:
+    """The owner signed in again: end the account's sign-in episode in the caller's commit.
+
+    The stored ``auth_expired`` described the replaced credential, so it is cleared, and a poll
+    that still runs on that credential is fenced like a folder change, so its late error cannot
+    count as an expiry of the new sign-in. An account without sync state has nothing to end.
+    When ``observed`` is given, the row is rechecked under its lock and left untouched if the sync
+    state changed since the sign-in proof was read.
+    """
+    state = await session.scalar(select(MailSyncState).where(MailSyncState.account_id == account_id).with_for_update())
+    if state is None:
+        return False
+    if observed is not None and not same_sign_in_state(state, observed):
+        return False
+    state.start_sign_in_episode()
+    state.connector_generation += 1
+    if state.status == "syncing" or state.last_error == AUTH_EXPIRED:
+        state.status, state.last_error = "idle", ""
+    state.updated_at = utcnow()
+    return True
+
+
+async def renew_sign_in(account_id: str, observed: MailSyncState) -> bool:
+    """End the sign-in episode of an account whose sign-in was proven outside a credential write.
+
+    A Studio connector keeps its credentials in Mistral, so its renewed sign-in stores nothing
+    here that :func:`db.accessors.mail_credential.store_sign_in` could commit with. Rechecks
+    ``observed`` under the row lock so a newer expiry recorded between the proof and this commit
+    stays open.
+    """
+    async with get_session_maker().begin() as session:
+        return await end_sign_in_episode(session, account_id, observed=observed)
+
+
+async def sign_in_epochs(*, expired_only: bool = False, account_id: str | None = None) -> dict[str, int]:
+    """``auth_epoch`` by account, for accounts that still exist, read in one statement.
+
+    ``expired_only`` keeps the accounts whose sign-in expired in their current episode: the marker
+    ``sign_in_expired`` says so whatever error a later poll stored. A stored ``auth_expired``
+    counts too; it covers the sample data, whose rows are written without the marker. The
+    migration that added the marker set it on every row that was expired then.
+    """
+    query = select(MailSyncState.account_id, MailSyncState.auth_epoch).join(MailAccount, MailAccount.id == MailSyncState.account_id)
+    if expired_only:
+        query = query.where(or_(MailSyncState.sign_in_expired, MailSyncState.last_error == AUTH_EXPIRED))
+    if account_id is not None:
+        query = query.where(MailSyncState.account_id == account_id)
+    async with get_session_maker()() as session:
+        return {row.account_id: row.auth_epoch for row in (await session.execute(query)).all()}
 
 
 
@@ -171,3 +243,48 @@ async def retry_connector_writes(account_id: str) -> bool:
             suffix = ":noflag" if state.flags_refused() else ""
             state.connector_write_evidence = f"{evidence[0]}:{uuid4().hex}:ready{suffix}"
         return True
+
+
+async def claim_backfill(account: MailAccount, now: datetime, lease_until: datetime) -> MailSyncState | None:
+    """Lease one page after a successful inbox poll, without holding locks over provider I/O."""
+    async with get_session_maker().begin() as session:
+        state = await session.scalar(select(MailSyncState).join(MailAccount, MailAccount.id == MailSyncState.account_id).where(
+            MailSyncState.account_id == account.id, MailSyncState.status == "ok",
+            MailAccount.backfill_enabled.is_(True), MailAccount.backfill_span == account.backfill_span,
+            MailAccount.is_active.is_(True), MailSyncState.cursor != "", MailSyncState.sign_in_expired.is_(False),
+            MailSyncState.last_error != AUTH_EXPIRED,
+            or_(MailAccount.auth_type != "mistral_connector", MailSyncState.connector_verified.is_(True)),
+            or_(MailSyncState.backfill_after.is_(None), MailSyncState.backfill_after <= now),
+        ).with_for_update(of=MailSyncState, skip_locked=True))
+        if state is None:
+            return None
+        state.backfill_after = lease_until
+        return state
+
+
+async def defer_backfill(previous: MailSyncState, until: datetime, *, cursor: str | None = None) -> None:
+    """Respect cooldowns across live polls, but never undo a cursor reset or a new lease."""
+    async with get_session_maker().begin() as session:
+        state = await session.scalar(select(MailSyncState).where(
+            MailSyncState.id == previous.id, MailSyncState.backfill_after == previous.backfill_after,
+        ).with_for_update())
+        if state is not None:
+            state.backfill_after = until
+            if (cursor is not None and same_connector_attempt(state, previous)
+                    and state.backfill_cursor == previous.backfill_cursor):
+                state.backfill_cursor = cursor
+
+
+@asynccontextmanager
+async def backfill_transaction(account: MailAccount, previous: MailSyncState):
+    """Fence the lease as well as a concurrent poll, sign-in, folder action or account removal."""
+    connector = account.auth_type == "mistral_connector"
+    async with sync_transaction(account.id, previous, verified=connector) as (session, state):
+        current = await session.get(MailAccount, account.id)
+        if (state.id != previous.id or state.backfill_after != previous.backfill_after
+                or state.status != "ok" or (connector and not state.connector_verified)
+                or current is None or not current.backfill_enabled or current.backfill_span != account.backfill_span
+                or not current.is_active or current.provider != account.provider
+                or current.auth_type != account.auth_type or current.email_address != account.email_address):
+            raise StaleMailSync
+        yield session, state

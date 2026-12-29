@@ -19,7 +19,7 @@
    On phones the x stays beside the tag and the controls take the second row, so it never wraps alone. */
 .le-composer-active-row {
   display: grid;
-  grid-template-columns: minmax(0, max-content) minmax(0, auto) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, max-content) max-content minmax(0, 1fr) auto;
   grid-template-areas: 'tag actions . close';
   align-items: center;
   gap: var(--space-2);
@@ -117,7 +117,7 @@
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--space-1);
 }
 
 .le-menu-head {
@@ -141,7 +141,7 @@
 .le-menu-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--space-1);
 }
 
 .le-menu-row {
@@ -163,7 +163,7 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: var(--space-1);
   padding: var(--space-2) var(--space-2);
   border: 0;
   border-radius: var(--radius-sm);

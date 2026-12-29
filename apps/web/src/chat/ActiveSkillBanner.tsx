@@ -4,7 +4,7 @@ import type { SkillOut } from '../api/generated/types.gen'
 import { Chip, Icon, IconButton, Menu, Notice, Tag, Tooltip } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import type { SelectedSkillEntry, SkillPersistence } from './session'
-import { isSkillCreator, skillName, skillStep } from './skill-selection'
+import { isSkillCreator, isTurnOnlySkill, skillName, skillStep } from './skill-selection'
 import './composer-skills.css'
 
 export function ActiveSkillBanner({
@@ -25,7 +25,9 @@ export function ActiveSkillBanner({
   const { texts } = useI18n()
   const [showSteps, setShowSteps] = useState(false)
   const { skill, persistence } = entry
-  const sticky = persistence === 'until_stopped'
+  const turnOnly = isTurnOnlySkill(skill)
+  // A turn-only skill never runs on later messages, whatever persistence an entry carries.
+  const sticky = persistence === 'until_stopped' && !turnOnly
   const unavailable = skillsLoaded && (!liveSkill || liveSkill.status !== 'active')
   const steps = skill.workflow_steps
   // The creator always runs until ended; its server-side steps are summarized by a localized note.
@@ -44,21 +46,25 @@ export function ActiveSkillBanner({
           {creator
             ? <span className="le-composer-active-meta">{texts.skills.creatorNote}</span>
             : <>
-              <Menu
-                label={texts.skills.durationMenu}
-                items={[
-                  { label: texts.skills.activeDuration, hint: texts.skills.durationTurnHint, checked: !sticky, onSelect: () => choose('turn') },
-                  { label: texts.skills.durationUntilStopped, hint: texts.skills.durationStickyHint, checked: sticky, onSelect: () => choose('until_stopped') },
-                ]}
-                trigger={props => (
-                  <Tooltip content={note} describes={false}>
-                    <Chip {...props} quiet disabled={disabled} aria-describedby={noteId}>
-                      {sticky ? texts.skills.durationUntilStopped : texts.skills.activeDuration}<Icon name="chevron-down" size="sm" />
-                    </Chip>
-                  </Tooltip>
-                )}
-              />
-              <span id={noteId} className="le-sr">{note}</span>
+              {turnOnly
+                ? <span className="le-composer-active-meta">{texts.skills.activeDuration}</span>
+                : <>
+                  <Menu
+                    label={texts.skills.durationMenu}
+                    items={[
+                      { label: texts.skills.activeDuration, hint: texts.skills.durationTurnHint, checked: !sticky, onSelect: () => choose('turn') },
+                      { label: texts.skills.durationUntilStopped, hint: texts.skills.durationStickyHint, checked: sticky, onSelect: () => choose('until_stopped') },
+                    ]}
+                    trigger={props => (
+                      <Tooltip content={note} describes={false}>
+                        <Chip {...props} quiet disabled={disabled} aria-describedby={noteId}>
+                          {sticky ? texts.skills.durationUntilStopped : texts.skills.activeDuration}<Icon name="chevron-down" size="sm" />
+                        </Chip>
+                      </Tooltip>
+                    )}
+                  />
+                  <span id={noteId} className="le-sr">{note}</span>
+                </>}
               {steps.length > 0 && (
                 // Below 375 px CSS swaps the label for the list icon and the count; the full text stays the name and tooltip.
                 <Tooltip content={texts.skills.showSteps(steps.length)} describes={false}>

@@ -37,11 +37,16 @@ def test_destination_color_defaults_persists_and_rejects_invalid_values(pg_db):
 def test_rule_assigned_label_keeps_its_destination_color(pg_db):
     async def run():
         from api.mail import rules
-        from db.accessors import mail_filing, mail_message, mail_rule
+        from db.accessors import mail_account, mail_filing, mail_message, mail_rule
 
+        account = await mail_account.create_account(
+            provider='imap', auth_type='imap_password', email_address='mail@example.org',
+        )
         label = await mail_filing.create_destination('Important', 'label', 'teal')
         rule = await mail_rule.create(name='Example', sender_domain='example.org', label_ids=[label.id])
-        message = await mail_message.upsert_message(account_id='synthetic', folder='INBOX', provider_uid='one', sender_address='person@example.org')
+        message = await mail_message.upsert_message(
+            account_id=account.id, folder='INBOX', provider_uid='one', sender_address='person@example.org',
+        )
         run = await rules.execute_rule_run(rule.id, rule.version, message.id)
         assert run.status == 'done'
         assert (await mail_filing.for_message(message.id)).label_ids == [label.id]

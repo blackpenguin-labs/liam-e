@@ -5,28 +5,62 @@ claimed in ``mail_rule_action`` under the identity (rule, mail, action kind), so
 creates a new version never repeats an action the rule already handled for that mail. Only the
 run named by the claim may dispatch it. Locks are taken in the order runs, messages, rules, then
 action claims.
+
+Besides the read marks, a rule can trash, flag, move to a named provider folder (``move``) and set
+one Gmail label (``label``). At most one moving action runs per rule, and when several rules match
+one mail, the first matching rule in priority order decides where it moves: the moving actions of
+all lower-priority matches are recorded as ``overridden`` and never dispatched.
 """
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
+from db.accessors import user_preference
+from db.accessors.mail_account import AccountGone, lock_for_write
 from db.engine import get_session_maker
 from db.models.mail_rule_action import MailRuleAction
 from db.models.mail_rule_run import MailRuleRun
 
-PROVIDER_KINDS = ("mark_read", "mark_unread", "archive")
+PROVIDER_KINDS = ("mark_read", "mark_unread", "archive", "trash", "flag", "move", "label")
+# Actions that decide where a mail ends up; at most one runs per rule and per mail.
+MOVING_KINDS = ("archive", "trash", "move")
 _OBSERVED_OUTCOMES = ("partial_permission", "partial", "reconciled_permission", "reconciled")
-_TERMINAL_OUTCOMES = {"done", "skipped_permission", "skipped_unsupported", "skipped_stale", "overridden", *_OBSERVED_OUTCOMES}
 # Skips recorded before any dispatch; an explicit manual apply may claim these again.
-_REARMABLE = {"skipped_unsupported", "skipped_permission", "skipped_stale"}
+_REARMABLE = {"skipped_unsupported", "skipped_permission", "skipped_stale", "skipped_inventory"}
+_TERMINAL_OUTCOMES = {"done", "overridden", *_REARMABLE, *_OBSERVED_OUTCOMES}
+
+
+class RuleGone(LookupError):
+    """The rule job's rule, run or message no longer exists."""
 
 
 class RuleInactive(Exception):
     """Manual application was refused because the rule is paused."""
 
 
+def _rule_moving_kinds(rule) -> list[str]:
+    return [kind for kind, enabled in (("archive", rule.archive), ("trash", getattr(rule, "trash", False)),
+                                       ("move", bool(getattr(rule, "provider_folder", None)))) if enabled]
+
+
 def enabled_kinds(rule) -> list[str]:
-    return [kind for kind in PROVIDER_KINDS if getattr(rule, kind)]
+    kinds = []
+    for kind in PROVIDER_KINDS:
+        if kind == "move":
+            if getattr(rule, "provider_folder", None):
+                kinds.append(kind)
+        elif kind == "label":
+            if getattr(rule, "provider_label_id", None):
+                kinds.append(kind)
+        elif getattr(rule, kind, False):
+            kinds.append(kind)
+    return kinds
+
+
+def moving_winner(rules, message, matcher, rule):
+    """The first matching rule in priority order that moves this mail, if it is not ``rule``."""
+    winner = next((item for item in rules if _rule_moving_kinds(item) and matcher(item, message)), None)
+    return None if winner is None or winner.id == rule.id else winner
 
 
 def _rearmable(action: MailRuleAction) -> bool:
@@ -106,7 +140,7 @@ def _merged_outcome(values: set[str | None]) -> str:
         return "done"
     if observed := next((outcome for outcome in _OBSERVED_OUTCOMES if outcome in values), None):
         return observed
-    for outcome in ("skipped_permission", "skipped_unsupported", "skipped_stale", "overridden"):
+    for outcome in ("skipped_permission", "skipped_unsupported", "skipped_stale", "skipped_inventory", "overridden"):
         if outcome in values:
             return outcome
     return "pending"
@@ -208,7 +242,13 @@ async def merge_verified(session, keep_id: str, duplicate_id: str) -> None:
 
 
 async def create_once(rule_id: str, rule_version: int, message_id: str, account_id: str) -> tuple[MailRuleRun, bool]:
+    from db.models.mail_rule import MailRule
+
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
+        await lock_for_write(session, account_id)
+        if await session.get(MailRule, rule_id) is None:
+            raise RuleGone("Rule not found")
         return await _create_once(session, rule_id, rule_version, message_id, account_id)
 
 
@@ -270,9 +310,19 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
     result = {"matched": 0, "app_changed": 0, "provider_skipped": 0, "provider_queued": 0, "conflicts": 0}
     realized = set()
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
+        live_accounts = set()
+        for account_id in sorted({message.account_id for message in candidates}):
+            try:
+                await lock_for_write(session, account_id)
+            except AccountGone:
+                continue
+            live_accounts.add(account_id)
         runs = {}
         # Reserve run identities before message and rule locks, matching the worker lock order.
         for message in sorted(candidates, key=lambda item: item.id):
+            if message.account_id not in live_accounts:
+                continue
             runs[message.id] = await _create_once(session, rule_id, version, message.id, message.account_id)
         ids = sorted(runs)
         locked_runs = (await session.scalars(select(MailRuleRun).where(MailRuleRun.id.in_([run.id for run, _ in runs.values()]))
@@ -292,6 +342,9 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
         active_rules = [item for item in rules if item.is_active]
         snapshot = [[item.id, item.version] for item in active_rules]
         for candidate in candidates:
+            if candidate.id not in runs:
+                result['conflicts'] += 1
+                continue
             original, created = runs[candidate.id]
             run = by_run_id[original.id]
             message = by_message_id.get(candidate.id)
@@ -301,14 +354,17 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
                     await session.delete(run)
                 continue
             winner, changed = await _apply_assignments(session, message, rule, active_rules, matcher)
+            overridden = {kind for kind in enabled_kinds(rule)
+                         if kind in MOVING_KINDS and moving_winner(active_rules, message, matcher, rule) is not None}
             owned = []
             for kind in enabled_kinds(rule):
-                if not created and run.status == 'queued':
+                if kind not in overridden and not created and run.status == 'queued':
                     # A reserved run claims its actions when its worker prepares it.
                     result['provider_queued'] += 1
                     continue
-                # Within one run an uncertain outcome still stops its remaining actions.
-                if created or run.status != 'unknown':
+                # Priority blocks new moves, but an existing claim can still be in progress.
+                # An uncertain outcome stops the remaining actions of its run.
+                if kind not in overridden and (created or run.status != 'unknown'):
                     action, claimed = await _claim(session, run, kind, rearm=True, runs=by_run_id)
                 else:
                     action, claimed = await _lock_claim(session, run, kind), False
@@ -320,22 +376,30 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
                     result['provider_skipped'] += 1
             if changed:
                 result['app_changed'] += 1
-            if changed or owned:
+            if changed or owned or overridden:
                 result['matched'] += 1
                 realized.add(message.id)
-            if created and not changed and not owned:
+            if created and not changed and not owned and not overridden:
                 await session.delete(run)
                 continue
-            if created:
-                provider = {kind: 'pending' for kind in owned}
-                if rule.folder_id and winner and winner.id != rule.id:
+            if created or (run.status != 'queued' and (owned or overridden)):
+                provider = json.loads(run.provider_results_json)
+                # Priority applies to new work. Keep the outcomes and in-flight work
+                # already recorded by this run.
+                for kind in overridden:
+                    provider.setdefault(kind, 'overridden')
+                provider.update(dict.fromkeys(owned, 'pending'))
+                if created and rule.folder_id and winner and winner.id != rule.id:
                     provider['_folder'] = 'overridden'
                 run.provider_results_json = json.dumps(provider)
-                run.status = 'local_done' if owned else 'done'
+                if run.status != 'unknown':
+                    if 'unknown' in provider.values():
+                        run.status = 'unknown'
+                    elif {'pending', 'dispatching'}.intersection(provider.values()):
+                        run.status = 'local_done'
+                    else:
+                        run.status = 'done'
                 run.updated_at = utcnow()
-            elif owned:
-                run.provider_results_json = json.dumps(json.loads(run.provider_results_json) | {kind: 'pending' for kind in owned})
-                run.status, run.updated_at = 'local_done', utcnow()
             if owned:
                 payload = {'account_id': message.account_id, 'message_id': message.id,
                            'rules': [[rule.id, rule.version]], 'snapshot': snapshot}
@@ -350,6 +414,20 @@ async def apply_manual(rule_id: str, version: int, candidates, matcher, preview_
     return result
 
 
+async def _lock_live_run(session, run_id: str) -> MailRuleRun:
+    # Scoped rules can have historical runs on another account. Serialize with removal
+    # of either account, and take the message's account lock before its run lock.
+    await user_preference.lock(session)
+    account_id = await session.scalar(select(MailRuleRun.account_id).where(MailRuleRun.id == run_id))
+    if account_id is None:
+        raise RuleGone("Mail rule run no longer exists")
+    await lock_for_write(session, account_id)
+    run = await session.scalar(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())
+    if run is None:
+        raise RuleGone("Mail rule run no longer exists")
+    return run
+
+
 async def prepare(run_id: str, matcher, snapshot: dict[str, int] | None = None) -> MailRuleRun:
     """Claim a run and apply local assignments while the rule and message are locked."""
     import json
@@ -359,7 +437,7 @@ async def prepare(run_id: str, matcher, snapshot: dict[str, int] | None = None) 
     from db.models.mail_rule import MailRule
 
     async with get_session_maker().begin() as session:
-        run = (await session.scalars(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())).one()
+        run = await _lock_live_run(session, run_id)
         if run.status != "queued":
             return run
         message = (await session.scalars(select(MailMessage).where(MailMessage.id == run.message_id).with_for_update())).one_or_none()
@@ -375,9 +453,16 @@ async def prepare(run_id: str, matcher, snapshot: dict[str, int] | None = None) 
             run.status = "skipped_conflict"
         else:
             winner, _ = await _apply_assignments(session, message, rule, rules, matcher)
-            # Automatic runs claim only actions no version of the rule has claimed for this mail.
-            pending = {kind: "pending" for kind in enabled_kinds(rule) if (await _claim(session, run, kind, rearm=False))[1]}
-            has_provider_actions = bool(pending)
+            move_winner = moving_winner(rules, message, matcher, rule)
+            pending = {}
+            for kind in enabled_kinds(rule):
+                if kind in MOVING_KINDS and move_winner is not None:
+                    # A higher-priority matching rule decides where this mail moves.
+                    pending[kind] = "overridden"
+                    continue
+                if (await _claim(session, run, kind, rearm=False))[1]:
+                    pending[kind] = "pending"
+            has_provider_actions = any(state == "pending" for state in pending.values())
             if rule.folder_id and winner and winner.id != rule.id:
                 pending['_folder'] = 'overridden'
             run.provider_results_json = json.dumps(pending)
@@ -397,7 +482,7 @@ async def record_action(run_id: str, kind: str, *, expected: str, result: str) -
     from db.models.mail_rule import MailRule
 
     async with get_session_maker().begin() as session:
-        run = (await session.scalars(select(MailRuleRun).where(MailRuleRun.id == run_id).with_for_update())).one()
+        run = await _lock_live_run(session, run_id)
         states = json.loads(run.provider_results_json)
         changed = states.get(kind) == expected
         if changed:

@@ -1,7 +1,7 @@
 import { infiniteQueryOptions, queryOptions, type QueryClient } from '@tanstack/react-query'
-import { promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailAccountProviderFoldersList, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
+import { notificationsList, promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailAccountProviderFoldersList, mailAccountProviderLabelsList, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
 import { REFERENCE_LOCALE, type Locale } from '../i18n/locales'
-import type { SourceOut, MailMessagesListData, TasksGetData, TasksListData, TasksOccurrencesListData, UiSettingsOut } from './generated/types.gen'
+import type { NotificationPageOut, SourceOut, MailMessagesListData, TasksGetData, TasksListData, TasksOccurrencesListData, UiSettingsOut } from './generated/types.gen'
 import { calendarIndexCache, readCalendarIndex, refreshChangedIndexes, sourceScope } from '../calendar/cache'
 import { dataOr404, unwrap } from './unwrap'
 import { identityPauseRemaining, retryUnlessIdentityRefused } from './callerIdentity'
@@ -22,6 +22,31 @@ export const skillQuery = (id: string) => queryOptions({ queryKey: ['skills', id
 export const SUMMARY_SYNCING_POLL_MS = 3_000
 export const SUMMARY_IDLE_POLL_MS = 60_000
 export const summaryQuery = (chatScope = false) => queryOptions({ queryKey: chatScope ? ['summary', 'chat'] : ['summary'], queryFn: ({ signal }) => unwrap(mailSummary({ query: chatScope ? { chat_scope: true } : undefined, signal, throwOnError: true })), refetchInterval: query => !query.state.data ? false : identityPauseRemaining() || (query.state.data.accounts.some(a => a.state === 'syncing') ? SUMMARY_SYNCING_POLL_MS : SUMMARY_IDLE_POLL_MS) })
+// One query serves the shell badge and the open list. The unread count and the entries come from
+// one response of one request (and one database snapshot behind it), so the two cannot disagree.
+// The query polls at a fixed interval, in every state: a first load that failed is asked again by
+// the next poll like any refresh, and no request is retried in between (`retry: false`), so a
+// failing server is asked once per interval. Nothing is cached as fresh, so opening the list or
+// returning to the tab asks again. While the API cannot confirm the sign-in (#229), the next poll
+// waits for the end of that pause.
+export const NOTIFICATIONS_POLL_MS = 60_000
+export const NOTIFICATIONS_PAGE = 20
+// How many entries the one request asks for. „Ältere laden“ raises it, so older entries arrive in
+// the same response as the count instead of on pages of their own; leaving the list resets it.
+// Nothing caps it: while the answer names older entries the list offers them, down to the last one.
+let notificationsWanted = NOTIFICATIONS_PAGE
+export const notificationsWindow = {
+  showOlder: (loaded: number) => { notificationsWanted = loaded + NOTIFICATIONS_PAGE },
+  reset: () => { notificationsWanted = NOTIFICATIONS_PAGE },
+}
+export const notificationsQuery = () => queryOptions<NotificationPageOut>({
+  queryKey: ['notifications'],
+  staleTime: 0,
+  retry: false,
+  refetchOnWindowFocus: 'always',
+  refetchInterval: () => identityPauseRemaining() || NOTIFICATIONS_POLL_MS,
+  queryFn: ({ signal }): Promise<NotificationPageOut> => unwrap(notificationsList({ query: { limit: notificationsWanted }, signal, throwOnError: true })),
+})
 export const chatSettingsQuery = () => queryOptions({ queryKey: ['chat-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(chatSettingsGet({ signal, throwOnError: true })) })
 export const mcpSettingsQuery = () => queryOptions({ queryKey: ['mcp-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(mcpSettingsGet({ signal, throwOnError: true })) })
 export const chatModelSettingsQuery = () => queryOptions({ queryKey: ['chat-model-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(chatModelSettingsGet({ signal, throwOnError: true })) })
@@ -42,6 +67,18 @@ export const providerFoldersQuery = (accountId: string) => queryOptions({
     return result.response?.ok ? (result.data ?? []) : []
   },
 })
+// Gmail user labels live at the provider and are read live per account, like the named folders
+// above. An account without label support answers 409, and the rule editor then shows no label
+// list for it.
+export const providerLabelsQuery = (accountId: string) => queryOptions({
+  queryKey: ['provider-labels', accountId],
+  staleTime: 5 * 60_000,
+  retry: 1,
+  queryFn: async () => {
+    const result = await mailAccountProviderLabelsList({ path: { account_id: accountId } })
+    return result.response?.ok ? (result.data ?? []) : []
+  },
+})
 export const accountOptionsQuery = () => queryOptions({ queryKey: ['account-options'], queryFn: () => unwrap(mailAccountOptions({ throwOnError: true })) })
 export const connectorsQuery = () => queryOptions({ queryKey: ['connectors'], queryFn: () => unwrap(mailConnectorsList({ throwOnError: true })) })
 export const messagesInfiniteQuery = (filters: Omit<NonNullable<MailMessagesListData['query']>, 'cursor'>) => infiniteQueryOptions({ queryKey: ['messages', filters], initialPageParam: undefined as string | undefined, queryFn: ({ pageParam }) => unwrap(mailMessagesList({ query: { ...filters, cursor: pageParam }, throwOnError: true })), getNextPageParam: page => page.next_cursor ?? undefined })
@@ -59,7 +96,11 @@ export const historyQuery = (conversationId: string) => queryOptions({ queryKey:
 export const modelsQuery = () => queryOptions({ queryKey: ['models'], refetchOnWindowFocus: 'always', queryFn: () => unwrap(chatModelsList({ throwOnError: true })), staleTime: 60_000 })
 
 // The confirmed device-independent UI settings; a second device reads the same row.
-export const uiSettingsQuery = () => queryOptions({ queryKey: ['ui-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(settingsUiGet({ signal, throwOnError: true })) })
+export const uiSettingsQuery = (initialize = true) => queryOptions({
+  queryKey: initialize ? ['ui-settings'] : ['ui-settings', 'read-only'],
+  refetchOnWindowFocus: 'always',
+  queryFn: ({ signal }) => unwrap(settingsUiGet({ query: initialize ? undefined : { initialize: false }, signal, throwOnError: true })),
+})
 
 /** Apply a confirmed PATCH without allowing its delayed reply to roll back a newer language or swipe setting. */
 export async function cacheUiSettings(client: QueryClient, saved: UiSettingsOut): Promise<UiSettingsOut> {

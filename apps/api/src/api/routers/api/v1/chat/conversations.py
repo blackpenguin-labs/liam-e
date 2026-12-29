@@ -1,12 +1,13 @@
 """List chat conversations."""
 
 from db.accessors import chat_conversation as conversation_access
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 from db.accessors import chat_context
 from db.accessors.prompt_template import StaleVersion
 from api.errors import refuse
 from api.mail.models_catalog import list_chat_models, require_available_model
+from api.mcp.exposure import agent_caller
 
 from . import schemas
 
@@ -18,9 +19,13 @@ router = APIRouter()
     operation_id="chat_conversations_list",
     summary="List all chat conversations, newest first",
 )
-async def list_conversations() -> list[schemas.ConversationOut]:
+async def list_conversations(request: Request = None) -> list[schemas.ConversationOut]:
     """List all chat conversations, most recently updated first."""
     conversations = await conversation_access.list_conversations()
+    # Routines are browser-only (#304): an agent caller sees neither a routine's name (the title)
+    # nor the id that would open its conversation.
+    if request is not None and agent_caller(request):
+        conversations = [c for c in conversations if getattr(c, "routine_id", None) is None]
     return [schemas.ConversationOut.from_model(c) for c in conversations]
 
 

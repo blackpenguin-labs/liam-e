@@ -22,6 +22,7 @@ IMAP = "imap"
 OAUTH_PROVIDERS = (GOOGLE, MICROSOFT)
 
 GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
+GMAIL_FULL_MAIL_SCOPE = "https://mail.google.com/"
 GRAPH_API = "https://graph.microsoft.com/v1.0"
 
 _OAUTH: dict[str, dict[str, str]] = {
@@ -32,7 +33,8 @@ _OAUTH: dict[str, dict[str, str]] = {
             "openid email profile "
             "https://www.googleapis.com/auth/gmail.readonly "
             "https://www.googleapis.com/auth/gmail.send "
-            "https://www.googleapis.com/auth/gmail.modify"
+            "https://www.googleapis.com/auth/gmail.modify "
+            f"{GMAIL_FULL_MAIL_SCOPE}"
         ),
         "account_url": "https://www.googleapis.com/oauth2/v2/userinfo",
     },
@@ -127,6 +129,11 @@ def oauth_configured(provider: str) -> bool:
         getattr(mail_env, f"mail_oauth_{provider}_client_id")
         and getattr(mail_env, f"mail_oauth_{provider}_client_secret")
     )
+
+
+def gmail_full_mail_granted(tokens: dict[str, Any]) -> bool:
+    scope = tokens.get("scope") if isinstance(tokens, dict) else None
+    return isinstance(scope, str) and GMAIL_FULL_MAIL_SCOPE in scope.split()
 
 
 def _client_id(provider: str) -> str:

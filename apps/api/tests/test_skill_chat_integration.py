@@ -411,10 +411,12 @@ async def skill_runtime(monkeypatch):
             return row
         return None
 
-    async def cancel_open(conversation_id: str):
+    async def replace_card(card):
         for row in messages:
-            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+            if row.conversation_id == card.conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
+        messages.append(card)
+        return card
 
     monkeypatch.setattr(skill_definition, "sync_builtin_skills", sync_builtin)
     monkeypatch.setattr(skill_definition, "list_skills", list_skills)
@@ -480,7 +482,7 @@ async def skill_runtime(monkeypatch):
     monkeypatch.setattr(chat_message, "get_message", get_msg)
     monkeypatch.setattr(chat_message, "claim_proposal", claim_prop)
     monkeypatch.setattr(chat_message, "cancel_proposal", cancel_prop)
-    monkeypatch.setattr(chat_message, "cancel_open_proposals", cancel_open)
+    monkeypatch.setattr(chat_message, "replace_with_proposal", replace_card)
 
     draft_uploads: dict[str, object] = {}
     monkeypatch.setattr(mail_draft_attachment, "add", AsyncMock(side_effect=lambda **kw: draft_uploads.setdefault(kw["proposal_id"], kw) or NS(**{**kw, "id": kw["proposal_id"]})))
@@ -540,7 +542,10 @@ def test_skill_http_crud_validation_and_error_privacy(skill_runtime):
 
     list_res = client.get("/api/v1/skills")
     assert list_res.status_code == 200
-    assert [item["slug"] for item in list_res.json()] == ["skill_creator", "daily_briefing"]
+    assert [item["slug"] for item in list_res.json()] == [
+        "replies", "mail_rules", "newsletters", "folders_labels", "inbox_cleanup",
+        "skill_creator", "daily_briefing", "plan_from_mail",
+    ]
     builtin = next(item for item in list_res.json() if item["slug"] == "daily_briefing")
     assert builtin["origin"] == "builtin" and builtin["status"] == "active"
 
@@ -881,7 +886,7 @@ async def test_skill_cannot_bypass_tools_or_confirmation_and_revocation_blocks_c
             pass
 
     monkeypatch.setattr(proposals, "get_session_maker", lambda: FakeAsyncSession)
-    monkeypatch.setattr(proposals, "proposal_view", lambda row: NS(kind="task", task=object()))
+    monkeypatch.setattr(proposals, "proposal_view", lambda row: NS(kind="task", task=object(), search=None))
     confirm_res = client.post(
         f"/api/v1/chat/proposals/{proposal_msg['id']}/confirm",
         json={"selected_ids": []},

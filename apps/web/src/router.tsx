@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { createRouter } from "@tanstack/react-router";
+import { createRouter, useMatches } from "@tanstack/react-router";
 
 import { installCallerIdentity } from "./api/callerIdentity";
 import { client } from "./api/generated/client.gen";
@@ -52,17 +52,23 @@ export const getRouter = () => {
     defaultNotFoundComponent: NotFound,
     Wrap: ({ children }) => (
       <QueryClientProvider client={queryClient}>
-        <RootScreensContext value={contributedRootScreens}>
-          <AppLocale initial={initialLocales}>{children}</AppLocale>
-        </RootScreensContext>
+        <RootScreensContext value={contributedRootScreens}>{children}</RootScreensContext>
       </QueryClientProvider>
     ),
+    InnerWrap: ({ children }) => {
+      const readOnly = useMatches({ select: matches => matches.some(match => match.staticData.readOnlyStartup) });
+      return <AppLocale initial={initialLocales} readOnly={readOnly}>{children}</AppLocale>;
+    },
   });
 
   return router;
 };
 
 declare module "@tanstack/react-router" {
+  interface StaticDataRouteOption {
+    /** Open without the shell's startup sync or writes to locale settings. */
+    readOnlyStartup?: boolean;
+  }
   interface Register {
     router: ReturnType<typeof getRouter>;
   }

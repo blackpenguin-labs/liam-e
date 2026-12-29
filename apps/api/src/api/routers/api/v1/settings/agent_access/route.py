@@ -13,7 +13,8 @@ answer, turning on answers 503 ``caller_identity_unavailable`` like the caller g
 
 ``verifier_configured`` reports whether a real read-access verifier is installed; until then the
 read facade keeps answering 401 even with access on. ``owner_bound`` reports whether turning on
-can work at all. Neither exposes a binding value. Every answer is ``Cache-Control: no-store``.
+can work at all. ``selfhosted`` reports the deployment profile so the page can offer per-client revocation.
+None exposes a binding value. Every answer is ``Cache-Control: no-store``.
 """
 
 from datetime import datetime
@@ -28,7 +29,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from api.errors import refuse
 from api.mcp.access import DenyReadAccess, ReadAccessVerifier, get_read_access_verifier
-from api.owner_access import OwnerCheck, OwnerVerdict, owner_binding, studio_owner_verdict
+from api.owner_access import OwnerCheck, OwnerVerdict, owner_binding, selfhosted, studio_owner_verdict
 from db.accessors import agent_access
 from db.models.agent_access import AgentAccess
 
@@ -73,6 +74,7 @@ class AgentAccessOut(BaseModel):
     changed_at: datetime | None
     verifier_configured: bool
     owner_bound: bool
+    selfhosted: bool
 
 
 class AgentAccessEnable(BaseModel):
@@ -94,6 +96,7 @@ def _out(row: AgentAccess, verifier: ReadAccessVerifier) -> AgentAccessOut:
         changed_at=row.changed_at,
         verifier_configured=not isinstance(verifier, DenyReadAccess),
         owner_bound=owner_binding() is not None,
+        selfhosted=selfhosted(),
     )
 
 

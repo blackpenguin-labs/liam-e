@@ -226,21 +226,19 @@ def test_insight_endpoint_does_not_mask_storage_errors(client, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_sync_job_enqueues_insights_after_new_mail(monkeypatch):
+async def test_sync_job_leaves_queueing_the_insight_job_to_the_sync(monkeypatch):
+    """The sync stores that job in the transaction that stores the mail; a second step after the
+    commit could fail and lose it (``test_mail_sync.py`` checks the sync's side)."""
     from api.mail.sync_types import SyncResult
-    sync = AsyncMock(return_value=SyncResult("ok", 1, "", "", ["m1"]))
+    sync = AsyncMock(return_value=SyncResult("ok", 1, "", "", ["m1"], True))
     enqueue = AsyncMock()
     monkeypatch.setattr(jobs.sync, "sync_account", sync)
     monkeypatch.setattr(jobs, "enqueue_insights", enqueue)
+    monkeypatch.setattr(jobs.mail_job, "enqueue", enqueue)
     await jobs._sync({"account_id": "a1"})
-    enqueue.assert_awaited_once_with("a1")
     sync.return_value = SyncResult("error", 0, "", "provider_error", ["m1"])
-    enqueue.reset_mock()
     with pytest.raises(jobs.JobFailed):
         await jobs._sync({"account_id": "a1"})
-    enqueue.assert_not_awaited()
-    sync.return_value = SyncResult("ok", 0, "", "")
-    await jobs._sync({"account_id": "a1"})
     enqueue.assert_not_awaited()
 
 

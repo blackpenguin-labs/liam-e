@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import * as sdk from '../api/generated/sdk.gen'
 import { ModelMenu } from '../chat/ModelMenu'
 import { Shell, resetShellSyncForTest } from '../routes/_app'
+import { Route as Setup } from '../routes/_app/settings/setup/index'
 
 let width = 1200
 window.matchMedia = ((query: string) => ({ matches: query.includes('640') ? width >= 640 : query.includes('1024') ? width >= 1024 : query.includes('1440') ? width >= 1440 : false, media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
@@ -20,7 +21,11 @@ function setup(path = '/', client = new QueryClient({ defaultOptions: { queries:
   const index = createRoute({ getParentRoute: () => root, path: '/', component: model })
   const chat = createRoute({ getParentRoute: () => root, path: '/chat/$conversationId', component: model })
   const mail = createRoute({ getParentRoute: () => root, path: '/mail', component: () => null })
-  const router = createRouter({ routeTree: root.addChildren([index, chat, mail]), history: createMemoryHistory({ initialEntries: [path] }) })
+  const setupPage = createRoute({
+    getParentRoute: () => root, path: '/settings/setup', staticData: Setup.options.staticData,
+    component: () => <div>Setup route</div>,
+  })
+  const router = createRouter({ routeTree: root.addChildren([index, chat, mail, setupPage]), history: createMemoryHistory({ initialEntries: [path] }) })
   return render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
 }
 afterEach(() => { cleanup(); mock.restore(); resetShellSyncForTest() })
@@ -30,6 +35,25 @@ test('mobile header names the selected app folder', async () => {
   spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }] } as never)
   setup('/mail?app_folder=folder')
   expect(await screen.findByText('Ordner: Projects')).toBeTruthy()
+})
+test('a long provider folder name uses an ellipsis in the phone header', async () => {
+  width = 320
+  const name = 'A'.repeat(120)
+  const client = new QueryClient()
+  spyOn(sdk, 'mailSyncAll').mockResolvedValue({ error: {} } as never)
+  spyOn(sdk, 'mailSummary').mockResolvedValue({ data: { ...summary, accounts: [{ id: 'a', state: 'ok' }] } } as never)
+  spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({
+    data: [{ key: 'PROVIDER:example', name }], response: { ok: true },
+  } as never)
+  setup('/mail?account=%5B%22a%22%5D&provider_folder=PROVIDER%3Aexample', client)
+  const title = await screen.findByText(name)
+  expect(title.classList.contains('le-crumb--center')).toBe(true)
+  expect(title.closest('header')?.contains(screen.getByRole('button', { name: 'Menü öffnen' }))).toBe(true)
+  const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
+  const rule = css.match(/\.le-crumb--center \{([^}]+)\}/u)?.[1]
+  for (const style of ['display: block', 'flex-basis: 0', 'overflow: hidden', 'white-space: nowrap', 'text-overflow: ellipsis']) {
+    expect(rule).toContain(style)
+  }
 })
 test('desktop navigation shows summary and conversations and syncs once across mounts', async () => {
   width = 1200
@@ -48,6 +72,20 @@ test('desktop navigation shows summary and conversations and syncs once across m
   await screen.findByText('47')
   expect(sync).toHaveBeenCalledTimes(1)
   expect(sync).toHaveBeenCalledWith({ body: { only_if_older_than_minutes: 10 } })
+})
+test('opening setup skips the shell mail summary and startup sync', async () => {
+  width = 1200
+  const sync = spyOn(sdk, 'mailSyncAll').mockResolvedValue({ data: {} } as never)
+  const summaryRead = spyOn(sdk, 'mailSummary').mockResolvedValue({ data: summary } as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const view = setup('/settings/setup', client)
+  expect(await screen.findByText('Setup route')).toBeTruthy()
+  expect(screen.queryByText('47')).toBeNull()
+  expect(summaryRead).not.toHaveBeenCalled()
+  expect(sync).not.toHaveBeenCalled()
+  view.unmount()
+  setup()
+  await waitFor(() => expect(sync).toHaveBeenCalledTimes(1))
 })
 test('refreshes active messages after sync finishes or the last sync advances', async () => {
   width = 1200
@@ -83,6 +121,24 @@ test('all twelve conversations appear as links in the sidebar', async () => {
   const list = last?.closest('.le-shell-conversations')
   expect(list?.querySelectorAll('a')).toHaveLength(12)
   for (const entry of entries) expect(list?.querySelector(`a[href="/chat/${entry.id}"]`)).toBeTruthy()
+})
+test('routine runs are listed apart, capped, and never push the own conversations out', async () => {
+  width = 1200
+  spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ error: {} })) as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  setup('/chat/run-7', client)
+  const own = Array.from({ length: 3 }, (_, index) => ({ id: `own-${index}`, title: `Eigene ${index + 1}`, updated_at: new Date().toISOString(), routine_id: null }))
+  const runs = Array.from({ length: 8 }, (_, index) => ({ id: `run-${index}`, title: `Lauf ${index + 1}`, updated_at: new Date().toISOString(), routine_id: 'r1' }))
+  act(() => { client.setQueryData(['conversations'], [runs[0], ...own, ...runs.slice(1)]) })
+  const list = (await screen.findByText('Eigene 3')).closest('.le-shell-conversations')!
+  const links = [...list.querySelectorAll('a')].map(link => link.getAttribute('href'))
+  // The owner's conversations come first even though a run is the newest entry.
+  expect(links.slice(0, 3)).toEqual(['/chat/own-0', '/chat/own-1', '/chat/own-2'])
+  expect(list.textContent).toContain('Routinen')
+  // Five runs are shown, and the open one stays reachable although it is further down.
+  expect(links.slice(3)).toEqual(['/chat/run-0', '/chat/run-1', '/chat/run-2', '/chat/run-3', '/chat/run-4', '/chat/run-7'])
+  expect(list.querySelector('a[href="/chat/run-0"]')?.className).toContain('le-conv--routine')
+  expect(list.querySelector('a[href="/chat/own-0"]')?.className).not.toContain('le-conv--routine')
 })
 test('only conversations are inside the sidebar scroll container', async () => {
   width = 1200
@@ -163,7 +219,8 @@ test('the tablet bar lists the conversations as a navigation entry with its own 
   expect(button.querySelector('.lucide-messages-square')).toBeTruthy()
   expect(button.querySelector('.lucide-message-circle')).toBeNull()
   expect(screen.getByRole('link', { name: 'Chat' }).querySelector('.lucide-message-circle')).toBeTruthy()
-  expect(button.closest('.le-shell-sidebar')?.querySelectorAll('.le-nav-item')).toHaveLength(7)
+  expect(button.closest('.le-shell-sidebar')?.querySelectorAll('.le-nav-item')).toHaveLength(8)
+  expect(screen.getByRole('link', { name: 'Benachrichtigungen' })).toBeTruthy()
   expect(screen.getByRole('link', { name: 'Kalender' })).toBeTruthy()
   expect(screen.getByRole('link', { name: 'Aufgaben' })).toBeTruthy()
   fireEvent.mouseEnter(button)
@@ -228,5 +285,5 @@ test.each(['/', '/chat/one'])('the mobile header on %s puts the model immediatel
   expect(title?.nextElementSibling?.contains(model)).toBe(true)
   expect(model.closest('.le-mobile-model')?.nextElementSibling?.contains(screen.getByRole('button', { name: 'Neue Unterhaltung' }))).toBe(true)
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
-  expect(css).toMatch(/\.le-crumb--center \{[^}]*justify-content: center/u)
+  expect(css).toMatch(/\.le-crumb--center \{[^}]*text-align: center/u)
 })

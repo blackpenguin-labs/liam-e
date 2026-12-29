@@ -21,7 +21,7 @@ from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_c
 from api.llm import app_chat_model, chat_provider, configured_chat_models, model_recipient, provider_name
 from api.llm.base import ChatProviderResponseError
 from api.mail.agent_prompt import VOICE_INSTRUCTIONS, VOICE_INSTRUCTIONS_EN, reply_language_instruction, system_prompt
-from api.mail.agent_tools import TOOL_REGISTRY, TurnContext, execute_tool, tool_status, tools_for_context
+from api.mail.agent_tools import TOOL_REGISTRY, ModelAccessRefused, TurnContext, execute_tool, tool_status, tools_for_context
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
@@ -44,6 +44,28 @@ logger = logging.getLogger(__name__)
 REVOCATION_DELTA_INTERVAL = 10
 VOICE_SELECTED_CATALOG_TIMEOUT = 10
 VOICE_CHAT_CATALOG_TIMEOUT = 2
+
+
+# Tools that only decorate an answer. A round that writes text, calls nothing else and says through
+# ``suggest_followups`` that the answer is complete ends the turn: another model call adds nothing,
+# and until it returns the chat still shows the finished answer as running. Without that signal the
+# text may only be an introduction, so the model gets its next round.
+CLOSING_TOOL = 'suggest_followups'
+DISPLAY_TOOLS = frozenset({CLOSING_TOOL, 'show_mails'})
+
+
+def _closes_answer(text: str, calls: list[dict]) -> bool:
+    if not text.strip() or any(call['function']['name'] not in DISPLAY_TOOLS for call in calls):
+        return False
+    closing_calls = [call for call in calls if call['function']['name'] == CLOSING_TOOL]
+    return bool(closing_calls) and all(_says_complete(call) for call in closing_calls)
+
+
+def _says_complete(call: dict) -> bool:
+    try:
+        return json.loads(call['function']['arguments']).get('answer_complete') is True
+    except (ValueError, RecursionError, AttributeError):
+        return False
 
 
 class _ModelCallFailed(Exception):
@@ -122,6 +144,38 @@ def _result_of(row, call_id, context_id) -> bool:
         return False
 
 
+def _proposal_tool_payload(content: str) -> dict | None:
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return None
+    if (isinstance(payload, dict) and payload.get('status') in ('proposed', 'pending')
+            and isinstance(payload.get('proposal_id'), str)):
+        return payload
+    return None
+
+
+def _with_proposal_status(message: dict, statuses: dict[str, str]) -> dict:
+    if message['role'] != 'tool' or not (payload := _proposal_tool_payload(message['content'])):
+        return message
+    proposal_id = payload['proposal_id']
+    status = statuses.get(proposal_id, 'unavailable')
+    payload['status'] = status
+    if status != 'pending':
+        payload['requires_confirmation'] = False
+        payload['note'] = ('A later card replaced this proposal. Do not ask the owner to confirm it.'
+                           if status == 'replaced' else 'This card is no longer waiting for confirmation.')
+    return {**message, 'content': json.dumps(payload, ensure_ascii=False)}
+
+
+def _proposal_status(row) -> str:
+    if row is None:
+        return 'unavailable'
+    if message_access.proposal_replacement(row) is not None:
+        return 'replaced'
+    return row.proposal_status
+
+
 def visible_messages(rows):
     return [r for r in rows if r.role != 'tool' and not (r.role == 'assistant' and r.tool_payload_json)]
 
@@ -137,7 +191,7 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
         issues: list[str] = []
         for account in accounts:
             sync_state = await mail_sync_state.get_state(account.id)
-            capabilities = action_capabilities.for_account(account, sync_state)
+            capabilities = await action_capabilities.for_account(account, sync_state)
             available_actions.update(action for action, allowed in capabilities.model_dump().items() if allowed)
             if capabilities.move and not capabilities.label:
                 available_actions.add('provider_folders')
@@ -157,7 +211,7 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     if ctx.google_tasks_scope:
         lines.append('Google Aufgaben: Freigegeben. Der folgende Aufgabenstatus betrifft nur lokale Aufgaben.')
     else:
-        lines.append('Google Aufgaben: Zugriff ausgeschaltet.')
+        lines.append('Google Aufgaben: Nicht freigegeben oder nicht verbunden. Stelle keinen Zugriff auf Google Aufgaben als vorhanden dar.')
     if ctx.task_scope.get('source') == 'none':
         lines.append('Aufgabenstatus: Ausgeschlossen (Keine Aufgaben ausgewählt; Aufgaben wurden nicht geprüft und dürfen nicht als leer dargestellt werden).')
     else:
@@ -165,8 +219,35 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     return '\n'.join(lines), available_actions
 
 
-async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False) -> AsyncIterator[ChatEvent]:
-    """All rounds share one persisted snapshot; revocation is checked at each boundary."""
+# Added to the system prompt of a routine run. German like the scope notes beside it.
+UNATTENDED_NOTE = ('\nDieser Turn ist ein geplanter Lauf einer Routine: Niemand liest live mit und niemand kann rückfragen. '
+                   'Stelle keine Rückfragen, sondern liefere das Ergebnis direkt. Vorschläge bleiben als Karten offen, '
+                   'bis der Nutzer sie später selbst bestätigt; stelle nichts als erledigt dar.')
+
+
+def _routine_calendar_limit(conversation, routine_row) -> list[str] | None:
+    """The calendars the routine of this run stores: the ceiling for calendar metadata in its turn.
+
+    The turn context holds only the stored calendars that were readable. Counts of paused,
+    disconnected or unreadable calendars, the write default and the calendar names that are
+    recognized in the prompt are scoped by the stored selection instead, so the turn learns nothing
+    about a calendar the routine does not name. ``None`` means the routine follows every calendar.
+
+    ``routine_row`` is the row the lane read once for this run. The same row gave
+    ``resolve_context`` the selection the turn's calendar scope was resolved from, so the ceiling
+    and the scope never come from two versions of the routine, whatever the owner saves meanwhile.
+    A routine turn that was started without the row of its own routine leaves nothing.
+    """
+    if routine_row is None or routine_row.id != getattr(conversation, 'routine_id', None):
+        return []
+    return routine_row.calendar_source_ids
+
+
+async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None) -> AsyncIterator[ChatEvent]:
+    """All rounds share one persisted snapshot; revocation is checked at each boundary.
+
+    ``routine_row`` is read only in the turn of a routine run (a context marked with the run): the
+    routine as the lane read it for ``resolved_context``."""
     try:
         effective_locale = resolved_locale or await resolve_locale(locale)
     except SQLAlchemyError as error:
@@ -205,6 +286,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             yield ErrorEvent(code='context_revoked')
             return
     model = conversation.model or app_chat_model()
+    # The turn of a routine run (#304): the worker sent the stored prompt and nobody is present.
+    unattended = getattr(snapshot, 'routine_run_id', None) is not None
     reasoning_effort = None
     if voice_response and live_voice_turn:
         candidate = model if voice_model == 'chat' else voice_model
@@ -255,7 +338,6 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     user = await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
     all_text = ''
     mails, suggestions, calendars = [], [], []
-    proposal_id = None
     saved = False
     ctx = None
 
@@ -269,6 +351,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             model=model,
             calendars=calendars,
             skill=active_skill.execution_ref() if active_skill else None,
+            skipped_unsubscribes=list(ctx.skipped_unsubscribes.values()) if ctx else [],
         ).model_dump()
         if ctx and not stopped:
             choice = await choice_for_clarification(ctx, all_text)
@@ -278,6 +361,36 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             stopped=stopped, context_id=snapshot.id, extras_json=json.dumps(extras))
         saved = True
         return row
+
+    async def finish():
+        """Save the answer and report what belongs to it, ending with ``done``."""
+        if not await chat_context.is_live(snapshot.id):
+            if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
+            yield ErrorEvent(code='context_revoked')
+            return
+        answer = await save(False)
+        await conversation_access.touch_conversation(conversation)
+        if mails:
+            accounts = await mail_account.list_accounts()
+            colors = state.color_indexes(accounts)
+            insight_map = await mail_insight.get_for_messages(mails)
+            refs = []
+            for id in mails:
+                m = await mail_message.get_message(id)
+                if m and m.account_id in scope_ids and not m.unverified_connector:
+                    insight = insight_map.get(id)
+                    refs.append(MailRefOut(id=m.id, account_id=m.account_id, color_index=colors.get(m.account_id, 0), subject=m.subject, sender_name=headers.sender_name(m.sender), snippet=m.snippet, internal_date=m.internal_date, deadline=insight.deadline if insight else None, is_flagged=m.is_flagged))
+            if refs: yield MailsEvent(mails=refs)
+        if calendars:
+            yield CalendarsEvent(calendars=calendars)
+        if ctx.latest_proposal_id:
+            proposal = await message_access.get_message(ctx.latest_proposal_id)
+            if proposal:
+                card = to_message_out(proposal)
+                card.context = ContextOut.model_validate(snapshot, from_attributes=True)
+                yield ProposalEvent(message=card)
+        if suggestions: yield SuggestionsEvent(items=suggestions)
+        yield DoneEvent(conversation_id=conversation.id, message_id=answer.id, stopped=False)
 
     try:
         yield StartEvent(conversation_id=conversation.id, user_message_id=user.id, model=model)
@@ -289,7 +402,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                           task_scope=json.loads(getattr(snapshot, 'task_scope_json', '{"source":"none"}')), locale=effective_locale, browser_locale=locale or effective_locale,
                           allowed_tools=active_skill.allowed_tools if active_skill else None,
                           active_skill_id=active_skill.id if active_skill else None,
-                          active_skill_revision_id=active_skill.revision_id if active_skill else None)
+                          active_skill_revision_id=active_skill.revision_id if active_skill else None,
+                          unattended=unattended,
+                          calendar_source_limit=_routine_calendar_limit(conversation, routine_row) if unattended else None)
         history = await message_access.list_messages(conversation.id)
         context_ids = {row.context_id for row in history if row.context_id}
         contexts = await chat_context.get_contexts(context_ids)
@@ -328,6 +443,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         if voice_response:
             history = [row for row in history if not (row.role == 'assistant' and row.stopped)]
         messages = _to_model_messages(history, prompt=system_prompt(today=ctx.today, account_scope=account.email_address if account else None, locale=effective_locale), current_user_id=user.id, locale=effective_locale)
+        proposal_statuses = {row.id: _proposal_status(row) for row in history if row.role in ('proposal', 'draft')}
         if voice_response:
             messages[0]['content'] += VOICE_INSTRUCTIONS_EN if effective_locale == 'en' else VOICE_INSTRUCTIONS
         if preference_ids:
@@ -356,14 +472,18 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             logger.warning('Calendar write check for follow-ups failed')
             ctx.calendar_writable = False
         messages[0]['content'] += '\n' + scope_note
-        messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
+        if unattended:
+            messages[0]['content'] += UNATTENDED_NOTE
+        else:
+            messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await chat_context.is_live(snapshot.id):
-                if all_text: await save(True)
+                if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
-            if round_index == 0:
+            if round_index == 0 and not unattended:
+                # A routine prompt is stored text, never the owner's own new message.
                 from api.preferences.extraction import schedule
                 schedule(conversation.id, user.id, model)
             calls = []
@@ -375,7 +495,13 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if provider is None:
                 provider = chat_provider(mistral_client)
             capabilities = provider.capabilities
-            kwargs = {'model': model, 'messages': list(messages)}
+            # Pending cards can be replaced by a later tool call (even in a different round)
+            # or resolved by the owner. Replay tool results against the current card state.
+            for id, status in proposal_statuses.items():
+                if status in ('pending', 'running'):
+                    row = await message_access.get_message(id)
+                    proposal_statuses[id] = _proposal_status(row)
+            kwargs = {'model': model, 'messages': [_with_proposal_status(m, proposal_statuses) for m in messages]}
             if voice_response and reasoning_effort is not None and capabilities.reasoning_effort:
                 kwargs['reasoning_effort'] = reasoning_effort
             last = round_index == max(1, mail_env.mail_chat_max_tool_rounds) - 1
@@ -388,7 +514,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             # sit between the last check and the request. A configuration error fails as `internal`.
             await provider.prepare()
             if not await chat_context.is_live(snapshot.id):
-                if all_text: await save(True)
+                if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
             if voice_metrics is not None:
@@ -401,7 +527,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     async for delta in deltas:
                         delta_count += 1
                         if delta_count % REVOCATION_DELTA_INTERVAL == 0 and not await chat_context.is_live(snapshot.id):
-                            if all_text: await save(True)
+                            if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
                         content = getattr(delta, 'content', None)
@@ -434,7 +560,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 # Class and status only: the error text may quote the provider's answer.
                 status = status_code(error)
                 logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
-                if all_text: await save(True)
+                if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 saved = True
                 access = 'model_access' if provider_name() == 'mistral' else 'model_server_access'
                 yield ErrorEvent(code=access if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
@@ -444,33 +570,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     voice_metrics.model_ms += (time.monotonic() - model_started) * 1000
                     voice_metrics.model_started = None
             if not calls:
-                if not await chat_context.is_live(snapshot.id):
-                    if all_text: await save(True)
-                    yield ErrorEvent(code='context_revoked')
-                    return
-                answer = await save(False)
-                await conversation_access.touch_conversation(conversation)
-                if mails:
-                    accounts = await mail_account.list_accounts()
-                    colors = state.color_indexes(accounts)
-                    insight_map = await mail_insight.get_for_messages(mails)
-                    refs = []
-                    for id in mails:
-                        m = await mail_message.get_message(id)
-                        if m and m.account_id in scope_ids and not m.unverified_connector:
-                            insight = insight_map.get(id)
-                            refs.append(MailRefOut(id=m.id, account_id=m.account_id, color_index=colors.get(m.account_id, 0), subject=m.subject, sender_name=headers.sender_name(m.sender), snippet=m.snippet, internal_date=m.internal_date, deadline=insight.deadline if insight else None, is_flagged=m.is_flagged))
-                    if refs: yield MailsEvent(mails=refs)
-                if calendars:
-                    yield CalendarsEvent(calendars=calendars)
-                if proposal_id:
-                    proposal = await message_access.get_message(proposal_id)
-                    if proposal:
-                        card = to_message_out(proposal)
-                        card.context = ContextOut.model_validate(snapshot, from_attributes=True)
-                        yield ProposalEvent(message=card)
-                if suggestions: yield SuggestionsEvent(items=suggestions)
-                yield DoneEvent(conversation_id=conversation.id, message_id=answer.id, stopped=False)
+                async with aclosing(finish()) as closing_events:
+                    async for event in closing_events:
+                        yield event
                 return
             payload = calls
             if voice_metrics is not None:
@@ -511,7 +613,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             messages.append(sent_round)
             for call in payload:
                 if not await chat_context.is_live(snapshot.id):
-                    if all_text: await save(True)
+                    if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                     yield ErrorEvent(code='context_revoked')
                     return
                 name = call['function']['name']
@@ -531,7 +633,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         status = await tool_status(name, args, ctx)
                         if status: yield status
                         if not await chat_context.is_live(snapshot.id):
-                            if all_text: await save(True)
+                            if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
                         tool_started = time.monotonic()
@@ -548,13 +650,31 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         for ref in outcome.calendars:
                             if ref not in calendars and len(calendars) < 10: calendars.append(ref)
                         if name == 'suggest_followups': suggestions = outcome.suggestions
-                        if outcome.proposal_message: proposal_id = outcome.proposal_message.id
+                        if outcome.proposal_message:
+                            ctx.latest_proposal_id = outcome.proposal_message.id
+                            proposal_statuses[ctx.latest_proposal_id] = _proposal_status(outcome.proposal_message)
+                            # The persisted result records creation. Current status comes from the card.
+                            if proposal_payload := _proposal_tool_payload(content):
+                                proposal_payload['status'] = 'proposed'
+                                content = json.dumps(proposal_payload, ensure_ascii=False)
                     except (asyncio.CancelledError, GeneratorExit): raise
+                    except ModelAccessRefused:
+                        # Only a routine turn raises this: the lane pauses on the access code.
+                        logger.warning('Tool model call failed: access refused tool=%s', name)
+                        if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
+                        saved = True
+                        yield ErrorEvent(code='model_access' if provider_name() == 'mistral' else 'model_server_access')
+                        return
                     except Exception as error:
                         logger.warning('%s', type(error).__name__)
                         content = json.dumps({'error':'tool_failed'})
                 await message_access.add_message(conversation_id=conversation.id, role='tool', context_id=snapshot.id, tool_name=name, tool_payload_json=json.dumps({'tool_call_id':persisted_ids.get(call['id'], call['id'])}), content=content)
                 messages.append({'role':'tool', 'name':name, 'tool_call_id':call['id'], 'content':content})
+            if _closes_answer(round_text, payload):
+                async with aclosing(finish()) as closing_events:
+                    async for event in closing_events:
+                        yield event
+                return
             yield StatusEvent(code='thinking')
     except (asyncio.CancelledError, GeneratorExit):
         if not saved:
@@ -565,7 +685,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         raise
     except Exception as error:
         logger.warning('%s', type(error).__name__)
-        if all_text: await save(True)
+        if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
         saved = True
         yield ErrorEvent(code='internal')
 
@@ -953,9 +1073,12 @@ def keep_valid_followup_steps(calls: list[dict]) -> None:
         steps = values.get('steps')
         kept = [{'text': step['text'], 'tool': step['tool']} for step in steps if isinstance(step, dict)
                 and isinstance(step.get('text'), str) and isinstance(step.get('tool'), str)] if isinstance(steps, list) else []
+        cleaned = {'steps': kept}
+        if isinstance(values.get('answer_complete'), bool):
+            cleaned['answer_complete'] = values['answer_complete']
         # Well-formed arguments keep their exact text; only a changed value is rewritten.
-        if {'steps': kept} != values:
-            call['function']['arguments'] = json.dumps({'steps': kept}, ensure_ascii=False)
+        if cleaned != values:
+            call['function']['arguments'] = json.dumps(cleaned, ensure_ascii=False)
 
 
 def check_tool_round(calls: list[dict], known=None, declared=None) -> None:

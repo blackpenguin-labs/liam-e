@@ -3,8 +3,8 @@ import asyncio
 
 import httpx
 from db.models.mail_account import MailAccount
+from db.models.mail_action import MailAction
 from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
-from db.accessors import mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state
 from unittest.mock import AsyncMock, Mock
 
 from api.mail import action_backends, connectors, crypto, providers, transport
@@ -110,18 +110,14 @@ def test_patch_display_name(client, fake_store):
 
 def test_delete_removes_local_data_only(client, fake_store, monkeypatch):
     row = account(fake_store)
-    calls = []
-    for module in (mail_insight, mail_message, mail_action, mail_job, mail_credential, mail_sync_state):
-        async def delete(account_id, name=module.__name__):
-            calls.append(name.rsplit('.', 1)[-1])
-        monkeypatch.setattr(module, 'delete_for_account', delete)
     async def forbidden(*args, **kwargs):
         raise AssertionError('external call')
     monkeypatch.setattr(connectors, 'list_connectors', forbidden)
     monkeypatch.setattr(providers, 'fetch_account_email', forbidden)
     monkeypatch.setattr(transport, 'check_mail_host', forbidden)
     assert client.delete(f'{BASE}/{row.id}').status_code == 204
-    assert calls == ['mail_insight', 'mail_message', 'mail_action', 'mail_job', 'mail_credential', 'mail_sync_state']
+    assert row.id not in fake_store.accounts
+    assert client.delete(f'{BASE}/{row.id}').status_code == 404
 
 
 def test_options_hide_google_oauth_when_gmail_connector_exists(client, fake_store, monkeypatch):
@@ -248,8 +244,8 @@ def test_provider_folders_keep_a_stored_folder_whose_key_exceeds_the_limit(clien
     assert r.status_code == 200
     entries = {entry["key"]: entry["name"] for entry in r.json()}
     # The over-limit key the provider still lists is hidden by discovery, but because it holds
-    # indexed mail it is offered anyway, named by its stored wire name.
-    assert entries == {"PROVIDER:child": "Invoices/April", key: suffix}
+    # indexed mail it is offered anyway with its discovered name.
+    assert entries == {"PROVIDER:child": "Invoices/April", key: "Too long to index"}
 
 
 def test_provider_folders_without_folder_support_show_none(client, fake_store):
@@ -278,7 +274,7 @@ def test_provider_folders_provider_failure_still_lists_stored_folders(client, fa
     monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
     r = client.get(f'{BASE}/{row.id}/provider-folders')
     assert r.status_code == 200
-    assert r.json() == [{'key': 'PROVIDER:kept', 'name': 'kept'}]
+    assert r.json() == [{'key': 'PROVIDER:kept', 'name': ''}]
     assert 'private host name' not in r.text
 
 
@@ -292,7 +288,45 @@ def test_provider_folders_discovery_timeout_still_lists_stored_folders(client, f
     monkeypatch.setattr(action_backends, 'folder_backend', Mock(return_value=backend))
     r = client.get(f'{BASE}/{row.id}/provider-folders')
     assert r.status_code == 200
-    assert r.json() == [{'key': 'PROVIDER:kept', 'name': 'kept'}]
+    assert r.json() == [{'key': 'PROVIDER:kept', 'name': ''}]
+
+
+
+def test_imap_discovery_failure_decodes_the_indexed_mailbox_name(client, fake_store, monkeypatch):
+    row = MailAccount(provider="imap", auth_type="imap_password", email_address="w@example.test")
+    fake_store.accounts[row.id] = row
+    key = "PROVIDER:Projekte/M&APw-nchen"
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder=key)
+    backend = Mock()
+    backend.list_folders = AsyncMock(side_effect=asyncio.TimeoutError())
+    monkeypatch.setattr(action_backends, "folder_backend", Mock(return_value=backend))
+    response = client.get(f"{BASE}/{row.id}/provider-folders")
+    assert response.status_code == 200
+    assert response.json() == [{"key": key, "name": "Projekte/München"}]
+
+
+def test_outlook_folder_list_uses_live_names_and_keeps_legacy_mail_reachable(client, fake_store, monkeypatch):
+    row = provider_account(fake_store)
+    fake_store.messages["m1"] = MailMessage(id="m1", account_id=row.id, provider_uid="1", folder="PROVIDER:graph-1")
+    fake_store.messages["m2"] = MailMessage(id="m2", account_id=row.id, provider_uid="2", folder="PROVIDER:graph-2")
+    action = MailAction(message_id="m2", account_id=row.id, kind="move",
+                        previous_json='{"moved_to":"PROVIDER:graph-2","moved_to_name":"Old name"}')
+    fake_store.actions[action.id] = action
+    backend = Mock()
+    backend.list_folders = AsyncMock(side_effect=[
+        [ProviderFolder(id="graph-1", name="April")],
+        [ProviderFolder(id="graph-1", name="May")],
+        httpx.ReadTimeout("test-only"),
+    ])
+    monkeypatch.setattr(action_backends, "folder_backend", Mock(return_value=backend))
+    url = f"{BASE}/{row.id}/provider-folders"
+    for name in ("April", "May", ""):
+        response = client.get(url)
+        assert response.status_code == 200
+        assert response.json() == [
+            {"key": "PROVIDER:graph-1", "name": name},
+            {"key": "PROVIDER:graph-2", "name": ""},
+        ]
 
 
 def test_provider_folders_discovery_failure_without_stored_folders_is_empty(client, fake_store, monkeypatch):

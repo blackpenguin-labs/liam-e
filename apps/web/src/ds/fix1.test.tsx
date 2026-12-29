@@ -86,7 +86,7 @@ test('mail reference shows one muted line of the opening text below the subject,
 
 test('the mail reference dot keeps its place and aligns with the first line', async () => {
   const css = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
-  expect(css).toMatch(/\.le-mailref-dot \{ margin-top: 8px; \}/u)
+  expect(css).toMatch(/\.le-mailref-dot \{ margin-top: var\(--space-2\); \}/u)
   expect(css).toMatch(/\.le-mailref-dot--none \{ visibility: hidden; \}/u)
 })
 

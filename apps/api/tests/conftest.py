@@ -37,8 +37,12 @@ def client() -> TestClient:
 
 @pytest.fixture
 def fake_store(monkeypatch):
+    from collections import OrderedDict
+
+    from api.mail import action_capabilities
     from support.fake_store import FakeStore
 
+    monkeypatch.setattr(action_capabilities, "_gmail_grant_hints", OrderedDict())
     return FakeStore(monkeypatch)
 
 
@@ -141,6 +145,19 @@ def standing_approvals(monkeypatch):
 
     monkeypatch.setattr(chat_approval, "state", state)
     return kinds
+
+
+@pytest.fixture(autouse=True)
+def push_not_configured(monkeypatch):
+    """API unit tests start without Web Push, whatever a local ``.env`` holds, so storing a
+    notification queues nothing. Push tests set a key pair they generate at runtime."""
+    from env.push_vapid_private_key import env as private_key_env
+    from env.push_vapid_public_key import env as public_key_env
+    from env.push_vapid_subject import env as subject_env
+
+    monkeypatch.setattr(private_key_env, "push_vapid_private_key", None)
+    monkeypatch.setattr(public_key_env, "push_vapid_public_key", None)
+    monkeypatch.setattr(subject_env, "push_vapid_subject", None)
 
 
 @pytest.fixture(autouse=True)

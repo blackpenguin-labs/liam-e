@@ -62,6 +62,7 @@ const reloadOnce = (error: Error) => {
   page.reload();
 };
 
+// Tailwind classes stay: this fallback runs when no screen is contributed and must work without the app's `ds/` styles.
 const PlainMissingChunk = ({ texts, onReload }: MissingChunkScreenProps) => (
   <div className="flex flex-col items-start gap-4 p-8">
     <h1 className="font-semibold">{texts.missingChunkTitle}</h1>
@@ -104,6 +105,7 @@ const MissingChunk = ({ error }: { error: Error }) => {
   );
 };
 
+// Tailwind classes stay for the same reason as in `PlainMissingChunk`.
 const PlainError = ({ texts, message, onRetry }: ErrorScreenProps) => (
   <div className="flex flex-col items-start gap-2 p-8">
     <h1 className="font-semibold">{texts.errorTitle}</h1>

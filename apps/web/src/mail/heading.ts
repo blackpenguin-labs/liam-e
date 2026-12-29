@@ -22,10 +22,12 @@ type AccountLike = { id: string; display_name: string; email_address: string }
 
 // Named provider folders are read live per account; an account without folder support contributes
 // no group, so it shows no folder list.
-export function providerFolderGroups(accounts: AccountLike[], folderData: (NamedProviderFolderOut[] | undefined)[]): ProviderFolderGroup[] {
-  return accounts
-    .map((account, index) => ({ accountId: account.id, accountLabel: account.display_name || account.email_address, folders: folderData[index] ?? [] }))
-    .filter(group => group.folders.length > 0)
+export function providerFolderGroups(accounts: AccountLike[], folderData: (NamedProviderFolderOut[] | undefined)[], unnamed: (number: number) => string): ProviderFolderGroup[] {
+  return accounts.map((account, index) => {
+    let unavailable = 0
+    const folders = (folderData[index] ?? []).map(folder => folder.name ? folder : { ...folder, name: unnamed(++unavailable) })
+    return { accountId: account.id, accountLabel: account.display_name || account.email_address, folders }
+  }).filter(group => group.folders.length > 0)
 }
 
 // Folder keys are only unique per account: the selection matches account and key together, so two
@@ -50,16 +52,16 @@ export function inboxHeading(search: InboxSearch, groups: ProviderFolderGroup[],
 }
 
 // The heading for the phone header on /mail, with the same logic as the desktop list. While
-// inactive (other pages) no folder queries fire; the summary query is shared with the shell.
+// inactive (other pages) no mail queries fire; the summary query is shared with the shell.
 export function useInboxHeading(active: boolean): string {
   const { texts } = useI18n()
   const search = useSearch({ strict: false }) as InboxSearch
-  const accounts = useQuery(summaryQuery()).data?.accounts ?? []
+  const accounts = useQuery({ ...summaryQuery(), enabled: active }).data?.accounts ?? []
   const accountId = search.account?.[0]
   const folderQueries = useQueries({
     queries: accounts.map(account => ({ ...providerFoldersQuery(account.id), enabled: active && Boolean(search.provider_folder) && account.id === accountId })),
   })
-  const groups = providerFolderGroups(accounts, folderQueries.map(query => query.data))
+  const groups = providerFolderGroups(accounts, folderQueries.map(query => query.data), texts.inbox.unnamedProviderFolder)
   const destinations = useQuery({ ...foldersQuery(), enabled: active && Boolean(search.app_folder || search.app_label) })
   return inboxHeading(search, groups, destinations.data, texts)
 }

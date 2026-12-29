@@ -66,6 +66,28 @@ def test_cancel_open_proposals(pg_db):
     asyncio.run(run())
 
 
+def test_replacement_is_marked_only_when_the_successor_is_inserted(pg_db):
+    async def run():
+        from db.accessors import chat_message as m
+        from db.models.chat_message import ChatMessage
+
+        row = await m.add_message(conversation_id="a", role="proposal", proposal_status="pending")
+        successor = ChatMessage(conversation_id="a", role="proposal", proposal_status="pending", context_id="next")
+        await m.replace_with_proposal(successor)
+        replaced = await m.get_message(row.id)
+        assert replaced.proposal_status == "cancelled"
+        assert m.proposal_replacement(replaced) == {"context_id": "next"}
+
+        duplicate = ChatMessage(id=row.id, conversation_id="a", role="proposal", proposal_status="pending")
+        with pytest.raises(IntegrityError):
+            await m.replace_with_proposal(duplicate)
+        assert (await m.open_proposal("a")).id == successor.id
+
+        cancelled = await m.cancel_proposal(successor.id)
+        assert m.proposal_replacement(cancelled) is None
+    asyncio.run(run())
+
+
 def test_cancel_proposal_only_from_pending(pg_db):
     async def run():
         from db.accessors import chat_message as m

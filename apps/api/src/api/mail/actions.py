@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Awaitable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -13,15 +14,16 @@ from db.accessors import mail_message as message_access
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount, gmail_studio
 from fastapi import HTTPException
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit, stored_provider_destination_name
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
-from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors
+from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors, providers
 from api.mail.provider_folders import ProviderFolder
 
 ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
 FLAG_ACTIONS = frozenset({"flag", "unflag"})
+READ_ACTIONS = frozenset({"mark_read", "mark_unread"})
 FOLDER_ACTION_SOURCES = {
     "archive": ("INBOX",),
     "trash": ("INBOX", "ARCHIVE"),
@@ -34,6 +36,14 @@ logger = logging.getLogger(__name__)
 
 class ActionFailedError(RuntimeError):
     """The provider could not complete an action."""
+
+
+class ActionDeleteUnconfirmedError(ActionFailedError):
+    """A permanent delete may have changed the provider without a confirmed result."""
+
+
+class ActionUndoUnconfirmedError(RuntimeError):
+    """The provider acted, but its undo record could not be confirmed."""
 
 
 class ActionPartialError(ActionFailedError):
@@ -50,6 +60,18 @@ class ActionPartialError(ActionFailedError):
 
 class ActionUnsupportedError(RuntimeError):
     """The action is not supported for this message or provider."""
+
+
+class DestinationAmbiguousError(LookupError):
+    """Several live destinations of the account carry the supplied name."""
+
+
+class DestinationNotMovableError(RuntimeError):
+    """A built-in folder from the list tool (inbox, spam) that no rule can move mail to."""
+
+    def __init__(self, special: str):
+        self.special = special
+        super().__init__(special)
 
 
 class DestinationExistsError(RuntimeError):
@@ -127,6 +149,42 @@ async def require_bulk_support(message_ids: list[str], kind: ActionKind) -> None
                 raise
 
 
+async def apply_delete(message_id: str) -> None:
+    """Permanently delete one trash message at the provider, then remove its index row.
+
+    Only mail in the trash can be deleted permanently; anything else is refused. The step is
+    irreversible: it records no undo action and runs only through a confirmed proposal, never a
+    direct route.
+    """
+    from api.mail import action_backends
+
+    message = await message_access.get_message(message_id)
+    if message is None:
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
+    account = await account_access.get_account(message.account_id)
+    if account is None:
+        raise ActionUnsupportedError()
+    await action_capabilities.require_action(account, action_capabilities.DELETE_ACTION)
+    if message.folder != "TRASH":
+        raise ActionUnsupportedError()
+    backend = action_backends.backend_for(account)
+    try:
+        await backend.delete_permanently(message)
+    except LookupError:
+        # The provider no longer knows the message id: it is gone there, not deleted by this call.
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.") from None
+    except (ActionDeleteUnconfirmedError, ActionUnsupportedError, HTTPException):
+        raise
+    except Exception as error:
+        _log_action_failure(account, action_capabilities.DELETE_ACTION, type(error).__name__)
+        raise ActionFailedError() from None
+    try:
+        await message_access.delete_message(message)
+    except Exception as error:
+        # A local storage error cannot undo a confirmed provider deletion.
+        _log_action_failure(account, action_capabilities.DELETE_ACTION, type(error).__name__)
+
+
 def _log_action_failure(account: MailAccount, kind: ActionKind, code: str) -> None:
     provider = "connector" if account.auth_type == connectors.CONNECTOR else account.provider
     if provider not in {"connector", "google", "microsoft", "imap"}:
@@ -154,6 +212,39 @@ def move_source(folder: str) -> bool:
     return folder in {"INBOX", "ARCHIVE", "TRASH"} or folder.startswith(PROVIDER_FOLDER)
 
 
+def _unaddressable(message: MailMessage, account: MailAccount) -> bool:
+    """Rows no provider action can address. An archive row that only remembers where the history
+    scan saw its copy is one of them: that reference was matched by content and is no provider ID.
+
+    One such row stays addressable: an IMAP row in the archive folder, left there by an archive
+    action without COPYUID. It never held an ID of the archive mailbox, and every action finds
+    its mail by Message-ID as before (`action_backends._message_uid`), never by the reference.
+    """
+    if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
+        return True
+    by_message_id = account.provider == providers.IMAP and message.folder == "ARCHIVE"
+    return message.provider_uid.startswith(message_access.SEEN_IN_ARCHIVE) and not by_message_id
+
+
+async def _commit_action(action: MailAction, write: Awaitable[None]) -> MailAction:
+    """After a write error, recover this operation's undo row by its preassigned ID."""
+    action_id = action.id
+    kind = action.kind
+    try:
+        await write
+    except Exception as error:
+        try:
+            stored = await action_access.get_many([action_id])
+        except Exception as read_error:
+            logger.warning("mail_action_receipt_unread kind=%s error=%s", kind, type(read_error).__name__)
+        else:
+            if stored:
+                return stored[0]
+        logger.warning("mail_action_receipt_unconfirmed kind=%s error=%s", kind, type(error).__name__)
+        raise ActionUndoUnconfirmedError() from None
+    return action
+
+
 async def apply_provider_move(message: MailMessage, account: MailAccount, folder: ProviderFolder) -> MailAction:
     """Keep the original row and bind Undo to the confirmed destination."""
     from api.mail.action_backends import folder_backend
@@ -164,13 +255,13 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
         raise refuse(422, "folder_key_too_long", "Dieser Ordnername ist zu lang zum Speichern.")
     await action_capabilities.require_action(account, "move")
     if (message.account_id != account.id or message.unverified_connector or not move_source(message.folder)
-            or message.folder == folder.key):
+            or _unaddressable(message, account) or message.folder == folder.key):
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
+    previous = {"folder": message.folder, "moved_to": folder.key}
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
-                        previous_json=json.dumps({"folder": message.folder, "moved_to": folder.key}))
-    await message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action)
-    return action
+                        previous_json=json.dumps(previous))
+    return await _commit_action(action, message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action))
 
 
 async def apply_provider_labels(
@@ -179,7 +270,7 @@ async def apply_provider_labels(
     from api.mail.action_backends import LabelBackend
 
     account = await account_access.get_account(message.account_id)
-    if account is None or message.unverified_connector or message.folder in {"IMAP_DELETED", IMAP_RETIRED}:
+    if account is None or message.unverified_connector or _unaddressable(message, account):
         raise ActionUnsupportedError()
     # A move alone no longer implies that this account can write Gmail labels.
     await action_capabilities.require_action(account, "label")
@@ -187,8 +278,130 @@ async def apply_provider_labels(
         message, add=add, remove=remove | ({"INBOX"} if kind == "move" else set()), move=kind == "move")
     action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind,
                         previous_json=json.dumps({"label_inverse": inverse}))
-    await message_access.commit_trash_move(message, updates, action=action)
-    return action
+    return await _commit_action(action, message_access.commit_trash_move(message, updates, action=action))
+
+
+async def resolve_rule_destination(rule, account) -> ProviderFolder | str:
+    """Resolve a rule's stored provider destination against the account's live inventory.
+
+    Returns the named provider folder, or the Gmail label id. Raises
+    :class:`ActionUnsupportedError` when the account has no such destination type or the
+    destination no longer exists at the provider; nothing has been sent in that case.
+    """
+    from api.mail import action_backends
+
+    if getattr(rule, "provider_folder", None):
+        backend = action_backends.folder_backend(account)
+        folder = next((item for item in await backend.list_folders() if item.key == rule.provider_folder), None)
+        if folder is None:
+            raise ActionUnsupportedError()
+        return folder
+    label_id = getattr(rule, "provider_label_id", None)
+    if label_id:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        if label_id not in live:
+            raise ActionUnsupportedError()
+        return label_id
+    raise ActionUnsupportedError()
+
+
+def destination_fits_account(rule, account) -> bool:
+    """A named folder fits Outlook and IMAP accounts, a Gmail label own-OAuth Gmail only."""
+    if getattr(rule, "provider_folder", None):
+        return account.provider in (providers.MICROSOFT, providers.IMAP)
+    if getattr(rule, "provider_label_id", None):
+        return (account.provider, account.auth_type) == (providers.GOOGLE, "oauth2")
+    return True
+
+
+async def resolve_rule_destination_names(rule, account) -> dict[str, str]:
+    """Resolve the rule's stored provider key against the account's live inventory for saving.
+
+    Returns the canonical name fields (``provider_folder_name`` or ``provider_label_name``) taken
+    from that inventory; the stored key decides, a caller-supplied name is never trusted. Raises
+    :class:`ActionUnsupportedError` when the destination does not fit the account or its key is
+    not in the live inventory.
+    """
+    from api.mail import action_backends
+
+    if not destination_fits_account(rule, account):
+        raise ActionUnsupportedError()
+    if getattr(rule, "provider_folder", None):
+        folder = next((item for item in await action_backends.folder_backend(account).list_folders()
+                       if item.key == rule.provider_folder), None)
+        if folder is None:
+            raise ActionUnsupportedError()
+        return {"provider_folder": folder.key, "provider_folder_name": stored_provider_destination_name(folder.name)}
+    label_id = getattr(rule, "provider_label_id", None)
+    if label_id:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        if label_id not in live:
+            raise ActionUnsupportedError()
+        return {"provider_label_id": label_id, "provider_label_name": stored_provider_destination_name(live[label_id])}
+    raise ActionUnsupportedError()
+
+
+async def resolve_named_rule_destination(account, *, folder_name: str = "", label_name: str = "") -> dict[str, str | None | bool]:
+    """Resolve a chat-supplied destination *name* against the account's live inventory.
+
+    The list tools return names only, so the model names the destination and the server resolves
+    it here: the returned fields carry the stored key or id together with the inventory's name
+    (shortened to the shared bound a rule stores), and clear the other destination kind. A
+    built-in folder from the list tool means its own action — the archive folder means the
+    archive action, the trash folder the trash action — while inbox and spam raise
+    :class:`DestinationNotMovableError`, because no rule moves mail into them. Raises
+    :class:`ActionUnsupportedError` when the destination kind does not fit the account,
+    :class:`DestinationAmbiguousError` when several live destinations carry the name and
+    :class:`LookupError` when none does.
+    """
+    from api.mail import action_backends
+
+    if folder_name:
+        if account.provider not in (providers.MICROSOFT, providers.IMAP):
+            raise ActionUnsupportedError()
+        matches = [folder for folder in await action_backends.folder_backend(account).list_folders()
+                   if folder.name == folder_name]
+        if len(matches) > 1:
+            raise DestinationAmbiguousError(folder_name)
+        if not matches:
+            raise LookupError(folder_name)
+        folder = matches[0]
+        cleared = {"provider_folder": None, "provider_folder_name": "",
+                   "provider_label_id": None, "provider_label_name": ""}
+        if folder.special == "ARCHIVE":
+            # The archive folder from the list tool means the archive action, not a named move.
+            return {**cleared, "archive": True}
+        if folder.special == "TRASH":
+            return {**cleared, "trash": True}
+        if folder.special:
+            # Inbox and spam are no destination a rule moves mail to.
+            raise DestinationNotMovableError(folder.special)
+        return {"provider_folder": folder.key,
+                "provider_folder_name": stored_provider_destination_name(folder.name),
+                "provider_label_id": None, "provider_label_name": ""}
+    if label_name:
+        if (account.provider, account.auth_type) != (providers.GOOGLE, "oauth2"):
+            raise ActionUnsupportedError()
+        live = await action_backends.LabelBackend(account).list_user_labels()
+        matches = [(label_id, name) for label_id, name in live.items() if name == label_name]
+        if len(matches) > 1:
+            raise DestinationAmbiguousError(label_name)
+        if not matches:
+            raise LookupError(label_name)
+        label_id, name = matches[0]
+        return {"provider_label_id": label_id, "provider_label_name": stored_provider_destination_name(name),
+                "provider_folder": None, "provider_folder_name": ""}
+    raise ActionUnsupportedError()
+
+
+async def apply_rule_destination(message_id: str, destination: ProviderFolder | str, account) -> MailAction:
+    """Dispatch one destination action of a rule: move to its provider folder or set its Gmail label."""
+    message = await message_access.get_message(message_id)
+    if message is None:
+        raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
+    if isinstance(destination, ProviderFolder):
+        return await apply_provider_move(message, account, destination)
+    return await apply_provider_labels(message, "label", add={destination}, remove=set())
 
 
 async def _apply_action(message: MailMessage, account: MailAccount, kind: ActionKind) -> MailAction:
@@ -196,7 +409,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
 
     message_id = message.id
     await action_capabilities.require_action(account, kind)
-    if message.folder in {"IMAP_DELETED", IMAP_RETIRED}:
+    if _unaddressable(message, account):
         raise ActionUnsupportedError()
     retry_partial_trash = (kind == "trash" and gmail_studio(account) and message.folder == "TRASH"
                            and {"INBOX", "TRASH"} <= set(json.loads(message.labels_json)))
@@ -240,8 +453,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         observed.pop("is_read" if kind in FLAG_ACTIONS else "is_flagged", None)
         previous.update(observed)
         action = MailAction(message_id=message.id, account_id=account.id, kind=kind, previous_json=json.dumps(previous))
-        await message_access.commit_trash_move(message, changes | updates, action=action)
-        return action
+        return await _commit_action(action, message_access.commit_trash_move(message, changes | updates, action=action))
     if kind in FLAG_ACTIONS:
         # The index may be older than the provider; Undo must restore what the provider had.
         try:
@@ -275,11 +487,8 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         await message_access.publish_flag(message, changes | updates)
     else:
         await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
-    try:
-        return await action_access.record(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
-    except Exception as error:
-        _log_action_failure(account, kind, type(error).__name__)
-        raise
+    action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
+    return await _commit_action(action, action_access.save(action))
 
 
 def _aware(value: datetime) -> datetime:
@@ -326,7 +535,8 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
     if _aware(action.created_at) < _aware(now) - timedelta(hours=24):
         result.expired.append(action.id)
         return
-    latest = await action_access.latest_open(action.message_id)
+    folder_action = action.kind in FOLDER_ACTION_DESTINATIONS or action.kind == "move"
+    latest = await action_access.latest_open(action.message_id, excluding=READ_ACTIONS if folder_action else frozenset())
     if latest is None or latest.id != action.id:
         result.skipped.append(action.id)
         return
@@ -341,6 +551,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         # This provider evidence belongs to the action, not the message being restored.
         previous.pop("trash_inbox_uid", None)
         previous.pop("imap_source_uidvalidity", None)
+        previous.pop("moved_to_name", None)
         if action.kind in FLAG_ACTIONS:
             # The inverse is a flag action on the message where it is now; folder and read state stay.
             status = previous.get("flag_status")
@@ -362,9 +573,16 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
             updates, _ = await action_backends.LabelBackend(account).change_user_labels(
                 message, add=set(inverse["add"]), remove=set(inverse["remove"]))
         else:
+            if folder_action:
+                previous.pop("is_read", None)
             backend = action_backends.backend_for(account)
             if gmail_studio(account) and isinstance(backend, action_backends.LabelBackend):
                 updates = await backend.revert(message, previous, kind=action.kind)
+            elif action.kind in READ_ACTIONS:
+                # The folder action may already have been undone, changing the provider ID.
+                previous = {"is_read": previous["is_read"]}
+                updates = await backend.apply(message, "mark_read" if previous["is_read"] else "mark_unread")
+                updates.pop("provider_uid", None)
             else:
                 updates = await backend.revert(message, previous)
     except (connectors.LabelChangeUnconfirmed, write_result.PermissionMissing, connector_throttle.RateLimited) as error:

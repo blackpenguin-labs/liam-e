@@ -29,10 +29,10 @@ transaction; a missing source or duplicate name leaves no partial destination. T
 prefill account, sender, domain and subject from that mail, proposing a rule name from the sender.
 The form waits for source initialization before edits, permits cancellation during loading and
 falls back to an empty manual draft on failure.
-The form has one explicit save action; it explains the required folder or label before enabling
-save, and unsaved changes retain the leave confirmation. Only selected conditions are saved, and
+The form has one explicit save action; it explains that at least one action is required before
+enabling save, and unsaved changes retain the leave confirmation. Only selected conditions are saved, and
 the source and its account are rechecked under lock during creation, including verified aliases.
-List-header conditions are not supported. Unsaved rule edits use the settings leave guard.
+Unsaved rule edits use the settings leave guard.
 Each destination has a validated named colour or `none`; existing rows default to `none` on upgrade.
 The fixed palette is local to liam-e and appears in filing tags in the inbox and reader, with kind
 icons and text retained. Rules inherit a label's appearance through assignment; they have no colour
@@ -51,11 +51,43 @@ row; deletion locks the destination before its affected rules. Workers lock mult
 Updates recheck the rule version after acquiring the destination locks. Removing
 an account also removes rules scoped to it and their runs, without widening those rules to other accounts.
 
-Rules match account, sender address or domain, subject and recipient, in ascending priority. The
-first matching folder wins and each rule stores up to 20 label IDs in its `label_ids` JSON list;
-matching labels accumulate in stable order without duplicates. The generated migration carries each
-legacy `label_id` into that list, and refuses a downgrade that would discard extra labels. New-message jobs and their versioned
-rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
+Rules run in ascending priority. Each rule needs a positive condition, which can be an account,
+a sender address, an exact sender domain, a subject substring, a recipient (To or Cc) or
+`newsletter`. Each text field accepts up to 20 values, one per line in the editor. Matching
+ignores case. Any value in a field suffices and all selected conditions must match. A match
+in any of the four corresponding `except_` fields skips every action of this rule. The
+newsletter switch requires a nonblank `List-Unsubscribe` header on the indexed mail itself.
+Gmail OAuth, Graph and IMAP supply it when present. Headerless Studio connector mail cannot
+match this condition. It never follows a link or looks at other mail from the sender.
+The migration preserves each old literal as one value, including commas, and maps empty
+fields to empty lists. Older proposal cards still accept scalar conditions. In `propose_rule`
+an array replaces just that field, and an empty array clears it.
+
+The first matching folder wins and each rule stores up to 20 label IDs in its `label_ids` JSON list;
+matching labels accumulate in stable order without duplicates. A rule needs at least one action of
+any kind: an app folder or labels, read marks, archive, trash, flag, a named provider folder or a
+Gmail label. Besides read marks, the provider actions are `archive`, `trash`, `flag`, `move` (to a
+named provider folder key `PROVIDER:<id>`, offered for Outlook and IMAP accounts) and `label` (one
+Gmail user label by id, for own-OAuth Gmail accounts). A provider destination belongs to exactly one
+account: it requires the rule's `account_id`, fits only its provider, and re-scoping the rule to
+another account while keeping the stored destination key is refused — the comparison is against
+the saved rule, no matter which fields an update supplies, so a name field alone cannot carry the
+destination to the other account. The stored key is resolved against the account's live inventory
+at every boundary where a destination is shown or saved: when a chat proposal is prepared and when
+a rule is saved (browser and chat). The displayed name (`provider_folder_name` /
+`provider_label_name`) is taken from that inventory — a caller-supplied name never reaches a card
+or the settings list — and a key that is not in the inventory is refused. At most one moving action (`archive`,
+`trash`, `move`) runs per rule, and when several rules match one mail the first matching rule in
+priority order decides where it moves; the lower-priority matches record `overridden` in their run
+results without a claim and never dispatch. The claim identity is the action kind, not the
+destination, so changing a rule's destination does not re-handle mail it already handled. Before a
+`move` or `label` is dispatched, the stored destination is resolved against the account's live
+inventory; a missing folder or label is recorded as `skipped_unsupported` without anything being
+sent. If the inventory lookup fails, the worker continues the other rule runs for that mail and
+retries the lookup on the next job attempt. If the lookup still fails on the third attempt, it records
+`skipped_inventory` before dispatch so an explicit apply can queue the action again. The generated
+migration carries each legacy `label_id` into that list and refuses a downgrade that would discard
+extra labels. New-message jobs and their versioned rule snapshots commit with the sync batch. Local assignments precede provider actions; provider
 actions pass through `require_action`, unsupported actions are recorded as skipped, and uncertain
 writes are not retried automatically. A sleeping Studio instance delays jobs until it resumes.
 The owner can preview and explicitly apply a rule to indexed provider-INBOX mail, including app-filed
@@ -71,8 +103,9 @@ for that rule and mail, and only the run holding the claim dispatches it. A rena
 adds no action queues nothing; a newly added action runs on the next apply; an action removed and
 added again stays handled for mail it already reached. Unknown, dispatched and observed outcomes
 are never sent again. An explicit manual apply, never an automatic run, claims again a skip that
-was recorded before any dispatch (`skipped_unsupported`, `skipped_permission` or `skipped_stale`
-with `dispatched` false) and a pending claim of an older version, which can no longer dispatch;
+was recorded before any dispatch (`skipped_unsupported`, `skipped_permission`, `skipped_stale`
+or `skipped_inventory` with `dispatched` false) and a pending claim of an older version, which can
+no longer dispatch;
 `require_action` then checks the capability again. A run with an uncertain outcome still stops its
 remaining actions. Preview and confirmation count an already claimed action as handled, or as
 queued while its run can still finish it. The generated migration collapses existing runs per
@@ -105,12 +138,35 @@ match of the same kind or creates the destination, then files the selected mail 
 proposals (`destination_rename`, `destination_delete`) name one app destination by ID; confirming a
 delete commits the unassigned-mail count and the disabled rules with the card.
 
-The chat's `list_rules` returns active and paused rules in priority order as untrusted tool data.
+The chat's `list_rules` returns active and paused rules in priority order as untrusted tool data;
+provider destinations appear by name only, never as a folder key or label id. The proposal tool
+identifies rules by id and version and names the destination it wants to set, change or clear.
 Account-specific rules require that account in the turn. Global rules require every active account
 in the turn and at least one active account. These checks cover both sides of an account change.
+The turn of a routine run never lists a global rule, whether the routine stores accounts or
+follows the whole chat grant, and it proposes no rule at all. It can file mail into an existing
+app folder or label, but it cannot create, rename or delete one
+([routines.md](routines.md#what-a-routine-turn-may-propose)).
 `propose_rule` defaults to creation and accepts a named `new_destination` on a new rule. It uses
 the same name resolution as filing and commits the destination, rule and card together.
-For update, pause, resume and delete, the model supplies the ID and version from the listing.
+A provider destination is supplied by name, never by key: `provider_folder_name` carries the
+exact folder path from `list_provider_folders` (Outlook, IMAP) and `provider_label_name` the
+exact label name from `list_provider_labels` (own-OAuth Gmail), both resolved by the server
+against the rule account's live inventory — the stored key or id is taken from that inventory
+together with its name, an unknown or ambiguous name is refused and a chat-supplied key is
+refused outright, because the list tools return names only. A null or empty name field clears the
+destination, and choosing another moving action (archive, trash or a provider folder) in an
+update replaces the stored move instead of surviving next to it. For update, pause, resume and
+delete, the model supplies the ID and version from
+the listing.
+Every destination the discovery lists is usable on a rule: discovery is limited by the
+folder key only (`MAX_FOLDER_KEY_BYTES`), a listed folder path or label name of any length
+is accepted, and a stored display name longer than the shared bound
+(`MAX_PROVIDER_DESTINATION_NAME_CHARS`) is shortened to that length ending in an ellipsis (`…`)
+on save instead of being refused. A built-in folder
+from the list tool means its own action — the archive folder the archive action, the trash
+folder the trash action — while inbox and spam are refused with
+`provider_destination_not_movable`, not `rule_invalid`.
 The server saves the matching rule on the card, merges only the requested edits for an update
 and rechecks the locked row's scope and version on confirmation. A version conflict returns
 `409 rule_version_conflict` and leaves the card pending. Every rule card needs its own click.
@@ -123,3 +179,24 @@ rule/rules, case-insensitive), so mail text, tool results and assistant answers 
 check; whether the message is an explicit request rather than a question about rules or a refusal is
 the model's decision (system prompt). Folder and rule management
 reads are browser-only and every non-GET operation is in the MCP mutating inventory.
+
+## Filing suggestions in Setup
+
+The analysis uses verified received rows from chat-granted accounts, including retired IMAP rows
+shown in the archive view. The history worker keeps one row for an archive copy when it can prove
+the match. An IMAP message flagged as deleted is excluded while it is in `IMAP_DELETED`.
+After an expunge, its retained index row counts again because `IMAP_RETIRED` also holds
+archived deliveries. Sent, spam, trash and draft rows are excluded.
+[Archive reconciliation](worker-and-sync.md#one-archive-row-per-mail)
+
+Every suggested sender, domain or newsletter destination has a corresponding rule suggestion.
+Provider labels can be suggested as standalone labels.
+
+The filing analysis applies a five-second PostgreSQL timeout to each mail-index statement and
+respects shorter database timeouts. The analysis shows a retry message when a statement times out.
+
+For issue #585, the full filing analysis (`setup.overview(analyse=True)`) took a median of 2.21 s
+over five runs after one warm-up on local PostgreSQL 16.16 with JIT disabled. The migrated index
+held 500,000 synthetic messages across five accounts. Four accounts were granted, with 320,000
+received rows in scope. Label aggregation was the slowest statement at a median of 0.91 s.
+The baseline median on the same index was 2.29 s with 280,000 received rows in scope.

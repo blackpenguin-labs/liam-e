@@ -5,6 +5,13 @@ export type ClientOptions = {
 };
 
 /**
+ * AccountBackfillUpdateIn
+ */
+export type AccountBackfillUpdateIn = {
+    backfill: BackfillChoice;
+};
+
+/**
  * AccountCount
  */
 export type AccountCount = {
@@ -87,6 +94,7 @@ export type AccountOut = {
      * Auth Type
      */
     auth_type: string;
+    backfill?: BackfillOut | null;
     /**
      * Chat Eligibility
      */
@@ -279,6 +287,10 @@ export type AgentAccessOut = {
      */
     revision: number;
     /**
+     * Selfhosted
+     */
+    selfhosted: boolean;
+    /**
      * Verifier Configured
      */
     verifier_configured: boolean;
@@ -398,6 +410,20 @@ export type AudioSwitchDisable = {
 };
 
 /**
+ * AudioSwitchDisabled
+ */
+export type AudioSwitchDisabled = {
+    /**
+     * Feature
+     */
+    feature: 'voice_mode' | 'dictation' | 'read_aloud';
+    /**
+     * Revision
+     */
+    revision: number;
+};
+
+/**
  * AudioSwitchEnable
  *
  * Turning one switch on; the owner scope and identity are not part of the contract.
@@ -435,6 +461,44 @@ export type AuthorizeOut = {
      * Url
      */
     url: string;
+};
+
+/**
+ * BackfillChoice
+ */
+export type BackfillChoice = {
+    /**
+     * Enabled
+     */
+    enabled: boolean;
+    /**
+     * Span
+     *
+     * Null follows the deployment default.
+     */
+    span: '30d' | '90d' | '1y' | '5y' | 'all' | null;
+};
+
+/**
+ * BackfillOut
+ */
+export type BackfillOut = {
+    /**
+     * Default Days
+     *
+     * Zero disables the import for all accounts.
+     */
+    default_days: number;
+    /**
+     * Enabled
+     */
+    enabled: boolean;
+    /**
+     * Span
+     *
+     * Null follows the deployment default.
+     */
+    span: '30d' | '90d' | '1y' | '5y' | 'all' | null;
 };
 
 /**
@@ -897,6 +961,10 @@ export type ChatExtrasOut = {
     newsletters?: Array<NewsletterView>;
     skill?: SkillExecutionRef | null;
     /**
+     * Skipped Unsubscribes
+     */
+    skipped_unsubscribes?: Array<SkippedUnsubscribeOut>;
+    /**
      * Suggestions
      */
     suggestions?: Array<string>;
@@ -906,6 +974,10 @@ export type ChatExtrasOut = {
  * ChatMessageOut
  */
 export type ChatMessageOut = {
+    /**
+     * Claimed At
+     */
+    claimed_at?: string | null;
     /**
      * Content
      */
@@ -1453,6 +1525,10 @@ export type ContextOut = {
      */
     revoked: boolean;
     /**
+     * Routine Run Id
+     */
+    routine_run_id?: string | null;
+    /**
      * Skill Hash
      */
     skill_hash?: string | null;
@@ -1494,6 +1570,10 @@ export type ConversationOut = {
      * Prompt Revision Id
      */
     prompt_revision_id: string | null;
+    /**
+     * Routine Id
+     */
+    routine_id?: string | null;
     /**
      * Title
      */
@@ -1743,6 +1823,30 @@ export type DestinationRename = {
 };
 
 /**
+ * DetailsIn
+ */
+export type DetailsIn = {
+    /**
+     * Details
+     */
+    details: boolean;
+    /**
+     * Endpoint
+     */
+    endpoint: string;
+};
+
+/**
+ * DeviceIn
+ */
+export type DeviceIn = {
+    /**
+     * Endpoint
+     */
+    endpoint: string;
+};
+
+/**
  * DeviceInferenceOut
  */
 export type DeviceInferenceOut = {
@@ -1757,6 +1861,20 @@ export type DeviceInferenceOut = {
     stored: boolean;
     stt: TranscriptionCheckOut;
     tts: SpeechCheckOut;
+};
+
+/**
+ * DeviceOut
+ */
+export type DeviceOut = {
+    /**
+     * Details
+     */
+    details: boolean;
+    /**
+     * Subscribed
+     */
+    subscribed: boolean;
 };
 
 /**
@@ -2465,7 +2583,21 @@ export type ItemProblem = {
     /**
      * Outcome
      */
-    outcome?: 'reconciled' | 'partial' | null;
+    outcome?: 'reconciled' | 'partial' | 'unconfirmed' | null;
+};
+
+/**
+ * KeysIn
+ */
+export type KeysIn = {
+    /**
+     * Auth
+     */
+    auth: string;
+    /**
+     * P256Dh
+     */
+    p256dh: string;
 };
 
 /**
@@ -2669,6 +2801,10 @@ export type MailActionCapabilities = {
      */
     create_destination: boolean;
     /**
+     * Delete
+     */
+    delete: boolean;
+    /**
      * Delete Destination
      */
     delete_destination: boolean;
@@ -2799,6 +2935,26 @@ export type MailRule = {
      */
     created_at?: string;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
+     * Flag
+     */
+    flag?: boolean;
+    /**
      * Folder Id
      */
     folder_id?: string | null;
@@ -2827,25 +2983,49 @@ export type MailRule = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
+    /**
+     * Trash
+     */
+    trash?: boolean;
     /**
      * Updated At
      */
@@ -2896,6 +3076,24 @@ export type MailRuleRun = {
      * Updated At
      */
     updated_at?: string;
+};
+
+/**
+ * MailSetup
+ */
+export type MailSetup = {
+    /**
+     * Accounts
+     */
+    accounts: Array<SetupAccount>;
+    /**
+     * Destinations
+     */
+    destinations: Array<SetupDestination>;
+    /**
+     * Rules
+     */
+    rules: Array<SetupRule>;
 };
 
 /**
@@ -2954,6 +3152,24 @@ export type ManualStep = {
      * Link
      */
     link: string | null;
+};
+
+/**
+ * McpClientOut
+ */
+export type McpClientOut = {
+    /**
+     * Client Id
+     */
+    client_id: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Redirect Host
+     */
+    redirect_host: string;
 };
 
 /**
@@ -3058,9 +3274,9 @@ export type MessageDetailOut = {
     /**
      * Folder
      *
-     * Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.
+     * Folder category of the message: inbox, archive, sent, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.
      */
-    folder: 'inbox' | 'archive' | 'trash' | 'spam' | 'named';
+    folder: 'inbox' | 'archive' | 'sent' | 'trash' | 'spam' | 'named';
     /**
      * Has Attachments
      */
@@ -3089,6 +3305,7 @@ export type MessageDetailOut = {
      * Needs Reply
      */
     needs_reply: boolean;
+    reply?: ReplyPreview | null;
     /**
      * Sender Address
      */
@@ -3323,6 +3540,24 @@ export type NamedProviderFolderOut = {
     key: string;
     /**
      * Name
+     *
+     * Empty when the display name of an indexed folder is unavailable.
+     */
+    name: string;
+};
+
+/**
+ * NamedProviderLabelOut
+ *
+ * One user label at the provider; ``id`` is the provider's own label id.
+ */
+export type NamedProviderLabelOut = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
      */
     name: string;
 };
@@ -3371,6 +3606,102 @@ export type NewsletterView = {
      * Still Sending
      */
     still_sending: boolean;
+};
+
+/**
+ * NotificationOut
+ */
+export type NotificationOut = {
+    /**
+     * Count
+     */
+    count?: number | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: string;
+    /**
+     * Read At
+     */
+    read_at: string | null;
+    /**
+     * Subject
+     */
+    subject: string | null;
+    /**
+     * Target
+     */
+    target: string;
+};
+
+/**
+ * NotificationPageOut
+ */
+export type NotificationPageOut = {
+    /**
+     * Items
+     */
+    items: Array<NotificationOut>;
+    /**
+     * Next Cursor
+     */
+    next_cursor: string | null;
+    /**
+     * Unread Count
+     */
+    unread_count: number;
+};
+
+/**
+ * NotificationSettingsOut
+ */
+export type NotificationSettingsOut = {
+    /**
+     * Due Tasks
+     */
+    due_tasks: boolean;
+    /**
+     * Important Mail
+     */
+    important_mail: boolean;
+    /**
+     * Timezone
+     */
+    timezone: string | null;
+    /**
+     * Version
+     */
+    version: number;
+};
+
+/**
+ * NotificationSettingsUpdate
+ */
+export type NotificationSettingsUpdate = {
+    /**
+     * Due Tasks
+     */
+    due_tasks?: boolean | null;
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+    /**
+     * Important Mail
+     */
+    important_mail?: boolean | null;
+    /**
+     * Timezone
+     */
+    timezone?: string | null;
 };
 
 /**
@@ -3875,7 +4206,7 @@ export type Proposal = {
     /**
      * Kind
      */
-    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete';
+    kind: 'send' | 'archive' | 'trash' | 'mark_read' | 'spam' | 'mark_unread' | 'restore' | 'move' | 'label' | 'unsubscribe' | 'task' | 'google_task' | 'preference' | 'calendar' | 'filing' | 'rule' | 'routine' | 'skill' | 'flag' | 'unflag' | 'provider_destination' | 'provider_destination_rename' | 'provider_destination_delete' | 'destination_rename' | 'destination_delete' | 'delete' | 'empty_trash';
     preference?: PreferenceReference | null;
     /**
      * Provider Changes
@@ -3895,7 +4226,9 @@ export type Proposal = {
      */
     reason: string;
     result?: ProposalResult | null;
+    routine?: RoutineCommand | null;
     rule?: RuleCommand | null;
+    search?: ProposalSearch | null;
     skill?: SkillDraft | null;
     /**
      * Standing Approval
@@ -3919,6 +4252,10 @@ export type Proposal = {
  * ProposalConfirmIn
  */
 export type ProposalConfirmIn = {
+    /**
+     * Acknowledge
+     */
+    acknowledge?: string | null;
     /**
      * Attachment Ids
      */
@@ -4047,9 +4384,14 @@ export type ProposalResult = {
      */
     preferences_enabled?: boolean | null;
     /**
+     * Routine Id
+     */
+    routine_id?: string | null;
+    /**
      * Rule Id
      */
     rule_id?: string | null;
+    search_progress?: SearchProgress | null;
     /**
      * Skill Id
      */
@@ -4080,6 +4422,40 @@ export type ProposalSaveDraftIn = {
      * Body
      */
     body?: string | null;
+};
+
+/**
+ * ProposalSearch
+ *
+ * The resolved search and its preview, stored on the card.
+ */
+export type ProposalSearch = {
+    /**
+     * Accounts
+     */
+    accounts: {
+        [key: string]: string;
+    };
+    /**
+     * Folder
+     */
+    folder: string;
+    /**
+     * Match Count
+     */
+    match_count: number;
+    /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Query
+     */
+    query: string;
+    /**
+     * Sender Address
+     */
+    sender_address?: string | null;
 };
 
 /**
@@ -4182,6 +4558,20 @@ export type ProviderRateLimitOut = {
 };
 
 /**
+ * PushOut
+ */
+export type PushOut = {
+    /**
+     * Available
+     */
+    available: boolean;
+    /**
+     * Public Key
+     */
+    public_key: string | null;
+};
+
+/**
  * QuickActionOut
  */
 export type QuickActionOut = {
@@ -4198,6 +4588,16 @@ export type QuickActionOut = {
      * Use Count
      */
     use_count: number;
+};
+
+/**
+ * ReadAllOut
+ */
+export type ReadAllOut = {
+    /**
+     * Marked
+     */
+    marked: number;
 };
 
 /**
@@ -4373,6 +4773,48 @@ export type RenameIn = {
 };
 
 /**
+ * ReplyPreview
+ */
+export type ReplyPreview = {
+    /**
+     * Cc
+     *
+     * Additional recipients for Reply all only.
+     */
+    cc: Array<string>;
+    /**
+     * Quote
+     */
+    quote: string;
+    /**
+     * Revision
+     */
+    revision: string;
+    /**
+     * Sender
+     */
+    sender: string;
+    /**
+     * Subject
+     */
+    subject: string;
+    /**
+     * To
+     */
+    to: Array<string>;
+};
+
+/**
+ * ReplyResult
+ */
+export type ReplyResult = {
+    /**
+     * Status
+     */
+    status: 'sent' | 'unconfirmed' | 'failed' | 'attachment_unsupported' | 'credentials_invalid' | 'host_not_allowed';
+};
+
+/**
  * Revision
  */
 export type Revision = {
@@ -4380,6 +4822,392 @@ export type Revision = {
      * Revision
      */
     revision: number;
+};
+
+/**
+ * RevokeClient
+ */
+export type RevokeClient = {
+    /**
+     * Client Id
+     */
+    client_id: string;
+};
+
+/**
+ * RoutineCommand
+ */
+export type RoutineCommand = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Action
+     */
+    action?: 'create' | 'update' | 'pause' | 'resume' | 'delete';
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Is Active
+     */
+    is_active?: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    previous?: RoutineSnapshot | null;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Skill Name
+     */
+    skill_name?: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
+ * RoutineCreateIn
+ */
+export type RoutineCreateIn = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
+ * RoutineOut
+ */
+export type RoutineOut = {
+    /**
+     * Account Ids
+     */
+    account_ids: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids: Array<string> | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Is Active
+     */
+    is_active: boolean;
+    last_run: RoutineRunOut | null;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Next Run At
+     */
+    next_run_at: string | null;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+    /**
+     * Updated At
+     */
+    updated_at: string;
+    /**
+     * Version
+     */
+    version: number;
+};
+
+/**
+ * RoutinePreviewIn
+ */
+export type RoutinePreviewIn = {
+    /**
+     * Count
+     */
+    count?: number;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
+ * RoutinePreviewOut
+ */
+export type RoutinePreviewOut = {
+    /**
+     * Times
+     */
+    times: Array<string>;
+};
+
+/**
+ * RoutineRunOut
+ */
+export type RoutineRunOut = {
+    /**
+     * Conversation Id
+     */
+    conversation_id: string | null;
+    /**
+     * Created At
+     */
+    created_at: string;
+    /**
+     * Error Code
+     */
+    error_code: string;
+    /**
+     * Finished At
+     */
+    finished_at: string | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Origin
+     */
+    origin: 'schedule' | 'manual';
+    /**
+     * Planned At
+     */
+    planned_at: string;
+    /**
+     * Routine Id
+     */
+    routine_id: string;
+    /**
+     * Started At
+     */
+    started_at: string | null;
+    /**
+     * Status
+     */
+    status: 'queued' | 'running' | 'done' | 'failed' | 'skipped';
+};
+
+/**
+ * RoutineSnapshot
+ *
+ * The routine as it was when the card was prepared.
+ */
+export type RoutineSnapshot = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Is Active
+     */
+    is_active?: boolean;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account';
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone: string;
+    /**
+     * Version
+     */
+    version: number;
+};
+
+/**
+ * RoutineUpdateIn
+ *
+ * Only the fields sent are changed.
+ */
+export type RoutineUpdateIn = {
+    /**
+     * Account Ids
+     */
+    account_ids?: Array<string> | null;
+    /**
+     * Calendar Source Ids
+     */
+    calendar_source_ids?: Array<string> | null;
+    /**
+     * Expected Version
+     */
+    expected_version: number;
+    /**
+     * Name
+     */
+    name?: string | null;
+    /**
+     * Prompt
+     */
+    prompt?: string | null;
+    /**
+     * Rrule
+     */
+    rrule?: string | null;
+    /**
+     * Skill Id
+     */
+    skill_id?: string | null;
+    /**
+     * Start Local
+     */
+    start_local?: string | null;
+    /**
+     * Task Source
+     */
+    task_source?: 'none' | 'all' | 'unlinked' | 'account' | null;
+    /**
+     * Task Source Account Id
+     */
+    task_source_account_id?: string | null;
+    /**
+     * Timezone
+     */
+    timezone?: string | null;
+};
+
+/**
+ * RoutineVersionIn
+ */
+export type RoutineVersionIn = {
+    /**
+     * Expected Version
+     */
+    expected_version: number;
 };
 
 /**
@@ -4400,6 +5228,26 @@ export type RuleCommand = {
      * Archive
      */
     archive?: boolean;
+    /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
+     * Flag
+     */
+    flag?: boolean;
     /**
      * Folder Id
      */
@@ -4426,26 +5274,50 @@ export type RuleCommand = {
     name: string;
     new_destination?: NewFilingDestination | null;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
     previous?: RuleSnapshot | null;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4461,6 +5333,26 @@ export type RuleFromMessageIn = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
+     * Flag
+     */
+    flag?: boolean;
+    /**
      * Folder Id
      */
     folder_id?: string | null;
@@ -4485,21 +5377,41 @@ export type RuleFromMessageIn = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Source Account Id
      */
@@ -4511,7 +5423,11 @@ export type RuleFromMessageIn = {
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4527,6 +5443,26 @@ export type RuleIn = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
+     * Flag
+     */
+    flag?: boolean;
+    /**
      * Folder Id
      */
     folder_id?: string | null;
@@ -4551,25 +5487,49 @@ export type RuleIn = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4585,9 +5545,29 @@ export type RulePreviewIn = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
      * Expected Version
      */
     expected_version?: number | null;
+    /**
+     * Flag
+     */
+    flag?: boolean;
     /**
      * Folder Id
      */
@@ -4613,6 +5593,10 @@ export type RulePreviewIn = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
@@ -4621,9 +5605,25 @@ export type RulePreviewIn = {
      */
     preview_draft?: boolean;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Saved Rule Id
      */
@@ -4631,15 +5631,19 @@ export type RulePreviewIn = {
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4675,6 +5679,26 @@ export type RuleSnapshot = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
+     * Flag
+     */
+    flag?: boolean;
+    /**
      * Folder Id
      */
     folder_id?: string | null;
@@ -4703,25 +5727,49 @@ export type RuleSnapshot = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
+    /**
+     * Trash
+     */
+    trash?: boolean;
     /**
      * Version
      */
@@ -4741,9 +5789,29 @@ export type RuleUpdate = {
      */
     archive?: boolean;
     /**
+     * Except Recipient
+     */
+    except_recipient?: Array<string>;
+    /**
+     * Except Sender Address
+     */
+    except_sender_address?: Array<string>;
+    /**
+     * Except Sender Domain
+     */
+    except_sender_domain?: Array<string>;
+    /**
+     * Except Subject Contains
+     */
+    except_subject_contains?: Array<string>;
+    /**
      * Expected Version
      */
     expected_version: number;
+    /**
+     * Flag
+     */
+    flag?: boolean;
     /**
      * Folder Id
      */
@@ -4769,25 +5837,49 @@ export type RuleUpdate = {
      */
     name: string;
     /**
+     * Newsletter
+     */
+    newsletter?: boolean;
+    /**
      * Position
      */
     position?: number;
     /**
+     * Provider Folder
+     */
+    provider_folder?: string | null;
+    /**
+     * Provider Folder Name
+     */
+    provider_folder_name?: string;
+    /**
+     * Provider Label Id
+     */
+    provider_label_id?: string | null;
+    /**
+     * Provider Label Name
+     */
+    provider_label_name?: string;
+    /**
      * Recipient
      */
-    recipient?: string;
+    recipient?: Array<string>;
     /**
      * Sender Address
      */
-    sender_address?: string;
+    sender_address?: Array<string>;
     /**
      * Sender Domain
      */
-    sender_domain?: string;
+    sender_domain?: Array<string>;
     /**
      * Subject Contains
      */
-    subject_contains?: string;
+    subject_contains?: Array<string>;
+    /**
+     * Trash
+     */
+    trash?: boolean;
 };
 
 /**
@@ -4826,6 +5918,24 @@ export type ScheduleOut = {
      * Version
      */
     version: number;
+};
+
+/**
+ * SearchProgress
+ */
+export type SearchProgress = {
+    /**
+     * Processed
+     */
+    processed?: number;
+    /**
+     * Skipped
+     */
+    skipped?: number;
+    /**
+     * Total
+     */
+    total: number;
 };
 
 /**
@@ -4928,6 +6038,66 @@ export type SendDraft = {
      * To
      */
     to: Array<string>;
+};
+
+/**
+ * SentAccountPreferences
+ */
+export type SentAccountPreferences = {
+    /**
+     * Account Id
+     */
+    account_id: string;
+    /**
+     * Sample
+     */
+    sample: 'empty' | 'unusable' | 'ready';
+    /**
+     * Suggestions
+     */
+    suggestions: Array<SentPreference>;
+};
+
+/**
+ * SentMailAnalysis
+ */
+export type SentMailAnalysis = {
+    /**
+     * Recipient
+     */
+    recipient: string;
+};
+
+/**
+ * SentMailPreferences
+ */
+export type SentMailPreferences = {
+    /**
+     * Accounts
+     */
+    accounts: Array<SentAccountPreferences>;
+    /**
+     * Answer Length
+     */
+    answer_length: 'short' | 'medium' | 'long' | null;
+};
+
+/**
+ * SentPreference
+ */
+export type SentPreference = {
+    /**
+     * Key
+     */
+    key: 'salutation' | 'signature';
+    /**
+     * Source Message Id
+     */
+    source_message_id: string;
+    /**
+     * Value
+     */
+    value: string;
 };
 
 /**
@@ -5043,6 +6213,234 @@ export type SettingsOut = {
  */
 export type SettingsUpdate = {
     personalization: PersonalizationUpdate;
+};
+
+/**
+ * SetupAccount
+ */
+export type SetupAccount = {
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Has Sent Mail
+     */
+    has_sent_mail: boolean;
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * SetupDestination
+ */
+export type SetupDestination = {
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Reason
+     */
+    reason: 'sender_address' | 'sender_domain' | 'newsletter' | 'provider_label';
+};
+
+/**
+ * SetupRoutineSuggestion
+ */
+export type SetupRoutineSuggestion = {
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Prompt
+     */
+    prompt: string;
+    /**
+     * Rrule
+     */
+    rrule: string;
+    /**
+     * Start Local
+     */
+    start_local: string;
+    /**
+     * Timezone
+     */
+    timezone: string;
+};
+
+/**
+ * SetupRule
+ */
+export type SetupRule = {
+    /**
+     * Condition
+     */
+    condition: 'sender_address' | 'sender_domain' | 'newsletter';
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Name
+     */
+    name: string;
+    target: SetupTarget;
+    /**
+     * Value
+     */
+    value: string;
+};
+
+/**
+ * SetupSkillSuggestion
+ */
+export type SetupSkillSuggestion = {
+    /**
+     * Allowed Tools
+     */
+    allowed_tools: Array<string>;
+    /**
+     * Description
+     */
+    description: string;
+    /**
+     * Instructions
+     */
+    instructions: string;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Slug
+     */
+    slug: string;
+    /**
+     * Workflow Steps
+     */
+    workflow_steps: Array<SkillWorkflowStep>;
+};
+
+/**
+ * SetupSuggestions
+ */
+export type SetupSuggestions = {
+    /**
+     * Routines
+     */
+    routines: Array<SetupRoutineSuggestion>;
+    /**
+     * Skills
+     */
+    skills: Array<SetupSkillSuggestion>;
+    /**
+     * Skipped Routines
+     */
+    skipped_routines?: number;
+    /**
+     * Skipped Skills
+     */
+    skipped_skills?: number;
+};
+
+/**
+ * SetupSuggestionsIn
+ */
+export type SetupSuggestionsIn = {
+    /**
+     * Locale
+     */
+    locale?: 'de' | 'en' | null;
+    /**
+     * Recipient
+     */
+    recipient: string;
+    /**
+     * Timezone
+     */
+    timezone?: string;
+};
+
+/**
+ * SetupTarget
+ */
+export type SetupTarget = {
+    /**
+     * Existing Id
+     */
+    existing_id: string | null;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label';
+    /**
+     * Name
+     */
+    name: string;
+};
+
+/**
+ * SetupTopic
+ */
+export type SetupTopic = {
+    /**
+     * Count
+     */
+    count: number;
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Reason
+     */
+    reason: string;
+    /**
+     * Senders
+     */
+    senders: Array<string>;
+    target: SetupTarget;
+};
+
+/**
+ * SetupTopics
+ */
+export type SetupTopics = {
+    /**
+     * Topics
+     */
+    topics: Array<SetupTopic>;
+};
+
+/**
+ * SetupTopicsIn
+ */
+export type SetupTopicsIn = {
+    /**
+     * Locale
+     */
+    locale?: 'de' | 'en';
+    /**
+     * Recipient
+     */
+    recipient: string;
 };
 
 /**
@@ -5386,6 +6784,20 @@ export type SkillWorkflowStep = {
 };
 
 /**
+ * SkippedUnsubscribeOut
+ */
+export type SkippedUnsubscribeOut = {
+    /**
+     * Address
+     */
+    address?: string | null;
+    /**
+     * Reason
+     */
+    reason: 'no_usable_route' | 'item_limit' | 'sender_not_found' | 'proposal_not_pending';
+};
+
+/**
  * SnapshotList
  */
 export type SnapshotList = {
@@ -5634,6 +7046,21 @@ export type StatusEvent = {
      * Event
      */
     event: 'status';
+};
+
+/**
+ * SubscribeIn
+ */
+export type SubscribeIn = {
+    /**
+     * Endpoint
+     */
+    endpoint: string;
+    keys: KeysIn;
+    /**
+     * Public Key
+     */
+    public_key: string;
 };
 
 /**
@@ -5898,6 +7325,22 @@ export type TaskCreated = {
      * Version
      */
     version: number;
+};
+
+/**
+ * TaskNoteIn
+ */
+export type TaskNoteIn = {
+    /**
+     * Description
+     *
+     * Note for the whole series; an empty string clears it.
+     */
+    description: string;
+    /**
+     * Expected Version
+     */
+    expected_version: number;
 };
 
 /**
@@ -7970,6 +9413,10 @@ export type ChatProposalConfirmData = {
 
 export type ChatProposalConfirmErrors = {
     /**
+     * Proposal is no longer pending, its context was revoked, or no selected deletion is supported
+     */
+    409: unknown;
+    /**
      * Validation Error
      */
     422: HttpValidationError;
@@ -8521,7 +9968,10 @@ export type MailAccountDeleteResponses = {
 export type MailAccountDeleteResponse = MailAccountDeleteResponses[keyof MailAccountDeleteResponses];
 
 export type MailAccountUpdateData = {
-    body: AccountUpdateIn;
+    /**
+     * Body
+     */
+    body: AccountUpdateIn | AccountBackfillUpdateIn;
     path: {
         /**
          * Account Id
@@ -8581,6 +10031,38 @@ export type MailAccountProviderFoldersListResponses = {
 };
 
 export type MailAccountProviderFoldersListResponse = MailAccountProviderFoldersListResponses[keyof MailAccountProviderFoldersListResponses];
+
+export type MailAccountProviderLabelsListData = {
+    body?: never;
+    path: {
+        /**
+         * Account Id
+         */
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/accounts/{account_id}/provider-labels';
+};
+
+export type MailAccountProviderLabelsListErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailAccountProviderLabelsListError = MailAccountProviderLabelsListErrors[keyof MailAccountProviderLabelsListErrors];
+
+export type MailAccountProviderLabelsListResponses = {
+    /**
+     * Response Mail Account Provider Labels List
+     *
+     * Successful Response
+     */
+    200: Array<NamedProviderLabelOut>;
+};
+
+export type MailAccountProviderLabelsListResponse = MailAccountProviderLabelsListResponses[keyof MailAccountProviderLabelsListResponses];
 
 export type MailAccountRetryProviderActionsData = {
     body?: never;
@@ -9116,6 +10598,40 @@ export type MailMessageActionResponses = {
 
 export type MailMessageActionResponse = MailMessageActionResponses[keyof MailMessageActionResponses];
 
+export type MailMessageAttachmentGetData = {
+    body?: never;
+    path: {
+        /**
+         * Message Id
+         */
+        message_id: string;
+        /**
+         * Index
+         */
+        index: number;
+    };
+    query?: never;
+    url: '/api/v1/mail/messages/{message_id}/attachments/{index}';
+};
+
+export type MailMessageAttachmentGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailMessageAttachmentGetError = MailMessageAttachmentGetErrors[keyof MailMessageAttachmentGetErrors];
+
+export type MailMessageAttachmentGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: Blob | File;
+};
+
+export type MailMessageAttachmentGetResponse = MailMessageAttachmentGetResponses[keyof MailMessageAttachmentGetResponses];
+
 export type MailMessageHtmlGetData = {
     body?: never;
     path: {
@@ -9210,6 +10726,57 @@ export type MailMessageOriginalResponses = {
 };
 
 export type MailMessageOriginalResponse = MailMessageOriginalResponses[keyof MailMessageOriginalResponses];
+
+export type MailMessageReplyData = {
+    /**
+     * ReplyRequest
+     */
+    body: {
+        /**
+         * Body
+         */
+        body: string;
+        files?: Array<Blob | File>;
+        /**
+         * Mode
+         */
+        mode: 'reply' | 'reply_all';
+        /**
+         * Request Id
+         */
+        request_id: string;
+        /**
+         * Revision
+         */
+        revision: string;
+    };
+    path: {
+        /**
+         * Message Id
+         */
+        message_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/messages/{message_id}/reply';
+};
+
+export type MailMessageReplyErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailMessageReplyError = MailMessageReplyErrors[keyof MailMessageReplyErrors];
+
+export type MailMessageReplyResponses = {
+    /**
+     * Successful Response
+     */
+    200: ReplyResult;
+};
+
+export type MailMessageReplyResponse = MailMessageReplyResponses[keyof MailMessageReplyResponses];
 
 export type MailRulesListData = {
     body?: never;
@@ -9489,6 +11056,303 @@ export type MailSyncAllResponses = {
 };
 
 export type MailSyncAllResponse = MailSyncAllResponses[keyof MailSyncAllResponses];
+
+export type NotificationsListData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Cursor
+         */
+        cursor?: string | null;
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/v1/notifications';
+};
+
+export type NotificationsListErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type NotificationsListError = NotificationsListErrors[keyof NotificationsListErrors];
+
+export type NotificationsListResponses = {
+    /**
+     * Successful Response
+     */
+    200: NotificationPageOut;
+};
+
+export type NotificationsListResponse = NotificationsListResponses[keyof NotificationsListResponses];
+
+export type PushGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push';
+};
+
+export type PushGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: PushOut;
+};
+
+export type PushGetResponse = PushGetResponses[keyof PushGetResponses];
+
+export type PushSubscriptionCheckData = {
+    body: DeviceIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/check';
+};
+
+export type PushSubscriptionCheckErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PushSubscriptionCheckError = PushSubscriptionCheckErrors[keyof PushSubscriptionCheckErrors];
+
+export type PushSubscriptionCheckResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeviceOut;
+};
+
+export type PushSubscriptionCheckResponse = PushSubscriptionCheckResponses[keyof PushSubscriptionCheckResponses];
+
+export type PushDetailsUpdateData = {
+    body: DetailsIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/details';
+};
+
+export type PushDetailsUpdateErrors = {
+    /**
+     * This browser is not subscribed
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PushDetailsUpdateError = PushDetailsUpdateErrors[keyof PushDetailsUpdateErrors];
+
+export type PushDetailsUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeviceOut;
+};
+
+export type PushDetailsUpdateResponse = PushDetailsUpdateResponses[keyof PushDetailsUpdateResponses];
+
+export type PushSubscribeData = {
+    body: SubscribeIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/subscribe';
+};
+
+export type PushSubscribeErrors = {
+    /**
+     * Web Push is not set up, or the browser subscribed with another key than the configured one
+     */
+    409: unknown;
+    /**
+     * Invalid keys or a refused endpoint; the rejected payload is not echoed
+     */
+    422: unknown;
+};
+
+export type PushSubscribeResponses = {
+    /**
+     * Successful Response
+     */
+    200: DeviceOut;
+};
+
+export type PushSubscribeResponse = PushSubscribeResponses[keyof PushSubscribeResponses];
+
+export type PushTestData = {
+    body: DeviceIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/test';
+};
+
+export type PushTestErrors = {
+    /**
+     * This browser is not subscribed
+     */
+    404: unknown;
+    /**
+     * Web Push is not set up
+     */
+    409: unknown;
+    /**
+     * The push service no longer knows this browser; its subscription was removed
+     */
+    410: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+    /**
+     * The push service refused the message or cannot be reached
+     */
+    502: unknown;
+};
+
+export type PushTestError = PushTestErrors[keyof PushTestErrors];
+
+export type PushTestResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type PushTestResponse = PushTestResponses[keyof PushTestResponses];
+
+export type PushUnsubscribeData = {
+    body: DeviceIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/push/unsubscribe';
+};
+
+export type PushUnsubscribeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type PushUnsubscribeError = PushUnsubscribeErrors[keyof PushUnsubscribeErrors];
+
+export type PushUnsubscribeResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type PushUnsubscribeResponse = PushUnsubscribeResponses[keyof PushUnsubscribeResponses];
+
+export type NotificationsReadAllData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/read-all';
+};
+
+export type NotificationsReadAllResponses = {
+    /**
+     * Successful Response
+     */
+    200: ReadAllOut;
+};
+
+export type NotificationsReadAllResponse = NotificationsReadAllResponses[keyof NotificationsReadAllResponses];
+
+export type NotificationSettingsGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/settings';
+};
+
+export type NotificationSettingsGetErrors = {
+    /**
+     * Expected version is stale
+     */
+    409: unknown;
+    /**
+     * Invalid fields; the rejected payload is not echoed
+     */
+    422: unknown;
+};
+
+export type NotificationSettingsGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: NotificationSettingsOut;
+};
+
+export type NotificationSettingsGetResponse = NotificationSettingsGetResponses[keyof NotificationSettingsGetResponses];
+
+export type NotificationSettingsUpdateData = {
+    body: NotificationSettingsUpdate;
+    path?: never;
+    query?: never;
+    url: '/api/v1/notifications/settings';
+};
+
+export type NotificationSettingsUpdateErrors = {
+    /**
+     * Expected version is stale
+     */
+    409: unknown;
+    /**
+     * Invalid fields; the rejected payload is not echoed
+     */
+    422: unknown;
+};
+
+export type NotificationSettingsUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: NotificationSettingsOut;
+};
+
+export type NotificationSettingsUpdateResponse = NotificationSettingsUpdateResponses[keyof NotificationSettingsUpdateResponses];
+
+export type NotificationReadData = {
+    body?: never;
+    path: {
+        /**
+         * Notification Id
+         */
+        notification_id: string;
+    };
+    query?: never;
+    url: '/api/v1/notifications/{notification_id}/read';
+};
+
+export type NotificationReadErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type NotificationReadError = NotificationReadErrors[keyof NotificationReadErrors];
+
+export type NotificationReadResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type NotificationReadResponse = NotificationReadResponses[keyof NotificationReadResponses];
 
 export type PreferencesListData = {
     body?: never;
@@ -9867,6 +11731,304 @@ export type PromptUpdateResponses = {
 
 export type PromptUpdateResponse = PromptUpdateResponses[keyof PromptUpdateResponses];
 
+export type RoutinesListData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/routines';
+};
+
+export type RoutinesListErrors = {
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutinesListResponses = {
+    /**
+     * Response Routines List
+     *
+     * Successful Response
+     */
+    200: Array<RoutineOut>;
+};
+
+export type RoutinesListResponse = RoutinesListResponses[keyof RoutinesListResponses];
+
+export type RoutineCreateData = {
+    body: RoutineCreateIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/routines';
+};
+
+export type RoutineCreateErrors = {
+    /**
+     * An account is not granted to the chat
+     */
+    403: unknown;
+    /**
+     * The maximum number of active routines is reached
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineCreateResponses = {
+    /**
+     * Successful Response
+     */
+    201: RoutineOut;
+};
+
+export type RoutineCreateResponse = RoutineCreateResponses[keyof RoutineCreateResponses];
+
+export type RoutinePreviewData = {
+    body: RoutinePreviewIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/routines/preview';
+};
+
+export type RoutinePreviewErrors = {
+    /**
+     * Invalid schedule; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutinePreviewResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutinePreviewOut;
+};
+
+export type RoutinePreviewResponse = RoutinePreviewResponses[keyof RoutinePreviewResponses];
+
+export type RoutineDeleteData = {
+    body: RoutineVersionIn;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}';
+};
+
+export type RoutineDeleteErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine changed meanwhile
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineDeleteResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type RoutineDeleteResponse = RoutineDeleteResponses[keyof RoutineDeleteResponses];
+
+export type RoutineUpdateData = {
+    body: RoutineUpdateIn;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}';
+};
+
+export type RoutineUpdateErrors = {
+    /**
+     * An account is not granted to the chat
+     */
+    403: unknown;
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine changed meanwhile
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutineOut;
+};
+
+export type RoutineUpdateResponse = RoutineUpdateResponses[keyof RoutineUpdateResponses];
+
+export type RoutinePauseData = {
+    body?: never;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}/pause';
+};
+
+export type RoutinePauseErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutinePauseResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutineOut;
+};
+
+export type RoutinePauseResponse = RoutinePauseResponses[keyof RoutinePauseResponses];
+
+export type RoutineResumeData = {
+    body: RoutineVersionIn;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}/resume';
+};
+
+export type RoutineResumeErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine changed meanwhile, or the maximum of active routines is reached
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineResumeResponses = {
+    /**
+     * Successful Response
+     */
+    200: RoutineOut;
+};
+
+export type RoutineResumeResponse = RoutineResumeResponses[keyof RoutineResumeResponses];
+
+export type RoutineRunNowData = {
+    body?: never;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: never;
+    url: '/api/v1/routines/{routine_id}/run';
+};
+
+export type RoutineRunNowErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * The routine already has a queued or running run
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineRunNowResponses = {
+    /**
+     * Successful Response
+     */
+    202: RoutineRunOut;
+};
+
+export type RoutineRunNowResponse = RoutineRunNowResponses[keyof RoutineRunNowResponses];
+
+export type RoutineRunsListData = {
+    body?: never;
+    path: {
+        /**
+         * Routine Id
+         */
+        routine_id: string;
+    };
+    query?: {
+        /**
+         * Limit
+         */
+        limit?: number;
+    };
+    url: '/api/v1/routines/{routine_id}/runs';
+};
+
+export type RoutineRunsListErrors = {
+    /**
+     * Routine not found
+     */
+    404: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type RoutineRunsListResponses = {
+    /**
+     * Response Routine Runs List
+     *
+     * Successful Response
+     */
+    200: Array<RoutineRunOut>;
+};
+
+export type RoutineRunsListResponse = RoutineRunsListResponses[keyof RoutineRunsListResponses];
+
 export type SettingsGetData = {
     body?: never;
     path?: never;
@@ -10034,7 +12196,7 @@ export type AudioSettingsDisableResponses = {
     /**
      * Successful Response
      */
-    200: AudioSettingsOut;
+    200: AudioSwitchDisabled;
 };
 
 export type AudioSettingsDisableResponse = AudioSettingsDisableResponses[keyof AudioSettingsDisableResponses];
@@ -10366,10 +12528,195 @@ export type McpSettingsUpdateResponses = {
 
 export type McpSettingsUpdateResponse = McpSettingsUpdateResponses[keyof McpSettingsUpdateResponses];
 
-export type SettingsUiGetData = {
+export type McpClientsListData = {
     body?: never;
     path?: never;
     query?: never;
+    url: '/api/v1/settings/mcp/clients';
+};
+
+export type McpClientsListResponses = {
+    /**
+     * Response Mcp Clients List
+     *
+     * Successful Response
+     */
+    200: Array<McpClientOut>;
+};
+
+export type McpClientsListResponse = McpClientsListResponses[keyof McpClientsListResponses];
+
+export type McpConsentGetData = {
+    body?: never;
+    path?: never;
+    query: {
+        /**
+         * Request Id
+         */
+        request_id: string;
+    };
+    url: '/api/v1/settings/mcp/consent';
+};
+
+export type McpConsentGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type McpConsentGetError = McpConsentGetErrors[keyof McpConsentGetErrors];
+
+export type McpConsentGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: McpClientOut;
+};
+
+export type McpConsentGetResponse = McpConsentGetResponses[keyof McpConsentGetResponses];
+
+export type McpClientRevokeData = {
+    body: RevokeClient;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/mcp/revoke';
+};
+
+export type McpClientRevokeErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type McpClientRevokeError = McpClientRevokeErrors[keyof McpClientRevokeErrors];
+
+export type McpClientRevokeResponses = {
+    /**
+     * Response Mcp Client Revoke
+     *
+     * Successful Response
+     */
+    200: boolean;
+};
+
+export type McpClientRevokeResponse = McpClientRevokeResponses[keyof McpClientRevokeResponses];
+
+export type MailSetupGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Analyse
+         */
+        analyse?: boolean;
+    };
+    url: '/api/v1/settings/setup';
+};
+
+export type MailSetupGetErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupGetError = MailSetupGetErrors[keyof MailSetupGetErrors];
+
+export type MailSetupGetResponses = {
+    /**
+     * Successful Response
+     */
+    200: MailSetup;
+};
+
+export type MailSetupGetResponse = MailSetupGetResponses[keyof MailSetupGetResponses];
+
+export type MailSetupPreferencesData = {
+    body: SentMailAnalysis;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/setup/preferences';
+};
+
+export type MailSetupPreferencesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupPreferencesError = MailSetupPreferencesErrors[keyof MailSetupPreferencesErrors];
+
+export type MailSetupPreferencesResponses = {
+    /**
+     * Successful Response
+     */
+    200: SentMailPreferences;
+};
+
+export type MailSetupPreferencesResponse = MailSetupPreferencesResponses[keyof MailSetupPreferencesResponses];
+
+export type MailSetupSkillsRoutinesData = {
+    body: SetupSuggestionsIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/setup/skills-routines';
+};
+
+export type MailSetupSkillsRoutinesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupSkillsRoutinesError = MailSetupSkillsRoutinesErrors[keyof MailSetupSkillsRoutinesErrors];
+
+export type MailSetupSkillsRoutinesResponses = {
+    /**
+     * Successful Response
+     */
+    200: SetupSuggestions;
+};
+
+export type MailSetupSkillsRoutinesResponse = MailSetupSkillsRoutinesResponses[keyof MailSetupSkillsRoutinesResponses];
+
+export type MailSetupTopicsData = {
+    body: SetupTopicsIn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/settings/setup/topics';
+};
+
+export type MailSetupTopicsErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailSetupTopicsError = MailSetupTopicsErrors[keyof MailSetupTopicsErrors];
+
+export type MailSetupTopicsResponses = {
+    /**
+     * Successful Response
+     */
+    200: SetupTopics;
+};
+
+export type MailSetupTopicsResponse = MailSetupTopicsResponses[keyof MailSetupTopicsResponses];
+
+export type SettingsUiGetData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Initialize
+         */
+        initialize?: boolean;
+    };
     url: '/api/v1/settings/ui';
 };
 
@@ -11062,3 +13409,39 @@ export type TasksArchiveResponses = {
 };
 
 export type TasksArchiveResponse = TasksArchiveResponses[keyof TasksArchiveResponses];
+
+export type TasksNoteUpdateData = {
+    body: TaskNoteIn;
+    path: {
+        /**
+         * Series Id
+         */
+        series_id: string;
+    };
+    query?: never;
+    url: '/api/v1/tasks/{series_id}/note';
+};
+
+export type TasksNoteUpdateErrors = {
+    /**
+     * Task series not found
+     */
+    404: unknown;
+    /**
+     * Task series version changed
+     */
+    409: unknown;
+    /**
+     * Invalid fields; user content is not echoed
+     */
+    422: unknown;
+};
+
+export type TasksNoteUpdateResponses = {
+    /**
+     * Successful Response
+     */
+    204: void;
+};
+
+export type TasksNoteUpdateResponse = TasksNoteUpdateResponses[keyof TasksNoteUpdateResponses];

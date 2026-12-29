@@ -21,6 +21,7 @@ import { Route as Folders } from '../routes/_app/settings/folders/index'
 import { Route as Language } from '../routes/_app/settings/language/index'
 import { Route as Models } from '../routes/_app/settings/models/index'
 import { Route as Notes } from '../routes/_app/settings/notes/index'
+import { Route as Notifications } from '../routes/_app/settings/notifications/index'
 import { Route as Preference } from '../routes/_app/settings/preferences/$preferenceId'
 import { Route as Preferences } from '../routes/_app/settings/preferences/index'
 import { Route as NewPreference } from '../routes/_app/settings/preferences/new'
@@ -31,7 +32,11 @@ import { Route as RuleEditor } from '../routes/_app/settings/rules/$ruleId'
 import { Route as RuleForward } from '../routes/_app/settings/rules/index'
 import { Route as NewRule } from '../routes/_app/settings/rules/new'
 import { Route as Rules } from '../routes/_app/settings/rules/route'
+import { Route as Routine } from '../routes/_app/settings/routines/$routineId'
+import { Route as Routines } from '../routes/_app/settings/routines/index'
+import { Route as NewRoutine } from '../routes/_app/settings/routines/new'
 import { Route as Skills } from '../routes/_app/settings/skills/index'
+import { Route as Setup } from '../routes/_app/settings/setup/index'
 import { Route as Tasks } from '../routes/_app/settings/tasks/index'
 import { designTable } from '../test/designTable'
 
@@ -40,6 +45,8 @@ type FileRoute = { options: { component?: unknown } }
 const views: { area: string; path: string; file: string; route: FileRoute; url?: string }[] = [
   { area: 'language', path: '/settings/language', file: 'language/index.tsx', route: Language },
   { area: 'controls', path: '/settings/controls', file: 'controls/index.tsx', route: Controls },
+  { area: 'notifications', path: '/settings/notifications', file: 'notifications/index.tsx', route: Notifications },
+  { area: 'setup', path: '/settings/setup', file: 'setup/index.tsx', route: Setup },
   { area: 'folders', path: '/settings/folders', file: 'folders/index.tsx', route: Folders },
   { area: 'rules', path: '/settings/rules', file: 'rules/route.tsx', route: Rules },
   { area: 'rules', path: '/settings/rules/new', file: 'rules/route.tsx', route: Rules },
@@ -56,6 +63,9 @@ const views: { area: string; path: string; file: string; route: FileRoute; url?:
   { area: 'preferences', path: '/settings/preferences', file: 'preferences/index.tsx', route: Preferences },
   { area: 'preferences', path: '/settings/preferences/new', file: 'preferences/new.tsx', route: NewPreference },
   { area: 'preferences', path: '/settings/preferences/$preferenceId', file: 'preferences/$preferenceId.tsx', route: Preference, url: '/settings/preferences/p' },
+  { area: 'routines', path: '/settings/routines', file: 'routines/index.tsx', route: Routines },
+  { area: 'routines', path: '/settings/routines/new', file: 'routines/new.tsx', route: NewRoutine },
+  { area: 'routines', path: '/settings/routines/$routineId', file: 'routines/$routineId.tsx', route: Routine, url: '/settings/routines/r' },
   { area: 'chat', path: '/settings/chat', file: 'chat/index.tsx', route: Chat },
   { area: 'access', path: '/settings/access', file: 'access/index.tsx', route: Access },
 ]
@@ -77,10 +87,13 @@ const responses: Record<string, unknown> = {
   },
   '/audio/voices': { verified: true, voices: [], defaults: { de: '', en: '' } },
   '/settings/chat': { account_ids: [], version: 1 },
+  '/settings/setup': { accounts: [], destinations: [], rules: [] },
   '/settings/chat/tasks': { version: 1, task_source: 'all', task_source_account_id: null, google_tasks_enabled: false },
   '/settings/chat/model': { app_default_model: 'test-only', default_model: null, effective_default_model: 'test-only', status: 'app_default', version: 1 },
   '/settings/mcp': { account_ids: [], version: 1 },
-  '/settings/agent-access': { enabled: false, owner_bound: true, verifier_configured: true, revision: 1, changed_at: null },
+  '/notifications/push': { available: false, public_key: null },
+  '/notifications/settings': { important_mail: false, due_tasks: false, timezone: null, version: 1 },
+  '/settings/agent-access': { enabled: true, owner_bound: true, selfhosted: true, verifier_configured: true, revision: 1, changed_at: null },
   '/settings/calendar': { default_source_id: null, version: 1 },
   '/calendar/google-account': { configured: true, connected: false, needs_reconnect: false, revision: 1 },
   '/google-tasks': { configured: true, binding_id: 'b', revision: 1, needs_reconnect: false, import_list_ids: [], export_list_id: null },
@@ -92,6 +105,10 @@ const responses: Record<string, unknown> = {
   '/mail/rules': [{ id: 'rule', name: 'test-only', is_active: true, label_ids: [], version: 1 }],
   '/prompts': [{ id: 'p', name: 'test-only', text: 'test-only', version: 1 }],
   '/prompts/p': { id: 'p', name: 'test-only', text: 'test-only', version: 1, content_hash: 'test-only', revision_id: 'r', revisions: [], created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' },
+  '/routines': [{ id: 'r', name: 'test-only', prompt: 'test-only', skill_id: null, account_ids: null, calendar_source_ids: null, task_source: 'none',
+    task_source_account_id: null, start_local: '2027-03-01T07:00', timezone: 'Europe/Berlin', rrule: 'FREQ=DAILY', is_active: true, version: 1,
+    next_run_at: '2027-03-02T06:00:00Z', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z', last_run: null }],
+  '/routines/preview': { times: ['2027-03-02T06:00:00Z'] },
   '/preferences': [{ id: 'p', key: 'answer_length', scope: '*', value: 'test-only', status: 'active', source: 'manual', version: 1 }],
 }
 
@@ -127,6 +144,7 @@ test.each(views.flatMap(view => (['de', 'en'] as const).map(locale => [view.path
   // The pages with path or search parameters read them from their route, which this router does not mount.
   if (view.route === Prompt) spyOn(Prompt, 'useParams').mockReturnValue({ promptId: 'p' } as never)
   if (view.route === Preference) spyOn(Preference, 'useParams').mockReturnValue({ preferenceId: 'p' } as never)
+  if (view.route === Routine) spyOn(Routine, 'useParams').mockReturnValue({ routineId: 'r' } as never)
   if (view.route === Calendar) spyOn(Calendar, 'useSearch').mockReturnValue({} as never)
   if (view.route === Tasks) spyOn(Tasks, 'useSearch').mockReturnValue({} as never)
   const View = view.route.options.component as () => ReactNode

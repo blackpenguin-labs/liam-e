@@ -4,7 +4,7 @@ import { apiBaseUrl } from '../api/client-config'
 import { audioLiveSpeech, audioLiveStatus } from '../api/generated/sdk.gen'
 import { unwrap } from '../api/unwrap'
 import { setAudioSessionType } from '../audio/session'
-import { IconButton } from '../ds'
+import { Button, IconButton } from '../ds'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 import { createLiveVoice } from './live-voice'
@@ -293,7 +293,7 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
       <h2 className="heading">{texts.audio.liveTitle}</h2><div className={`le-voice-indicator le-voice-indicator--${state}`} aria-hidden="true"><span /><span /><span /><span /><span /></div>
       <p className="le-voice-state" role="status" aria-live="polite">{status}</p><p className="le-voice-hint">{texts.audio.liveHint}</p>
       {showsWords && words.trim() && (state === 'listening' || state === 'answering') && <p className="le-voice-words">{words.trim()}</p>}
-      {(state === 'answering' || state === 'speaking') && <button type="button" className="le-btn le-btn--secondary" onClick={() => { active.current?.interrupt(); endButton.current?.focus() }}>{texts.audio.liveInterrupt}</button>}
-      <button ref={endButton} type="button" className="le-btn le-btn--primary" aria-label={texts.audio.liveStop} onClick={finish}>{texts.audio.liveStop}</button>
+      {(state === 'answering' || state === 'speaking') && <Button variant="secondary" onClick={() => { active.current?.interrupt(); endButton.current?.focus() }}>{texts.audio.liveInterrupt}</Button>}
+      <Button ref={endButton} variant="primary" aria-label={texts.audio.liveStop} onClick={finish}>{texts.audio.liveStop}</Button>
     </div></div>, document.body)}</div>
 }

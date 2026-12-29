@@ -6,23 +6,24 @@ The [liam-e mail app](../../README.md) has its own entry point.
 
 ## Prerequisites
 
-- Node.js >= 20
+- Bun 1.4.0 (to install dependencies from the shared `bun.lock`)
+- Node.js >= 20 (used by `tsx` to run `src/server.ts`)
 - A Mistral API key ([console.mistral.ai](https://console.mistral.ai))
 
 ## Installation
 
-Run `npm ci` in `apps/chat-app`.
+From the repository root, run `bun install --frozen-lockfile`. This installs the chat app dependencies from the shared `bun.lock`.
 
 ## Running locally
 
-Set `MISTRAL_API_KEY` in the server environment.
+In `apps/chat-app`, set `MISTRAL_API_KEY` in the server environment.
 
 ```bash
 # Development (automatically restarts on changes)
-npm run dev
+bun run dev
 
 # Start without watch mode
-npm start
+bun run start
 ```
 
 Then open [http://localhost:3000](http://localhost:3000) in your browser.

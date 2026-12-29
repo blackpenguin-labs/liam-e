@@ -157,13 +157,31 @@ async def configure(conversation_id, expected_version, *, revision_id=None, chan
 async def resolve(*, conversation_id, title, model, revision_id, account_id, app_prompt_version, calendar_source_ids=None,
                   task_source='none', task_source_account_id=None, google_tasks_enabled=False, without_preferences=False, context_message_id=None,
                   context_occurrence_id=None, expected_mail_scope_version=None, skill_id=None, skill_revision_id=None,
-                  registered_tool_names=None, preference_recipient=None):
+                  registered_tool_names=None, preference_recipient=None, routine=None):
+    """``routine`` is a ``(routine_id, run_id, account_ids)`` triple for the turn of a routine run.
+
+    Such a turn starts its own conversation and never names a focused account or Google Tasks. Its
+    stored scopes are a ceiling: ``account_ids`` (``None`` for the whole grant) is intersected with
+    the current grant, and calendars that are no longer readable are left out. When none of the
+    stored accounts is granted any more, it fails with ``AccountNotGranted``.
+    """
+    if routine is not None and (conversation_id is not None or account_id is not None or google_tasks_enabled
+                                or context_message_id is not None or context_occurrence_id is not None):
+        raise ValueError('routine_turn_invalid')
     async with get_session_maker()() as session:
         await user_preference.lock(session)
         grants = await chat_settings.in_session(session)
         if expected_mail_scope_version is not None and expected_mail_scope_version != grants.version:
             raise chat_settings.GrantsChanged
         accounts = await chat_settings.active_ids(session, grants.account_ids)
+        account_limit = None
+        if routine is not None and routine[2] is not None:
+            account_limit = sorted(set(routine[2]))
+            accounts = [item for item in accounts if item in account_limit]
+            if account_limit and not accounts:
+                raise chat_settings.AccountNotGranted
+        if routine is not None and task_source_account_id and task_source_account_id not in accounts:
+            raise chat_settings.AccountNotGranted
         if account_id is not None and account_id not in accounts:
             raise chat_settings.AccountNotGranted
         if context_message_id is not None:
@@ -197,9 +215,14 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
                 raise StaleVersion
             conversation = existing
         else:
-            conversation = ChatConversation(title=title, model=model or "", prompt_revision_id=selected)
+            conversation = ChatConversation(title=title, model=model or "", prompt_revision_id=selected,
+                                            routine_id=routine[0] if routine is not None else None)
             session.add(conversation)
         account_scope = {'account_ids': [account_id] if account_id else accounts, 'selection': account_id}
+        if account_limit is not None:
+            # The ceiling is part of the scope: the turn stays live only while the granted accounts
+            # within it are exactly these (``chat_settings.permits_context``).
+            account_scope['limit'] = account_limit
         provenance = json.dumps(account_scope)
         # Keep missing or cross-conversation context references as an unverified history.
         history = (await session.execute(select(ChatContext).select_from(ChatMessage).outerjoin(
@@ -207,6 +230,9 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
             & (ChatMessage.conversation_id == ChatContext.conversation_id)
         ).where(ChatMessage.conversation_id == conversation.id).distinct())).scalars().all() if existing else []
         calendar_ids = await calendar_source.readable_ids(session, calendar_source_ids)
+        if routine is not None:
+            # A stored calendar that is no longer readable is left out, never a reason to read more.
+            calendar_source_ids = None
         bindings = await calendar_source.feed_bindings(session, calendar_ids)
         if context_occurrence_id is not None:
             source_id = await session.scalar(select(CalendarOccurrence.source_id).where(CalendarOccurrence.id == context_occurrence_id))
@@ -252,7 +278,8 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
                                preference_recipient=preference_recipient if preference_ids else None,
                                skill_id=skill.id if skill else None,
                                skill_revision_id=skill_revision.id if skill_revision else None,
-                               skill_hash=skill_revision.content_hash if skill_revision else None)
+                               skill_hash=skill_revision.content_hash if skill_revision else None,
+                               routine_run_id=routine[1] if routine is not None else None)
         session.add(snapshot)
         await session.commit()
         return conversation, snapshot, revision.content if revision else None

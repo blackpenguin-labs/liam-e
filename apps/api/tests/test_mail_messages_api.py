@@ -1,6 +1,7 @@
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from db.accessors import agent_access
@@ -50,6 +51,22 @@ def test_messages_list_maps_filters_to_accessor(client, access):
     access.page.assert_awaited_once_with(folder="ARCHIVE", account_ids=["a1", "a2"], unread_only=True, important_only=True, with_attachments=True, query="Rechnung", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
 
 
+def test_messages_list_accepts_500_search_characters(client, access):
+    query = "ä" * 500
+    response = client.get("/api/v1/mail/messages", params={"q": query})
+    assert response.status_code == 200
+    assert access.page.await_args.kwargs["query"] == query
+
+
+def test_messages_list_rejects_long_search_without_echoing_it(client, access):
+    query = "synthetic search ".ljust(501, "x")
+    response = client.get("/api/v1/mail/messages", params={"q": query})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "mail_message_list_invalid"
+    assert "synthetic search" not in response.text
+    access.page.assert_not_awaited()
+
+
 def test_messages_list_accepts_named_provider_folder(client, access):
     response = client.get("/api/v1/mail/messages", params=[("folder", "PROVIDER:child"), ("account_id", "a1")])
     assert response.status_code == 200
@@ -91,8 +108,7 @@ def test_messages_list_named_folder_needs_exactly_one_account(client, access, ac
 
 
 def test_messages_list_named_folder_stays_browser_only(client, access, monkeypatch):
-    # An agent caller (workspace key, outside access on) keeps the built-in folders but is
-    # refused the named folder keys, which hold private per-account names.
+    # An agent caller can list the inbox but cannot filter by private folder keys.
     monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
     headers = {"x-api-key": "workspace-key-test-only"}
     response = client.get("/api/v1/mail/messages", params={"folder": "INBOX"}, headers=headers)
@@ -174,7 +190,7 @@ def test_unverified_connector_mail_is_no_chat_reference(client, access):
 
 
 @pytest.mark.parametrize("folder,category", [
-    ("INBOX", "inbox"), ("ARCHIVE", "archive"), ("TRASH", "trash"), ("SPAM", "spam"),
+    ("INBOX", "inbox"), ("ARCHIVE", "archive"), ("SENT", "sent"), ("TRASH", "trash"), ("SPAM", "spam"),
     ("IMAP_DELETED", "inbox"), ("IMAP_RETIRED", "archive"), ("PROVIDER:child", "named"),
 ])
 def test_message_detail_returns_folder_category_not_the_raw_key(client, access, folder, category):
@@ -203,3 +219,28 @@ def test_missing_message_and_invalid_limits(client, access):
     assert client.get("/api/v1/mail/messages/missing").status_code == 404
     for limit in (0, 101):
         assert client.get("/api/v1/mail/messages", params={"limit": limit}).status_code == 422
+
+
+def test_sent_search_is_explicit_and_never_offers_unsubscribe(client, access):
+    row = message(folder="SENT", sender_address="owner@example.test", list_unsubscribe="<https://example.test/unsubscribe>")
+    access.page.return_value = [row]
+    response = client.get("/api/v1/mail/messages", params={"folder": "SENT", "q": "receipt"})
+    assert response.status_code == 200 and response.json()["items"][0]["folder"] == "SENT"
+    assert access.page.await_args.kwargs["folder"] == "SENT"
+    access.get.return_value = row
+    assert client.get("/api/v1/mail/messages/m1").json()["can_unsubscribe"] is False
+    access.sender.assert_not_awaited()
+
+
+@pytest.mark.parametrize("suffix", ["?folder=SENT", "/m1", "/m1/original", "/m1/insight"])
+def test_sent_mail_is_private_even_with_outside_access_enabled(client, access, monkeypatch, suffix):
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    access.get.return_value = message(folder="SENT")
+    compute = AsyncMock()
+    monkeypatch.setattr(messages.insights, "get_or_compute", compute)
+    response = client.get("/api/v1/mail/messages" + suffix, headers={"x-api-key": uuid4().hex})
+    assert response.status_code == 403
+    assert response.json()["detail"] == "agent_operation_refused"
+    access.page.assert_not_awaited()
+    access.insights.assert_not_awaited()
+    compute.assert_not_awaited()

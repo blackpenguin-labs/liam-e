@@ -78,6 +78,7 @@ ENV
 echo "== the production defaults preserve the project name and the basic OIDC scope"
 "${docker_cli[@]}" config --format json | jq --exit-status '
   .name == "liam-e-selfhost" and
+  .services.api.environment.MAIL_BACKFILL_DAYS == "365" and
   .services["oauth2-proxy"].environment.OAUTH2_PROXY_SCOPE == "openid email profile"
 ' > /dev/null
 printf 'COMPOSE_PROJECT_NAME=liam-e-second-test\n' > "$work/second.env"
@@ -85,8 +86,9 @@ printf 'COMPOSE_PROJECT_NAME=liam-e-second-test\n' > "$work/second.env"
   .name == "liam-e-second-test" and .volumes["db-data"].name == "liam-e-second-test_db-data"
 ' > /dev/null
 
-printf 'OIDC_ALLOWED_GROUPS=app-test\n' >> "$env_file"
+printf 'OIDC_ALLOWED_GROUPS=app-test\nMAIL_BACKFILL_DAYS=0\n' >> "$env_file"
 "${compose[@]}" config --format json | jq --exit-status --arg dir "$secrets" '
+  .services.api.environment.MAIL_BACKFILL_DAYS == "0" and
   .services["oauth2-proxy"].environment.OAUTH2_PROXY_SCOPE == "openid email profile groups" and
   (.secrets | length == 5 and all(to_entries[]; .value.file == ($dir + "/" + .key))) and
   ([.services.api.volumes, .services.migrate.volumes] | all(.[];
@@ -162,6 +164,23 @@ expect_sign_in "$base/api/v1/mail/accounts" >/dev/null
 expect_sign_in "$base/api/health/ready" >/dev/null
 expect_sign_in -H 'X-Auth-Request-User: owner-test' -H 'X-Liam-Proxy-Secret: test-only-forged' \
   "$base/api/v1/mail/accounts" >/dev/null
+
+echo "== only MCP transport, discovery and the two public OAuth endpoints bypass sign-in"
+expect_api_refusal agent_access_disabled -X POST "$base/api/mcp"
+expect_api_refusal agent_access_disabled -X POST "$base/api/oauth/register"
+expect_api_refusal agent_access_disabled -X POST "$base/api/oauth/token"
+"${curl_tls[@]}" --fail "$base/.well-known/oauth-protected-resource/api/mcp" |
+  jq --exit-status --arg base "$base" '.resource == ($base + "/api/mcp") and .authorization_servers == [$base]' >/dev/null
+"${curl_tls[@]}" --fail "$base/.well-known/oauth-authorization-server" |
+  jq --exit-status --arg base "$base" '.issuer == $base and .authorization_endpoint == ($base + "/api/oauth/authorize")' >/dev/null
+for path in /api/agent-read/v1/mail/accounts /api/mcp/other /api/oauth/token/ /api/v1/settings/mcp/clients /mcp-consent; do
+  expect_sign_in "$base$path" >/dev/null
+done
+expect_sign_in -X POST "$base/api/oauth/authorize" >/dev/null
+request_path='/api/oauth/authorize?response_type=code&resource=https%3A%2F%2Flocalhost%2Fapi%2Fmcp'
+sign_in=$(expect_sign_in "$base$request_path")
+result=$(login_callback "$work/mcp.cookies" owner-test '{"email":"owner@example.org","email_verified":true,"groups":["app-test"]}')
+test "$result" = "302 $base$request_path" || die "MCP authorization parameters lost through sign-in"
 
 echo "== browser sign-in returns to the requested page"
 sign_in=$(expect_sign_in "$base$deep_link?q=signin-query-marker")

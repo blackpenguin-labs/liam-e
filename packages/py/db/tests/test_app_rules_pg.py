@@ -8,6 +8,18 @@ import pytest
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
 
 
+@pytest.fixture(autouse=True)
+def no_insight_jobs(monkeypatch):
+    """A sync stores its insight job with the mail it indexes. These contracts are about rule jobs,
+    and ``jobs.run_once`` has to find those alone, so that job is left out here
+    (``test_notification_triggers_pg.py`` checks it)."""
+    from unittest.mock import AsyncMock
+
+    from db.accessors import mail_job
+
+    monkeypatch.setattr(mail_job, "queue_insights", AsyncMock())
+
+
 def test_create_rule_from_message_checks_source_and_verified_alias_in_same_transaction(pg_db):
     async def run():
         import httpx
@@ -394,10 +406,13 @@ def test_lower_priority_folder_reports_override_but_applies_label(pg_db):
 
 def test_rule_run_is_deduplicated_for_each_version_and_message(pg_db):
     async def run():
-        from db.accessors import mail_rule_run
-        first, created = await mail_rule_run.create_once("rule-a", 1, "mail-a", "account-a")
-        again, duplicate = await mail_rule_run.create_once("rule-a", 1, "mail-a", "account-a")
-        newer, new_version = await mail_rule_run.create_once("rule-a", 2, "mail-a", "account-a")
+        from db.accessors import mail_account, mail_rule, mail_rule_run
+
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        rule = await mail_rule.create(name="Rule")
+        first, created = await mail_rule_run.create_once(rule.id, 1, "mail-a", account.id)
+        again, duplicate = await mail_rule_run.create_once(rule.id, 1, "mail-a", account.id)
+        newer, new_version = await mail_rule_run.create_once(rule.id, 2, "mail-a", account.id)
         assert created and not duplicate and new_version
         assert first.id == again.id
         assert newer.id != first.id
@@ -521,7 +536,7 @@ def test_rule_labels_accumulate_before_provider_archive(pg_db, monkeypatch):
     async def run():
         from api.mail import actions, jobs, sync
         from api.mail.sync_types import SyncChanges
-        from db.accessors import mail_filing, mail_message, mail_rule
+        from db.accessors import mail_account, mail_filing, mail_message, mail_rule, mail_rule_run
         from db.engine import get_session_maker
         from db.models.mail_account import MailAccount
 
@@ -532,6 +547,7 @@ def test_rule_labels_accumulate_before_provider_archive(pg_db, monkeypatch):
         first = await mail_filing.create_destination("One", "label")
         second = await mail_filing.create_destination("Two", "label")
         third = await mail_filing.create_destination("Three", "label")
+        removed = await mail_rule.create(name="Removed", position=0, mark_read=True)
         await mail_rule.create(name="First", position=1, folder_id=folder.id, label_ids=[first.id, second.id], archive=True)
         await mail_rule.create(name="Second", position=2, label_ids=[second.id, third.id])
         async def archive(message_id, kind):
@@ -541,7 +557,12 @@ def test_rule_labels_accumulate_before_provider_archive(pg_db, monkeypatch):
         changes = SyncChanges(cursor="next", upserts=[{"folder": "INBOX", "provider_uid": "uid"}])
         async with get_session_maker().begin() as session:
             ids, _ = await sync._apply_changes(account, changes, session, False, {})
+        # A queued snapshot can mention a rule that was later scoped to a deleted account.
+        other = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        await mail_rule.update(removed.id, removed.version, account_id=other.id)
+        assert await mail_account.delete_account(other.id)
         assert await jobs.run_once()
+        assert await mail_rule_run.list_for_rule(removed.id) == []
         filing = await mail_filing.for_message(ids[0])
         assert filing.folder_id == folder.id
         assert set(filing.label_ids) == {first.id, second.id, third.id}
@@ -706,11 +727,12 @@ def test_rule_skips_paused_verified_gmail_binding_without_retrying_provider(pg_d
 def test_multiple_rule_labels_are_applied_and_deletion_updates_versions(pg_db):
     async def run():
         from api.mail import rules
-        from db.accessors import mail_filing, mail_message, mail_rule
+        from db.accessors import mail_account, mail_filing, mail_message, mail_rule
         first = await mail_filing.create_destination('First', 'label')
         second = await mail_filing.create_destination('Second', 'label')
         folder = await mail_filing.create_destination('Folder', 'folder')
-        message = await mail_message.upsert_message(account_id='synthetic', folder='INBOX', provider_uid='one')
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        message = await mail_message.upsert_message(account_id=account.id, folder='INBOX', provider_uid='one')
         rule = await mail_rule.create(name='Labels', folder_id=folder.id, label_ids=[first.id, second.id, first.id])
         assert rule.label_ids == [first.id, second.id]
         result = await rules.execute_rule_run(rule.id, rule.version, message.id)
@@ -1120,8 +1142,8 @@ def test_saved_rule_editor_preview_replaces_its_saved_copy(pg_db):
         body = RulePreviewIn(name=rule.name, sender_domain=rule.sender_domain, subject_contains='New subject', folder_id=new_folder.id,
                              position=rule.position, saved_rule_id=rule.id, expected_version=rule.version, preview_draft=True)
         assert (await preview(body))['message_ids'] == [message.id]
-        assert (await preview(body.model_copy(update={'subject_contains': 'No match'})))['matched'] == 0
-        unchanged = body.model_copy(update={'subject_contains': '', 'folder_id': old_folder.id})
+        assert (await preview(body.model_copy(update={'subject_contains': ['No match']})))['matched'] == 0
+        unchanged = body.model_copy(update={'subject_contains': [], 'folder_id': old_folder.id})
         estimate = await preview(unchanged)
         result = await apply_rule(rule.id, ApplyIn(expected_version=rule.version, confirm_apply=True,
                                                    preview_message_ids=estimate['message_ids']))
@@ -1346,6 +1368,46 @@ def test_manual_batch_rechecks_rule_version_inside_transaction(pg_db, monkeypatc
     asyncio.run(run())
 
 
+def test_manual_apply_skips_account_deleted_after_candidate_scan(pg_db, monkeypatch):
+    async def run():
+        from unittest.mock import AsyncMock
+        from api.routers.api.v1.mail import rules as router
+        from db.accessors import mail_account, mail_message, mail_rule, mail_rule_run
+
+        account = await mail_account.create_account(
+            provider='imap', auth_type='imap_password', email_address='owner@example.org')
+        message = await mail_message.upsert_message(
+            account_id=account.id, folder='INBOX', provider_uid='test', sender_address='person@example.org')
+        rule = await mail_rule.create(name='Example', sender_domain='example.org', mark_read=True)
+        body = router.ApplyIn(expected_version=rule.version, confirm_apply=True)
+        assert (await router.apply_rule(rule.id, body))['provider_queued'] == 1
+        assert [row.message_id for row in await mail_rule_run.list_for_rule(rule.id)] == [message.id]
+
+        other_account = await mail_account.create_account(
+            provider='imap', auth_type='imap_password', email_address='other@example.org')
+        other_message = await mail_message.upsert_message(
+            account_id=other_account.id, folder='INBOX', provider_uid='test', sender_address='person@example.org')
+        original = router.matching_messages
+
+        async def delete_after_scan(current):
+            async for candidate in original(current):
+                yield candidate
+            assert await mail_account.delete_account(account.id)
+
+        monkeypatch.setattr(router, 'matching_messages', delete_after_scan)
+        reserve_run = AsyncMock(wraps=mail_rule_run._create_once)
+        monkeypatch.setattr(mail_rule_run, '_create_once', reserve_run)
+
+        assert await router.apply_rule(rule.id, body) == {
+            'matched': 1, 'app_changed': 0, 'provider_skipped': 0, 'provider_queued': 1, 'conflicts': 1,
+        }
+        reserve_run.assert_awaited_once()
+        assert reserve_run.await_args.args[1:] == (rule.id, rule.version, other_message.id, other_account.id)
+        assert [row.message_id for row in await mail_rule_run.list_for_rule(rule.id)] == [other_message.id]
+
+    asyncio.run(run())
+
+
 def test_concurrent_manual_apply_deduplicates_provider_work(pg_db, monkeypatch):
     async def run():
         from unittest.mock import AsyncMock
@@ -1427,4 +1489,100 @@ def test_manual_batch_rolls_back_if_local_assignment_fails(pg_db, monkeypatch):
         for message in messages:
             assert not (await mail_filing.for_message(message.id)).label_ids
         assert await mail_rule_run.list_for_rule(rule.id) == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("unsupported", [
+    {"except_subject_contains": ["Payment"]},
+    {"newsletter": True},
+    {"sender_domain": ["example.org", "example.net"]},
+])
+def test_rule_condition_migration_preserves_literals_and_refuses_loss(pg_db, unsupported):
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+    from api.mail.rules import matches
+    from db.accessors import mail_rule
+    from db.engine import dispose_engine, get_session_maker
+    from db.models.mail_message import MailMessage
+
+    project = Path(__file__).resolve().parents[1]
+    config = Config(str(project / "alembic.ini"))
+    config.set_main_option("script_location", str(project / "src/db/migrations"))
+    previous = "b33c2135fc3b"
+
+    async def seed():
+        await mail_rule.create(name="Legacy", sender_address=["ada@example.org"], sender_domain=["example.org"],
+                               subject_contains=["Order, invoice"], archive=True)
+        await dispose_engine()
+
+    async def verify_legacy():
+        async with get_session_maker()() as session:
+            row = (await session.execute(text("SELECT sender_address, sender_domain, subject_contains, recipient FROM mail_rule"))).one()
+            assert tuple(row) == ("ada@example.org", "example.org", "Order, invoice", "")
+        await dispose_engine()
+
+    async def verify_upgraded():
+        rule, = await mail_rule.list_rules()
+        assert rule.recipient == [] and rule.subject_contains == ["Order, invoice"]
+        assert not rule.newsletter and not rule.except_sender_domain and rule.version == 1
+        mail = MailMessage(account_id="a", provider_uid="1", sender_address="ada@example.org", subject="Order, invoice")
+        assert matches(rule, mail)
+        mail.subject = "Order"
+        assert not matches(rule, mail)
+        await mail_rule.update(rule.id, 1, **unsupported)
+        await dispose_engine()
+
+    asyncio.run(seed())
+    command.downgrade(config, previous)
+    asyncio.run(verify_legacy())
+    command.upgrade(config, "heads")
+    asyncio.run(verify_upgraded())
+    with pytest.raises(DBAPIError, match="Cannot downgrade rules with"):
+        command.downgrade(config, previous)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_rule_exceptions_prevent_filing_and_provider_actions(pg_db, monkeypatch, automatic):
+    async def run():
+        from unittest.mock import AsyncMock
+        from api.mail import action_capabilities, actions, jobs
+        from api.mail.rule_schemas import RuleIn
+        from api.routers.api.v1.mail.rules import ApplyIn, RulePreviewIn, apply_rule, preview
+        from db.accessors import mail_filing, mail_job, mail_message, mail_rule
+        from db.engine import get_session_maker
+        from db.models.mail_account import MailAccount
+
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id="a", provider="imap", auth_type="imap_password", email_address="owner@example.test"))
+        folder = await mail_filing.create_destination("Offers", "folder")
+        fields = RuleIn(name="Shops", sender_address=["one@example.org", "two@example.org"], newsletter=True,
+                        except_subject_contains=["Receipt", "Invoice"], folder_id=folder.id, flag=True).values()
+        rule = await mail_rule.create(**fields)
+        messages = []
+        for uid, subject, header in [("1", "Offers", True), ("2", "Your invoice", True), ("3", "Offers", False)]:
+            messages.append(await mail_message.upsert_message(
+                account_id="a", folder="INBOX", provider_uid=uid, subject=subject, sender_address="two@example.org",
+                list_unsubscribe="<mailto:leave@example.org>" if header else ""))
+        draft = RulePreviewIn(**fields, saved_rule_id=rule.id, expected_version=1, preview_draft=True)
+        estimate = await preview(draft)
+        assert estimate["message_ids"] == [messages[0].id]
+        write = AsyncMock()
+        monkeypatch.setattr(action_capabilities, "require_action", AsyncMock())
+        monkeypatch.setattr(actions, "apply_action", write)
+        if automatic:
+            async with get_session_maker().begin() as session:
+                await mail_job.queue_mail_rules(session, "a", [mail.id for mail in messages])
+            for _ in messages:
+                assert await jobs.run_once()
+        else:
+            result = await apply_rule(rule.id, ApplyIn(expected_version=1, confirm_apply=True,
+                                                       preview_message_ids=estimate["message_ids"]))
+            assert result["matched"] == result["provider_queued"] == result["app_changed"] == 1
+            assert await jobs.run_once()
+        write.assert_awaited_once_with(messages[0].id, "flag")
+        assert [(await mail_filing.for_message(mail.id)).folder_id for mail in messages] == [folder.id, None, None]
+
     asyncio.run(run())

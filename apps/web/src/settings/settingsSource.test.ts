@@ -7,8 +7,13 @@ import { reachableViews, settingsViews, source } from '../test/settingsViews'
 
 // Settings pages link to the app or to the web, and carry no test or debug controls (DESIGN §9.7).
 
-// The one link to a check: the owner's device check for speech (#228), required before speech can be switched on.
-const exceptions: Record<string, string[]> = { 'settings/AudioSettings.tsx': ['deviceTest', 'deviceTestIntro', 'openDeviceTest', '/audio-device-test'] }
+// The link to a check: the owner's device check for speech (#228), required before speech can be switched on.
+// „Test senden“: the control the owner approved for notifications on this device (#468), and the operation behind it.
+const exceptions: Record<string, string[]> = {
+  'settings/AudioSettings.tsx': ['deviceTest', 'deviceTestIntro', 'openDeviceTest', '/audio-device-test'],
+  'settings/NotificationSettings.tsx': ['sendTest', 'testSent'],
+  'settings/pushDevice.ts': ['sendTest', 'pushTest'],
+}
 
 const testOrDebug = /(?:Test|Debug)(?:s|ing)?(?![a-z])|(?<![A-Za-z])(?:test|debug)(?:s|ing)?(?![a-z])|testid|TEST|DEBUG/
 const otherScheme = /\b(?!https:)[a-z][a-z0-9+.-]*:\/\/|^\s*(?:mailto|tel|sms|javascript|data|file|intent|shortcuts|webcal):/i

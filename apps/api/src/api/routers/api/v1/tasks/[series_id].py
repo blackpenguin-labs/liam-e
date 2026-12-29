@@ -1,4 +1,4 @@
-"""Read a scoped task series without changing its materialization state."""
+"""Read a scoped task series and apply versioned changes to it."""
 
 from datetime import date, timedelta
 from typing import Annotated, Literal
@@ -13,7 +13,7 @@ from api.tasks.patch import RevisionConflict, patch
 from api.tasks.state import StateConflict, StateNotFound
 from .occurrences import decode_cursor, encode_cursor
 from .route import checked_window, series_out
-from .schemas import DeleteIn, OccurrenceOut, OccurrencePage, SeriesDetail, SeriesStateOut, SeriesVersionIn, TaskPatch, TaskPatched
+from .schemas import DeleteIn, OccurrenceOut, OccurrencePage, SeriesDetail, SeriesStateOut, SeriesVersionIn, TaskNoteIn, TaskPatch, TaskPatched
 
 router = APIRouter(route_class=quiet_validation_route(
     'task_invalid', 'Prüfe die Angaben zur Aufgabe: erwartete Version, Zeitraum, Seitengröße und Fälligkeit.',
@@ -45,6 +45,20 @@ async def patch_task(series_id: str, body: TaskPatch) -> TaskPatched:
         raise lifecycle_error(exc) from None
     except (ValueError, OverflowError):
         raise refuse(422, 'task_invalid', 'Die Fälligkeit konnte nicht geändert werden. Prüfe Datum, Zeitzone und Wiederholung.') from None
+
+
+@router.patch('/note', operation_id='tasks_note_update', summary='Change the note for a task series',
+              status_code=204, responses={404: {'description': 'Task series not found'},
+                                          409: {'description': 'Task series version changed'}})
+async def update_task_note(series_id: str, body: TaskNoteIn) -> Response:
+    try:
+        async with get_session_maker()() as session:
+            await lifecycle.update_note(session, series_id, expected_version=body.expected_version,
+                                        description=body.description)
+            await session.commit()
+            return Response(status_code=204)
+    except (StateNotFound, StateConflict) as exc:
+        raise lifecycle_error(exc) from None
 
 
 @router.post('/archive', operation_id='tasks_archive', summary='Archive a task and cancel open future occurrences')

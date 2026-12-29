@@ -1,5 +1,6 @@
 """Attachments on confirmed sends: MIME assembly per transport and forward fetch with fake providers."""
 
+import asyncio
 import base64
 import json
 from datetime import datetime, timezone
@@ -97,6 +98,258 @@ async def test_gmail_raw_carries_the_attachments(monkeypatch):
     attached = [part for part in message.walk() if part.get_filename()]
     assert [(part.get_filename(), part.get_content_type(), part.get_payload(decode=True)) for part in attached] == [
         ("Abrechnung_2025.pdf", "application/pdf", PDF), ("Foto.png", "image/png", PNG)]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body,failure", [
+    (b'{"id": [[[[]]]]}', RecursionError("maximum recursion depth exceeded")),
+    (b'{"id": "sent-id"}', MemoryError()),
+    (b"no JSON", None), (b'["not", "an", "object"]', None), (b"", None),
+])
+async def test_gmail_accepted_send_stays_sent_when_the_answer_cannot_be_decoded(monkeypatch, body, failure):
+    """Gmail answered 2xx, so the mail is out; the optional ID must not decide the outcome."""
+    # Every body is below the answer bound, so it reaches the decoder instead of being dropped
+    # by the bounded read. The decoder failure is injected: how deep a body must nest before
+    # the real decoder raises RecursionError depends on the interpreter.
+    assert len(body) < send.MAX_SEND_ANSWER_BYTES
+    decoded = []
+    real_loads = json.loads
+
+    def loads(data, *args, **kwargs):
+        decoded.append(bytes(data))
+        if failure is not None:
+            raise failure
+        return real_loads(data, *args, **kwargs)
+
+    def handle(request):
+        return httpx.Response(200, content=body)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    # Only the decoder that send.py calls is replaced; httpx keeps the real module.
+    monkeypatch.setattr(send, "json", Mock(loads=loads))
+    result = await send.send_message(MailAccount(provider="google", email_address="mira@example.org"), to=["toni@example.org"],
+                                     subject="Hallo", body="Text", credentials={})
+    assert result == {"status": "sent", "via": "gmail", "id": None}
+    assert decoded == [body]
+
+
+class BrokenBody(httpx.AsyncByteStream):
+    """An answer body that starts and then fails, or never ends."""
+
+    def __init__(self, failure):
+        self.failure = failure
+        self.served = 0
+
+    async def __aiter__(self):
+        yield b'{"id": "'
+        while self.failure is None:
+            self.served += 1024
+            yield b"A" * 1024
+        raise self.failure
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+@pytest.mark.parametrize("failure,headers", [
+    (httpx.ReadTimeout("body timed out"), {}),
+    (httpx.ReadError("connection lost"), {}),
+    (httpx.RemoteProtocolError("peer closed"), {}),
+    (None, {}),  # a body without end stops at the bound
+    (httpx.ReadTimeout("body timed out"), {"Content-Encoding": "gzip"}),  # not valid gzip either
+    (httpx.ReadTimeout("body timed out"), {"Content-Encoding": "br"}),
+])
+async def test_accepted_send_stays_sent_when_the_answer_body_fails(monkeypatch, provider, failure, headers):
+    """The 2xx status line settles the outcome: a body that times out or breaks is not "unconfirmed"."""
+    body = BrokenBody(failure)
+    def handle(request):
+        return httpx.Response(200 if provider == "google" else 202, stream=body, headers=headers)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    result = await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                     subject="Hallo", body="Text", credentials={})
+    assert result == ({"status": "sent", "via": "gmail", "id": None} if provider == "google" else {"status": "sent", "via": "graph"})
+    assert body.served <= send.MAX_SEND_ANSWER_BYTES + 2048
+
+
+class FailingShutdown(httpx.MockTransport):
+    """A transport that answers and then raises when the client shuts down."""
+
+    closes = 0
+
+    async def aclose(self):
+        self.closes += 1
+        raise RuntimeError("shutdown failed")
+
+
+@pytest.mark.parametrize("provider,route", [("google", "direct"), ("microsoft", "direct"), ("microsoft", "draft")])
+async def test_accepted_send_stays_sent_when_the_client_raises_while_it_shuts_down(monkeypatch, provider, route):
+    """The provider answered 2xx; a client that fails to close afterwards changes nothing about that."""
+    paths = []
+
+    def handle(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft-1"})
+        if request.url.path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": []})
+        return httpx.Response(202 if provider == "microsoft" else 200, json={"id": "sent-id"})
+
+    transport = FailingShutdown(handle)
+    client = httpx.AsyncClient(transport=transport, base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    reply_to = original(id="orig") if route == "draft" else None
+    result = await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                     subject="Hallo", body="Text", credentials={}, reply_to=reply_to)
+    assert result == ({"status": "sent", "via": "gmail", "id": "sent-id"} if provider == "google" else {"status": "sent", "via": "graph"})
+    assert transport.closes == 1
+    assert paths[-1].endswith("/send" if provider == "google" or route == "draft" else "/sendMail")
+
+
+@pytest.mark.parametrize("provider,route", [("google", "direct"), ("microsoft", "direct"), ("microsoft", "draft")])
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("no status line"), httpx.RemoteProtocolError("peer closed"), 503])
+async def test_lost_submit_answer_stays_unconfirmed_when_the_client_fails_to_shut_down(monkeypatch, provider, route, failure):
+    """The shutdown error must not replace the unknown outcome with a definite failure."""
+    def handle(request):
+        if request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft-1"})
+        if request.url.path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": []})
+        if request.method == "PATCH":
+            return httpx.Response(200, json={})
+        if isinstance(failure, int):
+            return httpx.Response(failure)
+        raise failure
+
+    transport = FailingShutdown(handle)
+    client = httpx.AsyncClient(transport=transport, base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    reply_to = original(id="orig") if route == "draft" else None
+    with pytest.raises(send.SendUnconfirmed):
+        await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                subject="Hallo", body="Text", credentials={}, reply_to=reply_to)
+    assert transport.closes == 1
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_refused_send_keeps_its_refusal_when_the_client_fails_to_shut_down(monkeypatch, provider):
+    """The refusal is the send's outcome; the shutdown error neither replaces it nor reads as sent."""
+    transport = FailingShutdown(lambda request: httpx.Response(400))
+    client = httpx.AsyncClient(transport=transport, base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    with pytest.raises(httpx.HTTPStatusError):
+        await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                subject="Hallo", body="Text", credentials={})
+    assert transport.closes == 1
+
+
+class StalledBody(httpx.AsyncByteStream):
+    """An answer body that starts and then never goes on."""
+
+    def __init__(self):
+        self.started = asyncio.Event()
+
+    async def __aiter__(self):
+        yield b'{"id": "'
+        self.started.set()
+        await asyncio.Event().wait()
+
+
+def _stalled_answer(monkeypatch, provider):
+    body = StalledBody()
+    def handle(request):
+        return httpx.Response(200 if provider == "google" else 202, stream=body)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    # The stop waits for the send to return, so the optional body gets only a moment here.
+    monkeypatch.setattr(send, "MAX_SEND_ANSWER_SECONDS", 0.05)
+    return body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_accepted_send_stays_sent_when_the_caller_is_cancelled_while_the_body_is_read(monkeypatch, provider):
+    """The 2xx status is known, so a stop during the optional body must not lose the acceptance."""
+    body = _stalled_answer(monkeypatch, provider)
+    recorded = []
+
+    async def confirm():
+        # Like the confirmation paths: the result is recorded before anything else is awaited.
+        recorded.append(await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                                subject="Hallo", body="Text", credentials={}))
+
+    task = asyncio.ensure_future(confirm())
+    await body.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert recorded == [{"status": "sent", "via": "gmail", "id": None} if provider == "google" else {"status": "sent", "via": "graph"}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_send_cancelled_before_any_status_returns_no_result(monkeypatch, provider):
+    """Without a status the stop ends the send as before; the caller records the unknown outcome."""
+    submitted = asyncio.Event()
+    left = []
+
+    async def handle(request):
+        submitted.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            left.append(request.url.path)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    recorded = []
+
+    async def confirm():
+        recorded.append(await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                                subject="Hallo", body="Text", credentials={}))
+
+    task = asyncio.ensure_future(confirm())
+    await submitted.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The request was stopped, not left running in the background.
+    assert recorded == [] and len(left) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("no status line"), httpx.RemoteProtocolError("peer closed"), 503])
+async def test_send_without_an_accepting_status_stays_unconfirmed(monkeypatch, provider, failure):
+    def handle(request):
+        if isinstance(failure, int):
+            return httpx.Response(failure, stream=BrokenBody(httpx.ReadError("connection lost")))
+        raise failure
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(send.SendUnconfirmed):
+        await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                subject="Hallo", body="Text", credentials={})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_refused_send_fails_even_when_its_error_body_breaks(monkeypatch, provider):
+    def handle(request):
+        return httpx.Response(400, stream=BrokenBody(httpx.ReadTimeout("body timed out")))
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://mail.example.org")
+    monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+    with pytest.raises(httpx.HTTPStatusError):
+        await send.send_message(MailAccount(provider=provider, email_address="mira@example.org"), to=["toni@example.org"],
+                                subject="Hallo", body="Text", credentials={})
 
 
 # --- Graph payload -----------------------------------------------------------
@@ -372,6 +625,41 @@ async def test_fetch_original_from_gmail(monkeypatch):
     assert (found.name, found.content_type, found.data) == ("Foto.png", "image/png", PNG)
 
 
+def _gmail_parts(ids):
+    return [{"partId": str(index + 1), "mimeType": "text/plain", "filename": "same.txt", "body": {"size": len(data), "attachmentId": ids[index]}}
+            for index, data in enumerate((b"one", b"two"))]
+
+
+async def _fetch_second_after_rotation(monkeypatch, *, live_parts):
+    stored = sync_gmail.parse_message({"id": "provider-id", "payload": {"parts": _gmail_parts(["old-1", "old-2"])}}, max_body_chars=100)
+    message = original(attachments_json=stored["attachments_json"])
+    entries = attachments.draft_attachments_of_original(message)
+    assert "old-2" not in entries[1]["id"] and entries[0]["id"] != entries[1]["id"]
+    contents = {"new-1": b"one", "new-2": b"two"}
+
+    def handle(request):
+        key = request.url.path.split("/")[-1]
+        if key in contents:
+            return httpx.Response(200, json={"data": base64.urlsafe_b64encode(contents[key]).decode().rstrip("=")})
+        return httpx.Response(200, json={"payload": {"parts": live_parts}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="https://gmail.example.org")
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    return await attachments.fetch_original(MailAccount(provider="google", auth_type="oauth2"), message, index=1, name="same.txt", draft_id=entries[1]["id"])
+
+
+async def test_gmail_forward_survives_a_rotated_attachment_id(monkeypatch):
+    found = await _fetch_second_after_rotation(monkeypatch, live_parts=_gmail_parts(["new-1", "new-2"]))
+    assert found.data == b"two"
+
+
+async def test_gmail_forward_fails_when_the_part_is_gone(monkeypatch):
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _fetch_second_after_rotation(monkeypatch, live_parts=_gmail_parts(["new-1", "new-2"])[:1])
+
+
 @pytest.mark.parametrize("data", [base64.urlsafe_b64encode(PNG).decode().rstrip("="), None, "", "!!!!", "YQ"])
 async def test_inline_gmail_file_uses_the_same_content_checks(monkeypatch, data):
     part = {"filename": "Foto.png", "partId": "2", "mimeType": "image/png", "body": {"size": len(PNG), "data": data}}
@@ -599,6 +887,8 @@ def _imap_patches(monkeypatch, connection):
     monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "imap.example.org", "imap_port": 993}))
     monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="password"))
+    # The committed sync cursor of an inbox row that has no mailbox generation of its own.
+    monkeypatch.setattr(attachments.message_access, "legacy_imap_uidvalidity", AsyncMock(return_value="7"))
 
 
 @pytest.mark.anyio
@@ -649,6 +939,158 @@ async def test_fetch_original_from_connector_is_unsupported():
         await attachments.fetch_original(MailAccount(provider="gmail", auth_type=connectors.CONNECTOR), original(), index=0, name="Abrechnung_2025.pdf")
 
 
+IMAP_ACCOUNT = MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org")
+
+
+def _fake_provider(monkeypatch, handle):
+    real = httpx.AsyncClient
+    monkeypatch.setattr(attachments.httpx, "AsyncClient",
+                        lambda **kwargs: real(transport=httpx.MockTransport(handle), base_url="https://provider.example.org"))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("generation", [None, "6"])
+async def test_fetch_original_from_imap_refuses_an_unknown_or_changed_generation(monkeypatch, generation):
+    connection = FakeAttachmentIMAP(_imap_raw())
+    _imap_patches(monkeypatch, connection)
+    monkeypatch.setattr(attachments.message_access, "legacy_imap_uidvalidity", AsyncMock(return_value=generation))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="Abrechnung_2025.pdf")
+    assert "fetch" not in connection.commands
+
+
+def _imap_special() -> bytes:
+    from email.message import EmailMessage
+    attached = EmailMessage()
+    attached["Subject"] = "Weitergeleitet"
+    attached.set_content("innen")
+    message = EmailMessage()
+    message.set_content("Hallo")
+    message.add_attachment(b"", maintype="text", subtype="plain", filename="leer.txt")
+    message.add_attachment(attached, filename="mail.eml")
+    return message.as_bytes()
+
+
+@pytest.mark.anyio
+async def test_download_from_imap_serves_empty_files_and_attached_mails(monkeypatch):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_special()))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    empty = await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="leer.txt", download=True)
+    assert empty.data == b""
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_special()))
+    mail = await attachments.fetch_original(IMAP_ACCOUNT, message, index=1, name="mail.eml", download=True)
+    assert b"Subject: Weitergeleitet" in mail.data and mail.name == "mail.eml"
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_special()))
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="leer.txt")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [{"size": 0}, {"size": 0, "attachmentId": "att"}])
+async def test_download_from_gmail_serves_an_empty_file(monkeypatch, body):
+    def handle(request):
+        if request.url.path.endswith("/attachments/att"):
+            return httpx.Response(200, json={"size": 0})
+        return httpx.Response(200, json={"payload": {"parts": [{"partId": "1", "filename": "leer.txt", "body": body}]}})
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "leer.txt", "size": 0}]))
+    account = MailAccount(provider="google", auth_type="oauth2")
+    found = await attachments.fetch_original(account, message, index=0, name="leer.txt", download=True)
+    assert found.data == b""
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(account, message, index=0, name="leer.txt")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("item", "value", "name"), [
+    # Graph counts overhead into ``size``, so it exceeds the content.
+    ({"size": 400}, b"abc", "a.txt"),
+    ({"size": 120}, b"", "a.txt"),
+    ({"size": 900, "@odata.type": "#microsoft.graph.itemAttachment"}, b"Subject: innen\r\n\r\nx", "a.txt.eml"),
+    ({"size": 900, "@odata.type": "#microsoft.graph.itemAttachment"}, b"BEGIN:VCALENDAR\r\n", "a.txt.ics"),
+])
+async def test_download_from_graph_reads_the_raw_content(monkeypatch, item, value, name):
+    found = await _graph_download(monkeypatch, item, lambda request: httpx.Response(200, content=value))
+    assert (found.name, found.data) == (name, value)
+
+
+async def _graph_download(monkeypatch, item, raw):
+    def handle(request):
+        if request.url.path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": [{"id": "at-1", "name": "a.txt", **item}]})
+        assert request.url.path.endswith("/attachments/at-1/$value")
+        return raw(request)
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "a.txt", "size": 3}]))
+    return await attachments.fetch_original(MailAccount(provider="microsoft", auth_type="oauth2"), message, index=0, name="a.txt", download=True)
+
+
+@pytest.mark.anyio
+async def test_download_from_graph_fails_on_a_body_cut_short(monkeypatch):
+    def cut_short(request):
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body", request=request)
+    with pytest.raises(httpx.RemoteProtocolError):
+        await _graph_download(monkeypatch, {"size": 400}, cut_short)
+
+
+@pytest.mark.anyio
+async def test_download_from_graph_refuses_a_cloud_link(monkeypatch):
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _graph_download(monkeypatch, {"size": 400, "@odata.type": "#microsoft.graph.referenceAttachment"}, lambda request: httpx.Response(405))
+
+
+@pytest.mark.anyio
+async def test_download_from_graph_refuses_partial_content(monkeypatch):
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await _graph_download(monkeypatch, {"size": 400}, lambda request: httpx.Response(206, content=b"ab"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [
+    b"Subject=3A innen\r\n\r\nHallo",
+    b"From: a@example.org\r\nSubject=3A innen\r\n\r\nHallo",
+    b"Subject: innen\r\n\r\nHal=\r\nlo",
+])
+async def test_download_from_imap_decodes_a_quoted_printable_message(monkeypatch, body):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single("message/global", "quoted-printable", body)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    found = await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="a.bin", download=True)
+    headers, _, text = found.data.replace(b"\r\n", b"\n").partition(b"\n\n")
+    assert b"Subject: innen" in headers.split(b"\n") and text.strip() == b"Hallo"
+
+
+def _imap_single(content_type: str, encoding: str, body: bytes) -> bytes:
+    return (b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: " + content_type.encode()
+            + b"\r\nContent-Disposition: attachment; filename=a.bin\r\nContent-Transfer-Encoding: " + encoding.encode()
+            + b"\r\n\r\n" + body + b"\r\n--b--\r\n")
+
+
+INNER = b"Subject: innen\r\nContent-Type: text/plain\r\n\r\nHallo\r\n"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("content_type", ["message/rfc822", "message/global"])
+@pytest.mark.parametrize("encoding", ["8bit", "base64"])
+async def test_download_from_imap_returns_an_attached_message_however_encoded(monkeypatch, content_type, encoding):
+    body = base64.encodebytes(INNER) if encoding == "base64" else INNER
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single(content_type, encoding, body)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    found = await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="a.bin", download=True)
+    assert found.data.lstrip().startswith(b"Subject: innen") and b"Hallo" in found.data
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("body", [b"!!!!", b"YWJj!!!!", b"Y", b"YWJjZA"])
+async def test_download_from_imap_refuses_broken_base64(monkeypatch, body):
+    _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_single("application/octet-stream", "base64", body)))
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    with pytest.raises(attachments.AttachmentUnavailableError):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="a.bin", download=True)
+
+
 def test_draft_attachments_of_original_lists_name_size_type_in_order():
     entries = attachments.draft_attachments_of_original(original())
     assert entries == [
@@ -693,20 +1135,22 @@ async def store(fake_store, monkeypatch):
             return row
         return None
 
-    async def cancel_open(conversation_id):
+    async def replace_card(card):
         for row in rows.values():
-            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+            if row.conversation_id == card.conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
                 # Mirrors the accessor: a cancelled card releases its uploads in the same transaction.
                 for key in [key for key, upload in fake_store.draft_attachments.items() if upload.proposal_id == row.id]:
                     del fake_store.draft_attachments[key]
+        rows[card.id] = card
+        return card
 
     async def update(id, **kwargs):
         for key, value in kwargs.items():
             setattr(rows[id], key, value)
         return rows[id]
 
-    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_proposal", cancel), ("cancel_open_proposals", cancel_open), ("set_proposal", update)]:
+    for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_proposal", cancel), ("replace_with_proposal", replace_card), ("set_proposal", update)]:
         monkeypatch.setattr(proposals.message_access, name, fn)
     fake_store.rows = rows
     account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="mira@example.org")
@@ -745,6 +1189,22 @@ async def test_confirmed_forward_sends_only_selected_originals(store, fake_store
     sent.assert_awaited_once()
     assert [a.name for a in sent.call_args.kwargs["attachments"]] == ["Abrechnung_2025.pdf"]
     assert sent.call_args.kwargs["forward_of"].id == "orig"
+
+
+@pytest.mark.anyio
+async def test_card_ends_as_sent_when_the_stop_arrives_while_the_answer_body_is_read(store, fake_store, original_message, monkeypatch):
+    """Gmail accepted the mail, then the request was stopped: the card records the send, not an unknown outcome."""
+    body = _stalled_answer(monkeypatch, "google")
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    row = await proposals.create_proposal("chat", forward_draft(store))
+    task = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], attachment_ids=[]))
+    await body.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    ended = fake_store.rows[row.id]
+    result = proposals.proposal_view(ended).result
+    assert (ended.proposal_status, result.done, result.failed) == ("done", 1, [])
 
 
 @pytest.mark.parametrize("provider", ["microsoft", "google", "inline"])

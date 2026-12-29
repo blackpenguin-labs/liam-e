@@ -1,17 +1,23 @@
 """Accessor for ``mail_message`` rows: upsert during sync, search for the chat agent."""
 
 import json
-from collections.abc import Collection
+import re
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from itertools import accumulate, batched
 
-from sqlalchemy import String, and_, any_, bindparam, case, cast, delete, exists, func, or_, select, tuple_, update
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
-from sqlalchemy.orm import aliased, undefer
+from sqlalchemy import (
+    Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
+    literal_column, not_, or_, select, table, text, tuple_, update,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, distinct_on, insert
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import mail_reference_snapshot, mail_rule_run, mail_sync_state
+from db.accessors import mail_account, mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
@@ -19,8 +25,11 @@ from db.models.mail_filing import MailFiling
 from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
+from db.models._common import new_id
+from db.models.mail_message import HTML_IDENTITY_VERSION, IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage
 from db.models.mail_sync_state import MailSyncState
+from db.models.notification_settings import NotificationSettings
+from db.models.prompt_template import OWNER_SCOPE
 
 
 @asynccontextmanager
@@ -49,6 +58,32 @@ def _connector_labels(stored: str, *, folder: str | None = None, is_read: bool |
 
 
 _HTML_UNSET = object()
+
+
+class UnstorableMessage(Exception):
+    """The database refused the values of one mail; the caller's transaction goes on without it.
+
+    ``reason`` is the SQLSTATE. It never holds a value, and neither does the exception: the cause
+    is dropped, because a driver error quotes the value it refused.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _refused_values(error: DBAPIError) -> str | None:
+    """Why the database could not take one row's values, or None for every other failure.
+
+    Class 22 is a data exception (a character outside the encoding, a value too long for its
+    column) and 54000 a program limit (an index entry or a search vector above its maximum size).
+    A value the driver cannot encode (half a surrogate pair) never reaches the server: asyncpg
+    raises its own data exception for it, which carries the class's general state, 22000. Locks,
+    conflicts, constraint violations and connection errors say nothing about the mail and are
+    raised unchanged.
+    """
+    state = str(getattr(error.orig, "sqlstate", "") or "")
+    return state if state.startswith("22") or state == "54000" else None
 
 
 async def upsert_message(
@@ -80,66 +115,89 @@ async def upsert_message(
     attachments_json: str = "[]",
     is_flagged: bool | None = False,
     body_version: int = 0,
+    body_complete: bool = False,
     drop_insight: bool = False,
     unverified_connector: bool = False,
     session: AsyncSession | None = None,
     invalidated_insights: list[str] | None = None,
+    created: set[str] | None = None,
 ) -> MailMessage:
     """Insert the message, or refresh it when (account, folder, uid) already exists. `drop_insight`
-    removes its insight in the same transaction (the summarized text changed)."""
+    removes its insight in the same transaction (the summarized text changed). `created` collects
+    the ID when the row was inserted: a refreshed row is mail the index already held, in whatever
+    folder it was before. `body_complete` attests to the body fields supplied by one extraction.
+
+    The row is written inside a savepoint. When the database refuses its values, only the
+    savepoint is rolled back and ``UnstorableMessage`` is raised: nothing of this mail is stored
+    or changed, and the caller's transaction, with every other row of the page, is intact.
+    """
     async with _writer(session) as session:
-        result = await session.execute(
-            select(MailMessage).where(
-                MailMessage.account_id == account_id,
-                MailMessage.folder == folder,
-                MailMessage.provider_uid == provider_uid,
-            ).with_for_update()
-        )
-        message = result.scalar_one_or_none()
-        new = message is None
-        if message is None:
-            message = MailMessage(
-                account_id=account_id, folder=folder, provider_uid=provider_uid
-            )
-        reverified = message.unverified_connector and not unverified_connector
-        drop_insight = drop_insight or reverified
-        message.unverified_connector = unverified_connector
-        if imap_uidvalidity is not None:
-            message.imap_uidvalidity = imap_uidvalidity
-        message.thread_id = thread_id
-        message.subject = subject
-        message.sender = sender
-        message.sender_address = sender_address.lower()
-        message.list_unsubscribe = list_unsubscribe
-        message.list_unsubscribe_post = list_unsubscribe_post
-        message.rfc_message_id = rfc_message_id
-        message.references = references
-        message.cc_json = cc_json
-        message.reply_to_json = reply_to_json
-        message.attachments_json = attachments_json
-        # A connector can prove inbox membership without returning its flags. Preserve
-        # trusted flags on an existing row, and never carry unverified labels into chat.
-        if is_flagged is not None or new or reverified:
-            message.is_flagged = is_flagged if is_flagged is not None else False
-        message.recipients_json = recipients_json
-        message.snippet = snippet
-        message.body_text = body_text
-        message.body_version = body_version
-        if html_version is None:
-            message.body_html, message.html_status, message.html_version = None, "pending", 0
-        elif html_version is not _HTML_UNSET:
-            message.body_html, message.html_status, message.html_version = body_html, html_status, html_version
-        message.internal_date = internal_date
-        message.has_attachments = has_attachments
-        if is_read is not None or new or reverified:
-            message.is_read = is_read if is_read is not None else True
-        message.labels_json = (labels_json if labels_json is not None else
-            _connector_labels("[]" if new or reverified else message.labels_json,
-                              folder=folder, is_read=is_read, is_flagged=is_flagged))
-        session.add(message)
+        # What is pending so far belongs to earlier rows: a failure there is not this mail's.
+        await session.flush()
+        try:
+            async with session.begin_nested():
+                result = await session.execute(
+                    select(MailMessage).where(
+                        MailMessage.account_id == account_id,
+                        MailMessage.folder == folder,
+                        MailMessage.provider_uid == provider_uid,
+                    ).with_for_update()
+                )
+                message = result.scalar_one_or_none()
+                new = message is None
+                if message is None:
+                    message = MailMessage(
+                        account_id=account_id, folder=folder, provider_uid=provider_uid
+                    )
+                reverified = message.unverified_connector and not unverified_connector
+                drop_insight = drop_insight or reverified
+                message.unverified_connector = unverified_connector
+                if imap_uidvalidity is not None:
+                    message.imap_uidvalidity = imap_uidvalidity
+                message.thread_id = thread_id
+                message.subject = subject
+                message.sender = sender
+                message.sender_address = sender_address.lower()
+                message.list_unsubscribe = list_unsubscribe
+                message.list_unsubscribe_post = list_unsubscribe_post
+                message.rfc_message_id = rfc_message_id
+                message.references = references
+                message.cc_json = cc_json
+                message.reply_to_json = reply_to_json
+                message.attachments_json = attachments_json
+                # A connector can prove inbox membership without returning its flags. Preserve
+                # trusted flags on an existing row, and never carry unverified labels into chat.
+                if is_flagged is not None or new or reverified:
+                    message.is_flagged = is_flagged if is_flagged is not None else False
+                message.recipients_json = recipients_json
+                message.snippet = snippet
+                message.body_text = body_text
+                message.body_version = body_version
+                message.body_complete = body_complete and (
+                    html_version is not _HTML_UNSET or message.html_status != "available")
+                if html_version is None:
+                    message.body_html, message.html_status, message.html_version = None, "pending", 0
+                elif html_version is not _HTML_UNSET:
+                    message.body_html, message.html_status, message.html_version = body_html, html_status, html_version
+                message.internal_date = internal_date
+                message.has_attachments = has_attachments
+                if is_read is not None or new or reverified:
+                    message.is_read = is_read if is_read is not None else True
+                message.labels_json = (labels_json if labels_json is not None else
+                    _connector_labels("[]" if new or reverified else message.labels_json,
+                                      folder=folder, is_read=is_read, is_flagged=is_flagged))
+                session.add(message)
+                await session.flush()
+        except DBAPIError as error:
+            reason = _refused_values(error)
+            if reason is None:
+                raise
+            raise UnstorableMessage(reason) from None
+        if new and created is not None:
+            created.add(message.id)
         if drop_insight and message.id:
             removed = await _drop_insight(session, message.id)
-            if (removed or reverified) and not message.is_read and invalidated_insights is not None:
+            if (removed or reverified) and not message.backfilled and not message.is_read and invalidated_insights is not None:
                 invalidated_insights.append(message.id)
         return message
 
@@ -148,7 +206,7 @@ async def search_messages(
     *, query: str = "", account_id: str = "", limit: int = 50
 ) -> list[MailMessage]:
     """Case-insensitive substring search over subject, sender, and body across accounts."""
-    stmt = select(MailMessage).where(MailMessage.folder != "SPAM")
+    stmt = select(MailMessage).where(MailMessage.folder.not_in(("SPAM", "SENT")))
     if account_id:
         stmt = stmt.where(MailMessage.account_id == account_id)
     if query:
@@ -210,20 +268,25 @@ async def has_messages_from_accounts(message_ids: Collection[str], account_ids: 
         return await session.scalar(stmt) is not None
 
 
-async def get_scoped_message(message_id: str, account_ids: list[str], *, folder: str) -> MailMessage | None:
+async def get_scoped_message(message_id: str, account_ids: list[str], *, folder: str,
+                              verified_only: bool = False) -> MailMessage | None:
     """Read a single indexed row of one folder without probing outside the authorized scope."""
     stmt = select(MailMessage).where(
         matches_ids([message_id]), MailMessage.account_id.in_(account_ids), MailMessage.folder == folder
     )
+    if verified_only:
+        stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:
         return (await session.execute(stmt)).scalar_one_or_none()
 
 
-async def inbox_counts(account_ids: list[str]) -> dict[str, tuple[int, int]]:
+async def inbox_counts(account_ids: list[str], *, verified_only: bool = False) -> dict[str, tuple[int, int]]:
     """Count stored inbox rows and unread rows, restricted in the query itself."""
     stmt = (select(MailMessage.account_id, func.count(), func.count().filter(MailMessage.is_read.is_(False)))
             .where(MailMessage.folder == "INBOX", MailMessage.account_id.in_(account_ids))
             .group_by(MailMessage.account_id))
+    if verified_only:
+        stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:
         return {account_id: (total, unread) for account_id, total, unread in (await session.execute(stmt)).all()}
 
@@ -240,17 +303,250 @@ async def count_for_account(account_id: str) -> int:
         return int(result.scalar_one())
 
 
-async def stored_provider_folders(account_id: str) -> list[str]:
+@dataclass(frozen=True)
+class SetupMailStats:
+    senders: Sequence[tuple[str, int]]
+    domains: Sequence[tuple[str, int]]
+    provider_labels: Sequence[tuple[str, int]]
+    newsletters: int
+
+
+_SETUP_STATEMENT_TIMEOUT_MS = 5_000
+
+
+@asynccontextmanager
+async def _setup_read_session():
+    async with get_session_maker()() as session:
+        # Bound each scan for this transaction only, keeping any stricter database timeout.
+        # pg_settings reports the value in milliseconds and uses zero for no timeout.
+        await session.execute(text("""
+            SELECT set_config('statement_timeout',
+                              CAST(LEAST(NULLIF(setting::integer, 0), :timeout_ms) AS text), true)
+            FROM pg_settings WHERE name = 'statement_timeout'
+        """), {"timeout_ms": _SETUP_STATEMENT_TIMEOUT_MS})
+        yield session
+
+
+def _setup_scope(account_ids: list[str]):
+    # Match the archive view. History keeps the retired row when it recognizes its archive copy.
+    return (
+        MailMessage.account_id.in_(account_ids),
+        MailMessage.unverified_connector.is_(False),
+        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED)), MailMessage.folder.startswith(PROVIDER_FOLDER)),
+        # Gmail can retain a Sent or Draft label on an inbox/archive row.
+        ~_setup_labels().bool_op("?|")(cast(["SENT", "DRAFT", "TRASH", "SPAM"], ARRAY(String))),
+    )
+
+
+async def setup_counts(account_ids: list[str]) -> dict[str, int]:
+    if not account_ids:
+        return {}
+    stmt = select(MailMessage.account_id, func.count()).where(*_setup_scope(account_ids)).group_by(MailMessage.account_id)
+    async with _setup_read_session() as session:
+        return {account_id: count for account_id, count in await session.execute(stmt)}
+
+
+@dataclass(frozen=True)
+class SetupSentMail:
+    id: str
+    text: str
+    html: str | None
+    html_status: str
+    reply_or_forward: bool = False
+
+
+def _setup_sent_scope():
+    sender = func.lower(func.btrim(MailMessage.sender_address))
+    address = func.lower(func.btrim(MailAccount.email_address))
+    return (MailMessage.account_id == MailAccount.id, MailMessage.folder == "SENT",
+            MailMessage.unverified_connector.is_(False), sender != "", sender == address)
+
+
+async def setup_sent_accounts(account_ids: list[str]) -> set[str]:
+    if not account_ids:
+        return set()
+    stmt = select(MailAccount.id).where(
+        MailAccount.id.in_(account_ids), exists(select(MailMessage.id).where(*_setup_sent_scope())),
+    )
+    async with _setup_read_session() as session:
+        return set((await session.scalars(stmt)).all())
+
+
+async def setup_sent_mail(account_id: str, *, limit: int, text_chars: int, html_chars: int) -> list[SetupSentMail]:
+    """Only indexed Sent rows from the account's own address, excluding unverified copies."""
+    stmt = (
+        select(MailMessage.id, func.left(MailMessage.body_text, text_chars),
+               func.left(MailMessage.body_html, html_chars), MailMessage.html_status,
+               or_(MailMessage.references != "",
+                   MailMessage.subject.op("~*")("^[[:space:]]*(re|aw|sv|fwd?|wg|tr)[[:space:]]*:")))
+        .join(MailAccount, MailAccount.id == MailMessage.account_id)
+        .where(MailAccount.id == account_id, *_setup_sent_scope())
+        .order_by(MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc())
+        .limit(limit)
+    )
+    async with get_session_maker()() as session:
+        return [SetupSentMail(*row) for row in await session.execute(stmt)]
+
+
+_GMAIL_LABELS = ("INBOX", "UNREAD", "STARRED", "IMPORTANT", "SENT", "DRAFT", "TRASH", "SPAM", "CHAT", "ALL", "ARCHIVE")
+_SETUP_CANDIDATE_LIMIT = 30
+
+
+def _setup_labels():
+    raw = MailMessage.labels_json
+    # Older rows may contain malformed JSON, non-arrays or escapes that jsonb cannot store.
+    parsed = case((case((func.length(raw) <= SEARCH_JSON_CHARS,
+                         func.pg_input_is_valid(raw, "jsonb")), else_=false()), cast(raw, JSONB)))
+    empty = literal_column("'[]'::jsonb")
+    return case((raw == "[]", empty), (func.jsonb_typeof(parsed) == "array", parsed), else_=empty)
+
+
+def _setup_label_names():
+    entries = func.jsonb_array_elements(_setup_labels()).table_valued(column("value", JSONB), joins_implicitly=True)
+    label = func.btrim(entries.c.value.op("#>>")(literal_column("'{}'")))
+    return label, (
+        func.jsonb_typeof(entries.c.value) == "string",
+        func.length(label).between(1, 120), ~label.op("~")("[[:cntrl:]]"),
+        ~func.upper(label).in_(_GMAIL_LABELS), ~label.op("~*")("^Label_[0-9]+$"),
+    )
+
+
+def _setup_sender():
+    sender = func.lower(func.btrim(MailMessage.sender_address))
+    return sender, sender.op("~")(r"^[^@[:space:][:cntrl:]]+@[^@[:space:][:cntrl:]]+$")
+
+
+async def _top_setup_values(session: AsyncSession, value, count, scope, *conditions, minimum: int = 1) -> list[tuple[str, int]]:
+    stmt = (select(value, count).where(*scope, *conditions)
+            .group_by(value).having(count >= minimum).order_by(count.desc(), value).limit(_SETUP_CANDIDATE_LIMIT))
+    return [(name, total) for name, total in await session.execute(stmt)]
+
+
+async def setup_mail_stats(account_ids: list[str]) -> SetupMailStats:
+    """Rank indexed metadata in SQL; each ranked result has a fixed limit."""
+    if not account_ids:
+        return SetupMailStats([], [], [], 0)
+    scope = _setup_scope(account_ids)
+    sender, valid_sender = _setup_sender()
+    domain = func.regexp_replace(sender, "^.*@", "")
+    label, valid_label = _setup_label_names()
+    total = func.count()
+    newsletters = (select(total).select_from(MailMessage)
+                   .where(*scope, MailMessage.list_unsubscribe.op("~")("[^[:space:]]")))
+    async with _setup_read_session() as session:
+        return SetupMailStats(
+            await _top_setup_values(session, sender, total, scope, valid_sender, func.length(sender) <= 120, minimum=2),
+            await _top_setup_values(session, domain, total, scope, valid_sender, func.length(domain) <= 120, minimum=2),
+            await _top_setup_values(session, label, func.count(MailMessage.id.distinct()), scope, *valid_label),
+            await session.scalar(newsletters) or 0,
+        )
+
+
+@dataclass(frozen=True)
+class SetupTopicSender:
+    address: str
+    count: int
+    newsletter: bool
+    sender_header: str
+    subjects: list[str]
+    folder: str
+
+
+async def setup_topic_senders(account_ids: list[str]) -> list[SetupTopicSender]:
+    """Rank received senders and sample their metadata inside the database."""
+    if not account_ids:
+        return []
+    sender, valid_sender = _setup_sender()
+    scope = _setup_scope(account_ids)
+    total = func.count()
+    top = (
+        select(sender.label("address"), total.label("count"),
+               func.bool_or(MailMessage.list_unsubscribe.op("~")("[^[:space:]]")).label("newsletter"))
+        .where(*scope, valid_sender, func.length(sender) <= 320)
+        .group_by(sender).order_by(total.desc(), sender).limit(40).cte()
+    )
+    metadata = (
+        select(
+            top.c.address, func.left(MailMessage.sender, 512).label("header"),
+            func.left(func.btrim(MailMessage.subject), 120).label("subject"),
+            case((MailMessage.folder == IMAP_RETIRED, "ARCHIVE"), else_=MailMessage.folder).label("folder"),
+            MailMessage.internal_date.label("received"), MailMessage.id.label("id"),
+        )
+        .join(top, top.c.address == sender)
+        .where(*scope)
+        .cte()
+    )
+    folders = (
+        select(metadata.c.address, metadata.c.folder, func.row_number().over(
+            partition_by=metadata.c.address, order_by=(func.count().desc(), metadata.c.folder),
+        ).label("rank"))
+        .group_by(metadata.c.address, metadata.c.folder).subquery()
+    )
+    recent = (
+        select(metadata.c.address, metadata.c.header, metadata.c.subject, func.row_number().over(
+            partition_by=metadata.c.address,
+            order_by=(metadata.c.subject == "", metadata.c.received.desc().nulls_last(), metadata.c.id),
+        ).label("rank"))
+        .subquery()
+    )
+    stmt = (
+        select(top.c.address, top.c.count, top.c.newsletter, recent.c.header, recent.c.subject, folders.c.folder)
+        .join(recent, and_(recent.c.address == top.c.address, recent.c.rank <= 3))
+        .join(folders, and_(folders.c.address == top.c.address, folders.c.rank == 1))
+        .order_by(top.c.count.desc(), top.c.address, recent.c.rank)
+    )
+    senders: dict[str, SetupTopicSender] = {}
+    async with _setup_read_session() as session:
+        for address, count, newsletter, header, subject, folder in await session.execute(stmt):
+            entry = senders.setdefault(address, SetupTopicSender(address, count, newsletter, header, [], folder))
+            if subject:
+                entry.subjects.append(subject)
+    return list(senders.values())
+
+
+async def setup_provider_names(account_ids: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Indexed account/folder keys and provider label names in the granted received mail."""
+    scope = _setup_scope(account_ids)
+    label, valid_label = _setup_label_names()
+    async with _setup_read_session() as session:
+        folders = await session.execute(select(MailMessage.account_id, MailMessage.folder).where(*scope).distinct())
+        labels = await session.scalars(select(label).select_from(MailMessage).where(*scope, *valid_label).distinct())
+        return [(account_id, folder) for account_id, folder in folders], list(labels)
+
+
+async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_chars: int = 120) -> list[str]:
+    """Bounded sample of distinct recent received subjects in chat-granted accounts."""
+    if not account_ids or limit <= 0 or max_chars <= 0:
+        return []
+    subject = func.left(func.btrim(MailMessage.subject), max_chars)
+    stmt = (
+        select(subject)
+        .where(*_setup_scope(account_ids), subject != "")
+        .group_by(subject)
+        .order_by(func.max(MailMessage.internal_date).desc().nulls_last(), subject)
+        .limit(limit)
+    )
+    async with _setup_read_session() as session:
+        return list((await session.scalars(stmt)).all())
+
+
+async def stored_provider_folders(
+    account_id: str, *, archive_indexed_before: datetime | None = None,
+) -> list[str]:
     """Distinct named provider folder keys that hold indexed mail of the account, however long.
 
     The shared byte limit (MAX_FOLDER_KEY_BYTES) guards new moves and discovery, not reading: a
     key above it that was indexed before the limit stays listed, so the mail in it stays
-    reachable through the browser's folder choices.
+    reachable through the browser's folder choices. A delete receipt can also ask whether
+    its archive alias still has any rows eligible for cleanup.
     """
+    folder_match = MailMessage.folder.startswith(PROVIDER_FOLDER)
+    if archive_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
     async with get_session_maker()() as session:
         rows = await session.execute(
             select(MailMessage.folder)
-            .where(MailMessage.account_id == account_id, MailMessage.folder.startswith(PROVIDER_FOLDER))
+            .where(MailMessage.account_id == account_id, folder_match)
             .distinct()
         )
         return sorted(rows.scalars().all())
@@ -259,6 +555,7 @@ async def stored_provider_folders(account_id: str) -> list[str]:
 async def delete_for_account(account_id: str) -> None:
     async with get_session_maker()() as session:
         ids = select(MailMessage.id).where(MailMessage.account_id == account_id)
+        await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         result = await session.execute(
@@ -294,6 +591,580 @@ def _listed_folder(folder: str):
     return MailMessage.folder.in_(("ARCHIVE", IMAP_RETIRED)) if folder == "ARCHIVE" else MailMessage.folder == folder
 
 
+def _important():
+    """What the Important filter shows: mail the provider flags, or mail whose stored insight names a
+    deadline or asks for a reply. The "important mail" notification uses the same rule."""
+    insight = select(MailInsight.id).where(MailInsight.message_id == MailMessage.id, or_(MailInsight.deadline.is_not(None), MailInsight.needs_reply.is_(True)))
+    return or_(MailMessage.is_flagged.is_(True), exists(insight))
+
+
+# The number of the matching below. A bulk search card stores the number it was previewed with and
+# is confirmed only while that is still this one (api.mail.proposals): a card previewed with
+# another matching, or stored before the number existed, asks for a new preview instead of acting
+# on mail its preview never counted. A change that lets a query find other mail needs a new number.
+#   1: subject, sender and body in the German configuration, whole words only.
+#   2: every search field, plus word beginnings, parts of addresses and codes, and parts of words.
+#   3: phrases and codes stay within one value, and an unsafe exclusion run only drops its alternative.
+#   4: phrases and codes keep their positions beyond the body vector's limits.
+#   5: colon-separated codes stay within one value.
+SEARCH_MATCHER = 5
+# A query with more terms than this is matched by whole words only, which bounds the statement.
+MAX_SEARCH_ITEMS = 12
+# pg_trgm needs three characters to narrow a search inside words.
+MIN_SUBSTRING_CHARS = 3
+# websearch_to_tsquery keeps at most 32 operators waiting and fails beyond that: with the internal
+# error "tsquery stack too small" on PostgreSQL 16.4, with "tsquery is too complex" on 16.16. Only
+# exclusion signs pile up, because each "-" waits for the term it excludes; every other operator is
+# settled by the term before it. A run the server certainly reads as exclusion signs (after a
+# space or one of the characters it skips) is shortened by its meaning, a run that only may be one
+# is counted, and an alternative above this many is dropped.
+MAX_EXCLUSION_RUN = 16
+_QUOTED = re.compile(r'("[^"]*"?)')
+_ASCII_SPACE = " \t\n\r\f\v"
+_WEB_OPERATORS = "!&|()<"
+_SKIPPED = r' \t\n\r\f\v' + _WEB_OPERATORS
+_CERTAIN_EXCLUSION_RUN = re.compile(rf'(?:^|(?<=[{_SKIPPED}]))-(?:[{_SKIPPED}]*-)+')
+_POSSIBLE_EXCLUSION_RUN = re.compile(r'(?:^|(?<=[^\w\-]))-(?:[^\w\-]*-)*')
+# Consume each skipped run once, including an optional following dash. Whitespace outside
+# _ASCII_SPACE makes the dash ambiguous because servers can disagree about where a word ends.
+_SKIPPED_RUN = re.compile(r'[\s!&|()<]+-?')
+# A quoted phrase or a word. The server ends a word at the characters it skips, too.
+_QUERY_TOKEN = re.compile(r'"([^"]*)"?|([^\s"!&|()<]+)')
+_OR_EDGES = _ASCII_SPACE + '"'
+_COLON_CODE = re.compile(r"-*[^\W_][\w.-]*(?::[^\W_][\w.-]*)+")
+# PostgreSQL can read OR after a colon as an operator.
+_COLON_OR = re.compile(r":or(?:[^\w-]|$)", re.IGNORECASE)
+
+
+def _quote_colon_codes(query: str) -> str:
+    """Keep a colon code together in websearch, where a colon normally separates operands."""
+    def quote(match: re.Match[str]) -> str:
+        word = match[2]
+        if word is None or not _COLON_CODE.fullmatch(word) or _COLON_OR.search(word):
+            return match[0]
+        code = word.lstrip("-")
+        return word[:-len(code)] + f'"{code}"'
+
+    return _QUERY_TOKEN.sub(quote, query) if ":" in query else query
+
+
+@dataclass(frozen=True)
+class _SearchItem:
+    text: str
+    phrase: bool = False
+    negated: bool = False
+
+    @property
+    def websearch(self) -> str:
+        """The item alone in websearch syntax. A word holds no quote, no space and no leading
+        ``-``, and a phrase no quote, so neither can add an operator of its own."""
+        return f'"{self.text}"' if self.phrase else self.text
+
+    @property
+    def parts(self) -> list[str]:
+        """The letter and digit runs used to build the wider query. PostgreSQL applies its own
+        tokenizer to those runs when building a tsquery."""
+        return "".join(char if char.isalnum() else " " for char in self.text).split()
+
+
+def _parse_search(query: str) -> list[list[_SearchItem]]:
+    """Read a query the way ``websearch_to_tsquery`` does: quoted phrases, ``-`` exclusion and
+    ``or`` between alternatives. Returns the alternatives, each a list of terms that must all hold.
+
+    This reading only ever adds matches to the former whole-word match, so where it cannot be sure
+    it adds nothing: every term the server would exclude is excluded here too, and the wider
+    matching never returns mail an exclusion rules out. An alternative with a doubled exclusion
+    sign, which the server reads as no exclusion, is left out. A query with an exclusion sign whose
+    meaning depends on the server has no alternatives at all. ``or`` only separates alternatives
+    where every server reads it so: between spaces or quotes, with a term on either side.
+    """
+    for part in _QUOTED.split(query)[::2]:
+        for run in _SKIPPED_RUN.finditer(part):
+            if part[run.end() - 1] == "-" and run[0][:-1].strip(_ASCII_SPACE + _WEB_OPERATORS):
+                return []
+    groups: list[list[_SearchItem]] = [[]]
+    doubled = [False]
+    dashes = 0
+    for match in _QUERY_TOKEN.finditer(query):
+        phrase, word = match.group(1), match.group(2)
+        if word is not None:
+            text = word.lstrip("-")
+            dashes += len(word) - len(text)
+            if not text:
+                continue
+            before, after = query[max(match.start() - 1, 0):match.start()], query[match.end():match.end() + 1]
+            if (word.lower() == "or" and not dashes and groups[-1] and before and before in _OR_EDGES
+                    and after and after in _OR_EDGES):
+                groups.append([])
+                doubled.append(False)
+                continue
+            groups[-1].append(_SearchItem(text, negated=bool(dashes)))
+        elif phrase.strip():
+            groups[-1].append(_SearchItem(phrase, phrase=True, negated=bool(dashes)))
+        doubled[-1] = doubled[-1] or dashes > 1
+        dashes = 0
+    if len(groups) > 1 and not groups[-1]:
+        # Nothing follows the last "or", so the server reads it as a word.
+        groups.pop()
+        doubled.pop()
+        groups[-1].append(_SearchItem("or"))
+    return [group for group, unclear in zip(groups, doubled, strict=True) if group and not unclear]
+
+
+def _server_query(query: str) -> str | None:
+    """The query as the server gets it, or None if it could exhaust the server's parser.
+
+    Outside quotes, several exclusion signs in a row mean what one or two of them mean (an odd
+    number excludes, an even number does not), so a certain run is cut down to that. Nothing else
+    changes: a query without such a run reaches the server as typed.
+    """
+    parts = _QUOTED.split(query)
+    for index in range(0, len(parts), 2):
+        part = _CERTAIN_EXCLUSION_RUN.sub(lambda run: "-" * (2 - run.group().count("-") % 2), parts[index])
+        if any(run.group().count("-") > MAX_EXCLUSION_RUN for run in _POSSIBLE_EXCLUSION_RUN.finditer(part)):
+            return None
+        parts[index] = part
+    return "".join(parts)
+
+
+def _websearch(text):
+    return cast(func.websearch_to_tsquery("german", text), String)
+
+
+async def _safe_alternatives(query: str, session: AsyncSession | None) -> list[str]:
+    """Recover independent alternatives when the full query cannot go to the server.
+
+    Scan the websearch token boundaries, including a pending ``-`` and punctuation such as the
+    colon that ends a word. Only an ``or`` after an operand can start an alternative. In particular,
+    skipping an unsafe run must not turn a following literal ``or`` into an operator. PostgreSQL
+    skips ``_WEB_OPERATORS`` without changing whether it's waiting for an operand or an operator.
+    """
+    if "or" not in query.lower():
+        return []
+    spaces = set(_ASCII_SPACE)
+    non_or_edges = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
+    non_ascii = sorted({char for char in query if not char.isascii()})
+    if non_ascii:
+        # Probe how this server classifies the characters in its websearch tokenizer. Python and
+        # PostgreSQL need not agree about Unicode whitespace or which characters can follow OR.
+        char = func.unnest(cast(non_ascii, ARRAY(String))).column_valued("search_char")
+        space = _websearch(literal("leftprobe") + char + "-rightprobe").contains("!")
+        or_edge = _websearch(literal("leftprobe or") + char + " rightprobe").contains(" | ")
+        rows = await _search_read(select(char, space, or_edge), session)
+        if rows is None:
+            return []
+        spaces.update(char for char, space, _ in rows if space)
+        non_or_edges.update(char for char, _, or_edge in rows if not or_edge)
+
+    delimiters = spaces | set(_WEB_OPERATORS + '":')
+    end = len(query.rstrip("".join(spaces)))
+    alternatives = []
+    start = position = 0
+    after_operand = False
+    while position < end:
+        char = query[position]
+        if char in spaces or char in _WEB_OPERATORS:
+            position += 1
+            continue
+        if (after_operand and position + 3 < end and query[position:position + 2].lower() == "or"
+                and query[position + 2] not in non_or_edges):
+            alternatives.append(query[start:position])
+            position += 2
+            start = position
+            after_operand = False
+        elif char == "-":
+            after_operand = False
+            position += 1
+        elif char == '"':
+            close = query.find('"', position + 1)
+            position = end if close == -1 else close + 1
+            after_operand = True
+        else:
+            position += 1
+            while position < end and query[position] not in delimiters:
+                position += 1
+            after_operand = True
+    alternatives.append(query[start:])
+    return [safe for alternative in alternatives if (safe := _server_query(alternative)) is not None]
+
+
+# A tsvector clamps positions at 16383 and to_tsvector stores up to 255 positions per lexeme.
+_MAX_VECTOR_POSITION = 16_383
+_MAX_LEXEME_POSITIONS = 255
+# PostgreSQL skips parser tokens of 2047 bytes or more.
+_MAX_TOKEN_BYTES = 2_047
+
+
+def _phrase_word_matches(word, lexeme: str, prefix: bool):
+    return func.starts_with(word, lexeme) if prefix else word == lexeme
+
+
+def _search_vector_for_words(vector, exact_words: list[str]):
+    # The stored vectors have only the default D weight. PostgreSQL can look up exact
+    # lexemes before expanding position arrays.
+    marked = func.setweight(vector, literal_column("'A'"), literal(exact_words, ARRAY(String)))
+    return func.ts_filter(marked, literal_column("""'{A}'::"char"[]"""))
+
+
+def _search_positions(vector, exact_words: list[str] | None = None):
+    if exact_words is not None:
+        vector = _search_vector_for_words(vector, exact_words)
+    return func.unnest(vector).table_valued(column("lexeme", String), column("positions", ARRAY(SmallInteger)))
+
+
+def _search_positions_at_limit(vector, words, *, check_count=True, filtered=False):
+    has_prefix = any(prefix for _, prefix in words)
+    exact = None if filtered or has_prefix else list(dict.fromkeys(word for word, _ in words))
+    lexemes = _search_positions(vector, exact)
+    positions = lexemes.c.positions
+    count = func.cardinality(positions)
+    return exists(select(1).where(
+        or_(positions[count] == _MAX_VECTOR_POSITION, and_(count == _MAX_LEXEME_POSITIONS, check_count)),
+        or_(*(_phrase_word_matches(lexemes.c.lexeme, lexeme, prefix) for lexeme, prefix in words)),
+    ))
+
+
+def _indexed_phrase_candidate(vector, query, words, *, bytes_bound):
+    if any(prefix for _, prefix in words):
+        return case(
+            (vector.bool_op("@@")(query), True),
+            (bytes_bound >= _MAX_LEXEME_POSITIONS, _search_positions_at_limit(vector, words)),
+            else_=False,
+        )
+    # Keep one filtered vector for both checks so they share a single read of the stored vector.
+    exact_words = list(dict.fromkeys(word for word, _ in words))
+    filtered = (
+        select(_search_vector_for_words(vector, exact_words).label("value"))
+        .correlate(MailMessage)
+        .offset(0)
+        .subquery()
+    )
+    value = filtered.c.value
+    # Each stored position needs two bytes. The result of ts_filter is uncompressed,
+    # so a smaller result rules out a full position array for every requested lexeme.
+    maybe_full = func.pg_column_size(value) >= 2 * _MAX_LEXEME_POSITIONS
+    checked = select(case(
+        (value.bool_op("@@")(query), True),
+        (or_(bytes_bound >= _MAX_VECTOR_POSITION, maybe_full),
+         _search_positions_at_limit(value, words, filtered=True)),
+        else_=False,
+    )).select_from(filtered).correlate(MailMessage).scalar_subquery()
+    return case((bytes_bound < _MAX_LEXEME_POSITIONS, vector.bool_op("@@")(query)), else_=checked)
+
+
+def _body_phrase_from_tokens(words: list[tuple[str, bool]], distances: list[int], value, *, config: str):
+    """Check relative positions directly in the parser's token stream. The built-in German and
+    simple configs use one dictionary per mapped token type and produce one lexeme or a stop word.
+    Unmapped tokens take no position, while stop words still take one."""
+    tokens = func.ts_parse("default", value).table_valued(
+        column("tokid", Integer), column("token", String), with_ordinality="ordinality")
+    mapping = table("pg_ts_config_map", column("mapcfg"), column("maptokentype"), column("mapdict"), schema="pg_catalog")
+    lexeme = func.array_to_string(func.ts_lexize(mapping.c.mapdict, tokens.c.token), "")
+    stream = (
+        select(lexeme.label("word"), tokens.c.ordinality)
+        .select_from(tokens.join(mapping, tokens.c.tokid == mapping.c.maptokentype))
+        .where(mapping.c.mapcfg == cast(config, REGCONFIG), func.octet_length(tokens.c.token) < _MAX_TOKEN_BYTES)
+        .correlate(MailMessage)
+        .subquery()
+    )
+
+    checks = []
+    for (lexeme, prefix), offset in zip(words, accumulate(distances, initial=0), strict=True):
+        word = stream.c.word if offset == 0 else func.lead(stream.c.word, offset).over(order_by=stream.c.ordinality)
+        checks.append(_phrase_word_matches(word, lexeme, prefix))
+    positions = select(and_(*checks).label("matches")).select_from(stream).subquery()
+    return exists(select(1).where(positions.c.matches))
+
+
+def _same_search_value(query, candidate, words, distances, *, config: str, all_fields: bool):
+    """Recheck an indexed candidate on its individual field values, each with its own positions."""
+    def normalized(value):
+        return func.regexp_replace(value, SEARCH_PUNCTUATION, " ", "g") if config == "simple" else value
+
+    def matches(value):
+        return func.to_tsvector(config, normalized(value)).bool_op("@@")(query)
+
+    body = MailMessage.search_body_parts if config == "simple" else MailMessage.search_body_words
+    vector_match = body.bool_op("@@")(query)
+    body_bytes = func.octet_length(MailMessage.body_text)
+    has_prefix = any(prefix for _, prefix in words)
+    # Only the query's lexemes can affect the result. Clamping can give a false match, while
+    # dropping repeated positions can only hide a match.
+    at_limit = _search_positions_at_limit(body, words, check_count=not_(vector_match))
+    can_use_match = body_bytes < _MAX_VECTOR_POSITION
+    if has_prefix and words[-1][1] and not words[-2][1] and distances[-1] > 0:
+        # A code's last word is a prefix. A match ending at the clamp must have its exact
+        # predecessor at this position, so most hits need no scan for matching prefixes.
+        previous = _search_positions(body, [words[-2][0]])
+        near_clamp = exists(select(1).where(_MAX_VECTOR_POSITION - distances[-1] == any_(previous.c.positions)))
+        can_use_match = or_(can_use_match, not_(near_clamp))
+    # Byte length can rule out a limit. The stored positions decide whether parsing is needed.
+    in_body = case(
+        (and_(vector_match, can_use_match), True),
+        (body_bytes < _MAX_LEXEME_POSITIONS, False),
+        (not_(body.bool_op("@@")(candidate)), False),
+        (at_limit, _body_phrase_from_tokens(words, distances, normalized(MailMessage.body_text), config=config)),
+        else_=vector_match,
+    )
+    headers = [MailMessage.subject, MailMessage.sender]
+    if not all_fields:
+        return or_(in_body, *(matches(field) for field in headers))
+    # Keep the JSON quoting and escapes the generated columns index. Extract each string from the
+    # same flat, sanitized array used at index time, so older or malformed rows are safe to read.
+    value = func.jsonb_array_elements(MailMessage.search_json_values).column_valued("search_value")
+    json_match = exists(select(1).where(matches(cast(value, String))))
+    in_scalar_field = or_(in_body, *(matches(field) for field in (*headers, MailMessage.sender_address)))
+    return case((in_scalar_field, True), else_=json_match)
+
+
+# The server's canonical tsquery output quotes every lexeme, doubles quotes and escapes backslashes.
+# Read its separators outside those lexemes. The websearch grammar joins operands with AND or OR.
+# A whole quoted phrase or compound term occupies one operand, even inside parentheses under NOT.
+_TSQUERY_TOKENS = re.compile(r"'(?:''|\\.|[^'\\])*'(?::\*)?|[()&|]|<->|<\d+>")
+
+
+def _german_alternatives(normalized: str):
+    """Yield each alternative's ordinary and positional operands separately."""
+    operand = depth = 0
+    positional = False
+    words, phrases = [], []
+    for token in _TSQUERY_TOKENS.finditer(normalized):
+        symbol = token[0]
+        if symbol == "(":
+            depth += 1
+        elif symbol == ")":
+            depth -= 1
+        elif symbol.startswith("<"):
+            positional = True
+        elif not depth and symbol in ("&", "|"):
+            (phrases if positional else words).append(normalized[operand:token.start()].strip())
+            positional = False
+            operand = token.end()
+            if symbol == "|":
+                yield words, phrases
+                words, phrases = [], []
+    (phrases if positional else words).append(normalized[operand:].strip())
+    yield words, phrases
+
+
+def _german_match(normalized: str):
+    """Keep the German whole-word logic, with a field check on each positional operand."""
+    def indexed(value):
+        return MailMessage.search_tsv.bool_op("@@")(cast(value, TSQUERY))
+
+    if "<" not in normalized:
+        return indexed(normalized)
+    matches = []
+    for words, phrases in _german_alternatives(normalized):
+        checks = [indexed(" & ".join(words))] if words else []
+        for phrase in phrases:
+            positive = phrase.lstrip("!")
+            match = _indexed_match(positive, config="german", all_fields=False)
+            negated = (len(phrase) - len(positive)) % 2
+            checks.append(not_(match) if negated else match)
+        matches.append(and_(*checks))
+    return or_(*matches)
+
+
+def _indexed_match(normalized: str, *, config: str, all_fields: bool = True):
+    query = cast(normalized, TSQUERY)
+    if config == "simple":
+        indexes = [MailMessage.search_parts]
+    else:
+        indexes = [MailMessage.search_tsv, MailMessage.search_words] if all_fields else [MailMessage.search_tsv]
+
+    # One positive positional operand from these configurations is a chain of lexemes and distances.
+    # Require the same lexemes in the GIN indexes, then check their actual positions in one value.
+    tokens = [token[0] for token in _TSQUERY_TOKENS.finditer(normalized) if token[0] not in "()"]
+    operators = tokens[1::2]
+    if not operators or any(not operator.startswith("<") for operator in operators):
+        return or_(*(index.bool_op("@@")(query) for index in indexes))
+    words = tokens[::2]
+    distances = [1 if operator == "<->" else int(operator[1:-1]) for operator in operators]
+    candidate = cast(" & ".join(words), TSQUERY)
+    lexemes = []
+    for word in words:
+        prefix = word.endswith(":*")
+        quoted = word[:-2] if prefix else word
+        lexeme = re.sub(r"''|\\(.)", lambda escape: escape[1] or "'", quoted[1:-1])
+        lexemes.append((lexeme, prefix))
+    # A phrase miss can hide a match only when a query lexeme has capped positions.
+    # Check the combined vectors here, since an earlier field can consume positions
+    # even when the matching field's own vector is well within the limits.
+    def bytes_in(*fields):
+        return sum(func.coalesce(func.octet_length(field), 0) for field in fields)
+
+    main_bytes = 2 + bytes_in(MailMessage.subject, MailMessage.sender, MailMessage.body_text)
+    # JSON normalization may add a space per separator and pad the three arrays.
+    other_bytes = 40 + bytes_in(MailMessage.sender_address) + 2 * bytes_in(
+        MailMessage.recipients_json, MailMessage.cc_json, MailMessage.attachments_json)
+    bounds = {
+        "simple": [main_bytes + other_bytes],
+        "german": [main_bytes, other_bytes] if all_fields else [main_bytes],
+    }
+    positional_candidate = or_(*(
+        _indexed_phrase_candidate(index, query, lexemes, bytes_bound=bound)
+        for index, bound in zip(indexes, bounds[config], strict=True)
+    ))
+    return and_(
+        or_(*(index.bool_op("@@")(candidate) for index in indexes)),
+        case((positional_candidate,
+              _same_search_value(query, candidate, lexemes, distances, config=config, all_fields=all_fields)),
+             else_=False),
+    )
+
+
+def _simple_query(item: _SearchItem):
+    if item.negated:
+        return None
+    parts = item.parts
+    if parts and item.phrase:
+        return func.phraseto_tsquery("simple", " ".join(parts))
+    if parts and (len(parts) > 1 or len(parts[0]) < MIN_SUBSTRING_CHARS):
+        # Each part is letters and digits in quotes, so no user input reaches the tsquery syntax.
+        prefix = " <-> ".join(f"'{part}'" for part in parts) + ":*"
+        return func.to_tsquery("simple", prefix)
+    return None
+
+
+def _wider_match(item: _SearchItem, *, whole: str, simple: str | None):
+    """One wanted term: as a part of a word (from three characters, which covers its beginning), as
+    the beginning of a word, as an address or code given by its parts, or as whole words. None if
+    nothing can match it."""
+    ways = []
+    parts = item.parts
+    if simple:
+        ways.append(_indexed_match(simple, config="simple"))
+    elif not item.phrase and len(parts) == 1 and len(parts[0]) >= MIN_SUBSTRING_CHARS:
+        # search_terms holds lowercase words, so the server lowercases the term the same way and
+        # compares with LIKE: ILIKE would lowercase the whole column value for every row it checks.
+        ways.append(MailMessage.search_terms.like(literal("%") + func.lower(parts[0]) + "%"))
+    if whole:
+        # Try an indexed single word first so an exact email address skips the positional check.
+        ways.insert(len(ways) if "<" in whole else 0, _indexed_match(whole, config="german"))
+    return or_(*ways) if ways else None
+
+
+async def _search_read(statement, session: AsyncSession | None):
+    """Read how PostgreSQL parses query text, or None on a parser limit (54 or XX000).
+
+    A plain read in a session of its own, so a refusal ends no caller's transaction and read-only
+    callers still send nothing but SELECT. A caller that passes its session holds a transaction and
+    a lock, so the read stays on its connection and a refusal is raised: it acts on a stored card,
+    whose query the server accepted when the card was previewed.
+    """
+    try:
+        async with (nullcontext(session) if session is not None else get_session_maker()()) as reader:
+            return (await reader.execute(statement)).all()
+    except DBAPIError as error:
+        state = str(getattr(error.orig, "sqlstate", ""))
+        if session is not None or not (state.startswith("54") or state == "XX000"):
+            raise
+        return None
+
+
+async def _text_matches(query: str, *, session: AsyncSession | None = None):
+    """Match German whole words and wider forms, keeping multipart terms inside one value.
+
+    Ask PostgreSQL what it keeps of the query and each term before searching. A stop word is ignored
+    beside other terms and alone matches by its letters. If a possible exclusion run risks the
+    parser's limit, keep the remaining alternatives.
+    """
+    raw_query = query.replace("\x00", "")
+    query = _server_query(raw_query)
+    if query is None:
+        query = " or ".join(await _safe_alternatives(raw_query, session))
+    if not query:
+        return false()
+
+    groups = _parse_search(query)
+    items = [item for group in groups for item in group]
+    if len(items) > MAX_SEARCH_ITEMS:
+        groups, items = [], []
+    item_queries = [expression for item in items for expression in (
+        _websearch(_quote_colon_codes(item.websearch)), cast(_simple_query(item), String))]
+    rows = await _search_read(select(_websearch(_quote_colon_codes(query)), *item_queries), session)
+    if rows is None:
+        return false()
+    whole_query, *normalized = rows[0]
+    indexed = list(batched(normalized, 2))
+    # A single wanted term is the whole query: its own whole-word match below covers the former one.
+    alone = len(items) == 1 and not items[0].negated and items[0].websearch == query.strip()
+    matches = []
+    position = 0
+    for group in groups:
+        known = list(zip(group, indexed[position:position + len(group)], strict=True))
+        position += len(group)
+        wanted = [(item, whole, simple) for item, (whole, simple) in known if not item.negated]
+        # Stop words beside other terms are ignored; alone they can only match by their letters.
+        required = [pair for pair in wanted if pair[1]] or wanted
+        ways = [_wider_match(item, whole=whole, simple=simple) for item, whole, simple in required]
+        if not ways or any(way is None for way in ways):
+            continue
+        # Exclusions retain their original scope and German whole-word meaning.
+        excluded = [not_(_german_match(whole)) for item, (whole, _) in known if item.negated and whole]
+        matches.append(and_(*ways, *excluded))
+    if whole_query and not alone:
+        matches.append(_german_match(whole_query))
+    return or_(*matches) if matches else false()
+
+
+@dataclass(frozen=True)
+class ProposalSearchFilters:
+    account_ids: list[str]
+    folder: str
+    query: str
+    sender_address: str | None
+    include_retired: bool
+    is_read: bool | None = None
+    is_flagged: bool | None = None
+
+    async def conditions(self, session: AsyncSession | None = None) -> list:
+        """Every condition of the search. Resolving the text query takes one read (``_text_matches``),
+        on the given session or else on a short one of its own."""
+        found = list(self._conditions())
+        if self.query:
+            found.append(await _text_matches(self.query, session=session))
+        return found
+
+    def _conditions(self):
+        yield _listed_folder(self.folder)
+        yield MailMessage.account_id.in_(self.account_ids)
+        yield MailMessage.unverified_connector.is_(False)
+        yield exists(select(MailAccount.id).where(MailAccount.id == MailMessage.account_id, MailAccount.is_active.is_(True)))
+        if not self.include_retired:
+            yield MailMessage.folder != IMAP_RETIRED
+        if self.sender_address is not None:
+            yield func.lower(MailMessage.sender_address) == self.sender_address.lower()
+        if self.is_read is not None:
+            yield MailMessage.is_read.is_(self.is_read)
+        if self.is_flagged is not None:
+            yield MailMessage.is_flagged.is_(self.is_flagged)
+
+
+async def proposal_search_preview(filters: ProposalSearchFilters, *, limit: int) -> tuple[int, list[MailMessage]]:
+    """Count and sample the same index snapshot."""
+    statement = (select(MailMessage, func.count().over())
+                 .options(load_only(MailMessage.id, MailMessage.account_id, MailMessage.subject, MailMessage.sender))
+                 .where(*await filters.conditions())
+                 .order_by(MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc()).limit(limit))
+    async with get_session_maker()() as session:
+        rows = (await session.execute(statement)).all()
+    return (rows[0][1] if rows else 0), [mail for mail, _ in rows]
+
+
+async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection[str] | None = None,
+                              session: AsyncSession | None = None) -> list[str]:
+    """Freeze the candidates at confirmation, or recheck exact IDs before acting on them."""
+    statement = select(MailMessage.id).where(*await filters.conditions(session)).order_by(MailMessage.id)
+    if ids is not None:
+        statement = statement.where(MailMessage.id.in_(ids))
+    if session is not None:
+        return list((await session.scalars(statement.with_for_update())).all())
+    async with get_session_maker()() as session:
+        return list((await session.scalars(statement)).all())
+
+
 async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None) -> list[MailMessage]:
     date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
     # App classifications span the locally indexed inbox and archive; trash remains separate.
@@ -314,19 +1185,21 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
     if unread_only:
         stmt = stmt.where(MailMessage.is_read.is_(False))
     if important_only:
-        stmt = stmt.where(or_(MailMessage.is_flagged.is_(True), exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id, or_(MailInsight.deadline.is_not(None), MailInsight.needs_reply.is_(True))))))
+        stmt = stmt.where(_important())
     if with_attachments:
         stmt = stmt.where(MailMessage.has_attachments.is_(True))
-    if query:
-        stmt = stmt.where(MailMessage.search_tsv.op("@@")(func.websearch_to_tsquery("german", query)))
     if before is not None:
         stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or datetime(1970, 1, 1, tzinfo=UTC), before[1]))
+    if query:
+        stmt = stmt.where(await _text_matches(query))
     stmt = stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
     async with get_session_maker()() as session:
         return list((await session.execute(stmt)).scalars().all())
 
 
 async def count_unread(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None) -> dict[str, int]:
+    if folder == "SENT":
+        return {}
     async with get_session_maker()() as session:
         query = select(MailMessage.account_id, func.count()).where(_listed_folder(folder), MailMessage.is_read.is_(False))
         if folder == "INBOX" and not chat_only:
@@ -361,10 +1234,23 @@ async def publish_flag(message: MailMessage, updates: dict) -> None:
         await set_state(message.id, session=session, **updates)
 
 
-async def rename_provider_folder_key(account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None) -> int:
-    """After a provider rename: the indexed ``PROVIDER:`` folder keys follow the destination's new id."""
+def _imap_archive_mail():
+    # Inbox disappearance markers belong to the local archive view and have no archive mailbox.
+    return and_(MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.startswith("inbox:"),
+                ~MailMessage.provider_uid.startswith("retired:"))
+
+
+async def rename_provider_folder_key(
+    account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None,
+    include_imap_archive: bool = False,
+) -> int:
+    """Move the indexed keys for a renamed mailbox, including its archive alias when used."""
+    folder_match = MailMessage.folder == old_key
+    if include_imap_archive:
+        folder_match = or_(folder_match, _imap_archive_mail())
     async with _writer(session) as session:
-        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, MailMessage.folder == old_key)
+        await mail_sync_state.fence_folder_change(session, account_id)
+        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, folder_match)
                                       .values(folder=new_key))).rowcount
 
 
@@ -373,19 +1259,47 @@ async def delete_duplicate(account_id: str, folder: str, provider_uid: str, *, k
     if not rfc_message_id:
         return False
     async with get_session_maker().begin() as session:
-        keep = await session.scalar(select(MailMessage).where(MailMessage.id == keep_id,
-            MailMessage.account_id == account_id).with_for_update())
-        duplicate = await session.scalar(select(MailMessage).where(
+        rows = (await session.scalars(select(MailMessage).where(
             MailMessage.account_id == account_id,
-            MailMessage.folder == folder,
-            MailMessage.provider_uid == provider_uid,
-            MailMessage.id != keep_id,
-            MailMessage.rfc_message_id == rfc_message_id,
-        ).with_for_update())
+            or_(MailMessage.id == keep_id, and_(
+                MailMessage.folder == folder, MailMessage.provider_uid == provider_uid,
+                MailMessage.rfc_message_id == rfc_message_id,
+            )),
+        ).order_by(MailMessage.id).with_for_update())).all()
+        keep = next((row for row in rows if row.id == keep_id), None)
+        duplicate = next((row for row in rows if row.id != keep_id), None)
         if keep is None or duplicate is None:
             return False
         await _merge_copy(session, keep, duplicate, verified=True, redirect=False)
         return True
+
+
+async def count_newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None) -> int:
+    """Count inbox account/sender pairs from stored headers and connector promotions."""
+    sender = (MailMessage.account_id, MailMessage.sender_address)
+    # Keep the fixed predicates literal so a generic Postgres plan can use the partial index.
+    inbox = select(*sender).where(MailMessage.folder == literal("INBOX", literal_execute=True),
+                                  MailMessage.sender_address != literal("", literal_execute=True))
+    if account_ids is not None:
+        inbox = inbox.where(MailMessage.account_id.in_(account_ids))
+    if chat_only:
+        inbox = inbox.where(MailMessage.unverified_connector.is_(False))
+    with_header = inbox.where(MailMessage.list_unsubscribe != literal("", literal_execute=True))
+
+    # The promotions fallback only uses the newest visible inbox mail of each connector sender.
+    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+    newest = (inbox.add_columns(MailMessage.labels_json)
+              .join(MailAccount, MailAccount.id == MailMessage.account_id)
+              .where(MailAccount.auth_type == "mistral_connector")
+              .ext(distinct_on(*sender)).order_by(*sender, date_key.desc(), MailMessage.id.desc())
+              .subquery())
+    raw = newest.c.labels_json
+    # Legacy labels are stored as text and may not be valid JSON.
+    labels = case((func.pg_input_is_valid(raw, "jsonb"), cast(raw, JSONB)))
+    promotions = select(newest.c.account_id, newest.c.sender_address).where(labels.contains(["CATEGORY_PROMOTIONS"]))
+    senders = with_header.union(promotions).subquery()
+    async with get_session_maker()() as session:
+        return (await session.execute(select(func.count()).select_from(senders))).scalar_one()
 
 
 async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None,
@@ -438,7 +1352,7 @@ async def newest_inbox_from_sender(account_id: str, sender_address: str, *, chat
         MailMessage.account_id == account_id,
         MailMessage.sender_address == sender_address.lower(),
         MailMessage.folder == "INBOX",
-    ).order_by(date_key.desc(), MailMessage.id.desc())
+    ).order_by(date_key.desc(), MailMessage.id.desc()).limit(1)
     if chat_only:
         stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:
@@ -452,20 +1366,52 @@ async def message_ids_from_sender(account_id: str, sender_address: str, *, folde
 
 async def unread_without_insight(*, since: datetime, limit: int, exclude_account_ids: Collection[str] = (),
                                  account_id: str | None = None, verified_ids: Collection[str] | None = None) -> list[MailMessage]:
-    stmt = select(MailMessage).where(MailMessage.folder != "SPAM", MailMessage.is_read.is_(False), MailMessage.internal_date >= since, ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
+    """Unread mail without an insight; what the "important mail" notification waits for comes first.
+
+    ``since`` bounds ordinary mail by its date, which is the sender's ``Date`` header for IMAP. A
+    candidate of the notification is read whatever that date says: its marker holds the provider's
+    delivery time, and a late delivery carries an old date or none at all.
+    """
+    candidate = MailMessage.important_candidate_at.is_not(None)
+    stmt = select(MailMessage).where(MailMessage.backfilled.is_(False), MailMessage.folder.not_in(("SPAM", "SENT")), MailMessage.is_read.is_(False), or_(MailMessage.internal_date >= since, candidate), ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
     if account_id is not None:
         stmt = stmt.where(MailMessage.account_id == account_id)
     if verified_ids is not None:
         stmt = stmt.where(matches_ids(verified_ids), MailMessage.unverified_connector.is_(False))
     if exclude_account_ids:
         stmt = stmt.where(MailMessage.account_id.not_in(list(exclude_account_ids)))
-    stmt = stmt.order_by(MailMessage.internal_date.desc()).limit(limit)
+    stmt = stmt.order_by(candidate.desc(), MailMessage.internal_date.desc().nulls_last()).limit(limit)
     async with get_session_maker()() as session:
         return list((await session.execute(stmt)).scalars().all())
 
 
-async def known_uids(account_id: str, folder: str, *, verified_only: bool = False, session: AsyncSession | None = None) -> dict[str, str]:
+@asynccontextmanager
+async def writing(*, account_id: str | None = None):
+    """One transaction for a caller that stores several rows and the job for them together."""
+    async with get_session_maker().begin() as session:
+        if account_id is not None:
+            await mail_account.lock_for_write(session, account_id)
+        yield session
+
+
+@asynccontextmanager
+async def savepoint(session: AsyncSession):
+    """Everything the block writes is taken back when it raises; the caller's transaction goes on.
+
+    The sync applies a page inside one. A page moves stored rows before it writes its mails, so a
+    page with a mail the database refuses is taken back and applied again without that mail.
+    """
+    # What is pending so far is not the block's: a failure there must not be taken for one of its own.
+    await session.flush()
+    async with session.begin_nested():
+        yield
+
+
+async def known_uids(account_id: str, folder: str, *, verified_only: bool = False, session: AsyncSession | None = None,
+                     candidates: Collection[str] | None = None) -> dict[str, str]:
     query = select(MailMessage.provider_uid, MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.folder == folder)
+    if candidates is not None:
+        query = query.where(MailMessage.provider_uid == any_(bindparam("uids", list(candidates), type_=ARRAY(String))))
     if verified_only:
         query = query.where(MailMessage.unverified_connector.is_(False))
     async with (nullcontext(session) if session is not None else get_session_maker()()) as session:
@@ -515,7 +1461,9 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
         return set(), {}
     rows = (await session.scalars(select(MailMessage).where(
         MailMessage.account_id == account_id, MailMessage.provider_uid.in_(inbox | archived),
-        MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
+        or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
+            # A loaded sent mail follows its message to the inbox or to the trash.
+            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed))),
     ).order_by(MailMessage.id).with_for_update())).all()
     by_uid: dict[str, dict[str, MailMessage]] = {}
     for row in rows:
@@ -526,7 +1474,7 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
     for uid, copies in by_uid.items():
         target = "TRASH" if uid in trashed else "ARCHIVE" if uid in archived else "INBOX"
         active = copies.get("INBOX")
-        stored = copies.get("ARCHIVE")
+        stored = copies.get("ARCHIVE") or copies.get("SENT")
         if trash := copies.get("TRASH"):
             keep = next((row for row in copies.values() if not row.unverified_connector), trash) if trash.unverified_connector else trash
             if uid in inbox and uid in restored:
@@ -558,6 +1506,8 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
 
 
 async def _merge_copy(session, keep: MailMessage, duplicate: MailMessage, *, verified: bool, redirect: bool = True) -> None:
+    await session.execute(select(MailMessage.id).where(
+        MailMessage.id.in_([keep.id, duplicate.id])).order_by(MailMessage.id).with_for_update())
     if verified and not keep.unverified_connector and not duplicate.unverified_connector:
         await mail_rule_run.merge_verified(session, keep.id, duplicate.id)
         filing = await session.get(MailFiling, duplicate.id)
@@ -658,9 +1608,11 @@ async def apply_imap_hidden(session: AsyncSession, account_id: str, validity: st
         generation, _, uid = qualified.partition(":")
         # An expunge observed in this generation still identifies the delivery of a pending move.
         key = imap_archive_uid(validity, uid) if generation == validity and uid else f"retired:{local_id}"
-        await session.execute(update(MailMessage).where(MailMessage.id == local_id, MailMessage.account_id == account_id,
+        result = await session.execute(update(MailMessage).where(MailMessage.id == local_id, MailMessage.account_id == account_id,
             MailMessage.folder == "IMAP_DELETED", MailMessage.provider_uid == qualified
         ).values(folder=IMAP_RETIRED, provider_uid=key))
+        if result.rowcount:
+            await absorb_loaded_copies(session, local_id)
 
 
 async def restore_imap_flagged(session: AsyncSession, account_id: str, uid: str, local_id: str, validity: str) -> bool:
@@ -764,7 +1716,10 @@ async def commit_trash_move(
                 raise LookupError("Connector message identity changed during move")
             # A native full rebuild can remove this row between dispatch and success.
             # Carry its public ID and undo history into the confirmed destination.
-            keep = MailMessage(**message.model_dump(exclude={"search_tsv"}))
+            keep = MailMessage(**message.model_dump(exclude={
+                "search_tsv", "search_words", "search_parts", "search_terms",
+                "search_body_words", "search_body_parts", "search_json_values",
+            }))
             # HTML is deferred on the dispatched row; reread it after an inbox restore.
             keep.body_html, keep.html_status, keep.html_version = None, "pending", 0
         if account.provider == "imap" and updates["folder"] == "INBOX" and updates.get("imap_uidvalidity"):
@@ -853,6 +1808,9 @@ async def set_html(message_id: str, *, expected_uid: str, expected_message_id: s
         row = (await session.execute(select(MailMessage).where(MailMessage.id == message_id).with_for_update())).scalar_one_or_none()
         if row is None or row.folder != "INBOX" or row.provider_uid != expected_uid or row.rfc_message_id != expected_message_id or row.imap_uidvalidity != expected_uidvalidity or row.html_version >= version:
             return
+        if status != "absent" or row.html_status != "absent":
+            # A separate HTML read does not attest to the stored body as a whole.
+            row.body_complete = False
         row.body_html, row.html_status, row.html_version = html, status, version
 
 
@@ -864,14 +1822,19 @@ async def _drop_insight(session, message_id: str) -> bool:
     return bool(removed.rowcount)
 
 
-async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, drop_insight: bool = False) -> None:
+async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, body_complete: bool = False, drop_insight: bool = False) -> None:
     """Store a re-read body; without text only the version moves on (the provider no longer has the mail).
-    `drop_insight` removes its insight in the same transaction."""
+    `drop_insight` removes its insight in the same transaction.
+
+    `body_complete` belongs to the text passed with it. Without text the row keeps the text of
+    the extraction before, which is not the whole text of the version it now carries: the row
+    then holds no proof (`_same_mail`)."""
     async with _writer(session) as session:
         row = await get_message(message_id, session)
         if row is None:
             return
         row.body_version = body_version
+        row.body_complete = body_complete and body_text is not None and row.html_status != "available"
         if body_text is not None:
             row.body_text = body_text
         if snippet is not None:
@@ -880,14 +1843,36 @@ async def set_body(message_id: str, *, session: AsyncSession | None = None, body
             await _drop_insight(session, message_id)
 
 
-async def delete_folder(account_id: str, folder: str, *, session: AsyncSession | None = None, exclude_uids: Collection[str] = ()) -> int:
-    conditions = [MailMessage.account_id == account_id, MailMessage.folder == folder]
+async def delete_folder(
+    account_id: str, folder: str | Collection[str], *, session: AsyncSession | None = None,
+    exclude_uids: Collection[str] = (), provider_deleted: bool = False, indexed_before: datetime | None = None,
+    archive_indexed_before: datetime | None = None,
+) -> int:
+    """Drop the indexed rows, atomically across all keys of a confirmed provider deletion."""
+    if isinstance(folder, str):
+        folder_match = MailMessage.folder == folder
+    else:
+        folder_match = MailMessage.folder == any_(bindparam("folders", list(folder), type_=ARRAY(String)))
+    if indexed_before is not None:
+        folder_match = and_(folder_match, MailMessage.created_at <= indexed_before)
+    if archive_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
+    conditions = [MailMessage.account_id == account_id, folder_match]
     if exclude_uids:
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
     async with _writer(session) as session:
+        if provider_deleted:
+            # Block an in-flight sync from publishing a page fetched before the provider delete.
+            await mail_sync_state.fence_folder_change(session, account_id)
         ids = select(MailMessage.id).where(*conditions)
+        # A rebuild can finish just before account deletion. Sweep assignments after any
+        # concurrent filing finishes, while the message still identifies its account.
+        await session.execute(ids.order_by(MailMessage.id).with_for_update())
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
+        if provider_deleted:
+            await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(ids)))
+            await session.execute(delete(MailAction).where(MailAction.message_id.in_(ids)))
         result = await session.execute(delete(MailMessage).where(*conditions))
         return result.rowcount
 
@@ -895,3 +1880,593 @@ async def delete_folder(account_id: str, folder: str, *, session: AsyncSession |
 async def find_by_rfc_message_id(account_id: str, rfc_message_id: str) -> MailMessage | None:
     async with get_session_maker()() as session:
         return (await session.execute(select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.rfc_message_id == rfc_message_id).limit(1))).scalar_one_or_none()
+
+
+async def delete_message(message: MailMessage) -> bool:
+    """Remove only the trash identity the provider confirmed, together with its dependent rows."""
+    async with _writer(None) as session:
+        # Acquire locks in the same order as the folder writers and fence unpublished sync batches.
+        await mail_sync_state.fence_folder_change(session, message.account_id)
+        row = (await session.execute(select(MailMessage.id).where(
+            MailMessage.id == message.id, MailMessage.account_id == message.account_id,
+            MailMessage.folder == "TRASH", MailMessage.provider_uid == message.provider_uid,
+        ).with_for_update())).scalar_one_or_none()
+        if row is None:
+            return False
+        await _delete_rows(session, [row])
+        return True
+
+
+@dataclass(frozen=True)
+class ImportantReport:
+    """What one notification step did for an account's new deliveries."""
+
+    # Mails the entries of this step count.
+    reported: int = 0
+    # Entries newly stored: one per sync run whose candidates are all decided.
+    stored: int = 0
+    # Candidates that still wait for their summary; an insight job has to run for them.
+    waiting: int = 0
+
+
+async def mark_important_candidates(
+    session: AsyncSession, deliveries: Mapping[str, datetime | None], *, not_before: datetime | None = None,
+) -> int:
+    """Remember mail a sync just stored for the first time as a new delivery, for the "important mail" notification.
+
+    ``deliveries`` maps the IDs of the rows the sync inserted to the provider's own delivery time.
+    A mail becomes a candidate only while the kind is on, when it was delivered at or after both
+    the moment the kind was turned on and ``not_before``, and when it arrived unread and verified;
+    mail without a delivery time is never one. ``not_before`` is the moment the account was added:
+    the delivery time, not the kind of sync, separates the old mail of a first import from what
+    arrived since.
+
+    A mail the account already holds is no delivery either. A provider that renumbers a message
+    when it moves (IMAP, Graph) hands mail that returns from the archive or the trash to the sync
+    as a new row with its old delivery time; the row it left behind carries the same Message-ID,
+    so such a mail is not marked. Only rows from before this sync count for that: two new rows
+    with one Message-ID are both marked. A mail that was reported once is never marked again.
+
+    Every mail of one call gets the same new batch ID (``important_batch``): the call is one sync
+    run, and one notification counts the candidates of one run.
+
+    Runs in the sync's transaction, so a mail is indexed and marked together or not at all.
+    """
+    if not deliveries:
+        return 0
+    since = await session.scalar(select(NotificationSettings.important_mail_since).where(NotificationSettings.owner_scope == OWNER_SCOPE))
+    if since is None:
+        return 0
+    cutoff = since if not_before is None else max(since, not_before if not_before.tzinfo else not_before.replace(tzinfo=UTC))
+    # The session does not flush on its own, and the rows of this sync have to exist for the update.
+    await session.flush()
+    earlier = aliased(MailMessage)
+    held = exists(select(earlier.id).where(
+        earlier.account_id == MailMessage.account_id, earlier.rfc_message_id == MailMessage.rfc_message_id,
+        earlier.id.not_in(sorted(deliveries))).correlate(MailMessage))
+    marked = 0
+    batch = new_id()
+    for message_id, delivered_at in deliveries.items():
+        if delivered_at is None:
+            continue
+        if delivered_at.tzinfo is None:
+            delivered_at = delivered_at.replace(tzinfo=UTC)
+        if delivered_at < cutoff:
+            continue
+        result = await session.execute(
+            update(MailMessage).where(
+                MailMessage.id == message_id, MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False),
+                MailMessage.backfilled.is_(False), MailMessage.folder != "SENT",
+                MailMessage.important_notified_at.is_(None), or_(MailMessage.rfc_message_id == "", ~held))
+            .values(important_candidate_at=delivered_at, important_batch=batch, important_waiting_since=None)
+            .execution_options(synchronize_session=False))
+        marked += result.rowcount
+    return marked
+
+
+async def settle_important_candidates(
+    account_id: str, *, not_before: datetime, patience: timedelta,
+    entry_of: Callable[[list[str]], notification.Entry], now: datetime,
+) -> ImportantReport:
+    """Decide the account's candidates and store one entry per finished sync run, in one transaction.
+
+    Each candidate gets one verdict:
+
+    - *reported* when it is still unread, verified inbox mail outside every app folder (what the
+      entry's target lists), was delivered at or after both the moment the kind was turned on and
+      ``not_before``, and is important as the Important filter defines it;
+    - *dropped* when it left that list, is older than the cut-off, has a stored insight that does
+      not make it important, or has waited for its insight longer than ``patience``;
+    - *waiting* otherwise: it has no insight yet. The first step that finds it so stores the moment
+      (``important_waiting_since``), and ``patience`` counts from there, so a mail no model run can
+      summarize is ruled out for good and holds nothing up for longer.
+
+    The candidates of one sync run share a batch. A batch is reported once none of its candidates
+    waits: its important mails become one entry (``entry_of`` gets their IDs), whether one insight
+    job summarized them or several, and two runs never share an entry. Until then its important
+    mails keep their marker and are judged again by the step that finishes the batch. A dropped
+    mail loses its marker at once. ``waiting`` counts the candidates still waiting.
+
+    Markers and entries commit together: a failure leaves every candidate as it was, and a later
+    call reports each mail exactly once. With the kind off nothing is read or changed.
+    """
+    filed = exists(select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id, MailFiling.folder_id.is_not(None)))
+    summarized = exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id))
+    listed = and_(MailMessage.folder == "INBOX", MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False), ~filed)
+    candidates = select(
+        MailMessage.id, MailMessage.important_candidate_at, MailMessage.important_batch, MailMessage.important_waiting_since,
+        listed.label("listed"), _important().label("important"), summarized.label("summarized"),
+    ).where(MailMessage.account_id == account_id, MailMessage.important_candidate_at.is_not(None)).order_by(MailMessage.id).with_for_update(of=MailMessage)
+    switch = select(NotificationSettings.important_mail_since).where(NotificationSettings.owner_scope == OWNER_SCOPE).with_for_update(read=True)
+    cleared = dict(important_candidate_at=None, important_batch=None, important_waiting_since=None)
+    async with get_session_maker().begin() as session:
+        # The shared lock holds a concurrent change of the switch back until this step is through.
+        since = await session.scalar(switch)
+        if since is None:
+            return ImportantReport()
+        cutoff = max(since, not_before)
+        important: dict[str, list[str]] = {}
+        open_batches: set[str] = set()
+        dropped: list[str] = []
+        first_wait: list[str] = []
+        waiting = 0
+        # The row locks make a second step for this account wait and then skip what this one decided.
+        for message_id, delivered_at, batch, waiting_since, is_listed, is_important, is_summarized in (await session.execute(candidates)).all():
+            # A marker from before batches existed: those of one account are one batch.
+            batch = batch or ""
+            if not is_listed or delivered_at < cutoff:
+                dropped.append(message_id)
+            elif is_important:
+                important.setdefault(batch, []).append(message_id)
+            elif is_summarized or (waiting_since is not None and waiting_since + patience <= now):
+                dropped.append(message_id)
+            else:
+                waiting += 1
+                open_batches.add(batch)
+                if waiting_since is None:
+                    first_wait.append(message_id)
+        finished = [sorted(ids) for batch, ids in important.items() if batch not in open_batches]
+        reported = [message_id for ids in finished for message_id in ids]
+        for values, ids in ((dict(cleared, important_notified_at=now), reported), (cleared, dropped), (dict(important_waiting_since=now), first_wait)):
+            for chunk in batched(ids, 1_000):
+                await session.execute(update(MailMessage).where(MailMessage.id.in_(chunk)).values(**values)
+                                      .execution_options(synchronize_session=False))
+        stored = 0
+        for ids in finished:
+            # Never dated before the kind was turned on: delivery tells by the date which activation
+            # an entry belongs to (``notification.unread_of_kind``).
+            stored += await notification.create_in_session(session, *entry_of(ids), now=max(now, since)) is not None
+        return ImportantReport(reported=len(reported), stored=stored, waiting=waiting)
+
+
+async def important_candidate_accounts() -> list[str]:
+    """Accounts that hold mail the "important mail" notification has not decided yet."""
+    stmt = select(MailMessage.account_id).where(MailMessage.important_candidate_at.is_not(None)).distinct()
+    async with get_session_maker()() as session:
+        return sorted((await session.execute(stmt)).scalars().all())
+
+
+# UIDVALIDITY:UID, the ID of a mail in an IMAP mailbox other than the inbox.
+_PHYSICAL_IMAP_UID = "^[0-9]+:[0-9]+$"
+
+
+# A history row carries, under this key, its text as each earlier extraction would have stored
+# it, by version (see ``api.mail.sync_types.BODY_VERSION``). It is no column of the row.
+EARLIER_TEXTS = "earlier_texts"
+# An archive row whose own ID in the archive is unknown remembers the copy the history scan saw
+# there as this prefix plus that copy's provider ID. The reference only lets the check of loaded
+# mail notice that the copy is gone. No provider accepts it as an ID, so it authorizes no action.
+SEEN_IN_ARCHIVE = "archive:"
+# An IMAP row in the archive folder that forgot the copy it remembered, because the archive
+# mailbox has a new UIDVALIDITY, holds this prefix plus its own row ID. Like the inbox UID an
+# archive action without COPYUID left there, it names no mail: actions find the mail by its
+# Message-ID, and the next scan can recognize its copy again.
+UNBOUND_IN_ARCHIVE = "unbound-"
+
+
+def _may_hide_inline_text(html_version: int, attachments_json: str) -> bool:
+    """Old attachment metadata cannot distinguish named inline text from text files."""
+    if html_version >= HTML_IDENTITY_VERSION:
+        return False
+    try:
+        files = json.loads(attachments_json)
+    except (TypeError, ValueError):
+        return True
+    return not isinstance(files, list) or any(
+        not isinstance(file, dict) or str(file.get("content_type", "")).lower().startswith("text/")
+        for file in files)
+
+
+def _same_mail(stored: MailMessage, other: Mapping, version: int) -> bool:
+    """Whether a mail the scan met (``other``) is the mail a stored row stands for: an archive copy
+    and an archive row without a provider ID, or a mail and the row an earlier generation of its
+    IMAP mailbox left behind.
+
+    Both must agree in Message-ID (also when both have none), sender address and subject, their
+    bodies must be proven whole and equal, and they must share a Message-ID or a date. The
+    Message-ID and the date never decide alone: a sender sets both.
+
+    Texts are compared within one extraction version, because another extraction can turn the
+    same mail into any other text. ``version`` produced ``other``'s text. For a stored text of an
+    earlier version, ``other`` carries its text as that version would have stored it
+    (``EARLIER_TEXTS``); without one nothing proves the mail is the same, and an empty earlier
+    text proves nothing either, since an earlier extraction could drop a whole body.
+
+    Both HTML bodies, when present, must also be exact and from an extraction revision that
+    attests to them. An earlier text extraction alone cannot attest to an HTML body.
+
+    Only equal texts agree, and only texts proven whole. Sync cuts a text at
+    ``MAIL_SYNC_MAX_BODY_CHARS``, and two mails can differ behind a cut. The proof is
+    ``body_complete``, which the sync stores with the text: the stored row must carry it, and so
+    must ``other`` for its own text (``EARLIER_TEXTS`` holds whole texts only). The length of a
+    text proves nothing, because the limit can change: a text cut at an earlier, smaller limit
+    is shorter than the current one and can equal the whole text of another mail. A text the
+    parser had to remove a character from to store it has no proof either
+    (``sync_types.storable``): without that character it can equal the whole text of another
+    mail. The same holds for an IMAP text whose decoding replaced a byte or left a part out
+    (``sync_imap._part_text``), and for the text of every mail whose structure is not on the
+    list of those known to keep everything (``_lossless`` in ``sync_imap`` and ``sync_graph``):
+    an invitation with its calendar part, for example. A row without the proof, such as every row
+    from before it was stored, is the same mail as nothing. A text that only starts the other
+    one is no agreement either, however long it is. On any doubt both mails keep their row.
+    """
+    message_id = (other.get("rfc_message_id") or "").strip()
+    if (stored.rfc_message_id or "").strip() != message_id:
+        return False
+    if stored.sender_address != (other.get("sender_address") or "").lower() or stored.subject != (other.get("subject") or ""):
+        return False
+    if not stored.body_complete or stored.html_status != other.get("html_status"):
+        return False
+    if stored.html_status == "available":
+        if (stored.html_version < HTML_IDENTITY_VERSION or stored.html_version != other.get("html_version")
+                or stored.body_version != version or other.get("body_complete") is not True):
+            return False
+        if other.get("body_html") is None or stored.body_html != other["body_html"]:
+            return False
+    elif (stored.html_status != "absent"
+          or _may_hide_inline_text(stored.html_version, stored.attachments_json)
+          or _may_hide_inline_text(other.get("html_version") or 0, other.get("attachments_json", "[]"))):
+        return False
+    if stored.body_version == version:
+        if other.get("body_complete") is not True:
+            return False
+        text = other.get("body_text") or ""
+    else:
+        text = (other.get(EARLIER_TEXTS) or {}).get(stored.body_version)
+        if not text or not stored.body_text:
+            return False
+    if (stored.body_text or "") != text:
+        return False
+    dates = [date if date is None or date.tzinfo else date.replace(tzinfo=UTC)
+             for date in (stored.internal_date, other.get("internal_date"))]
+    return bool(message_id) or (dates[0] is not None and dates[0] == dates[1])
+
+
+# What no Postgres text value takes, stored or as a query parameter: U+0000, which the server
+# refuses, and a surrogate, which the driver cannot encode.
+_NO_TEXT_VALUE = re.compile("[\x00\ud800-\udfff]")
+
+
+def _bindable(*values: object) -> bool:
+    """Whether a query can carry these values of a mail the sync read.
+
+    A lookup binds values of every row of a page at once, before any row is written. One value
+    the database refuses would fail it for the whole page, where the mail it belongs to should
+    only be left out (`upsert_message`). No stored row holds such a value, so a lookup that
+    leaves it out misses nothing.
+    """
+    return all(isinstance(value, str) and not _NO_TEXT_VALUE.search(value) for value in values)
+
+
+# The longest copy ID, in bytes, that an archive row remembers. `provider_uid` is part of a
+# unique index, whose entries are bounded (see `db.models.mail_message.MAX_FOLDER_KEY_BYTES`).
+_MAX_REMEMBERED_BYTES = 2048
+
+
+def _rememberable(uid: object) -> bool:
+    """Whether an archive row can remember the copy under this provider ID (`SEEN_IN_ARCHIVE`).
+
+    The reference is written to a stored row, outside the savepoint of the copy's own write. A
+    copy whose ID the row could not hold is therefore never taken as that row's mail: it takes
+    the ordinary path, where the database stores or refuses it alone.
+    """
+    return _bindable(uid) and len(uid.encode()) <= _MAX_REMEMBERED_BYTES
+
+
+def _mail_keys(rows: Collection[Mapping]):
+    """Narrow stored rows to those that can be the same mail as one of ``rows``; `_same_mail` decides.
+
+    A value no query can carry is left out (`_bindable`): its mail is no stored one."""
+    ids = {row["rfc_message_id"] for row in rows if (row.get("rfc_message_id") or "").strip()}
+    unnamed = [row for row in rows if not (row.get("rfc_message_id") or "").strip()]
+    senders = {(row.get("sender_address") or "").lower() for row in unnamed}
+    subjects = {row.get("subject") or "" for row in unnamed}
+    return or_(
+        MailMessage.rfc_message_id.in_(list(filter(_bindable, ids))) if ids else false(),
+        and_(func.btrim(MailMessage.rfc_message_id) == "",
+             MailMessage.sender_address.in_(list(filter(_bindable, senders))),
+             MailMessage.subject.in_(list(filter(_bindable, subjects)))) if unnamed else false(),
+    )
+
+
+async def _delete_rows(session: AsyncSession, ids: Collection[str]) -> None:
+    for chunk in batched(sorted(ids), 1_000):
+        for model, column in ((MailInsight, MailInsight.message_id), (MailAction, MailAction.message_id),
+                              (MailFiling, MailFiling.message_id), (MailLabelAssignment, MailLabelAssignment.message_id),
+                              (MailMessage, MailMessage.id)):
+            await session.execute(delete(model).where(column.in_(chunk)))
+
+
+def _unbound(account_id: str, archive: Collection[Mapping], *, imap: bool):
+    """Archive rows that can lack the mail's own ID in the archive and may be the mail of one of
+    the ``archive`` copies (`_same_mail` decides). A row that already remembers a copy stands for
+    that copy alone and is no candidate."""
+    without_id = or_(MailMessage.folder == IMAP_RETIRED, and_(
+        MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
+    )) if imap else and_(MailMessage.folder == "ARCHIVE", MailMessage.backfilled.is_(False))
+    return select(MailMessage).options(undefer(MailMessage.body_html)).where(
+        MailMessage.account_id == account_id, without_id, _mail_keys(archive),
+        ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
+
+
+def _outlived(account_id: str, rows: Collection[Mapping]):
+    """IMAP: rows the scan loaded under an earlier UIDVALIDITY of the sent or archive mailbox that
+    ``rows`` were read from, which may be the mail of one of them (`_same_mail` decides).
+
+    Their UIDs name no mail any more. Each one stays until the scan stores its mail again: a
+    listing with a lower date bound never meets older mail, and that mail keeps its row.
+    """
+    copies = [row for row in rows if row["folder"] != "INBOX"]
+    mailboxes = sorted({(row["folder"], row["provider_uid"].partition(":")[0]) for row in copies})
+    return select(MailMessage).options(undefer(MailMessage.body_html)).where(
+        MailMessage.account_id == account_id, MailMessage.backfilled.is_(True),
+        MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
+        or_(false(), *(and_(MailMessage.folder == folder,
+                            ~MailMessage.provider_uid.startswith(f"{generation}:", autoescape=True))
+                       for folder, generation in mailboxes)),
+        _mail_keys(copies),
+    ).order_by(MailMessage.id).with_for_update()
+
+
+async def unproven_archive_uids(account_id: str, rows: Collection[Mapping], *, body_version: int) -> list[str]:
+    """Graph: the provider IDs of the archive rows that are, by content, the mail of an archive copy in ``rows``.
+
+    Such a row was archived under an ID of its own, which works only while the provider still
+    has a mail under it. The caller asks the provider and passes the IDs it no longer has in the
+    archive to `insert_history` as ``dead``.
+    """
+    archive = [row for row in rows if row["folder"] == "ARCHIVE"]
+    if not archive:
+        return []
+    listed = {row["provider_uid"] for row in archive}
+    async with get_session_maker()() as session:
+        stored = (await session.scalars(_unbound(account_id, archive, imap=False))).all()
+    return sorted({row.provider_uid for row in stored if row.provider_uid not in listed
+                   and any(_same_mail(row, copy, body_version) for copy in archive)})
+
+
+async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int,
+                         dead: Collection[str] = ()) -> list[str]:
+    """Fill holes only. Live sync and owner actions own changes to existing rows.
+
+    The caller holds the account lock. Graph can renumber on a move. IMAP IDs are
+    mailbox-local, with the generation prefixed outside INBOX as for confirmed moves. ``dead``
+    holds the Graph IDs of archive rows that Graph no longer has in the archive
+    (`unproven_archive_uids`).
+
+    A row the database refuses is left out and the page goes on. Returns the reason of each
+    such row (``UnstorableMessage.reason``). That holds for the lookups below too, which bind
+    values of every row before the first one is written: a row whose folder or provider ID no
+    query can carry takes no part in them (`_bindable`) and is refused by its own write, and
+    `_mail_keys` leaves such a Message-ID, sender address or subject out.
+    """
+    refused: list[str] = []
+    if not rows:
+        return refused
+    sound = [row for row in rows if _bindable(row["folder"], row["provider_uid"])]
+    # A live removal or an older archive action leaves an archive row without the mail's ID in
+    # the archive mailbox. The copy the scan meets there is that same mail and gets no second
+    # row. The comparison never rebinds a stored reference or grants write access, because a
+    # sender controls the Message-ID: the row only remembers where the scan saw its copy
+    # (`SEEN_IN_ARCHIVE`), and it always does, so the check of loaded mail notices when that
+    # copy is gone. Only such rows suppress a copy. A row in the inbox or in another folder is
+    # a second copy at the provider: the archive copy is stored beside it, and
+    # `absorb_loaded_copies` removes it again once that row moves to the archive.
+    archive = [row for row in sound if row["folder"] == "ARCHIVE"]
+    unbound: list[MailMessage] = []
+    if archive and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
+        unbound = list(await session.scalars(_unbound(account_id, archive, imap=imap)))
+    outlived = list(await session.scalars(_outlived(account_id, sound))) if imap else []
+
+    uids = [row["provider_uid"] for row in sound]
+    existing = await session.scalars(select(MailMessage).options(load_only(
+        MailMessage.folder, MailMessage.provider_uid, MailMessage.unverified_connector)).where(
+        MailMessage.account_id == account_id,
+        MailMessage.provider_uid.in_([*uids, *(SEEN_IN_ARCHIVE + row["provider_uid"] for row in archive)])
+    ).with_for_update())
+    known = {}
+    for message in existing:
+        folder, uid = message.folder, message.provider_uid
+        if uid.startswith(SEEN_IN_ARCHIVE):
+            # The archive row that remembers this copy is its row.
+            folder, uid = "ARCHIVE", uid.removeprefix(SEEN_IN_ARCHIVE)
+        known.setdefault((folder if imap else None, uid), []).append(message)
+    for candidate in rows:
+        row = {key: value for key, value in candidate.items() if key != EARLIER_TEXTS}
+        identity = (row["folder"] if imap else None, row["provider_uid"])
+        if copies := known.get(identity):
+            # An earlier scan could classify a Gmail delivery to oneself as sent.
+            if (not imap and row["folder"] == "INBOX" and len(copies) == 1
+                    and copies[0].folder == "SENT" and not copies[0].unverified_connector):
+                copies[0].folder = "INBOX"
+                copies[0].labels_json = row["labels_json"]
+            continue
+        if row["folder"] == "ARCHIVE" and _rememberable(row["provider_uid"]):
+            # An IMAP candidate holds no ID of the archive mailbox: an old inbox UID, or none.
+            # A Graph archive row may carry an ID that still works, from an owner action. Only
+            # one whose ID Graph no longer has in the archive lost its mail to a new ID; a row
+            # whose ID still names a mail there is that mail, and this copy is another one.
+            stored = next((stored for stored in unbound if not stored.provider_uid.startswith(SEEN_IN_ARCHIVE)
+                           and (imap or stored.provider_uid in dead)
+                           and _same_mail(stored, candidate, body_version)), None)
+            if stored is not None:
+                # The ID it replaces named no mail in the archive, so no action loses a target.
+                if imap and stored.provider_uid.startswith(("inbox:", "retired:")):
+                    # The marker of an observed inbox removal, on a row from before such rows
+                    # moved to IMAP_RETIRED. No action could locate it, and none can now.
+                    stored.folder = IMAP_RETIRED
+                stored.provider_uid = SEEN_IN_ARCHIVE + row["provider_uid"]
+                known[identity] = [stored]
+                continue
+        replaced = next((old for old in outlived if old.folder == row["folder"]
+                         and _same_mail(old, candidate, body_version)), None)
+        try:
+            message = await upsert_message(session=session, account_id=account_id, body_version=body_version, **row)
+        except UnstorableMessage as error:
+            refused.append(error.reason)
+            continue
+        message.backfilled = True
+        known[identity] = [message]
+        if replaced:
+            # The scan stored this mail again under the mailbox's new UIDVALIDITY. Only now the
+            # row it loaded under the earlier one goes, so one row per mail remains.
+            outlived.remove(replaced)
+            await session.execute(select(MailMessage.id).where(MailMessage.id == replaced.id).with_for_update())
+            await _delete_rows(session, [replaced.id])
+    return refused
+
+
+async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
+    """A row just moved to the archive without the mail's new provider ID (IMAP, Graph).
+
+    The history scan may already hold the archive copy of that mail as a row of its own, loaded
+    while this row was still elsewhere. This row keeps its ID, filing, labels and summary; the
+    loaded copy goes, and its ID stays readable as a read-only source. This row remembers the
+    copy's provider ID (`SEEN_IN_ARCHIVE`), so the check of loaded mail still notices when the
+    provider no longer has that copy. One row stands for one copy: a second identical copy in
+    the archive keeps its own row.
+    """
+    await session.flush()
+    keep = await session.scalar(select(MailMessage).options(undefer(MailMessage.body_html)).where(MailMessage.id == message_id)
+                                .execution_options(populate_existing=True).with_for_update())
+    if keep is None or keep.folder not in ("ARCHIVE", IMAP_RETIRED) or keep.provider_uid.startswith(SEEN_IN_ARCHIVE):
+        return
+    fields = {"rfc_message_id": keep.rfc_message_id, "sender_address": keep.sender_address, "subject": keep.subject}
+    # A loaded copy carries its own ID in the archive. The history scan also loads IMAP inbox
+    # mail, and such a row can reach the archive folder without one, through an archive action.
+    own_id = (MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID) if keep.folder == IMAP_RETIRED
+              else ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
+    copies = await session.scalars(select(MailMessage).options(undefer(MailMessage.body_html)).where(
+        MailMessage.account_id == keep.account_id, MailMessage.folder == "ARCHIVE", MailMessage.backfilled.is_(True),
+        MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(MailMessage.id).with_for_update())
+    for copy in copies.all():
+        loaded = {"rfc_message_id": copy.rfc_message_id, "sender_address": copy.sender_address, "subject": copy.subject,
+                  "internal_date": copy.internal_date, "body_text": copy.body_text, "body_complete": copy.body_complete,
+                  "body_html": copy.body_html, "html_status": copy.html_status, "html_version": copy.html_version,
+                  "attachments_json": copy.attachments_json}
+        # Both texts are stored ones: they can be compared only when one extraction produced
+        # both, and they agree only when they are equal and both rows prove their text whole.
+        if _rememberable(copy.provider_uid) and _same_mail(keep, loaded, copy.body_version):
+            reference = SEEN_IN_ARCHIVE + copy.provider_uid
+            await _merge_copy(session, keep, copy, verified=False)
+            await session.flush()
+            keep.provider_uid = reference
+            return
+
+
+async def retire_imap_generation(session: AsyncSession, account_id: str, folder: str, generation: str) -> int:
+    """The archive or sent mailbox has a new UIDVALIDITY: rows of another generation name no mail.
+
+    A row the scan loaded itself stays as it is. The scan lists the mailbox again and replaces
+    such a row when it stores the same mail under the new generation (`insert_history`), so no
+    mail exists twice. A row whose mail that listing does not meet, because the mail is older
+    than its date bound, is kept.
+
+    An archive row from an owner action keeps its ID, filing and history as an archive row
+    without provider ID, and the copy the scan meets is recognized as that mail. An archive row
+    that remembers a copy of another generation (`SEEN_IN_ARCHIVE`) forgets it the same way and
+    remembers the copy the scan meets next. A row that an archive action without COPYUID left in
+    the archive folder forgets the copy too but stays there, since actions find its mail by
+    Message-ID in any generation. Returns how many rows changed.
+    """
+    if not generation.isdigit():
+        raise ValueError("Invalid IMAP mailbox generation")
+    stale = (await session.scalars(select(MailMessage.id).where(
+        MailMessage.account_id == account_id, MailMessage.folder == folder, MailMessage.backfilled.is_(False),
+        MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
+        ~MailMessage.provider_uid.startswith(f"{generation}:", autoescape=True),
+    ).with_for_update())).all()
+    forgotten = []
+    if folder == "ARCHIVE":
+        forgotten = (await session.execute(select(MailMessage.id, MailMessage.folder).where(
+            MailMessage.account_id == account_id, MailMessage.folder.in_(("ARCHIVE", IMAP_RETIRED)),
+            MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True),
+            ~MailMessage.provider_uid.startswith(f"{SEEN_IN_ARCHIVE}{generation}:", autoescape=True),
+        ).with_for_update())).all()
+    retired = [*stale, *(message_id for message_id, stored in forgotten if stored == IMAP_RETIRED)]
+    for chunk in batched(retired, 1_000):
+        await session.execute(update(MailMessage).where(MailMessage.id.in_(chunk)).values(
+            folder=IMAP_RETIRED, provider_uid=literal("retired:") + MailMessage.id,
+        ).execution_options(synchronize_session=False))
+    for chunk in batched([message_id for message_id, stored in forgotten if stored == "ARCHIVE"], 1_000):
+        # No mailbox ID again, as the archive action left it (`UNBOUND_IN_ARCHIVE`).
+        await session.execute(update(MailMessage).where(MailMessage.id.in_(chunk)).values(
+            provider_uid=literal(UNBOUND_IN_ARCHIVE) + MailMessage.id,
+        ).execution_options(synchronize_session=False))
+    return len(stale) + len(forgotten)
+
+
+def _checked(folder: str):
+    """Rows whose mail the provider can be asked about in ``folder``: those the history scan
+    loaded, which carry the mail's own ID there, and archive rows that remember the copy the scan
+    saw (`SEEN_IN_ARCHIVE`). Any other archive row carries an old inbox ID, which proves nothing.
+
+    Whether the scan loaded the remembering row itself makes no difference: it loads IMAP inbox
+    mail too, and such a row remembers its archive copy like any other once it left the inbox.
+    """
+    loaded = and_(MailMessage.folder == folder, MailMessage.backfilled.is_(True))
+    if folder != "ARCHIVE":
+        return loaded
+    return or_(loaded, and_(MailMessage.folder.in_(("ARCHIVE", IMAP_RETIRED)),
+                            MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True)))
+
+
+async def held_uids(account_id: str, uids: Collection[str]) -> set[str]:
+    """Which of these provider IDs the index holds, in any folder: as a row's own ID or as the
+    copy an archive row remembers (`SEEN_IN_ARCHIVE`). For a provider whose IDs are unique
+    across its folders."""
+    if not uids:
+        return set()
+    stmt = select(MailMessage.provider_uid).where(
+        MailMessage.account_id == account_id,
+        MailMessage.provider_uid.in_([*uids, *(SEEN_IN_ARCHIVE + uid for uid in uids)]))
+    async with get_session_maker()() as session:
+        return {uid.removeprefix(SEEN_IN_ARCHIVE) for uid in (await session.scalars(stmt)).all()}
+
+
+async def loaded_rows(account_id: str, folder: str, *, after: str, limit: int) -> list[tuple[str, str, str]]:
+    """The next rows of ``folder`` to check against the provider (`_checked`), as (id, the mail's
+    provider ID in that folder, thread ID), in ID order."""
+    stmt = select(MailMessage.id, MailMessage.provider_uid, MailMessage.thread_id).where(
+        MailMessage.account_id == account_id, _checked(folder),
+        MailMessage.id > after).order_by(MailMessage.id).limit(limit)
+    async with get_session_maker()() as session:
+        return [(message_id, uid.removeprefix(SEEN_IN_ARCHIVE), thread_id)
+                for message_id, uid, thread_id in (await session.execute(stmt)).all()]
+
+
+async def drop_gone(session: AsyncSession, account_id: str, folders: Collection[str], uids: Collection[str]) -> int:
+    """Remove the rows of ``folders`` whose mail the provider no longer has there, by the mail's ID in that folder.
+
+    Only rows the provider can be asked about (`_checked`): for them the absence of that ID is
+    proof. Runs in the caller's transaction, which holds the account lock.
+    """
+    removed = 0
+    checked = or_(*(_checked(folder) for folder in folders)) if folders else false()
+    for chunk in batched(sorted(uids), 1_000):
+        ids = (await session.scalars(select(MailMessage.id).where(
+            MailMessage.account_id == account_id, checked,
+            MailMessage.provider_uid.in_([*chunk, *(SEEN_IN_ARCHIVE + uid for uid in chunk)])).order_by(MailMessage.id).with_for_update())).all()
+        await _delete_rows(session, ids)
+        removed += len(ids)
+    return removed

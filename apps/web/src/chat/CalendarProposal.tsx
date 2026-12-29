@@ -36,8 +36,8 @@ function defaultCalendarHint(defaultId: string | null, target: string, sources: 
   return source.chat_access === 'writable' ? undefined : texts.calendarSettings.defaultUnavailable(source.name, texts.calendarSettings.reason[source.chat_access ?? 'unreadable'])
 }
 
-/** `option` is a choice that belongs to the confirmation („Ab jetzt immer erlauben“); `onConfirming` hears the click that confirms, `onConfirmed` an accepted confirmation. */
-export function CalendarProposal({ message, option, onConfirming, onConfirmed }: { message: ChatMessageOut; option?: ReactNode; onConfirming?: () => void; onConfirmed?: (result: ChatMessageOut) => void }) {
+/** `option` is a choice that belongs to the confirmation („Ab jetzt immer erlauben“); `onConfirming` hears the click that confirms, `onConfirmed` an accepted confirmation, `onAnswered` that the confirming request is over, however it ended. */
+export function CalendarProposal({ message, option, onConfirming, onConfirmed, onAnswered }: { message: ChatMessageOut; option?: ReactNode; onConfirming?: () => void; onConfirmed?: (result: ChatMessageOut) => void; onAnswered?: () => void }) {
   const { texts, locale } = useI18n()
   const client = useQueryClient(), sources = useQuery(chatCalendarSourcesQuery())
   const [updated, setUpdated] = useState<ChatMessageOut>()
@@ -79,6 +79,7 @@ export function CalendarProposal({ message, option, onConfirming, onConfirmed }:
       void client.invalidateQueries({ queryKey: ['calendar'] })
       void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       pending.current = false; setBusy(false)
+      if (action === 'confirm') onAnswered?.()
     }
   }
   if (!command) return null

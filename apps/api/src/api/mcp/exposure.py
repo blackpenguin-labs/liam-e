@@ -38,14 +38,14 @@ The owner binding plays no part here: a missing binding only stops turning acces
 audio owner routes.
 
 **Self-hosted profile (#253).** With ``DEPLOYMENT_PROFILE=selfhosted`` there is no gateway, no
-Users API and no outside agent access. :func:`selfhost_caller_policy` runs first and admits only the
+Users API and no agent access to /api/v1. :func:`selfhost_caller_policy` runs first and admits only the
 bound owner signed in through the trusted OIDC proxy (:func:`api.selfhost_auth.proxy_verdict`), on
 every ``/api/v1`` route including GETs and the turn-off operations. The ASGI middleware checks HTTP
 before FastAPI can read the body. CORS preflights and unsupported HEAD requests are handled by
 the CORS middleware and routing, respectively.
 
 - no valid proxy secret, or a missing, empty or repeated identity header: 401 ``unauthenticated``;
-- an ``x-api-key`` header: 403 ``agent_access_unavailable``;
+- an ``x-api-key`` or ``Authorization`` header: 403 ``agent_access_unavailable``;
 - another subject, or a missing or malformed ``SELFHOST_OWNER``: 403 ``owner_required``;
 - a write or a websocket without the bound browser origin: 403 ``origin_refused``.
 
@@ -108,13 +108,21 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "calendar_google_account_get",  # Self-hosted Google sign-in state (#259).
         "calendar_google_account_callback",
         "agent_access_get",  # Owner switch state is browser-only.
+        "notifications_list",  # The owner's notifications name accounts; browser-only.
+        "notification_settings_get",  # Which notifications the owner turned on; browser-only.
+        "routines_list",  # The owner's routines hold prompts and scopes; browser-only (#304).
+        "routine_runs_list",
+        "push_get",  # Web Push setup of the owner's own browsers; browser-only.
         "audio_voices_list",
         "mail_message_html_get",  # Browser-only untrusted markup.
+        "mail_message_attachment_get",  # Files from strangers, fetched live; browser-only.
         "mail_folders_list",  # Private owner-managed folder and label names.
         "mail_folders_page",  # The paginated inventory is also private.
         "mail_account_provider_folders_list",  # Provider folder names are private too.
+        "mail_account_provider_labels_list",  # Provider label names are private as well.
         "mail_filing_quick_actions",  # Installation usage history is browser-only.
         "mail_rules_list",
+        "mail_setup_get",  # Aggregate suggestions from the owner's chat-granted mail.
         "mail_rule_runs_list",
         "audio_capabilities_get",  # Owner-only application capability.
         "audio_settings_get",  # Owner audio switches and device-check results are browser-only.
@@ -134,6 +142,8 @@ BROWSER_ONLY_GET_OPERATIONS: frozenset[str] = frozenset(
         "chat_task_settings_get",
         "calendar_settings_get",
         "mcp_settings_get",
+        "mcp_clients_list",
+        "mcp_consent_get",
         "chat_mail_reference_get",
         "mail_account_oauth_authorize",
         "mail_account_oauth_callback",
@@ -219,7 +229,7 @@ def selfhost_caller_policy(request: HTTPConnection) -> None:
     if verdict is ProxyVerdict.UNAUTHENTICATED:
         _LOG.warning("selfhost_caller=unauthenticated")
         raise HTTPException(status_code=401, detail="unauthenticated", headers=_NO_STORE)
-    if "x-api-key" in request.headers:
+    if "x-api-key" in request.headers or "authorization" in request.headers:
         _LOG.info("selfhost_caller=agent_refused")
         raise HTTPException(status_code=403, detail="agent_access_unavailable", headers=_NO_STORE)
     owner = owner_binding()

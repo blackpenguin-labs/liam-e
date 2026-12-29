@@ -86,3 +86,65 @@ async def test_window_limit_and_timezone_are_used(calendar):
     call = calendar_tools.calendar_occurrence.page_visible.call_args.kwargs
     assert call['start'].astimezone(UTC).hour == 8
     assert call['limit'] == 51
+
+
+def _unreadable(id, **fields):
+    values = {'provider': 'ics', 'connection_ref': 'test-only', 'external_id': id, 'name': f'Name {id}', 'timezone': 'UTC', 'capabilities_json': '["read"]', **fields}
+    return CalendarSource(id=id, **values), None
+
+
+@pytest.fixture
+def installation(calendar, monkeypatch):
+    """The readable calendar of the turn, and four the chat cannot read; the write default is one of them."""
+    source, _ = calendar
+    catalog = [(source, CalendarSyncState(source_id=source.id)), _unreadable('paused-own', is_active=False), _unreadable('paused-other', is_active=False),
+               _unreadable('cut-other', connection_ref=''), _unreadable('blind-other', capabilities_json='[]')]
+    monkeypatch.setattr(calendar_tools.calendar_source, 'catalog', AsyncMock(return_value=catalog))
+    monkeypatch.setattr(calendar_tools.calendar_settings, 'get', AsyncMock(return_value=SimpleNamespace(default_source_id='paused-other')))
+    return source
+
+
+WINDOW = {'from': '2026-11-13', 'to': '2026-11-14'}
+
+
+@pytest.mark.parametrize('scope,limit,counts,default', [
+    # The routine stores the readable calendar and one that is paused now: only that one is counted.
+    (['source-a'], ['source-a', 'paused-own'], {'paused': 1}, 'missing'),
+    (['source-a'], ['source-a'], {}, 'missing'),
+    # Zero selected calendars: nothing about the installation reaches the turn.
+    ([], [], {}, 'missing'),
+    # A default the routine stores but cannot read now is its own calendar's state.
+    (['source-a'], ['source-a', 'paused-other'], {'paused': 1}, 'unavailable'),
+])
+async def test_a_routine_turn_counts_only_the_unreadable_calendars_its_routine_stores(installation, scope, limit, counts, default):
+    ctx = TurnContext('test-only', None, date.today(), calendar_source_ids=scope, unattended=True, calendar_source_limit=limit)
+    for name, args in (('search_calendar', WINDOW), ('get_calendar_occurrence', {'occurrence_id': 'unknown'})):
+        outcome = await execute_tool(name, args, ctx)
+        data = json.loads(outcome.content)
+        if name == 'get_calendar_occurrence' and not scope:
+            assert data == {'error': 'occurrence_not_found'}
+            continue
+        assert data['unavailable_source_counts'] == counts
+        assert (data['source_count'], data['write_default_status'], data['write_default_source_id']) == (len(scope), default, None)
+        assert [status['id'] for status in data['untrusted_calendar_data']['sources']] == scope
+        # No name or id of a calendar outside the stored selection.
+        assert not [id for id in ('paused-other', 'cut-other', 'blind-other') if id in outcome.content and id not in limit]
+
+
+async def test_negative_case_the_owners_own_turn_and_a_routine_for_every_calendar_see_the_whole_installation(installation):
+    for unattended in (False, True):
+        ctx = TurnContext('test-only', None, date.today(), calendar_source_ids=[installation.id], unattended=unattended)
+        data = json.loads((await execute_tool('search_calendar', WINDOW, ctx)).content)
+        assert data['unavailable_source_counts'] == {'paused': 2, 'disconnected': 1, 'unreadable': 1}
+        assert data['write_default_status'] == 'unavailable'
+
+
+@pytest.mark.parametrize('limit,counts', [([], {}), (['paused-own'], {'paused': 1}), (None, {'paused': 2, 'disconnected': 1, 'unreadable': 1})])
+async def test_the_daily_briefing_of_a_routine_turn_is_scoped_the_same_way(installation, limit, counts):
+    from api.skills.briefing import collect_daily_briefing
+
+    ctx = TurnContext('test-only', None, date(2026, 11, 13), unattended=True, calendar_source_limit=limit)
+    outcome = await collect_daily_briefing({}, ctx)
+    section = json.loads(outcome.content)['untrusted_daily_briefing']['calendar']
+    assert (section['available'], section['source_count'], section['unavailable_source_counts']) == (False, 0, counts)
+    assert '-other' not in outcome.content

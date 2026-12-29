@@ -1,4 +1,9 @@
-"""Index-only calendar tools. Source selection can only narrow the persisted turn scope."""
+"""Index-only calendar tools. Source selection can only narrow the persisted turn scope.
+
+``source_limit`` is the ceiling of a routine turn: the calendars the routine stores (``None``
+outside a routine, and for a routine that follows every calendar). Everything the result says
+about calendars stays inside it, like the events: a paused, disconnected or unreadable calendar
+outside it is not counted, and a write default outside it is reported as not set (#304)."""
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -10,8 +15,9 @@ from api.routers.api.v1.calendar.schemas import OccurrenceOut
 from api.routers.api.v1.calendar.sources import source_status
 
 
-async def read_calendar(name, arguments, source_ids, timezone):
+async def read_calendar(name, arguments, source_ids, timezone, source_limit=None):
     ids = set(source_ids)
+    limit = None if source_limit is None else set(source_limit) | ids
     wanted = arguments.get('source_ids', list(ids))
     if not isinstance(wanted, list) or not all(isinstance(id, str) for id in wanted) or not set(wanted) <= ids:
         return {'error': 'calendar_out_of_scope'}, []
@@ -21,7 +27,8 @@ async def read_calendar(name, arguments, source_ids, timezone):
     for source, state in catalog:
         access = calendar_source.chat_access(source, state)
         if access not in calendar_source.READABLE:
-            unavailable[access] += 1
+            if limit is None or source.id in limit:
+                unavailable[access] += 1
         elif source.id in ids:
             sources[source.id] = (source, state)
     if set(sources) != ids:
@@ -67,7 +74,7 @@ async def read_calendar(name, arguments, source_ids, timezone):
         statuses.append(status)
     settings = await calendar_settings.get()
     default_id = settings.default_source_id
-    if not default_id:
+    if not default_id or (limit is not None and default_id not in limit):
         write_default_status = 'missing'
     elif default_id in sources and calendar_source.chat_access(*sources[default_id]) == 'writable':
         write_default_status = 'configured'

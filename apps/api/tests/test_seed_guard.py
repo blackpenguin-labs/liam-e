@@ -47,6 +47,10 @@ async def seeded(fake_store, monkeypatch):
         row.proposal_status = "running"
         return row
 
+    async def replace_card(card):
+        chats[card.id] = card
+        return card
+
     async def update(id, **kwargs):
         for key, value in kwargs.items():
             setattr(chats[id], key, value)
@@ -64,7 +68,7 @@ async def seeded(fake_store, monkeypatch):
     # The skill card also writes through real sessions; test_skill_creator_pg.py covers it.
     monkeypatch.setattr(dev_seed, "seed_skill_card", AsyncMock(return_value=False))
     monkeypatch.setattr(dev_seed.chat_access, "add_message", add)
-    monkeypatch.setattr(dev_seed.chat_access, "cancel_open_proposals", AsyncMock())
+    monkeypatch.setattr(dev_seed.chat_access, "replace_with_proposal", replace_card)
     monkeypatch.setattr(proposals.message_access, "get_message", AsyncMock(side_effect=lambda id: chats.get(id)))
     monkeypatch.setattr(proposals.message_access, "claim_proposal", claim)
     monkeypatch.setattr(proposals.message_access, "set_proposal", update)

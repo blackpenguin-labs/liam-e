@@ -47,7 +47,7 @@ async def test_paused_stream_keeps_snapshot_or_stops_before_tools(store, monkeyp
             yield NS(data=NS(choices=[NS(delta=NS(content='Teil', tool_calls=None))]))
             entered.set()
             await release.wait()
-            yield chunk('suggest_followups', {'steps': [{'text': 'Mails lesen', 'tool': 'search_messages'}]})
+            yield chunk('list_accounts', {})
             yield NS(data=NS(choices=[NS(delta=NS(content=None, tool_calls=None), finish_reason='tool_calls')]))
     fake = FakeMistral(streams=[['Antwort']])
     requests = []

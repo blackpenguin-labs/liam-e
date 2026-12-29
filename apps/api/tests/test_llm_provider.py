@@ -19,6 +19,7 @@ from db.models.mail_message import MailMessage
 from env.deployment import env as deployment_env
 from env.llm import api_key as REAL_API_KEY, env as llm_env
 from env.mail import Env as MailEnv, env as mail_env
+from env.mail_insight_max_tokens import Env as InsightEnv
 from support.fake_mistral import FakeMistral
 from test_chat_agent import chunk as sdk_tool_chunk, store  # noqa: F401  (fixture)
 
@@ -99,12 +100,18 @@ def completion(content):
 
 @pytest.fixture(autouse=True)
 def model_settings_unset(monkeypatch):
-    """MAIL_CHAT_MODEL and MAIL_INSIGHT_MODEL count as unset unless a test sets them.
+    """MAIL_CHAT_MODEL, MAIL_INSIGHT_MODEL and MAIL_INSIGHT_MAX_TOKENS count as unset unless a test sets them.
 
     Assigning a settings field marks it as set, and monkeypatch restores a value by assigning it, so
-    an earlier test (or a local `.env`) must not decide whether `api.llm` sees an explicit model.
+    an earlier test (or a local `.env`) must not decide whether `api.llm` sees an explicit model or
+    a non-default insight token budget.
     """
     monkeypatch.setattr(mail_env, '__pydantic_fields_set__', set(mail_env.model_fields_set) - MODEL_FIELDS)
+    monkeypatch.setattr(
+        insights,
+        'insight_env',
+        InsightEnv(_env_file=None, mail_insight_max_tokens=InsightEnv.model_fields['mail_insight_max_tokens'].default),
+    )
 
 
 @pytest.fixture
@@ -683,7 +690,7 @@ async def test_studio_insight_and_extraction_send_the_unchanged_sdk_requests(stu
     await ex.extract(case['text'], ex.extraction_model())
     insight_request, extraction_request = fake.requests
     assert set(insight_request) == {'model', 'messages', 'response_format', 'max_tokens'}
-    assert insight_request['max_tokens'] == insights.INSIGHT_MAX_TOKENS
+    assert insight_request['max_tokens'] == 800
     assert insight_request['model'] == mail_env.mail_insight_model
     assert insight_request['response_format'] == {'type': 'json_object'}
     assert extraction_request == {'model': mail_env.mail_chat_model, 'max_tokens': 1800,
@@ -715,8 +722,26 @@ async def test_mail_summary_against_an_openai_compatible_server(server, stored_i
     assert row.model == 'test-model-a'
     (body,) = server.bodies
     assert body['model'] == 'test-model-a' and body['response_format'] == {'type': 'json_object'}
-    assert body['max_tokens'] == insights.INSIGHT_MAX_TOKENS
+    assert body['max_tokens'] == 800
     assert 'stream' not in body and 'tools' not in body
+
+
+async def test_configured_insight_budget_rejects_a_truncated_answer(server, monkeypatch, fresh_json_mode):
+    monkeypatch.setenv('MAIL_INSIGHT_MAX_TOKENS', '400')
+    monkeypatch.setattr(insights, 'insight_env', InsightEnv(_env_file=None))
+    store = AsyncMock()
+    monkeypatch.setattr(insights.mail_insight, 'store_if_missing', store)
+    answer = completion('{"points":[],"deadline":null,"needs_reply":false,"followups":[]}')
+    answer['choices'][0]['finish_reason'] = 'length'
+    server.answers.append(answer)
+
+    with pytest.raises(insights.InsightError) as caught:
+        await insights.compute_insight(mail(), today=date(2026, 2, 1))
+
+    assert isinstance(caught.value.__cause__, ChatProviderResponseError)
+    (body,) = server.bodies
+    assert body['max_tokens'] == 400
+    store.assert_not_awaited()
 
 
 async def test_mail_summary_falls_back_to_its_own_schema(server, stored_insights, monkeypatch, fresh_json_mode):
@@ -972,7 +997,7 @@ async def test_insight_retries_without_a_token_limit_after_a_400(server, stored_
                                                         'needs_reply': False, 'followups': []}))]
     row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
     assert json.loads(row.points_json) == ['Kurz']
-    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None]
+    assert [b.get('max_tokens') for b in server.bodies] == [800] * 2 + [None]
     # The grant is checked before every send of the mail.
     assert live.await_count == 3
 
@@ -986,7 +1011,7 @@ async def test_the_token_limit_fallback_leaves_both_generation_attempts(server, 
         {'points': ['Kurz'], 'deadline': None, 'needs_reply': False, 'followups': []}))]
     row = await insights.compute_insight(mail(), today=date(2026, 2, 1), context_id='ctx-1')
     assert json.loads(row.points_json) == ['Kurz']
-    assert [b.get('max_tokens') for b in server.bodies] == [insights.INSIGHT_MAX_TOKENS] * 2 + [None, None]
+    assert [b.get('max_tokens') for b in server.bodies] == [800] * 2 + [None, None]
     # The grant is checked before every send of the mail.
     assert live.await_count == 4
 
@@ -3445,3 +3470,157 @@ async def test_an_ordinary_call_id_is_stored_as_sent(store, server, monkeypatch)
     (tool_row,) = [row for row in store.rows if row.role == 'tool']
     assert json.loads(assistant.tool_payload_json)[0]['id'] == 'call_plain'
     assert json.loads(tool_row.tool_payload_json)['tool_call_id'] == 'call_plain'
+
+
+async def test_strict_setup_and_budget_leave_following_calls_alone(server, fresh_json_mode):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    strict = _suggestions_schema()
+    server.answers.extend([completion('{}'), completion('{}')])
+    p = provider()
+    await p.complete(model='auto', messages=[], json_object=True, json_schema=strict,
+                     thinking_budget=128, max_tokens=2200, resend_allowed=allowed)
+    await p.complete(model='auto', messages=[], json_object=True, json_schema=insights.INSIGHT_SCHEMA)
+    first, second = server.bodies
+    assert first['thinking_budget'] == 128 and first['max_tokens'] == 2200
+    assert first['response_format'] == {'type': 'json_schema', 'json_schema': strict}
+    assert second['response_format'] == {'type': 'json_object'}
+    assert 'thinking_budget' not in second
+
+
+@pytest.mark.parametrize('status', [400, 422])
+@pytest.mark.parametrize('permitted', [True, False])
+async def test_strict_json_fallback_rechecks_access_and_drops_optional_fields(server, status, permitted, fresh_json_mode):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    guard = AsyncMock(return_value=permitted)
+    server.answers.extend([status, completion('{}')])
+    call = provider().complete(model='auto', messages=[], json_object=True, json_schema=_suggestions_schema(),
+                               thinking_budget=128, max_tokens=2200, resend_allowed=guard)
+    if permitted:
+        assert await call == '{}'
+        assert server.bodies[1] == {'model': 'auto', 'messages': [], 'max_tokens': 2200,
+                                     'response_format': {'type': 'json_object'}}
+    else:
+        with pytest.raises(ChatProviderHTTPError):
+            await call
+        assert len(server.requests) == 1
+    guard.assert_awaited_once()
+
+
+@pytest.mark.parametrize('options', [
+    {'thinking_off': {'chat_template_kwargs': {'enable_thinking': False}}},
+    {'token_limit_field': 'max_completion_tokens'},
+])
+async def test_setup_budget_does_not_override_thinking_off_or_completion_token_dialects(server, options):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    server.answers.append(completion('{}'))
+    p = OpenAICompatibleProvider(base_url=BASE_URL, **options)
+    await p.complete(model='test', messages=[], json_object=True, max_tokens=2200,
+                     json_schema=_suggestions_schema(), thinking_budget=128)
+    assert 'thinking_budget' not in server.bodies[0]
+    assert server.bodies[0][p.token_limit_field] == 2200
+    if p.thinking_off:
+        assert server.bodies[0]['chat_template_kwargs'] == {'enable_thinking': False}
+
+
+async def test_length_is_identifiable_even_with_complete_json_and_no_retry(server):
+    from api.llm.base import ChatCompletionTruncated
+
+    answer = completion('{}')
+    answer['choices'][0]['finish_reason'] = 'length'
+    server.answers.append(answer)
+    with pytest.raises(ChatCompletionTruncated):
+        await provider().complete(model='auto', messages=[], json_object=True, resend_allowed=allowed)
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize('feature', ['chat-preferences', 'sent-mail'])
+async def test_other_preference_calls_reject_even_parseable_truncated_json(server, feature):
+    from api.llm.base import ChatCompletionTruncated
+    from api.preferences import sent_mail
+
+    content = '{"candidates":[]}' if feature == 'chat-preferences' else '{"salutation":null,"signature":null}'
+    answer = completion(content)
+    answer['choices'][0]['finish_reason'] = 'length'
+    server.answers.append(answer)
+    with pytest.raises(ChatCompletionTruncated):
+        if feature == 'chat-preferences':
+            await ex.extract('Bitte antworte künftig kurz.', 'auto', allowed)
+        else:
+            samples = [sent_mail.Sample(id='sample', pieces=['Viele Grüße'], words=2)]
+            await sent_mail._suggest(provider(), 'auto', samples, allowed)
+    (request,) = server.bodies
+    assert request['max_tokens'] == (1800 if feature == 'chat-preferences' else 2000)
+    assert 'thinking_budget' not in request
+
+
+@pytest.mark.parametrize('reason', ['length', 'model_length'])
+async def test_truncated_mistral_completion_keeps_the_native_request_format(reason):
+    from api.llm.base import ChatCompletionTruncated
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    client = Mock()
+    client.chat.complete_async = AsyncMock(return_value=Mock(choices=[Mock(finish_reason=reason)]))
+    with pytest.raises(ChatCompletionTruncated):
+        await MistralChatProvider(client).complete(model='test', messages=[], max_tokens=2200, json_object=True,
+                                                   json_schema=_suggestions_schema(), thinking_budget=128)
+    client.chat.complete_async.assert_awaited_once_with(
+        model='test', messages=[], max_tokens=2200, response_format={'type': 'json_object'},
+    )
+
+
+@pytest.mark.parametrize('message', [{'role': 'assistant'}, None])
+async def test_truncation_precedes_missing_content(server, message):
+    from api.llm.base import ChatCompletionTruncated
+
+    answer = completion('{}')
+    answer['choices'][0].update(message=message, finish_reason='length')
+    server.answers.append(answer)
+    with pytest.raises(ChatCompletionTruncated):
+        await provider().complete(model='auto', messages=[])
+
+
+@pytest.mark.parametrize('known', [False, True])
+async def test_strict_fallback_preserves_shape_on_schema_only_servers(server, fresh_json_mode, known):
+    from api.llm import openai_compatible
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    p = provider()
+    key = (p.url, 'auto')
+    if known:
+        openai_compatible._JSON_SCHEMA_ONLY.add(key)
+    server.answers.extend([422, completion('{}')] if known else [400, 422, completion('{}')])
+    guard = AsyncMock(return_value=True)
+    strict = _suggestions_schema()
+    assert await p.complete(model='auto', messages=[], json_object=True, json_schema=strict,
+                            thinking_budget=128, max_tokens=2200, resend_allowed=guard) == '{}'
+    assert guard.await_count == (1 if known else 2)
+    assert len(server.requests) == guard.await_count + 1
+    assert server.bodies[0]['response_format']['json_schema'] == strict == _suggestions_schema()
+    if not known:
+        assert server.bodies[1]['response_format'] == {'type': 'json_object'}
+    last = server.bodies[-1]['response_format']
+    assert last['type'] == 'json_schema' and 'strict' not in last['json_schema']
+    schema = last['json_schema']['schema']
+    assert set(schema['required']) == {'skills', 'routines'}
+    assert 'allowed_tools' in schema['$defs']['_SchemaSkill']['properties']
+    assert 'pattern' not in json.dumps(schema) and 'maxItems' not in json.dumps(schema)
+    assert all(b['max_tokens'] == 2200 and 'thinking_budget' not in b for b in server.bodies[1:])
+    assert (key in openai_compatible._JSON_SCHEMA_ONLY) is known
+
+
+@pytest.mark.parametrize(('second', 'granted', 'requests'), [(422, False, 2), (403, True, 2), (400, True, 3)])
+async def test_strict_fallback_stops_on_revocation_access_error_or_exhaustion(
+    server, fresh_json_mode, second, granted, requests,
+):
+    from api.mail.setup_suggestions import _suggestions_schema
+
+    server.answers.extend([400, second, 400])
+    guard = AsyncMock(side_effect=[True, granted])
+    with pytest.raises(ChatProviderHTTPError):
+        await provider().complete(model='auto', messages=[], json_object=True, json_schema=_suggestions_schema(),
+                                  thinking_budget=128, max_tokens=2200, resend_allowed=guard)
+    assert len(server.requests) == requests
+    assert guard.await_count == (1 if second == 403 else 2)

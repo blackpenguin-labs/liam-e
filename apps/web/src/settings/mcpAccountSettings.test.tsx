@@ -16,7 +16,13 @@ import { SettingsSaveBar, SettingsSaveProvider } from './SettingsSave'
 const originalFetch = globalThis.fetch
 const originalConfig = api.getConfig()
 
-const accountFixture = (id: string, name: string, email: string, active = true): AccountOut => ({
+const accountFixture = (
+  id: string,
+  name: string,
+  email: string,
+  active = true,
+  chatEligibility: AccountOut['chat_eligibility'] = 'eligible',
+): AccountOut => ({
   id,
   provider: 'imap',
   auth_type: 'imap_password',
@@ -24,7 +30,7 @@ const accountFixture = (id: string, name: string, email: string, active = true):
   email_address: email,
   display_name: name,
   is_active: active,
-  chat_eligibility: 'eligible',
+  chat_eligibility: chatEligibility,
   color_index: 0,
   error_code: '',
   last_sync_at: '2026-01-01T00:00:00Z',
@@ -45,6 +51,7 @@ const accountFixture = (id: string, name: string, email: string, active = true):
     create_destination: true,
     rename_destination: true,
     delete_destination: true,
+    delete: true,
   },
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:00Z',
@@ -201,4 +208,26 @@ test('saving drops hidden inactive account IDs so the server does not reject wit
   await screen.findByText(en.settingsUi.saved)
   const patch = requests.find(r => r.method === 'PATCH' && r.path.endsWith('/settings/mcp'))
   expect(patch?.body).toEqual({ expected_version: 2, account_ids: ['acc-1'] })
+})
+
+test('active connectors that are not chat-eligible stay hidden and are dropped on save', async () => {
+  renderMcpSettings({
+    locale: 'en',
+    initial: { account_ids: ['acc-unverified', 'acc-inbox-only'], version: 3 },
+    accounts: [
+      accountFixture('acc-1', 'Work Example', 'work@example.org', true, 'eligible'),
+      accountFixture('acc-unverified', 'Unverified Connector', 'unverified@example.org', true, 'awaiting_verification'),
+      accountFixture('acc-inbox-only', 'Inbox Only Connector', 'inbox-only@example.org', true, 'inbox_only'),
+    ],
+  })
+  const checkbox = await screen.findByRole('checkbox', { name: /Work Example/ })
+  expect(screen.queryByRole('checkbox', { name: /Unverified Connector/ })).toBeNull()
+  expect(screen.queryByRole('checkbox', { name: /Inbox Only Connector/ })).toBeNull()
+
+  fireEvent.click(checkbox)
+  fireEvent.click(await screen.findByRole('button', { name: en.settingsUi.save }))
+
+  await screen.findByText(en.settingsUi.saved)
+  const patch = requests.find(r => r.method === 'PATCH' && r.path.endsWith('/settings/mcp'))
+  expect(patch?.body).toEqual({ expected_version: 3, account_ids: ['acc-1'] })
 })

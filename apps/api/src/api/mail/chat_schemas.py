@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from typing import Literal
 
 from db.models.chat_message import ChatMessage
 from pydantic import BaseModel, Field, ValidationError
@@ -16,6 +17,11 @@ class CalendarRefOut(BaseModel):
     occurrence_id: str
 
 
+class SkippedUnsubscribeOut(BaseModel):
+    reason: Literal['no_usable_route', 'item_limit', 'sender_not_found', 'proposal_not_pending']
+    address: str | None = Field(default=None, max_length=320)
+
+
 class ChatExtrasOut(BaseModel):
     newsletters: list[NewsletterView] = Field(default_factory=list)
     mails: list[str] = Field(default_factory=list)
@@ -23,6 +29,7 @@ class ChatExtrasOut(BaseModel):
     model: str = ""
     calendars: list[CalendarRefOut] = Field(default_factory=list)
     skill: SkillExecutionRef | None = None
+    skipped_unsubscribes: list[SkippedUnsubscribeOut] = Field(default_factory=list)
 
 
 class ContextOut(BaseModel):
@@ -43,6 +50,9 @@ class ContextOut(BaseModel):
     skill_id: str | None = None
     skill_revision_id: str | None = None
     skill_hash: str | None = None
+    # Set on the turn of a routine run (#304). Its calendar scope is the routine's stored selection,
+    # which may be fewer calendars than the chat can read.
+    routine_run_id: str | None = None
     revoked: bool
 
 
@@ -53,6 +63,9 @@ class ChatMessageOut(BaseModel):
     content: str
     tool_name: str
     created_at: datetime
+    # When a proposal card was last claimed. The app hints at a card that has run for a long time,
+    # and tells an answer it still holds from a claim that came after it.
+    claimed_at: datetime | None = None
     proposal: Proposal | None
     proposal_status: str
     stopped: bool
@@ -77,6 +90,7 @@ def to_message_out(message: ChatMessage) -> ChatMessageOut:
     return ChatMessageOut(
         id=message.id, conversation_id=message.conversation_id, role=message.role,
         content=message.content, tool_name=message.tool_name, created_at=message.created_at,
+        claimed_at=message.claimed_at,
         proposal=proposal, proposal_status=status, stopped=message.stopped,
         extras=extras,
     )

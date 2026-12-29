@@ -1,6 +1,7 @@
 """Transactional access to materialized task occurrences."""
 
 from datetime import datetime
+from itertools import batched
 
 from sqlalchemy import and_, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
@@ -86,3 +87,26 @@ async def transition(session: AsyncSession, occurrence_id: str, *, version: int,
         ).values(status=target, version=version + 1, updated_at=utcnow()).returning(TaskOccurrence.id)
     )
     return result.scalar_one_or_none() is not None
+
+
+async def count_open_due(session: AsyncSession, *, scope: str, before: datetime, before_date: str) -> int:
+    """Open occurrences of live series that are due before the instant ``before``; overdue ones count too.
+
+    A timed occurrence is compared by its instant (``due_at``), whatever its own wall date and zone
+    are. A date-only occurrence has no instant: it counts when its date sorts before ``before_date``,
+    the first date after the wanted window (an ISO date).
+    """
+    due = or_(and_(TaskOccurrence.due_at.is_not(None), TaskOccurrence.due_at < before),
+              and_(TaskOccurrence.due_at.is_(None), TaskOccurrence.due_local < before_date))
+    query = select(func.count()).select_from(TaskOccurrence).join(TaskSeries, TaskOccurrence.series_id == TaskSeries.id).where(
+        TaskSeries.scope == scope, TaskSeries.archived.is_(False), TaskOccurrence.status == 'open', due)
+    return (await session.execute(query)).scalar_one()
+
+
+async def existing_keys(session: AsyncSession, revision_id: str, keys: list[str]) -> set[str]:
+    """Which of these occurrence keys the revision has materialized, in any state."""
+    found: set[str] = set()
+    for batch in batched(keys, 1_000):
+        query = select(TaskOccurrence.occurrence_key).where(TaskOccurrence.revision_id == revision_id, TaskOccurrence.occurrence_key.in_(batch))
+        found.update((await session.execute(query)).scalars().all())
+    return found

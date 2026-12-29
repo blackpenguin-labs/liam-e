@@ -1,6 +1,19 @@
 {
   "components": {
     "schemas": {
+      "AccountBackfillUpdateIn": {
+        "additionalProperties": false,
+        "properties": {
+          "backfill": {
+            "$ref": "#/components/schemas/BackfillChoice"
+          }
+        },
+        "required": [
+          "backfill"
+        ],
+        "title": "AccountBackfillUpdateIn",
+        "type": "object"
+      },
       "AccountCount": {
         "properties": {
           "account_id": {
@@ -103,6 +116,16 @@
           "auth_type": {
             "title": "Auth Type",
             "type": "string"
+          },
+          "backfill": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BackfillOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "chat_eligibility": {
             "anyOf": [
@@ -314,6 +337,7 @@
         "type": "object"
       },
       "AccountUpdateIn": {
+        "additionalProperties": false,
         "properties": {
           "display_name": {
             "maxLength": 80,
@@ -421,6 +445,10 @@
             "title": "Revision",
             "type": "integer"
           },
+          "selfhosted": {
+            "title": "Selfhosted",
+            "type": "boolean"
+          },
           "verifier_configured": {
             "title": "Verifier Configured",
             "type": "boolean"
@@ -431,7 +459,8 @@
           "revision",
           "changed_at",
           "verifier_configured",
-          "owner_bound"
+          "owner_bound",
+          "selfhosted"
         ],
         "title": "AgentAccessOut",
         "type": "object"
@@ -641,6 +670,29 @@
         "title": "AudioSwitchDisable",
         "type": "object"
       },
+      "AudioSwitchDisabled": {
+        "properties": {
+          "feature": {
+            "enum": [
+              "voice_mode",
+              "dictation",
+              "read_aloud"
+            ],
+            "title": "Feature",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "feature",
+          "revision"
+        ],
+        "title": "AudioSwitchDisabled",
+        "type": "object"
+      },
       "AudioSwitchEnable": {
         "additionalProperties": false,
         "description": "Turning one switch on; the owner scope and identity are not part of the contract.",
@@ -696,6 +748,80 @@
           "url"
         ],
         "title": "AuthorizeOut",
+        "type": "object"
+      },
+      "BackfillChoice": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "span": {
+            "anyOf": [
+              {
+                "enum": [
+                  "30d",
+                  "90d",
+                  "1y",
+                  "5y",
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null follows the deployment default.",
+            "title": "Span"
+          }
+        },
+        "required": [
+          "enabled",
+          "span"
+        ],
+        "title": "BackfillChoice",
+        "type": "object"
+      },
+      "BackfillOut": {
+        "additionalProperties": false,
+        "properties": {
+          "default_days": {
+            "description": "Zero disables the import for all accounts.",
+            "title": "Default Days",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "span": {
+            "anyOf": [
+              {
+                "enum": [
+                  "30d",
+                  "90d",
+                  "1y",
+                  "5y",
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null follows the deployment default.",
+            "title": "Span"
+          }
+        },
+        "required": [
+          "enabled",
+          "span",
+          "default_days"
+        ],
+        "title": "BackfillOut",
         "type": "object"
       },
       "BrowserLocaleIn": {
@@ -1641,6 +1767,13 @@
               }
             ]
           },
+          "skipped_unsubscribes": {
+            "items": {
+              "$ref": "#/components/schemas/SkippedUnsubscribeOut"
+            },
+            "title": "Skipped Unsubscribes",
+            "type": "array"
+          },
           "suggestions": {
             "items": {
               "type": "string"
@@ -1654,6 +1787,18 @@
       },
       "ChatMessageOut": {
         "properties": {
+          "claimed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
           "content": {
             "title": "Content",
             "type": "string"
@@ -2673,6 +2818,17 @@
             "title": "Revoked",
             "type": "boolean"
           },
+          "routine_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routine Run Id"
+          },
           "skill_hash": {
             "anyOf": [
               {
@@ -2760,6 +2916,17 @@
               }
             ],
             "title": "Prompt Revision Id"
+          },
+          "routine_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routine Id"
           },
           "title": {
             "title": "Title",
@@ -3209,6 +3376,43 @@
         "title": "DestinationRename",
         "type": "object"
       },
+      "DetailsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "details": {
+            "title": "Details",
+            "type": "boolean"
+          },
+          "endpoint": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Endpoint",
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "details"
+        ],
+        "title": "DetailsIn",
+        "type": "object"
+      },
+      "DeviceIn": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Endpoint",
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "title": "DeviceIn",
+        "type": "object"
+      },
       "DeviceInferenceOut": {
         "properties": {
           "checked_at": {
@@ -3244,6 +3448,24 @@
           "stored"
         ],
         "title": "DeviceInferenceOut",
+        "type": "object"
+      },
+      "DeviceOut": {
+        "properties": {
+          "details": {
+            "title": "Details",
+            "type": "boolean"
+          },
+          "subscribed": {
+            "title": "Subscribed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "subscribed",
+          "details"
+        ],
+        "title": "DeviceOut",
         "type": "object"
       },
       "DeviceRecordingOut": {
@@ -4461,7 +4683,8 @@
               {
                 "enum": [
                   "reconciled",
-                  "partial"
+                  "partial",
+                  "unconfirmed"
                 ],
                 "type": "string"
               },
@@ -4477,6 +4700,29 @@
           "code"
         ],
         "title": "ItemProblem",
+        "type": "object"
+      },
+      "KeysIn": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Auth",
+            "type": "string"
+          },
+          "p256dh": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "P256Dh",
+            "type": "string"
+          }
+        },
+        "required": [
+          "p256dh",
+          "auth"
+        ],
+        "title": "KeysIn",
         "type": "object"
       },
       "ListOut": {
@@ -4913,6 +5159,10 @@
             "title": "Create Destination",
             "type": "boolean"
           },
+          "delete": {
+            "title": "Delete",
+            "type": "boolean"
+          },
           "delete_destination": {
             "title": "Delete Destination",
             "type": "boolean"
@@ -4971,7 +5221,8 @@
           "label",
           "create_destination",
           "rename_destination",
-          "delete_destination"
+          "delete_destination",
+          "delete"
         ],
         "title": "MailActionCapabilities",
         "type": "object"
@@ -5111,6 +5362,39 @@
             "title": "Created At",
             "type": "string"
           },
+          "except_recipient": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -5152,30 +5436,80 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
+            "items": {
+              "type": "string"
+            },
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           },
           "updated_at": {
             "format": "date-time",
@@ -5244,6 +5578,38 @@
           "account_id"
         ],
         "title": "MailRuleRun",
+        "type": "object"
+      },
+      "MailSetup": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/SetupAccount"
+            },
+            "title": "Accounts",
+            "type": "array"
+          },
+          "destinations": {
+            "items": {
+              "$ref": "#/components/schemas/SetupDestination"
+            },
+            "title": "Destinations",
+            "type": "array"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/SetupRule"
+            },
+            "title": "Rules",
+            "type": "array"
+          }
+        },
+        "required": [
+          "accounts",
+          "destinations",
+          "rules"
+        ],
+        "title": "MailSetup",
         "type": "object"
       },
       "MailSummaryOut": {
@@ -5353,6 +5719,29 @@
           "link"
         ],
         "title": "ManualStep",
+        "type": "object"
+      },
+      "McpClientOut": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "redirect_host": {
+            "title": "Redirect Host",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id",
+          "name",
+          "redirect_host"
+        ],
+        "title": "McpClientOut",
         "type": "object"
       },
       "McpSettingsOut": {
@@ -5513,10 +5902,11 @@
             "title": "Deadline"
           },
           "folder": {
-            "description": "Folder category of the message: inbox, archive, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.",
+            "description": "Folder category of the message: inbox, archive, sent, trash, spam, or named for a named provider folder whose raw key stays private. Enough for the reader to hide the actions the backend refuses in a named folder.",
             "enum": [
               "inbox",
               "archive",
+              "sent",
               "trash",
               "spam",
               "named"
@@ -5560,6 +5950,16 @@
           "needs_reply": {
             "title": "Needs Reply",
             "type": "boolean"
+          },
+          "reply": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplyPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sender_address": {
             "title": "Sender Address",
@@ -5928,6 +6328,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Empty when the display name of an indexed folder is unavailable.",
             "title": "Name",
             "type": "string"
           }
@@ -5937,6 +6338,25 @@
           "name"
         ],
         "title": "NamedProviderFolderOut",
+        "type": "object"
+      },
+      "NamedProviderLabelOut": {
+        "description": "One user label at the provider; ``id`` is the provider's own label id.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "NamedProviderLabelOut",
         "type": "object"
       },
       "NewFilingDestination": {
@@ -6022,6 +6442,189 @@
           "can_retry"
         ],
         "title": "NewsletterView",
+        "type": "object"
+      },
+      "NotificationOut": {
+        "properties": {
+          "count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Count"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "target",
+          "created_at",
+          "read_at",
+          "subject"
+        ],
+        "title": "NotificationOut",
+        "type": "object"
+      },
+      "NotificationPageOut": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NotificationOut"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "unread_count": {
+            "title": "Unread Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor",
+          "unread_count"
+        ],
+        "title": "NotificationPageOut",
+        "type": "object"
+      },
+      "NotificationSettingsOut": {
+        "properties": {
+          "due_tasks": {
+            "title": "Due Tasks",
+            "type": "boolean"
+          },
+          "important_mail": {
+            "title": "Important Mail",
+            "type": "boolean"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "important_mail",
+          "due_tasks",
+          "timezone",
+          "version"
+        ],
+        "title": "NotificationSettingsOut",
+        "type": "object"
+      },
+      "NotificationSettingsUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "due_tasks": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due Tasks"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "important_mail": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Important Mail"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "NotificationSettingsUpdate",
         "type": "object"
       },
       "OAuthAuthorizeOut": {
@@ -6951,6 +7554,7 @@
               "calendar",
               "filing",
               "rule",
+              "routine",
               "skill",
               "flag",
               "unflag",
@@ -6958,7 +7562,9 @@
               "provider_destination_rename",
               "provider_destination_delete",
               "destination_rename",
-              "destination_delete"
+              "destination_delete",
+              "delete",
+              "empty_trash"
             ],
             "title": "Kind",
             "type": "string"
@@ -7011,10 +7617,30 @@
               }
             ]
           },
+          "routine": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoutineCommand"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "rule": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/RuleCommand"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "search": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProposalSearch"
               },
               {
                 "type": "null"
@@ -7083,6 +7709,17 @@
       "ProposalConfirmIn": {
         "additionalProperties": false,
         "properties": {
+          "acknowledge": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acknowledge"
+          },
           "attachment_ids": {
             "default": [],
             "items": {
@@ -7383,6 +8020,17 @@
             ],
             "title": "Preferences Enabled"
           },
+          "routine_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Routine Id"
+          },
           "rule_id": {
             "anyOf": [
               {
@@ -7393,6 +8041,16 @@
               }
             ],
             "title": "Rule Id"
+          },
+          "search_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "skill_id": {
             "anyOf": [
@@ -7456,6 +8114,65 @@
           }
         },
         "title": "ProposalSaveDraftIn",
+        "type": "object"
+      },
+      "ProposalSearch": {
+        "description": "The resolved search and its preview, stored on the card.",
+        "properties": {
+          "accounts": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "minProperties": 1,
+            "title": "Accounts",
+            "type": "object"
+          },
+          "folder": {
+            "title": "Folder",
+            "type": "string"
+          },
+          "match_count": {
+            "minimum": 0.0,
+            "title": "Match Count",
+            "type": "integer"
+          },
+          "provider_folder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "query": {
+            "maxLength": 500,
+            "title": "Query",
+            "type": "string"
+          },
+          "sender_address": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Address"
+          }
+        },
+        "required": [
+          "query",
+          "folder",
+          "accounts",
+          "match_count"
+        ],
+        "title": "ProposalSearch",
         "type": "object"
       },
       "ProviderDestination": {
@@ -7621,6 +8338,31 @@
         "title": "ProviderRateLimitOut",
         "type": "object"
       },
+      "PushOut": {
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "public_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Public Key"
+          }
+        },
+        "required": [
+          "available",
+          "public_key"
+        ],
+        "title": "PushOut",
+        "type": "object"
+      },
       "QuickActionOut": {
         "properties": {
           "destination": {
@@ -7647,6 +8389,19 @@
           "score"
         ],
         "title": "QuickActionOut",
+        "type": "object"
+      },
+      "ReadAllOut": {
+        "properties": {
+          "marked": {
+            "title": "Marked",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "marked"
+        ],
+        "title": "ReadAllOut",
         "type": "object"
       },
       "ReadError": {
@@ -7931,6 +8686,72 @@
         "title": "RenameIn",
         "type": "object"
       },
+      "ReplyPreview": {
+        "properties": {
+          "cc": {
+            "description": "Additional recipients for Reply all only.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Cc",
+            "type": "array"
+          },
+          "quote": {
+            "title": "Quote",
+            "type": "string"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
+          "sender": {
+            "title": "Sender",
+            "type": "string"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "to": {
+            "items": {
+              "type": "string"
+            },
+            "title": "To",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sender",
+          "to",
+          "cc",
+          "subject",
+          "quote",
+          "revision"
+        ],
+        "title": "ReplyPreview",
+        "type": "object"
+      },
+      "ReplyResult": {
+        "properties": {
+          "status": {
+            "enum": [
+              "sent",
+              "unconfirmed",
+              "failed",
+              "attachment_unsupported",
+              "credentials_invalid",
+              "host_not_allowed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "ReplyResult",
+        "type": "object"
+      },
       "Revision": {
         "additionalProperties": false,
         "properties": {
@@ -7944,6 +8765,891 @@
           "revision"
         ],
         "title": "Revision",
+        "type": "object"
+      },
+      "RevokeClient": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Client Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "title": "RevokeClient",
+        "type": "object"
+      },
+      "RoutineCommand": {
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "action": {
+            "default": "create",
+            "enum": [
+              "create",
+              "update",
+              "pause",
+              "resume",
+              "delete"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "calendar_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Source Ids"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoutineSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prompt": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Rrule",
+            "type": "string"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "skill_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Name"
+          },
+          "start_local": {
+            "maxLength": 16,
+            "minLength": 16,
+            "title": "Start Local",
+            "type": "string"
+          },
+          "task_source": {
+            "default": "none",
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "start_local",
+          "timezone",
+          "rrule"
+        ],
+        "title": "RoutineCommand",
+        "type": "object"
+      },
+      "RoutineCreateIn": {
+        "additionalProperties": false,
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "calendar_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Source Ids"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "prompt": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Rrule",
+            "type": "string"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "start_local": {
+            "maxLength": 16,
+            "minLength": 16,
+            "title": "Start Local",
+            "type": "string"
+          },
+          "task_source": {
+            "default": "none",
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "start_local",
+          "timezone",
+          "rrule"
+        ],
+        "title": "RoutineCreateIn",
+        "type": "object"
+      },
+      "RoutineOut": {
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "calendar_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Source Ids"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "last_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoutineRunOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "next_run_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Run At"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "title": "Rrule",
+            "type": "string"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "start_local": {
+            "title": "Start Local",
+            "type": "string"
+          },
+          "task_source": {
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "prompt",
+          "skill_id",
+          "account_ids",
+          "calendar_source_ids",
+          "task_source",
+          "task_source_account_id",
+          "start_local",
+          "timezone",
+          "rrule",
+          "is_active",
+          "version",
+          "next_run_at",
+          "created_at",
+          "updated_at",
+          "last_run"
+        ],
+        "title": "RoutineOut",
+        "type": "object"
+      },
+      "RoutinePreviewIn": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "default": 5,
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "rrule": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Rrule",
+            "type": "string"
+          },
+          "start_local": {
+            "maxLength": 16,
+            "minLength": 16,
+            "title": "Start Local",
+            "type": "string"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start_local",
+          "timezone",
+          "rrule"
+        ],
+        "title": "RoutinePreviewIn",
+        "type": "object"
+      },
+      "RoutinePreviewOut": {
+        "properties": {
+          "times": {
+            "items": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "title": "Times",
+            "type": "array"
+          }
+        },
+        "required": [
+          "times"
+        ],
+        "title": "RoutinePreviewOut",
+        "type": "object"
+      },
+      "RoutineRunOut": {
+        "properties": {
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "error_code": {
+            "title": "Error Code",
+            "type": "string"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "schedule",
+              "manual"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "planned_at": {
+            "format": "date-time",
+            "title": "Planned At",
+            "type": "string"
+          },
+          "routine_id": {
+            "title": "Routine Id",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "done",
+              "failed",
+              "skipped"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "routine_id",
+          "origin",
+          "planned_at",
+          "status",
+          "error_code",
+          "conversation_id",
+          "started_at",
+          "finished_at",
+          "created_at"
+        ],
+        "title": "RoutineRunOut",
+        "type": "object"
+      },
+      "RoutineSnapshot": {
+        "description": "The routine as it was when the card was prepared.",
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "calendar_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Source Ids"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_active": {
+            "default": true,
+            "title": "Is Active",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "prompt": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Rrule",
+            "type": "string"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "start_local": {
+            "maxLength": 16,
+            "minLength": 16,
+            "title": "Start Local",
+            "type": "string"
+          },
+          "task_source": {
+            "default": "none",
+            "enum": [
+              "none",
+              "all",
+              "unlinked",
+              "account"
+            ],
+            "title": "Task Source",
+            "type": "string"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "timezone": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "start_local",
+          "timezone",
+          "rrule",
+          "id",
+          "version"
+        ],
+        "title": "RoutineSnapshot",
+        "type": "object"
+      },
+      "RoutineUpdateIn": {
+        "additionalProperties": false,
+        "description": "Only the fields sent are changed.",
+        "properties": {
+          "account_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Ids"
+          },
+          "calendar_source_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Source Ids"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "prompt": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt"
+          },
+          "rrule": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrule"
+          },
+          "skill_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skill Id"
+          },
+          "start_local": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "minLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Local"
+          },
+          "task_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "all",
+                  "unlinked",
+                  "account"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source"
+          },
+          "task_source_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Source Account Id"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "RoutineUpdateIn",
+        "type": "object"
+      },
+      "RoutineVersionIn": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "RoutineVersionIn",
         "type": "object"
       },
       "RuleCommand": {
@@ -7976,6 +9682,47 @@
           "archive": {
             "default": false,
             "title": "Archive",
+            "type": "boolean"
+          },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
             "type": "boolean"
           },
           "folder_id": {
@@ -8030,6 +9777,11 @@
               }
             ]
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8045,29 +9797,80 @@
               }
             ]
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8093,6 +9896,47 @@
           "archive": {
             "default": false,
             "title": "Archive",
+            "type": "boolean"
+          },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
             "type": "boolean"
           },
           "folder_id": {
@@ -8137,28 +9981,76 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "source_account_id": {
             "maxLength": 100,
@@ -8173,10 +10065,18 @@
             "type": "string"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8206,6 +10106,47 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -8248,34 +10189,90 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8303,6 +10300,42 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "expected_version": {
             "anyOf": [
               {
@@ -8314,6 +10347,11 @@
               }
             ],
             "title": "Expected Version"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
           },
           "folder_id": {
             "anyOf": [
@@ -8357,6 +10395,11 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
@@ -8367,11 +10410,48 @@
             "title": "Preview Draft",
             "type": "boolean"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "saved_rule_id": {
             "anyOf": [
@@ -8385,22 +10465,36 @@
             "title": "Saved Rule Id"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8455,6 +10549,47 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
+          },
           "folder_id": {
             "anyOf": [
               {
@@ -8502,34 +10637,90 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           },
           "version": {
             "minimum": 1.0,
@@ -8564,10 +10755,51 @@
             "title": "Archive",
             "type": "boolean"
           },
+          "except_recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Recipient",
+            "type": "array"
+          },
+          "except_sender_address": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Address",
+            "type": "array"
+          },
+          "except_sender_domain": {
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Sender Domain",
+            "type": "array"
+          },
+          "except_subject_contains": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Except Subject Contains",
+            "type": "array"
+          },
           "expected_version": {
             "minimum": 1.0,
             "title": "Expected Version",
             "type": "integer"
+          },
+          "flag": {
+            "default": false,
+            "title": "Flag",
+            "type": "boolean"
           },
           "folder_id": {
             "anyOf": [
@@ -8611,34 +10843,90 @@
             "title": "Name",
             "type": "string"
           },
+          "newsletter": {
+            "default": false,
+            "title": "Newsletter",
+            "type": "boolean"
+          },
           "position": {
             "default": 0,
             "title": "Position",
             "type": "integer"
           },
-          "recipient": {
+          "provider_folder": {
+            "anyOf": [
+              {
+                "maxLength": 2100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Folder"
+          },
+          "provider_folder_name": {
             "default": "",
-            "maxLength": 320,
-            "title": "Recipient",
+            "title": "Provider Folder Name",
             "type": "string"
+          },
+          "provider_label_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Label Id"
+          },
+          "provider_label_name": {
+            "default": "",
+            "title": "Provider Label Name",
+            "type": "string"
+          },
+          "recipient": {
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Recipient",
+            "type": "array"
           },
           "sender_address": {
-            "default": "",
-            "maxLength": 320,
+            "items": {
+              "maxLength": 320,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Address",
-            "type": "string"
+            "type": "array"
           },
           "sender_domain": {
-            "default": "",
-            "maxLength": 255,
+            "items": {
+              "maxLength": 255,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Sender Domain",
-            "type": "string"
+            "type": "array"
           },
           "subject_contains": {
-            "default": "",
-            "maxLength": 200,
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 20,
             "title": "Subject Contains",
-            "type": "string"
+            "type": "array"
+          },
+          "trash": {
+            "default": false,
+            "title": "Trash",
+            "type": "boolean"
           }
         },
         "required": [
@@ -8729,6 +11017,29 @@
           "reconcile_cursor"
         ],
         "title": "ScheduleOut",
+        "type": "object"
+      },
+      "SearchProgress": {
+        "properties": {
+          "processed": {
+            "default": 0,
+            "title": "Processed",
+            "type": "integer"
+          },
+          "skipped": {
+            "default": 0,
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total"
+        ],
+        "title": "SearchProgress",
         "type": "object"
       },
       "SearchResult": {
@@ -8898,6 +11209,113 @@
           "reply_to_message_id"
         ],
         "title": "SendDraft",
+        "type": "object"
+      },
+      "SentAccountPreferences": {
+        "properties": {
+          "account_id": {
+            "title": "Account Id",
+            "type": "string"
+          },
+          "sample": {
+            "enum": [
+              "empty",
+              "unusable",
+              "ready"
+            ],
+            "title": "Sample",
+            "type": "string"
+          },
+          "suggestions": {
+            "items": {
+              "$ref": "#/components/schemas/SentPreference"
+            },
+            "title": "Suggestions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "account_id",
+          "sample",
+          "suggestions"
+        ],
+        "title": "SentAccountPreferences",
+        "type": "object"
+      },
+      "SentMailAnalysis": {
+        "additionalProperties": false,
+        "properties": {
+          "recipient": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Recipient",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient"
+        ],
+        "title": "SentMailAnalysis",
+        "type": "object"
+      },
+      "SentMailPreferences": {
+        "properties": {
+          "accounts": {
+            "items": {
+              "$ref": "#/components/schemas/SentAccountPreferences"
+            },
+            "title": "Accounts",
+            "type": "array"
+          },
+          "answer_length": {
+            "anyOf": [
+              {
+                "enum": [
+                  "short",
+                  "medium",
+                  "long"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Length"
+          }
+        },
+        "required": [
+          "accounts",
+          "answer_length"
+        ],
+        "title": "SentMailPreferences",
+        "type": "object"
+      },
+      "SentPreference": {
+        "properties": {
+          "key": {
+            "enum": [
+              "salutation",
+              "signature"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "source_message_id": {
+            "title": "Source Message Id",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "source_message_id"
+        ],
+        "title": "SentPreference",
         "type": "object"
       },
       "SeriesDetail": {
@@ -9104,6 +11522,368 @@
           "personalization"
         ],
         "title": "SettingsUpdate",
+        "type": "object"
+      },
+      "SetupAccount": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "has_sent_mail": {
+            "title": "Has Sent Mail",
+            "type": "boolean"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "count",
+          "has_sent_mail"
+        ],
+        "title": "SetupAccount",
+        "type": "object"
+      },
+      "SetupDestination": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "sender_address",
+              "sender_domain",
+              "newsletter",
+              "provider_label"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "reason",
+          "count"
+        ],
+        "title": "SetupDestination",
+        "type": "object"
+      },
+      "SetupRoutineSuggestion": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "rrule": {
+            "title": "Rrule",
+            "type": "string"
+          },
+          "start_local": {
+            "title": "Start Local",
+            "type": "string"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "start_local",
+          "timezone",
+          "rrule"
+        ],
+        "title": "SetupRoutineSuggestion",
+        "type": "object"
+      },
+      "SetupRule": {
+        "properties": {
+          "condition": {
+            "enum": [
+              "sender_address",
+              "sender_domain",
+              "newsletter"
+            ],
+            "title": "Condition",
+            "type": "string"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/SetupTarget"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "condition",
+          "value",
+          "count",
+          "target"
+        ],
+        "title": "SetupRule",
+        "type": "object"
+      },
+      "SetupSkillSuggestion": {
+        "properties": {
+          "allowed_tools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Tools",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "instructions": {
+            "title": "Instructions",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "workflow_steps": {
+            "items": {
+              "$ref": "#/components/schemas/SkillWorkflowStep"
+            },
+            "title": "Workflow Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "slug",
+          "name",
+          "description",
+          "instructions",
+          "workflow_steps",
+          "allowed_tools"
+        ],
+        "title": "SetupSkillSuggestion",
+        "type": "object"
+      },
+      "SetupSuggestions": {
+        "properties": {
+          "routines": {
+            "items": {
+              "$ref": "#/components/schemas/SetupRoutineSuggestion"
+            },
+            "title": "Routines",
+            "type": "array"
+          },
+          "skills": {
+            "items": {
+              "$ref": "#/components/schemas/SetupSkillSuggestion"
+            },
+            "title": "Skills",
+            "type": "array"
+          },
+          "skipped_routines": {
+            "default": 0,
+            "title": "Skipped Routines",
+            "type": "integer"
+          },
+          "skipped_skills": {
+            "default": 0,
+            "title": "Skipped Skills",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "skills",
+          "routines"
+        ],
+        "title": "SetupSuggestions",
+        "type": "object"
+      },
+      "SetupSuggestionsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "de",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
+          },
+          "recipient": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Recipient",
+            "type": "string"
+          },
+          "timezone": {
+            "default": "UTC",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient"
+        ],
+        "title": "SetupSuggestionsIn",
+        "type": "object"
+      },
+      "SetupTarget": {
+        "properties": {
+          "existing_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Existing Id"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "name",
+          "existing_id"
+        ],
+        "title": "SetupTarget",
+        "type": "object"
+      },
+      "SetupTopic": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "senders": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Senders",
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/components/schemas/SetupTarget"
+          }
+        },
+        "required": [
+          "name",
+          "target",
+          "reason",
+          "senders",
+          "count"
+        ],
+        "title": "SetupTopic",
+        "type": "object"
+      },
+      "SetupTopics": {
+        "properties": {
+          "topics": {
+            "items": {
+              "$ref": "#/components/schemas/SetupTopic"
+            },
+            "title": "Topics",
+            "type": "array"
+          }
+        },
+        "required": [
+          "topics"
+        ],
+        "title": "SetupTopics",
+        "type": "object"
+      },
+      "SetupTopicsIn": {
+        "additionalProperties": false,
+        "properties": {
+          "locale": {
+            "default": "en",
+            "enum": [
+              "de",
+              "en"
+            ],
+            "title": "Locale",
+            "type": "string"
+          },
+          "recipient": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Recipient",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recipient"
+        ],
+        "title": "SetupTopicsIn",
         "type": "object"
       },
       "SkillCreateIn": {
@@ -9695,6 +12475,37 @@
         "title": "SkillWorkflowStep",
         "type": "object"
       },
+      "SkippedUnsubscribeOut": {
+        "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          },
+          "reason": {
+            "enum": [
+              "no_usable_route",
+              "item_limit",
+              "sender_not_found",
+              "proposal_not_pending"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "SkippedUnsubscribeOut",
+        "type": "object"
+      },
       "SnapshotList": {
         "properties": {
           "id": {
@@ -10218,6 +13029,33 @@
         "title": "StatusEvent",
         "type": "object"
       },
+      "SubscribeIn": {
+        "additionalProperties": false,
+        "properties": {
+          "endpoint": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Endpoint",
+            "type": "string"
+          },
+          "keys": {
+            "$ref": "#/components/schemas/KeysIn"
+          },
+          "public_key": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Public Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "keys",
+          "public_key"
+        ],
+        "title": "SubscribeIn",
+        "type": "object"
+      },
       "SubscribeInput": {
         "additionalProperties": false,
         "properties": {
@@ -10707,6 +13545,28 @@
           "created"
         ],
         "title": "TaskCreated",
+        "type": "object"
+      },
+      "TaskNoteIn": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "description": "Note for the whole series; an empty string clears it.",
+            "maxLength": 10000,
+            "title": "Description",
+            "type": "string"
+          },
+          "expected_version": {
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_version",
+          "description"
+        ],
+        "title": "TaskNoteIn",
         "type": "object"
       },
       "TaskPatch": {
@@ -14222,7 +17082,7 @@
     },
     "/api/v1/chat/proposals/{proposal_id}/confirm": {
       "post": {
-        "description": "F\u00fchrt die ausgew\u00e4hlten Eintr\u00e4ge eines offenen Vorschlags nach Best\u00e4tigung aus.",
+        "description": "F\u00fchrt nach Best\u00e4tigung die ausgew\u00e4hlten Eintr\u00e4ge oder die aktuellen Treffer der gespeicherten Suche aus.",
         "operationId": "chat_proposal_confirm",
         "parameters": [
           {
@@ -14255,6 +17115,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "description": "Proposal is no longer pending, its context was revoked, or no selected deletion is supported"
           },
           "422": {
             "content": {
@@ -15059,7 +17922,7 @@
     },
     "/api/v1/mail/accounts/{account_id}": {
       "delete": {
-        "description": "Delete a mail account together with its credentials, synced messages and sync state.\n\n``account_id`` selects the account; the data cannot be restored. Answers 204 on success and\n404 for an unknown account.",
+        "description": "Delete a mail account together with its credentials, synced messages and sync state.\n\n``account_id`` selects the account; the data cannot be restored. Answers 204 on success and\n404 for an unknown account. All rows go in one transaction, so a failed delete changes\nnothing and can be repeated.",
         "operationId": "mail_account_delete",
         "parameters": [
           {
@@ -15090,7 +17953,7 @@
         "summary": "Delete an account and all its data"
       },
       "patch": {
-        "description": "Rename an existing account.",
+        "description": "Rename an account or change its historical mail import.",
         "operationId": "mail_account_update",
         "parameters": [
           {
@@ -15107,7 +17970,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/AccountUpdateIn"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AccountUpdateIn"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AccountBackfillUpdateIn"
+                  }
+                ],
+                "title": "Body"
               }
             }
           },
@@ -15180,6 +18051,50 @@
           }
         },
         "summary": "List the named provider folders of one account"
+      }
+    },
+    "/api/v1/mail/accounts/{account_id}/provider-labels": {
+      "get": {
+        "description": "Read the account's user labels live from Gmail, for the rule editor's label choice.\n\nAnswers 409 ``provider_action_unsupported`` when the account cannot write Gmail labels (only\nown-OAuth Gmail can), so the web shows no label list for it.",
+        "operationId": "mail_account_provider_labels_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/NamedProviderLabelOut"
+                  },
+                  "title": "Response Mail Account Provider Labels List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List the user labels of one Gmail account"
       }
     },
     "/api/v1/mail/accounts/{account_id}/retry-provider-actions": {
@@ -15325,7 +18240,7 @@
     },
     "/api/v1/mail/connectors/{name}/connect": {
       "post": {
-        "description": "Register a Studio connector such as ``gmail`` as a mail account and return it.\n\nThe connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the\naccount's e-mail address is derived from a one-message ``search_threads`` call when the\nconnector offers that tool and otherwise stays a placeholder. Answers 201, or 503 without an\naccount when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.",
+        "description": "Register a Studio connector such as ``gmail`` as a mail account and return it.\n\nThe connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the\naccount's e-mail address is derived from a one-message ``search_threads`` call when the\nconnector offers that tool and otherwise stays a placeholder. Registering an account again\nunder an address derived that way ends its sign-in episode when the credential its sync uses\nreads that mailbox too (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an\naccount when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.",
         "operationId": "mail_account_connect_connector",
         "parameters": [
           {
@@ -15724,7 +18639,7 @@
     },
     "/api/v1/mail/messages": {
       "get": {
-        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Named folder\nkeys are private per-account names, so that filter stays browser-only: agent callers keep\nthe built-in folders.",
+        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Sent mail\nand named folder filters are browser-only.",
         "operationId": "mail_messages_list",
         "parameters": [
           {
@@ -15798,6 +18713,7 @@
             "required": false,
             "schema": {
               "default": "",
+              "maxLength": 500,
               "title": "Q",
               "type": "string"
             }
@@ -15867,7 +18783,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "List the synced inbox"
+        "summary": "List indexed messages by folder"
       }
     },
     "/api/v1/mail/messages/actions": {
@@ -16009,6 +18925,57 @@
         "summary": "Apply an undoable message action"
       }
     },
+    "/api/v1/mail/messages/{message_id}/attachments/{index}": {
+      "get": {
+        "description": "Fetch one attachment from the provider, without storing it or changing the read status.\n\nBrowser-only. The bytes come from a stranger: the content type follows the leading bytes,\nnever the sender's declaration, and the response is never rendered on this origin.",
+        "operationId": "mail_message_attachment_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "title": "Message Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "index",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "title": "Index",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Download one attachment of a message"
+      }
+    },
     "/api/v1/mail/messages/{message_id}/html": {
       "get": {
         "operationId": "mail_message_html_get",
@@ -16146,6 +19113,97 @@
           }
         },
         "summary": "Read the original headers and source of one message"
+      }
+    },
+    "/api/v1/mail/messages/{message_id}/reply": {
+      "post": {
+        "description": "Browser only. A request ID identifies one confirmed send, including all its retries.",
+        "operationId": "mail_message_reply",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "message_id",
+            "required": true,
+            "schema": {
+              "title": "Message Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 100000,
+                    "minLength": 1,
+                    "title": "Body",
+                    "type": "string"
+                  },
+                  "files": {
+                    "items": {
+                      "format": "binary",
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "mode": {
+                    "enum": [
+                      "reply",
+                      "reply_all"
+                    ],
+                    "title": "Mode",
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "format": "uuid",
+                    "title": "Request Id",
+                    "type": "string"
+                  },
+                  "revision": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "title": "Revision",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "request_id",
+                  "revision",
+                  "mode",
+                  "body"
+                ],
+                "title": "ReplyRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplyResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Send an owner-written reply"
       }
     },
     "/api/v1/mail/rules": {
@@ -16551,6 +19609,377 @@
           }
         },
         "summary": "Mail Sync All"
+      }
+    },
+    "/api/v1/notifications": {
+      "get": {
+        "operationId": "notifications_list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 2147483646,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationPageOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List notifications, newest first, with the unread count"
+      }
+    },
+    "/api/v1/notifications/push": {
+      "get": {
+        "operationId": "push_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Whether Web Push is set up, and the key to subscribe with"
+      }
+    },
+    "/api/v1/notifications/push/check": {
+      "post": {
+        "operationId": "push_subscription_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Whether this browser is subscribed, and its lock screen choice"
+      }
+    },
+    "/api/v1/notifications/push/details": {
+      "post": {
+        "operationId": "push_details_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetailsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "This browser is not subscribed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Show or hide details on this device's lock screen"
+      }
+    },
+    "/api/v1/notifications/push/subscribe": {
+      "post": {
+        "operationId": "push_subscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscribeIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "description": "Web Push is not set up, or the browser subscribed with another key than the configured one"
+          },
+          "422": {
+            "description": "Invalid keys or a refused endpoint; the rejected payload is not echoed"
+          }
+        },
+        "summary": "Subscribe this browser to Web Push"
+      }
+    },
+    "/api/v1/notifications/push/test": {
+      "post": {
+        "operationId": "push_test",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "This browser is not subscribed"
+          },
+          "409": {
+            "description": "Web Push is not set up"
+          },
+          "410": {
+            "description": "The push service no longer knows this browser; its subscription was removed"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "502": {
+            "description": "The push service refused the message or cannot be reached"
+          }
+        },
+        "summary": "Send a test message to this browser"
+      }
+    },
+    "/api/v1/notifications/push/unsubscribe": {
+      "post": {
+        "operationId": "push_unsubscribe",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop Web Push for this browser"
+      }
+    },
+    "/api/v1/notifications/read-all": {
+      "post": {
+        "operationId": "notifications_read_all",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadAllOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Mark every unread notification read"
+      }
+    },
+    "/api/v1/notifications/settings": {
+      "get": {
+        "operationId": "notification_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "description": "Expected version is stale"
+          },
+          "422": {
+            "description": "Invalid fields; the rejected payload is not echoed"
+          }
+        },
+        "summary": "Which notifications are turned on"
+      },
+      "patch": {
+        "operationId": "notification_settings_update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotificationSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "description": "Expected version is stale"
+          },
+          "422": {
+            "description": "Invalid fields; the rejected payload is not echoed"
+          }
+        },
+        "summary": "Turn a kind of notification on or off"
+      }
+    },
+    "/api/v1/notifications/{notification_id}/read": {
+      "post": {
+        "operationId": "notification_read",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "notification_id",
+            "required": true,
+            "schema": {
+              "maxLength": 100,
+              "title": "Notification Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark one notification read"
       }
     },
     "/api/v1/preferences": {
@@ -17027,6 +20456,365 @@
         "summary": "Update Prompt"
       }
     },
+    "/api/v1/routines": {
+      "get": {
+        "operationId": "routines_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RoutineOut"
+                  },
+                  "title": "Response Routines List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "List the routines with their latest run"
+      },
+      "post": {
+        "operationId": "routine_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutineCreateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "An account is not granted to the chat"
+          },
+          "409": {
+            "description": "The maximum number of active routines is reached"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Create an active routine"
+      }
+    },
+    "/api/v1/routines/preview": {
+      "post": {
+        "operationId": "routine_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutinePreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutinePreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Invalid schedule; user content is not echoed"
+          }
+        },
+        "summary": "Preview the next planned times of a routine schedule"
+      }
+    },
+    "/api/v1/routines/{routine_id}": {
+      "delete": {
+        "operationId": "routine_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "routine_id",
+            "required": true,
+            "schema": {
+              "maxLength": 100,
+              "title": "Routine Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutineVersionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Routine not found"
+          },
+          "409": {
+            "description": "The routine changed meanwhile"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Delete a routine and its runs"
+      },
+      "patch": {
+        "operationId": "routine_update",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "routine_id",
+            "required": true,
+            "schema": {
+              "maxLength": 100,
+              "title": "Routine Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutineUpdateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "403": {
+            "description": "An account is not granted to the chat"
+          },
+          "404": {
+            "description": "Routine not found"
+          },
+          "409": {
+            "description": "The routine changed meanwhile"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Change a routine"
+      }
+    },
+    "/api/v1/routines/{routine_id}/pause": {
+      "post": {
+        "operationId": "routine_pause",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "routine_id",
+            "required": true,
+            "schema": {
+              "maxLength": 100,
+              "title": "Routine Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Routine not found"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Pause a routine; no version needed"
+      }
+    },
+    "/api/v1/routines/{routine_id}/resume": {
+      "post": {
+        "operationId": "routine_resume",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "routine_id",
+            "required": true,
+            "schema": {
+              "maxLength": 100,
+              "title": "Routine Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutineVersionIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Routine not found"
+          },
+          "409": {
+            "description": "The routine changed meanwhile, or the maximum of active routines is reached"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Resume a paused routine"
+      }
+    },
+    "/api/v1/routines/{routine_id}/run": {
+      "post": {
+        "operationId": "routine_run_now",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "routine_id",
+            "required": true,
+            "schema": {
+              "maxLength": 100,
+              "title": "Routine Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineRunOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Routine not found"
+          },
+          "409": {
+            "description": "The routine already has a queued or running run"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Queue one run of the routine now"
+      }
+    },
+    "/api/v1/routines/{routine_id}/runs": {
+      "get": {
+        "operationId": "routine_runs_list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "routine_id",
+            "required": true,
+            "schema": {
+              "maxLength": 100,
+              "title": "Routine Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RoutineRunOut"
+                  },
+                  "title": "Response Routine Runs List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Routine not found"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "List the runs of a routine, newest first"
+      }
+    },
     "/api/v1/settings": {
       "get": {
         "operationId": "settings_get",
@@ -17207,7 +20995,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AudioSettingsOut"
+                  "$ref": "#/components/schemas/AudioSwitchDisabled"
                 }
               }
             },
@@ -17639,10 +21427,280 @@
         "summary": "Update Mcp Settings"
       }
     },
+    "/api/v1/settings/mcp/clients": {
+      "get": {
+        "operationId": "mcp_clients_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/McpClientOut"
+                  },
+                  "title": "Response Mcp Clients List",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Clients"
+      }
+    },
+    "/api/v1/settings/mcp/consent": {
+      "get": {
+        "operationId": "mcp_consent_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpClientOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Consent"
+      }
+    },
+    "/api/v1/settings/mcp/revoke": {
+      "post": {
+        "operationId": "mcp_client_revoke",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeClient"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Mcp Client Revoke",
+                  "type": "boolean"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Client"
+      }
+    },
+    "/api/v1/settings/setup": {
+      "get": {
+        "description": "List chat-granted accounts and optionally analyse their indexed mail.",
+        "operationId": "mail_setup_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "analyse",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Analyse",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MailSetup"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup"
+      }
+    },
+    "/api/v1/settings/setup/preferences": {
+      "post": {
+        "description": "Analyse excerpts of indexed sent mail for the model recipient confirmed by the browser.",
+        "operationId": "mail_setup_preferences",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SentMailAnalysis"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SentMailPreferences"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup Preferences"
+      }
+    },
+    "/api/v1/settings/setup/skills-routines": {
+      "post": {
+        "description": "Propose custom skills and read-only routines from a bounded summary of indexed mail.",
+        "operationId": "mail_setup_skills_routines",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupSuggestionsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupSuggestions"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup Skills Routines"
+      }
+    },
+    "/api/v1/settings/setup/topics": {
+      "post": {
+        "description": "Suggest app folders and labels from metadata for the confirmed model recipient.",
+        "operationId": "mail_setup_topics",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupTopicsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupTopics"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mail Setup Topics"
+      }
+    },
     "/api/v1/settings/ui": {
       "get": {
-        "description": "The confirmed settings, initializing the canonical defaults on first read.",
+        "description": "The confirmed settings, optionally initializing the canonical defaults on first read.",
         "operationId": "settings_ui_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "initialize",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Initialize",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -18623,6 +22681,47 @@
           }
         },
         "summary": "Archive a task and cancel open future occurrences"
+      }
+    },
+    "/api/v1/tasks/{series_id}/note": {
+      "patch": {
+        "operationId": "tasks_note_update",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "series_id",
+            "required": true,
+            "schema": {
+              "title": "Series Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskNoteIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Task series not found"
+          },
+          "409": {
+            "description": "Task series version changed"
+          },
+          "422": {
+            "description": "Invalid fields; user content is not echoed"
+          }
+        },
+        "summary": "Change the note for a task series"
       }
     }
   }

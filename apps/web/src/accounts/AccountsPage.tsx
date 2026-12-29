@@ -11,6 +11,7 @@ import { useBreakpoint, useCoarsePointer } from '../shell/useBreakpoint'
 import { redirect } from './redirect'
 import { RemoveDialog } from './RemoveDialog'
 import { ConnectPanel } from './ConnectPanel'
+import { AccountBackfill } from './AccountBackfill'
 import { GmailCapabilitiesNotice } from './GmailCapabilitiesNotice'
 
 type PageNotice = { tone: 'success' | 'info' | 'danger'; text: string }
@@ -84,13 +85,14 @@ export function AccountsPage() {
       if (result.error || !result.data) throw result.error
       const updated = result.data
       client.setQueryData<AccountOut[]>(['accounts'], current => current?.map(item => item.id === account.id ? updated : item))
-      void client.invalidateQueries({ queryKey: ['summary'] })
+      // A notification names its account as it is called now.
+      void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['notifications'] })
       return undefined
     } catch (error) { return apiErrorMessage(error, texts, texts.accounts.actionError) }
   }
   const removed = (account: AccountOut) => {
     client.setQueryData<AccountOut[]>(['accounts'], current => current?.filter(item => item.id !== account.id))
-    void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['messages'] })
+    void client.invalidateQueries({ queryKey: ['summary'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['notifications'] })
     setRemoving(undefined); setNotice({ tone: 'success', text: texts.accounts.removed(account.display_name || account.email_address) }); setFocusAfterRemove(true)
   }
   const refreshButton = accounts.data?.length ? <Tooltip content={texts.accounts.refreshAllTip}><Button variant="ghost" icon="refresh-cw" className="le-btn--sm le-accounts-refresh" disabled={allPending} onClick={() => { void refreshAll() }}>{texts.accounts.refreshAll}</Button></Tooltip> : null
@@ -102,7 +104,15 @@ export function AccountsPage() {
       {accounts.data?.length === 0 && <p className="le-hint">{texts.accounts.empty}</p>}
       <div className="le-accounts-layout">
         {(accounts.isPending || Boolean(accounts.data?.length)) && <section className="le-accounts-list"><h2 className="heading" id="accounts-heading" ref={listHeading} tabIndex={-1}>{texts.accounts.connectedAccounts}</h2>
-          {accounts.isPending ? <><span className="le-sr" role="status">{texts.accounts.loading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div className="le-account le-account--placeholder" key={i}><span /><span /></div>)}</div></> : <ul aria-labelledby="accounts-heading">{accounts.data?.map(account => <li key={account.id}><AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} />{gmailConnector(account) && account.provider_actions_blocked && <GmailCapabilitiesNotice account={account} retry={pending.includes(account.id) ? undefined : () => { void retryProviderActions(account.id) }} />}</li>)}</ul>}
+          {accounts.isPending ? <><span className="le-sr" role="status">{texts.accounts.loading}</span><div aria-hidden="true">{Array.from({ length: 3 }, (_, i) => <div className="le-account le-account--placeholder" key={i}><span /><span /></div>)}</div></> : <ul aria-labelledby="accounts-heading">{accounts.data?.map(account => <li key={account.id}>
+            <div className="le-account-group">
+              <AccountCard account={account} coarse={coarse} syncPending={pending.includes(account.id)} onSync={() => { void sync(account.id) }} onReconnect={() => { void reconnect(account) }} onRename={() => {}} onSaveName={name => rename(account, name)} onRemove={() => setRemoving(account)} />
+              <AccountBackfill account={account} />
+            </div>
+            {gmailConnector(account) && account.provider_actions_blocked && <GmailCapabilitiesNotice account={account} retry={pending.includes(account.id) ? undefined : () => { void retryProviderActions(account.id) }} />}
+            {account.is_active && account.provider === 'google' && account.connection === 'oauth' && account.action_capabilities.delete === false &&
+              <Notice tone="info">{texts.accounts.gmailDeleteUnavailable}</Notice>}
+          </li>)}</ul>}
           {Boolean(accounts.data?.length) && <p className="small le-muted le-accounts-note">{texts.accounts.removeNote}</p>}
         </section>}
         <ConnectPanel headingRef={connectHeading} reconnect={imapReconnect} onConnected={account => { setNotice({ tone: 'success', text: texts.accounts.connected }); invalidate(); void sync(account.id) }} />

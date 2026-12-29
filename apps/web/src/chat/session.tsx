@@ -1,3 +1,4 @@
+import { googleTasksQuery } from '../tasks/googleTasksApi'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
@@ -6,7 +7,7 @@ import { ChatStreamError, SKILL_REFUSALS, streamChatTurn, streamVoiceChatTurn, t
 import { useI18n } from '../i18n/I18n'
 import { createTypewriter } from './typewriter'
 import { chatSettingsQuery, chatTaskSettingsQuery, conversationsQuery, historyQuery, skillsQuery, summaryQuery } from '../api/queries'
-import type { ActiveSkillSelection } from './skill-selection'
+import { isTurnOnlySkill, type ActiveSkillSelection } from './skill-selection'
 
 type ErrorCode = 'model_unavailable' | 'model_access' | 'model_server_access' | 'aborted' | 'internal' | 'context_revoked' | ChatRefusal
 /** Whether sending the same turn again could succeed. Refused model access lasts until it is fixed in the Mistral account. */
@@ -52,12 +53,12 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     setComposerTexts(previous => ({ ...previous, [id]: typeof text === 'function' ? text(previous[id] ?? '') : text }))
   const [selectedSkills, setSelectedSkills] = useState<Record<string, SelectedSkillEntry | null>>({})
   const setSelectedSkill = useCallback((id: string, skill: ActiveSkillSelection | null, persistence: SkillPersistence = 'turn') => {
-    setSelectedSkills(previous => ({ ...previous, [id]: skill ? { skill, persistence } : null }))
+    setSelectedSkills(previous => ({ ...previous, [id]: skill ? { skill, persistence: isTurnOnlySkill(skill) ? 'turn' : persistence } : null }))
   }, [])
   const setSkillPersistence = useCallback((id: string, persistence: SkillPersistence) => {
     setSelectedSkills(previous => {
       const current = previous[id]
-      if (!current || current.persistence === persistence) return previous
+      if (!current || current.persistence === persistence || isTurnOnlySkill(current.skill)) return previous
       return { ...previous, [id]: { ...current, persistence } }
     })
   }, [])
@@ -264,12 +265,16 @@ export function useTaskScope(id?: string, focus?: string | null) {
   const history = useQuery({ ...historyQuery(id ?? ''), enabled: !!id })
   const defaults = useQuery({ ...chatTaskSettingsQuery(), enabled: !id })
   const summary = useQuery({ ...summaryQuery(true), enabled: !id })
+  const google = useQuery({ ...googleTasksQuery(), enabled: !id && !!defaults.data?.google_tasks_enabled })
   const live = id && session.state.conversationId === id ? session.state.request : undefined
   if (id) return { scope: live ? requestTaskScope(live) : savedTaskScope(history.data), ready: live !== undefined || history.isSuccess }
+  // A connection known to be missing or broken turns Google Tasks off. When the status request fails the
+  // connection is unknown, not absent: keep the owner's setting and let the server pin what it can reach.
+  const unconnected = google.isSuccess && (!google.data?.binding_id || google.data.needs_reconnect)
   return {
-    scope: defaultTaskScope(defaults.data, focus, summary.data?.accounts),
+    scope: defaultTaskScope(defaults.data && { ...defaults.data, google_tasks_enabled: defaults.data.google_tasks_enabled && !unconnected }, focus, summary.data?.accounts),
     // An account default needs the chat's account list before it can count.
-    ready: !defaults.isPending && (defaults.data?.task_source !== 'account' || !summary.isPending),
+    ready: !defaults.isPending && (!defaults.data?.google_tasks_enabled || !google.isPending) && (defaults.data?.task_source !== 'account' || !summary.isPending),
   }
 }
 

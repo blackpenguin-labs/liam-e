@@ -250,6 +250,12 @@ test('the bubble is fixed, ignores the pointer and sits above the scrim of dialo
   expect(tooltip).toContain('pointer-events: none')
   expect(tooltip).toContain('max-width: 240px')
   expect(css).not.toMatch(/\.le-tooltip--/u)
-  const zIndex = (body: string) => Number(/z-index: (\d+)/u.exec(body)?.[1])
+  // A level is a literal or a `--le-z-*` variable from ds.css; either way it resolves to a number.
+  const tokens = readFileSync(new URL('../styles/ds.css', import.meta.url), 'utf8')
+  const zIndex = (body: string) => {
+    const value = /z-index: ([^;]+)/u.exec(body)?.[1]?.trim() ?? ''
+    const name = /^var\((--le-z-[\w-]+)\)$/u.exec(value)?.[1]
+    return Number(name ? new RegExp(`${name}: (\\d+);`, 'u').exec(tokens)?.[1] : value)
+  }
   expect(zIndex(tooltip)).toBeGreaterThan(zIndex(rule('.le-scrim')))
 })

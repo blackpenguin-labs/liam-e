@@ -58,10 +58,19 @@ async def readable_ids(session, ids=None) -> list[str]:
     return [source.id for source, state in await catalog(session, ids) if chat_access(source, state) in READABLE]
 
 
-async def configured_names() -> set[str]:
-    """Display names for recognizing owner-supplied calendar options, including paused sources."""
+async def configured_names(ids=None) -> set[str]:
+    """Display names for recognizing owner-supplied calendar options, including paused sources.
+
+    ``ids`` limits the names to those calendars: the stored selection of a routine, whose turn must
+    read its prompt the same whether or not a calendar outside that selection exists (#304).
+    """
+    if ids is not None and not ids:
+        return set()
+    stmt = select(CalendarSource.name).distinct()
+    if ids is not None:
+        stmt = stmt.where(CalendarSource.id.in_(ids))
     async with get_session_maker()() as session:
-        names = await session.scalars(select(CalendarSource.name).distinct())
+        names = await session.scalars(stmt)
         return {name.strip().casefold() for name in names if name.strip()}
 
 

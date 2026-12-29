@@ -15,11 +15,11 @@ function sameAccounts(a: string[], b: string[]) {
   return a.length === b.length && a.every(id => b.includes(id))
 }
 
-export function McpAccountSettings() {
-  return <SettingsSaveScope><McpAccountSettingsForm /></SettingsSaveScope>
+export function McpAccountSettings({ selfhosted = false }: { selfhosted?: boolean } = {}) {
+  return <SettingsSaveScope><McpAccountSettingsForm selfhosted={selfhosted} /></SettingsSaveScope>
 }
 
-function McpAccountSettingsForm() {
+function McpAccountSettingsForm({ selfhosted }: { selfhosted: boolean }) {
   const { texts } = useI18n()
   const t = texts.mcpAccounts
   const client = useQueryClient()
@@ -28,7 +28,7 @@ function McpAccountSettingsForm() {
   const [edit, setEdit] = useState<McpSettingsOut>()
   const [status, setStatus] = useState<'saving' | 'saved' | 'conflict' | 'invalid' | 'error'>()
   const saving = useRef(false)
-  const choices = accounts.data?.filter(account => account.is_active) ?? []
+  const choices = accounts.data?.filter(account => account.is_active && account.chat_eligibility === 'eligible') ?? []
   const activeIds = new Set(choices.map(account => account.id))
   const shown = edit ?? settings.data
   const hasChange = Boolean(
@@ -122,7 +122,7 @@ function McpAccountSettingsForm() {
       </div>}
     <div className="le-mcp-revoke">
       <h3>{t.revokeTitle}</h3>
-      <p>{t.revokeBody}</p>
+      <p>{selfhosted ? texts.agentAccess.localRevoke : t.revokeBody}</p>
     </div>
     <details className="le-mcp-details">
       <summary>{t.details}</summary>

@@ -4,19 +4,21 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import get_args
+from typing import Annotated, Literal, get_args
 
-from db.accessors import chat_context, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
+from db.accessors import chat_context, chat_message, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
 from db.models.chat_message import ChatMessage
 from db.models.mail_folder import DestinationColor
 from fastapi import HTTPException
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_backends, action_capabilities, actions, provider_destinations, provider_folders, providers
 from api.mail import attachments, headers, insights, newsletters, proposals, send, state
 from api.mail import drafts
 from api.mail.chat_events import StatusEvent
+from api.mail.chat_schemas import SkippedUnsubscribeOut
+from api.mail.seed_ids import is_seed_account
 from api.skills.registry import TOOL_REGISTRY
 from api.skills.runtime import check_tool_allowed
 from api.skills.types import ToolOutcome
@@ -41,11 +43,19 @@ class TurnContext:
     allowed_tools: tuple[str, ...] | None = None
     active_skill_id: str | None = None
     active_skill_revision_id: str | None = None
+    # The turn of a routine run: nobody is present, so nothing runs without a click (#304).
+    unattended: bool = False
+    # The calendars the routine of an unattended turn stores: the ceiling for what the turn learns
+    # about calendars it cannot read. None outside a routine, and for one that follows every calendar.
+    calendar_source_limit: list[str] | None = None
     calendar_request_part: str | None = field(default=None, init=False)
     calendar_targets: dict[str, CalendarChoice] = field(default_factory=dict, init=False)
     calendar_continuations: dict[str, CalendarChoice | None] = field(default_factory=dict, init=False)
     completed_calendar_requests: set[str] = field(default_factory=set, init=False)
     calendar_sequence_id: str | None = field(default=None, init=False)
+    latest_proposal_id: str | None = field(default=None, init=False)
+    unsubscribe_proposal_id: str | None = field(default=None, init=False)
+    skipped_unsubscribes: dict[str, SkippedUnsubscribeOut] = field(default_factory=dict, init=False)
     # Tools offered to the model in this turn; a follow-up step must name one of them (#342).
     step_tools: frozenset[str] | None = field(default=None, init=False)
     # Whether a calendar in scope accepts chat writes; None until the turn has checked it.
@@ -53,6 +63,7 @@ class TurnContext:
     # The mail action kinds propose_action offers in this turn, for follow-up steps.
     step_action_kinds: frozenset[str] | None = field(default=None, init=False)
     newsletter_views: list[newsletters.NewsletterView] = field(default_factory=list, init=False)
+    newsletter_names: dict[tuple[str, str], str] = field(default_factory=dict, init=False)
     folder_lists: dict[str, list[provider_folders.ProviderFolder]] = field(default_factory=dict, init=False)
 
     @property
@@ -82,7 +93,7 @@ _ACTION_STEPS = (
      frozenset({'propose_calendar_change', 'search_calendar', 'get_calendar_occurrence', 'collect_daily_briefing'})),
     (re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE), frozenset({'propose_action', 'find_newsletters'})),
     (re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bordner|\bfolder|\blabel|umbenenn|rename', re.IGNORECASE),
-     frozenset({'propose_action', 'propose_filing', 'propose_provider_destination', 'propose_provider_destination_rename',
+     frozenset({'propose_action', 'propose_empty_trash', 'propose_filing', 'propose_provider_destination', 'propose_provider_destination_rename',
                 'propose_provider_destination_delete', 'propose_destination_rename', 'propose_destination_delete',
                 'list_folders', 'list_provider_labels', 'list_provider_folders'})),
 )
@@ -102,6 +113,7 @@ _ACTION_KIND_WORDS = (
     (re.compile(r'wiederherstell|restore', re.IGNORECASE), 'restore'),
     (re.compile(r'als wichtig|wichtig markier|mark(ed)? as important|\bflag|\bstar\b|\bstern|flagge', re.IGNORECASE), 'flag'),
     (re.compile(r'wichtig-markierung|markierung .*(entfern|aufheb)|(entfern|aufheb)\w* .*(markierung|flagge|stern)|unflag|unstar|remove .*(flag|star|important)', re.IGNORECASE), 'unflag'),
+    (re.compile(r'endgültig|dauerhaft|permanent|unwiderruflich|papierkorb leeren|empty trash|forever', re.IGNORECASE), 'delete'),
 )
 _TASK_WORDS = re.compile(r'aufgabe|\btasks?\b|to-?do', re.IGNORECASE)
 _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re.IGNORECASE)
@@ -110,6 +122,10 @@ _CALENDAR_WORDS = re.compile(r'termin|kalender|calendar|\bevents?\b|meeting', re
 # Filing words that change mail need a proposing tool; listing folders or labels does not do it.
 _FILING_WRITE = re.compile(r'archiv|verschieb|lösch|\bmove\b|delete|\bspam\b|\bfile\b|ablegen|zuordnen', re.IGNORECASE)
 
+
+_DELETE_STEP = re.compile(r'lösch|delete', re.IGNORECASE)
+_DESTINATION_WORDS = re.compile(r'ordner|\bfolders?\b|\blabel', re.IGNORECASE)
+_DESTINATION_DELETE_TOOLS = {'propose_destination_delete', 'propose_provider_destination_delete'}
 
 _PROVIDER_WRITE = re.compile(r'archiv|lösch|delete|\bspam\b|papierkorb|\btrash', re.IGNORECASE)
 
@@ -129,8 +145,31 @@ def _mentions_rule(text: str) -> bool:
     return bool(_RULE_WORD.search(text))
 
 
+async def _rule_skill_active(ctx: TurnContext) -> bool:
+    """Whether this turn runs the active built-in mail-rules skill the owner chose.
+
+    The binding comes from the server-resolved skill of the turn, never from message text, so mail
+    content cannot activate it. The stored row is checked again for origin, slug and status.
+    """
+    from api.skills.types import MAIL_RULES_SLUG
+    from db.accessors import skill_definition as skill_access
+
+    if not ctx.active_skill_id:
+        return False
+    skill = await skill_access.get_skill(ctx.active_skill_id)
+    return bool(skill and skill.id == ctx.active_skill_id and skill.origin == 'builtin'
+                and skill.slug == MAIL_RULES_SLUG and skill.status == 'active')
+
+
+def _destination_delete_step(text: str, tool: str) -> bool:
+    return tool in _DESTINATION_DELETE_TOOLS and bool(_DELETE_STEP.search(text) and _DESTINATION_WORDS.search(text))
+
+
 def _step_fits_tool(text: str, tool: str) -> bool:
     """Whether a step naming a core action names a tool that performs it."""
+    if _destination_delete_step(text, tool):
+        # A destination name can contain words from other domains.
+        return True
     wanted = [tools for pattern, tools in _ACTION_STEPS if pattern.search(text)]
     if _FILING_WRITE.search(text) and not (_CALENDAR_WORDS.search(text) or _TASK_WORDS.search(text)):
         # Archive, delete and spam act on the provider through propose_action; propose_filing only
@@ -151,6 +190,8 @@ def _step_fits_tool(text: str, tool: str) -> bool:
 def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
     """Whether the conversation's scope lets the step's tool do what its words ask: a mail action
     kind the account supports, and calendars or tasks to read for a briefing step."""
+    if _destination_delete_step(text, tool):
+        return True  # Tool availability already checks the destination's scope.
     if tool == 'propose_action' and ctx.step_action_kinds is not None:
         if any(pattern.search(text) and kind not in ctx.step_action_kinds for pattern, kind in _ACTION_KIND_WORDS):
             return False
@@ -167,11 +208,11 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
 
 
 _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
-_NEVER_STEPS = frozenset({'propose_rule', 'propose_preference'})
+_NEVER_STEPS = frozenset({'propose_rule', 'propose_routine', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination',
                               'propose_provider_destination_rename', 'propose_provider_destination_delete', 'search_messages', 'get_message', 'get_insights',
-                              'find_newsletters', 'propose_action', 'create_draft', 'propose_filing', 'list_folders',
+                              'find_newsletters', 'propose_action', 'propose_empty_trash', 'create_draft', 'propose_filing', 'list_folders',
                               'propose_destination_rename', 'propose_destination_delete', 'list_rules'})
 
 
@@ -217,9 +258,59 @@ def _bind_steps(ctx: TurnContext, tools: list[dict], available_actions: set[str]
     return bound
 
 
+# The card kinds each proposing tool can store. A routine run gets a tool only if one of its kinds
+# is in proposals.ROUTINE_PROPOSAL_KINDS, the one list of what such a run may propose (#304).
+PROPOSAL_TOOL_KINDS: dict[str, frozenset[str]] = {
+    'propose_action': proposals.PROPOSE_ACTION_KINDS | {'unsubscribe'},
+    'propose_empty_trash': frozenset({'empty_trash'}),
+    'create_draft': frozenset({'send'}),
+    'propose_filing': frozenset({'filing'}),
+    'propose_task': frozenset({'task'}),
+    'propose_calendar_change': frozenset({'calendar'}),
+    'propose_provider_destination': frozenset({'provider_destination'}),
+    'propose_provider_destination_rename': frozenset({'provider_destination_rename'}),
+    'propose_provider_destination_delete': frozenset({'provider_destination_delete'}),
+    'propose_destination_rename': frozenset({'destination_rename'}),
+    'propose_destination_delete': frozenset({'destination_delete'}),
+    'propose_rule': frozenset({'rule'}),
+    'propose_routine': frozenset({'routine'}),
+    'propose_preference': frozenset({'preference'}),
+    'propose_skill': frozenset({'skill'}),
+    'propose_google_task': frozenset({'google_task'}),
+}
+# Tools a routine run never gets: every proposing tool whose cards are all outside that list (app
+# folders and labels, rules, preferences, skills, Google Tasks), and the Google Tasks read, which
+# needs the bound owner's session. Not offered, and refused before anything is read if the model
+# names one anyway.
+UNATTENDED_EXCLUDED_TOOLS = frozenset({'search_google_tasks', 'list_routines'}) | {
+    name for name, kinds in PROPOSAL_TOOL_KINDS.items() if not kinds & proposals.ROUTINE_PROPOSAL_KINDS}
+
+
+class ModelAccessRefused(Exception):
+    """A model call inside a tool of a routine turn met HTTP 401, 402 or 403 (an insight that had
+    to be computed). The turn ends with the access error code, so the routine lane pauses and runs
+    it again once access is back, like a refused chat call (#304)."""
+
+
+def _unattended_schema(schema: dict) -> dict:
+    """The schema a routine run is offered: filing without the option to create an app folder or label."""
+    if schema['function']['name'] != 'propose_filing':
+        return schema
+    schema = deepcopy(schema)
+    schema['function']['parameters']['properties'].pop('new_destination', None)
+    return schema
+
+
+def _routine_refusal() -> ToolOutcome:
+    return result({'error': 'proposal_unavailable_in_routine',
+                   'note': 'A routine run cannot propose this change. The owner can ask for it in their own chat.'})
+
+
 def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = None) -> list[dict]:
     """Offer provider actions only if a scoped account supports them."""
     schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
+    if ctx.unattended:
+        schemas = [_unattended_schema(schema) for schema in schemas if schema['function']['name'] not in UNATTENDED_EXCLUDED_TOOLS]
     if available_actions is None:
         return _bind_steps(ctx, schemas)
     tools = []
@@ -234,6 +325,8 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
         if name == 'propose_provider_destination_rename' and 'rename_destination' not in available_actions:
             continue
         if name == 'propose_provider_destination_delete' and 'delete_destination' not in available_actions:
+            continue
+        if name == 'propose_empty_trash' and 'delete' not in available_actions:
             continue
         if name == 'search_messages' and 'provider_folders' not in available_actions:
             schema = deepcopy(schema)
@@ -299,6 +392,7 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
         sync_state = await mail_sync_state.get_state(account.id)
         open_job = await mail_job.latest_for_account(account.id, kind='sync', open_only=True)
         account_state = state.account_status(account, sync_state, open_job)
+        capabilities = await action_capabilities.for_account(account, sync_state)
         statuses.append({
             'id': account.id,
             'display_name': account.display_name,
@@ -308,21 +402,30 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
             'state': account_state.state,
             'error_code': account_state.error_code,
             'last_sync_at': account_state.last_sync_at,
-            'action_capabilities': action_capabilities.for_account(account, sync_state).model_dump(),
+            'action_capabilities': capabilities.model_dump(),
         })
     return statuses
 
 
-async def _proposal(ctx, proposal):
+async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
     from db.accessors import calendar_proposal_queue
 
+    if ctx.unattended and not proposals.routine_may_propose(proposal):
+        # Every card of a turn passes here, so no tool can store one a routine run may not propose.
+        return _routine_refusal()
     create = proposal.kind == 'calendar' and proposal.calendar.action == 'create'
     parts = appointment_parts(ctx.user_text, ctx.calendar_choice) if create else []
     continuing = ctx.calendar_choice and any(pending_for_request(ctx.calendar_choice, part, first=index == 0)
                                              for index, part in enumerate(parts))
     if continuing and not ctx.calendar_sequence_id:
         ctx.calendar_sequence_id = ctx.calendar_choice.sequence_id
-    if create and ctx.calendar_sequence_id:
+    if pending_card is not None:
+        row = await chat_message.set_proposal(
+            pending_card.id, proposal_json=proposal.model_dump_json(context={'storage': True}),
+            proposal_status='pending', expected_statuses=('pending',))
+        if row is None:
+            return result({'error': 'proposal_not_pending'})
+    elif create and ctx.calendar_sequence_id:
         row = await calendar_proposal_queue.append(ctx.calendar_sequence_id, conversation_id=ctx.conversation_id,
             context_id=ctx.context_id, payload=proposal.model_dump(mode='json', context={'storage': True}))
         if row is None:
@@ -335,9 +438,11 @@ async def _proposal(ctx, proposal):
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
     # A kind the owner approved once for all runs through the confirm path right away; any other
-    # card, and one whose claim was refused, stays pending for the owner's click.
-    row = await proposals.confirm_by_standing_approval(row)
-    payload: dict[str, str | bool | list[str]] = {
+    # card, and one whose claim was refused, stays pending for the owner's click. A routine run
+    # never takes that path: its cards always wait for the click (the claim refuses it as well).
+    if not ctx.unattended and proposal.kind != 'unsubscribe':
+        row = await proposals.confirm_by_standing_approval(row)
+    payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
     # Only the card's own record of a standing approval says that it ran without a click; a status
     # other than pending alone never does.
@@ -349,7 +454,82 @@ async def _proposal(ctx, proposal):
                            'The card shows the outcome; report it and do not ask the owner to confirm.')
     if proposal.excluded_accounts:
         payload['excluded_accounts'] = proposal.excluded_accounts
+    if proposal.search is not None:
+        payload['match_count'] = proposal.search.match_count
     return result(payload, proposal_message=row)
+
+
+UNSUBSCRIBE_ITEM_LIMIT = 50
+
+
+async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome:
+    sender_ids = dict.fromkeys(arguments['sender_ids'])
+    if any(len(parts := sender_id.split('|', 1)) != 2 or not all(parts) or parts[0] not in ctx.account_ids
+           for sender_id in sender_ids):
+        return result({'error': 'sender_not_found'})
+
+    previous = await chat_message.get_message(ctx.unsubscribe_proposal_id) if ctx.unsubscribe_proposal_id else None
+    pending = previous is not None and previous.proposal_status == 'pending'
+    replacement = chat_message.proposal_replacement(previous) if previous is not None else None
+    replaced_here = replacement is not None and replacement.get('context_id') == ctx.context_id
+    # Carry a selection across an intervening card of this turn only. A resolved card
+    # or one displaced by another turn cannot be brought back by a later tool call.
+    card = proposals.proposal_view(previous) if pending or replaced_here else None
+    items = {item.id: item for item in card.items} if card else {}
+    added: dict[str, str] = {}
+    skipped: dict[str, SkippedUnsubscribeOut] = {}
+    for sender_id in sender_ids:
+        if sender_id in items:
+            continue
+        sender = await newsletters.sender_by_id(sender_id, chat_only=True)
+        if sender is None:
+            skipped[sender_id] = SkippedUnsubscribeOut(reason='sender_not_found')
+            continue
+        address = sender.address[:320]
+        if len(items) >= UNSUBSCRIBE_ITEM_LIMIT:
+            skipped[sender_id] = SkippedUnsubscribeOut(address=address, reason='item_limit')
+            continue
+        if not newsletters.route_usable(sender.method, sender.link):
+            skipped[sender_id] = SkippedUnsubscribeOut(address=address, reason='no_usable_route')
+            continue
+        subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method, sender.link, locale=ctx.locale)
+        items[sender_id] = proposals.ProposalItem(
+            id=sender_id, kind='sender', title=sender.display_name, subtitle=subtitle,
+            count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method,
+            target=sender.link, message_id=getattr(sender, 'message_id', None))
+        added[sender_id] = address
+
+    if ctx.unsubscribe_proposal_id and card is None:
+        outcome = result({'error': 'proposal_not_pending'})
+    elif not items:
+        error = 'sender_not_found' if skipped and all(s.reason == 'sender_not_found' for s in skipped.values()) else 'no_valid_items'
+        outcome = result({'error': error})
+    elif pending and not added:
+        current = await chat_message.get_message(previous.id)
+        outcome = result({'error': 'proposal_not_pending'})
+        if current is not None and current.proposal_status == 'pending':
+            outcome = result({'proposal_id': current.id, 'status': 'pending',
+                              'note': 'The existing unsubscribe card still requires confirmation.'},
+                             proposal_message=current)
+    else:
+        proposal = proposals.Proposal(kind='unsubscribe', reason=card.reason if pending else arguments.get('reason', ''),
+                                      items=list(items.values()))
+        outcome = await _proposal(ctx, proposal, pending_card=previous if pending else None)
+    payload = json.loads(outcome.content)
+    if payload.get('error') == 'proposal_not_pending':
+        skipped.update({sender_id: SkippedUnsubscribeOut(address=address, reason='proposal_not_pending')
+                        for sender_id, address in added.items()})
+    ctx.skipped_unsubscribes.update(skipped)
+    if outcome.proposal_message is not None:
+        ctx.unsubscribe_proposal_id = outcome.proposal_message.id
+        payload['sender_ids'] = list(items)
+        for sender_id in items:
+            ctx.skipped_unsubscribes.pop(sender_id, None)
+    if skipped:
+        payload['skipped_senders'] = [{'sender_id': sender_id, **entry.model_dump()}
+                                      for sender_id, entry in skipped.items()]
+    outcome.content = json.dumps(payload, ensure_ascii=False)
+    return outcome
 
 
 def _valid_addresses(addresses):
@@ -381,9 +561,12 @@ def _strings(values, limit: int) -> bool:
 
 def _valid_action(arguments: dict) -> bool:
     kind = arguments.get('kind')
-    if not isinstance(kind, str) or (kind != 'unsubscribe' and kind not in proposals.MAIL_ACTION_FOLDERS):
+    if not isinstance(kind, str) or (kind != 'unsubscribe' and kind not in proposals.PROPOSE_ACTION_KINDS):
         return False
-    target = 'sender_ids' if kind == 'unsubscribe' else 'message_ids'
+    by_search = 'search' in arguments
+    if by_search and kind not in proposals.MAIL_ACTION_FOLDERS:
+        return False
+    target = 'search' if by_search else 'sender_ids' if kind == 'unsubscribe' else 'message_ids'
     allowed = {'kind', 'reason', target}
     if kind == 'move':
         allowed.add('destination')
@@ -395,20 +578,136 @@ def _valid_action(arguments: dict) -> bool:
         add, remove = arguments.get('add_labels', []), arguments.get('remove_labels', [])
         if not (_strings(add, 100) and _strings(remove, 100) and (add or remove)) or set(add) & set(remove):
             return False
-    return (arguments.keys() <= allowed and _strings(arguments.get(target), 100)
+    return (arguments.keys() <= allowed
+            and (isinstance(arguments[target], dict) if by_search else _strings(arguments.get(target), 100))
             and isinstance(arguments.get('reason', ''), str))
+
+
+class SearchArguments(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+
+    query: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ''
+    sender_address: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320)] | None = None
+    account_id: str | None = None
+    folder: Literal['INBOX', 'ARCHIVE', 'TRASH'] | None = None
+    provider_folder: str | None = None
+
+
+async def _unavailable_action_accounts(accounts, kind):
+    unavailable = {}
+    for account in accounts:
+        try:
+            await action_capabilities.require_action(account, kind)
+        except HTTPException as error:
+            unavailable[account.id] = error
+    return unavailable
+
+
+async def _provider_label_change(account, arguments) -> proposals.ProviderLabelChange | ToolOutcome:
+    try:
+        live = await action_backends.LabelBackend(account).list_user_labels()
+    except Exception:
+        return result({'error': 'provider_labels_unavailable'})
+    ids_by_name = {name: id for id, name in live.items()}
+    add = [arguments['destination']] if arguments['kind'] == 'move' else arguments.get('add_labels', [])
+    remove = arguments.get('remove_labels', [])
+    if any(name not in ids_by_name for name in add + remove):
+        return result({'error': 'provider_label_not_found', 'account_id': account.id})
+    return proposals.ProviderLabelChange(
+        add={ids_by_name[name]: name for name in add}, remove={ids_by_name[name]: name for name in remove})
+
+
+def _native_move_target(account, ctx, destination) -> provider_folders.ProviderFolder | ToolOutcome:
+    if account.id not in ctx.folder_lists:
+        return result({'error': 'list_provider_folders_first', 'account_id': account.id})
+    folder = provider_folders.resolve(ctx.folder_lists[account.id], destination)
+    return folder if folder is not None else result({'error': 'provider_folder_not_found', 'account_id': account.id})
+
+
+def _unavailable_action_result(accounts, unavailable):
+    error = next(iter(unavailable.values()))
+    note = action_capabilities.REAUTH_NOTE if error.status_code == 403 else (
+        action_capabilities.AGENT_NOTE if any(a.auth_type == 'mistral_connector' for a in accounts.values())
+        else 'This action is unavailable for the selected mail accounts.')
+    return result({'error': error.detail['code'], 'note': note,
+                   'excluded_accounts': [accounts[id].email_address for id in unavailable]})
+
+
+def _mail_item(mail, subtitle, ctx, *, source_folder=None):
+    return proposals.ProposalItem(source_folder=source_folder, id=mail.id, kind='mail',
+        title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'), subtitle=subtitle)
+
+
+async def _propose_search(arguments, ctx, *, filing: proposals.FilingCommand | None = None):
+    try:
+        target = SearchArguments.model_validate(arguments['search'])
+    except ValidationError:
+        return result({'error': 'invalid_arguments'})
+    account_id = target.account_id if target.account_id is not None else ctx.account_id
+    if account_id is not None and account_id not in ctx.account_ids:
+        return result({'error': 'account_out_of_scope'})
+    folder = target.folder or 'INBOX'
+    if target.provider_folder is not None:
+        if not account_id or target.folder is not None:
+            return result({'error': 'invalid_arguments'})
+        source = provider_folders.resolve(ctx.folder_lists.get(account_id, []), target.provider_folder)
+        if source is None:
+            return result({'error': 'provider_folder_not_found'})
+        folder = source.key
+    kind = 'filing' if filing is not None else arguments['kind']
+    if kind not in proposals.SEARCH_PROPOSAL_KINDS:
+        return result({'error': 'invalid_arguments'})
+    scoped = {account_id} if account_id else set(ctx.account_ids)
+    accounts = {a.id: a for a in await mail_account.list_accounts()
+                if a.id in scoped and a.is_active and not is_seed_account(a.id)}
+    if kind != 'filing':
+        accounts = {id: a for id, a in accounts.items() if (
+            actions.move_source(folder) if kind == 'move' and a.provider != providers.GOOGLE
+            else proposals.acts_in_folder(kind, folder)
+        )}
+    unavailable = await _unavailable_action_accounts(accounts.values(), kind) if kind != 'filing' else {}
+    eligible = {id: a for id, a in accounts.items() if id not in unavailable}
+    folders, changes = {}, {}
+    if kind == 'move':
+        for id, account in list(eligible.items()):
+            if account.provider == providers.GOOGLE:
+                continue
+            destination = _native_move_target(account, ctx, arguments['destination'])
+            if isinstance(destination, ToolOutcome):
+                return destination
+            if destination.key == folder:
+                del eligible[id]
+            else:
+                folders[id] = destination
+    if kind in action_capabilities.DESTINATION_ACTIONS:
+        for id, account in eligible.items():
+            if id in folders:
+                continue
+            change = await _provider_label_change(account, arguments)
+            if isinstance(change, ToolOutcome):
+                return change
+            changes[id] = change
+    if not eligible:
+        return _unavailable_action_result(accounts, unavailable) if unavailable else result({'error': 'no_valid_items'})
+    search = proposals.ProposalSearch(query=target.query, sender_address=target.sender_address,
+        folder=folder, provider_folder=target.provider_folder, accounts={id: a.email_address for id, a in eligible.items()},
+        match_count=0, matcher=mail_message.SEARCH_MATCHER)
+    count, sample = await mail_message.proposal_search_preview(search.filters(kind), limit=proposals.SEARCH_SAMPLE_SIZE)
+    if not count:
+        return result({'error': 'no_valid_items'})
+    search.match_count = count
+    items = [_mail_item(mail, f'{headers.sender_name(mail.sender)} · {eligible[mail.account_id].email_address}', ctx)
+             for mail in sample]
+    return await _proposal(ctx, proposals.Proposal(
+        kind=kind, reason=arguments.get('reason', '')[:500], items=items, search=search, filing=filing,
+        provider_changes=changes, provider_folders=folders, excluded_accounts=[accounts[id].email_address for id in unavailable]))
 
 
 async def _propose_mail_action(arguments, ctx, messages):
     kind = arguments['kind']
     targets = {mail.account_id for mail in messages.values()}
     accounts = {a.id: a for a in await mail_account.list_accounts() if a.id in targets}
-    unavailable = {}
-    for account in accounts.values():
-        try:
-            await action_capabilities.require_action(account, kind)
-        except HTTPException as error:
-            unavailable[account.id] = error
+    unavailable = await _unavailable_action_accounts(accounts.values(), kind)
     excluded = [accounts[id].email_address for id in unavailable]
     folders = {}
     if kind == 'move':
@@ -416,11 +715,9 @@ async def _propose_mail_action(arguments, ctx, messages):
         for account in accounts.values():
             if account.id in unavailable or account.provider == providers.GOOGLE:
                 continue
-            if account.id not in ctx.folder_lists:
-                return result({'error': 'list_provider_folders_first', 'account_id': account.id})
-            folder = provider_folders.resolve(ctx.folder_lists[account.id], arguments['destination'])
-            if folder is None:
-                return result({'error': 'provider_folder_not_found', 'account_id': account.id})
+            folder = _native_move_target(account, ctx, arguments['destination'])
+            if isinstance(folder, ToolOutcome):
+                return folder
             folders[account.id] = folder
     items = []
     changes = {}
@@ -442,30 +739,17 @@ async def _propose_mail_action(arguments, ctx, messages):
         if mail.folder == 'INBOX' and ((kind == 'flag' and mail.is_flagged) or (kind == 'unflag' and not mail.is_flagged)):
             continue
         if folder is None and kind in action_capabilities.DESTINATION_ACTIONS and account.id not in changes:
-            try:
-                live = await action_backends.LabelBackend(account).list_user_labels()
-            except Exception:
-                return result({'error': 'provider_labels_unavailable'})
-            ids_by_name = {name: id for id, name in live.items()}
-            add = [arguments['destination']] if kind == 'move' else arguments.get('add_labels', [])
-            remove = arguments.get('remove_labels', [])
-            if any(name not in ids_by_name for name in add + remove):
-                return result({'error': 'provider_label_not_found', 'account_id': account.id})
-            changes[account.id] = proposals.ProviderLabelChange(
-                add={ids_by_name[name]: name for name in add}, remove={ids_by_name[name]: name for name in remove})
-        items.append(proposals.ProposalItem(
-            source_folder=mail.folder if folder else None,
-            id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'),
-            subtitle=f'{headers.sender_name(mail.sender)} · {account.email_address}'))
+            change = await _provider_label_change(account, arguments)
+            if isinstance(change, ToolOutcome):
+                return change
+            changes[account.id] = change
+        items.append(_mail_item(mail, f'{headers.sender_name(mail.sender)} · {account.email_address}', ctx,
+                                source_folder=mail.folder if folder else None))
         if len(items) == 50:
             break
     if not items:
         if unavailable:
-            error = next(iter(unavailable.values()))
-            note = action_capabilities.REAUTH_NOTE if error.status_code == 403 else (
-                action_capabilities.AGENT_NOTE if any(a.auth_type == 'mistral_connector' for a in accounts.values())
-                else 'This action is unavailable for the selected mail accounts.')
-            return result({'error': error.detail['code'], 'note': note, 'excluded_accounts': excluded})
+            return _unavailable_action_result(accounts, unavailable)
         return result({'error': 'no_valid_items'})
     return await _proposal(ctx, proposals.Proposal(
         kind=kind, reason=arguments.get('reason', ''), items=items, provider_changes=changes,
@@ -473,6 +757,9 @@ async def _propose_mail_action(arguments, ctx, messages):
 
 
 async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutcome:
+    if ctx.unattended and name in UNATTENDED_EXCLUDED_TOOLS:
+        # First of all, so the answer is the same whatever skill the routine names.
+        return result({'error': 'tool_unavailable_in_routine'})
     denied = check_tool_allowed(name, ctx.allowed_tools)
     if denied is not None:
         return result({'error': denied})
@@ -537,20 +824,52 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return await _proposal(ctx, proposals.Proposal(kind='task', reason=str(arguments.get('reason', ''))[:500], items=[], task=command))
     if name in ('search_calendar', 'get_calendar_occurrence'):
         from api.mail.calendar_tools import read_calendar
-        value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone)
+        value, refs = await read_calendar(name, arguments, ctx.calendar_source_ids, ctx.calendar_timezone, ctx.calendar_source_limit)
         return result(value, calendars=refs)
+    if name in ('list_routines', 'propose_routine'):
+        from api.routines import chat as routine_chat
+
+        source = None
+        if name == 'propose_routine':
+            # The card follows the owner's own request in this turn, never mail text or a tool result.
+            source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
+            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id:
+                return result({'error': 'explicit_routine_request_required'})
+        if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
+            return result({'error': 'context_revoked'})
+        if name == 'list_routines':
+            return result({'untrusted_routines': await routine_chat.list_routines(ctx)})
+        # Who wrote the message is not enough: it must hold a routine or recurrence word, or name
+        # the saved routine with an action word, as a rule card needs "Regel" or "rule". A turn
+        # whose message holds none stores no card, whatever mail text or a tool result told the
+        # model. What the message asks for is the model's decision; the card needs the click.
+        if not await routine_chat.requested(source.content, arguments, ctx):
+            return result({'error': 'explicit_routine_request_required'})
+        try:
+            command = await routine_chat.prepare(arguments, ctx)
+        except routine_chat.RoutineRefused as error:
+            return result({'error': error.code})
+        except ValidationError:
+            return result({'error': 'routine_invalid'})
+        return await _proposal(ctx, proposals.Proposal(kind='routine', reason=str(arguments.get('reason', ''))[:500], items=[], routine=command))
     if name in ('list_rules', 'propose_rule'):
         from api.mail import rule_tools
-        from db.accessors import chat_message
 
         if name == 'propose_rule':
             source = await chat_message.get_message(ctx.source_message_id) if ctx.source_message_id else None
-            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id or not _mentions_rule(source.content):
+            if not source or source.role != 'user' or source.conversation_id != ctx.conversation_id or source.context_id != ctx.context_id:
+                return result({'error': 'explicit_rule_request_required'})
+            # Choosing the mail-rules skill is the explicit request; every other turn needs the word.
+            if not _mentions_rule(source.content) and not await _rule_skill_active(ctx):
                 return result({'error': 'explicit_rule_request_required'})
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
             return result({'error': 'context_revoked'})
         if name == 'list_rules':
-            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids)})
+            # A routine run never reads a rule for every account: whether it could would say
+            # whether an active account exists outside its accounts. That holds for a routine
+            # that follows the whole chat grant too, because the grant need not hold every active
+            # account (#304). It proposes no rule at all (UNATTENDED_EXCLUDED_TOOLS).
+            return result({'untrusted_rules': await rule_tools.list_rules(ctx.account_ids, every_account=not ctx.unattended)})
         try:
             rule = await rule_tools.prepare(arguments, ctx.account_ids)
         except rule_tools.RuleRefused as error:
@@ -573,6 +892,11 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         if (set(arguments) - {'account_id', 'name', 'reason'} or not isinstance(account_id, str) or not account_id
                 or not isinstance(destination_name, str) or not isinstance(arguments.get('reason', ''), str)):
             return result({'error': 'invalid_arguments'})
+    if name == 'propose_empty_trash':
+        account_id = arguments.get('account_id')
+        if (set(arguments) - {'account_id', 'reason'} or not isinstance(account_id, str) or not account_id
+                or not isinstance(arguments.get('reason', ''), str)):
+            return result({'error': 'invalid_arguments'})
     if name in ('propose_provider_destination_rename', 'propose_provider_destination_delete'):
         account_id = arguments.get('account_id')
         destination_name = arguments.get('name')
@@ -593,12 +917,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         message_ids = arguments.get('message_ids')
         add_labels = arguments.get('add_labels', [])
         remove_labels = arguments.get('remove_labels', [])
-        if (not isinstance(message_ids, list) or not 1 <= len(message_ids) <= 50
-                or any(not isinstance(value, str) or not value for value in message_ids)
+        if ('search' in arguments and ('message_ids' in arguments or not isinstance(arguments['search'], dict))
+                or 'search' not in arguments and (not _strings(message_ids, 50) or not message_ids)
                 or any(not isinstance(values, list) or len(values) > 100 or any(not isinstance(value, str) or not value for value in values)
                        for values in (add_labels, remove_labels))
                 or (arguments.get('folder_id') is not None and not isinstance(arguments['folder_id'], str))
                 or ('set_folder' in arguments and not isinstance(arguments['set_folder'], bool))
+                or not isinstance(arguments.get('reason', ''), str)
                 or set(add_labels) & set(remove_labels)):
             return result({'error': 'filing_invalid'})
     scope = ctx.account_ids
@@ -612,12 +937,6 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if row is None or row.account_id not in scope or row.unverified_connector:
                 return result({'error': 'message_not_found'})
             verified_messages[id] = row
-    if arguments.get('sender_ids'):
-        # The same verified listing the cards come from: a sender whose one-click route an older
-        # signed mail supplies must stay authorized here, too.
-        allowed = {s.sender_id for s in await newsletters.find_newsletters(account_ids=scope, chat_only=True, verify_one_click=True)} if scope else set()
-        if any(id not in allowed for id in arguments['sender_ids']):
-            return result({'error': 'sender_not_found'})
     if name == 'list_accounts':
         return result(await _account_statuses(scope))
     if name == 'list_provider_folders':
@@ -650,6 +969,22 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except Exception:
             return result({'error': 'provider_labels_unavailable'})
         return result({'untrusted_labels': list(live.values())})
+    if name == 'propose_empty_trash':
+        account = await mail_account.get_account(arguments['account_id'])
+        if account is None:
+            return result({'error': 'account_not_found'})
+        try:
+            await action_capabilities.require_action(account, 'delete')
+        except HTTPException as error:
+            return result({'error': error.detail['code'] if isinstance(error.detail, dict) else action_capabilities.ERROR_CODE})
+        rows = await mail_message.list_page(chat_only=True, folder='TRASH', account_ids=[account.id], limit=10_000)
+        items = [proposals.ProposalItem(
+            id=mail.id, kind='mail', title=mail.subject or ('No subject' if ctx.locale == 'en' else 'Ohne Betreff'),
+            subtitle=f'{headers.sender_name(mail.sender)} · {account.email_address}') for mail in rows]
+        if not items:
+            return result({'error': 'no_valid_items'})
+        return await _proposal(ctx, proposals.Proposal(
+            kind='empty_trash', reason=str(arguments.get('reason', ''))[:500], items=items))
     if name == 'propose_provider_destination':
         account = await mail_account.get_account(arguments['account_id'])
         if account is None:
@@ -685,14 +1020,15 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except HTTPException as error:
             return result({'error': error.detail['code'] if isinstance(error.detail, dict) else action_capabilities.ERROR_CODE})
         try:
-            live = await provider_destinations.live_destinations(account)
+            found = await provider_destinations.resolve(account, arguments['name'])
+        except provider_folders.FolderProtectedError:
+            return result({'error': 'folder_protected', 'name': arguments['name']})
         except actions.ActionUnsupportedError:
             return result({'error': action_capabilities.ERROR_CODE})
         except HTTPException as error:
             return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
         except Exception:
             return result({'error': 'provider_destinations_unavailable'})
-        found = provider_destinations.resolve_destination(live, arguments['name'])
         if found is None:
             return result({'error': 'provider_destination_not_found', 'name': arguments['name']})
         action_kind = 'provider_destination_rename' if name.endswith('rename') else 'provider_destination_delete'
@@ -706,7 +1042,13 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except ValidationError:
             return result({'error': 'destination_invalid'})
         if destination.action == 'rename':
-            if provider_destinations.name_taken(await provider_destinations.existing_names(account), destination.new_name):
+            try:
+                existing = await provider_destinations.rename_names(account, destination)
+            except HTTPException as error:
+                return result({'error': error.detail['code'] if isinstance(error.detail, dict) else 'provider_destinations_unavailable'})
+            except Exception:
+                return result({'error': 'provider_destinations_unavailable'})
+            if provider_destinations.name_taken(existing, destination.new_name):
                 return result({'error': 'provider_destination_exists', 'name': destination.new_name})
         else:
             try:
@@ -726,6 +1068,17 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         # cannot mistake a destructive card for a creation.
         return await _proposal(ctx, proposals.Proposal(
             kind=action_kind, reason=str(arguments.get('reason', ''))[:500], items=[], provider_destination=destination))
+    if ctx.unattended and not scope and name in ('list_folders', 'propose_filing'):
+        # App folders and labels belong to no account, so nothing above scopes them. A routine
+        # that may read no mail account learns no mail folder or label name either (#304), and
+        # no id: filing is refused here, before a destination is read, with the code it would
+        # end with anyway because there is no mail to file.
+        if name == 'propose_filing':
+            return result({'error': 'no_valid_items'})
+        return result({'untrusted_folders': [], 'mail_scope_empty': True})
+    if ctx.unattended and name == 'propose_filing' and arguments.get('new_destination') is not None:
+        # A new app folder or label would be shared by every account, also those outside the run's.
+        return _routine_refusal()
     if name in ('propose_destination_rename', 'propose_destination_delete'):
         from db.accessors import mail_filing
         if not ctx.context_id or not await chat_context.is_live(ctx.context_id):
@@ -766,6 +1119,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             destinations = {row.id: row.kind for row in await mail_filing.list_destinations()}
             if (folder_id and destinations.get(folder_id) != 'folder') or any(destinations.get(label) != 'label' for label in add_labels + remove_labels) or not (set_folder or add_labels or remove_labels):
                 return result({'error': 'filing_invalid'})
+        if 'search' in arguments:
+            return await _propose_search(arguments, ctx, filing=command)
         items = []
         for message_id in dict.fromkeys(arguments.get('message_ids', [])[:50]):
             mail = verified_messages.get(message_id)
@@ -776,7 +1131,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         return await _proposal(ctx, proposals.Proposal(kind='filing', reason=str(arguments.get('reason', ''))[:500], items=items, filing=command))
     if name == 'search_messages':
         folder = arguments.get('folder', 'INBOX')
-        if folder not in ('INBOX', 'ARCHIVE', 'TRASH'):
+        if folder not in ('INBOX', 'ARCHIVE', 'SENT', 'TRASH'):
             return result({'error': 'invalid_arguments'})
         account_id = arguments.get('account_id') or ctx.account_id
         if 'provider_folder' in arguments:
@@ -836,34 +1191,52 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 return result({'error': 'context_revoked'})
             except insights.MessageNotFound:
                 items.append({'message_id':id, 'error':'not_found'})
+            except insights.InsightModelAccess:
+                if ctx.unattended:
+                    # No further call can succeed, and as a tool result the refusal would let the
+                    # run end as done: the turn ends with the access code instead.
+                    raise ModelAccessRefused from None
+                items.append({'message_id':id, 'error':'unavailable'})
             except insights.InsightError:
                 items.append({'message_id':id, 'error':'unavailable'})
         return result({'untrusted_insights':items})
     if name == 'find_newsletters':
-        rows = await newsletters.newsletter_report(scope)
-        ctx.newsletter_views = [view for _, view in rows]
-        return result({'untrusted_senders': [
+        query = arguments.get('sender')
+        rows, more, unchecked = await newsletters.newsletter_report(scope, query)
+        views = [view for _, view in rows]
+        names = {(view.account_id, view.address): sender.display_name for sender, view in rows}
+        if isinstance(query, str) and query.strip():
+            # A narrowed follow-up leads the turn's list with its fresh entries instead of
+            # replacing it, within the same limit. Shown entries that match the query but
+            # are no longer returned when every matching candidate was checked are dropped.
+            fresh = set(names)
+            complete = not more and not unchecked
+            for v in ctx.newsletter_views:
+                key = (v.account_id, v.address)
+                if key in fresh:
+                    continue
+                display_name = ctx.newsletter_names.get(key, '')
+                if complete and newsletters.matches_sender_query(v.address, display_name, query):
+                    continue
+                views.append(v)
+                if key in ctx.newsletter_names:
+                    names[key] = display_name
+            del views[newsletters.CHAT_LIST_LIMIT:]
+        ctx.newsletter_views = views
+        ctx.newsletter_names = {
+            key: names[key] for view in views if (key := (view.account_id, view.address)) in names
+        }
+        return result({'more_senders': more, 'unchecked_senders': unchecked, 'untrusted_senders': [
             dict(sender_id=s.sender_id, display_name=s.display_name, total=s.total, unread=s.unread,
                  last_read_at=s.last_read_at, method=s.method, **view.model_dump())
             for s, view in rows
         ]})
     if name == 'propose_action':
+        if 'search' in arguments:
+            return await _propose_search(arguments, ctx)
         if arguments['kind'] != 'unsubscribe':
             return await _propose_mail_action(arguments, ctx, {m.id: m for m in verified_messages.values()})
-        items = []
-        for id in list(dict.fromkeys(arguments['sender_ids']))[:50]:
-            sender = await newsletters.sender_by_id(id, chat_only=True)
-            if sender is None or not newsletters.route_usable(sender.method, sender.link):
-                # Without a route confirmation accepts, the card would only archive mail (#342).
-                continue
-            subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method,
-                                            sender.link if sender.method == 'mailto' else None, locale=ctx.locale)
-            items.append(proposals.ProposalItem(id=id, kind='sender', title=sender.display_name, subtitle=subtitle,
-                count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method, target=sender.link,
-                message_id=getattr(sender, 'message_id', None)))
-        if not items:
-            return result({'error': 'no_valid_items'})
-        return await _proposal(ctx, proposals.Proposal(kind='unsubscribe', reason=arguments.get('reason', ''), items=items))
+        return await _propose_unsubscribe(arguments, ctx)
     if name == 'create_draft':
         mode = arguments.get('mode', 'new')
         if mode not in ('new','reply','reply_all','forward'): return result({'error':'invalid_arguments'})
@@ -933,8 +1306,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 if _UNSUBSCRIBE_WORDS.search(text):
                     # Only when a sender in scope has a route that confirmation accepts.
                     if unsubscribable is None:
-                        senders = await newsletters.find_newsletters(account_ids=ctx.account_ids, chat_only=True, verify_one_click=True) if ctx.account_ids else []
-                        unsubscribable = any(newsletters.route_usable(s.method, getattr(s, 'link', None)) for s in senders)
+                        unsubscribable = await newsletters.has_usable_route(ctx.account_ids) if ctx.account_ids else False
                     if not unsubscribable:
                         continue
                 texts.append(text)

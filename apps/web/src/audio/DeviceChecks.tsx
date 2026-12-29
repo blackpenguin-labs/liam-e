@@ -66,16 +66,16 @@ export function UploadLimitCheck({ limit, disabled, onBusy }: Props & { limit: n
     </Notice>
   }
 
-  return <section className="grid gap-3" aria-labelledby="device-upload-limit">
-    <h2 className="text-lg font-semibold" id="device-upload-limit">{copy.uploadLimit}</h2>
+  return <section className="le-device-section" aria-labelledby="device-upload-limit">
+    <h2 id="device-upload-limit">{copy.uploadLimit}</h2>
     <p>{copy.uploadLimitIntro(size(limit))}</p>
     <Button variant="secondary" className="justify-self-start" disabled={disabled || state.status === 'running'}
       onClick={() => void start()}>{copy.uploadLimitRun}</Button>
-    <div className="grid gap-2" aria-live="polite">
+    <div className="le-device-stack" aria-live="polite">
       {state.status === 'running' && <p role="status">{copy.uploadLimitRunning}</p>}
       {state.status === 'error' && <Notice tone="danger">{state.message}</Notice>}
       {state.status === 'done' && <>
-        <ul className="grid gap-1">{state.result.answers.map(answer => <li key={answer.bytes}>{line(answer)}</li>)}</ul>
+        <ul className="le-device-list">{state.result.answers.map(answer => <li key={answer.bytes}>{line(answer)}</li>)}</ul>
         {verdict(state.result)}
       </>}
     </div>
@@ -133,12 +133,12 @@ export function InferenceCheck({ disabled, onBusy, provider }: Props & { provide
     {stored ? <p>{copy.stored}</p> : <Notice tone="danger">{copy.notStored}</Notice>}
   </>
 
-  return <section className="grid gap-3" aria-labelledby="device-inference">
-    <h2 className="text-lg font-semibold" id="device-inference">{copy.inference}</h2>
+  return <section className="le-device-section" aria-labelledby="device-inference">
+    <h2 id="device-inference">{copy.inference}</h2>
     <p>{providerText(copy.inferenceIntro, copy.inferenceIntroFor, provider)}</p>
     <Button variant="secondary" className="justify-self-start" disabled={disabled || state.status === 'running'}
       onClick={() => void start()}>{copy.inferenceRun}</Button>
-    <div className="grid gap-2" aria-live="polite">
+    <div className="le-device-stack" aria-live="polite">
       {state.status === 'running' && <p role="status">{copy.inferenceRunning}</p>}
       {state.status === 'error' && <Notice tone="danger">{state.message}</Notice>}
       {state.status === 'done' && results(state.result)}

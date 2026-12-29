@@ -5,10 +5,11 @@ from datetime import datetime, timedelta
 from itertools import batched
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import and_, case, cast, delete, or_, select, update
+from sqlalchemy import and_, case, cast, delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from db.accessors import mail_sync_state
+from db.accessors.mail_account import AccountGone, lock_for_write
 from db.engine import get_session_maker
 from db.models._common import new_id, utcnow
 from db.models.mail_job import MailJob
@@ -30,9 +31,53 @@ async def enqueue(kind: str, payload: dict, *, dedupe_key: str, run_after: datet
     row = MailJob(kind=kind, payload_json=json.dumps(payload), dedupe_key=dedupe_key, run_after=run_after or utcnow())
     stmt = insert(MailJob).values(**row.model_dump()).on_conflict_do_nothing().returning(MailJob)
     async with get_session_maker()() as session:
+        if (account_id := payload.get("account_id")) is not None:
+            try:
+                await lock_for_write(session, account_id)
+            except AccountGone:
+                return None
         result = (await session.execute(stmt)).scalar_one_or_none()
         await session.commit()
         return result
+
+
+async def has_open(dedupe_key: str) -> bool:
+    """Whether a job with this key is queued or running (the rows of ``uq_mail_job_open_dedupe``)."""
+    stmt = select(MailJob.id).where(MailJob.dedupe_key == dedupe_key, MailJob.status.in_(("queued", "running"))).limit(1)
+    async with get_session_maker()() as session:
+        return (await session.execute(stmt)).first() is not None
+
+
+def _insights(account_id: str) -> MailJob:
+    return MailJob(kind="insights", payload_json=json.dumps({"account_id": account_id}), dedupe_key=f"insights:{account_id}")
+
+
+async def enqueue_insights(account_id: str) -> bool:
+    """Queue the account's insight job unless one is open; whether a job was added."""
+    row = _insights(account_id)
+    return await enqueue(row.kind, json.loads(row.payload_json), dedupe_key=row.dedupe_key) is not None
+
+
+async def queue_insights(session, account_id: str) -> None:
+    """Add the account's insight job to the transaction that stores the mail it has to summarize.
+
+    Both commit or neither does, so no failure between the two leaves stored mail without its job.
+    An open job is kept as it is. One that waits for a later moment (a retry, a paused model) is
+    moved to now, so new mail does not wait behind an older retry.
+    """
+    row = _insights(account_id)
+    stmt = insert(MailJob).values(**row.model_dump())
+    await session.execute(stmt.on_conflict_do_update(
+        # Written out, not bound: Postgres has to match it to ``uq_mail_job_open_dedupe`` when planning.
+        index_elements=[MailJob.dedupe_key], index_where=text("status IN ('queued', 'running')"),
+        set_={"run_after": row.run_after, "updated_at": row.updated_at},
+        where=and_(MailJob.status == "queued", MailJob.run_after > row.run_after)))
+
+
+async def queue_for_notification(session, kind: str, notification_id: str) -> None:
+    """Add the job that announces a new notification to the transaction that stores the entry."""
+    row = MailJob(kind=kind, payload_json=json.dumps({"notification_id": notification_id}), dedupe_key=f"{kind}:{notification_id}")
+    await session.execute(insert(MailJob).values(**row.model_dump()).on_conflict_do_nothing())
 
 
 def queue_verified_insights(session, account_id: str, message_ids: list[str], limit: int) -> None:
@@ -82,6 +127,14 @@ async def renew(job_id: str, attempt: int) -> bool:
             .values(locked_at=now, updated_at=now).returning(MailJob.id))
     async with get_session_maker().begin() as session:
         return (await session.execute(stmt)).scalar_one_or_none() is not None
+
+
+async def cancel(job_id: str) -> None:
+    """Cancel an open job by ID, including any outstanding claim."""
+    stmt = (update(MailJob).where(MailJob.id == job_id, MailJob.status.in_(("queued", *RUNNING, READY_REFRESH)))
+            .values(status="cancelled", locked_at=None, updated_at=utcnow()))
+    async with get_session_maker().begin() as session:
+        await session.execute(stmt)
 
 
 async def finish(job_id: str, attempt: int) -> bool:

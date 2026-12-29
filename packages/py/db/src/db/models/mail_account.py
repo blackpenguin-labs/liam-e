@@ -32,7 +32,9 @@ def gmail_studio(account: "MailAccount") -> bool:
     return account.auth_type == "mistral_connector" and account.provider in {"gmail", "google_mail"}
 
 
-def provider_action_state(account: "MailAccount", state: MailSyncState | None, action: str) -> str:
+def provider_action_state(
+    account: "MailAccount", state: MailSyncState | None, action: str, *, gmail_full_mail: bool = False,
+) -> str:
     if action in {"create_destination", "rename_destination", "delete_destination"}:
         # Creating, renaming or deleting a folder or label at the provider: own-OAuth Gmail
         # (label), Graph and IMAP. The Studio Gmail connector has no such tool, so it stays
@@ -52,6 +54,14 @@ def provider_action_state(account: "MailAccount", state: MailSyncState | None, a
         }:
             return "available"
         return "unsupported"
+    if action == "delete":
+        if not getattr(account, "is_active", False):
+            return "unsupported"
+        if (account.provider, account.auth_type) == ("google", "oauth2"):
+            return "available" if gmail_full_mail else "unsupported"
+        return "available" if (account.provider, account.auth_type) in {
+            ("microsoft", "oauth2"), ("imap", "imap_password"),
+        } else "unsupported"
     if not gmail_studio(account):
         return "available"
     evidence = state.write_evidence() if state else None
@@ -71,6 +81,8 @@ class MailAccount(SQLModel, table=True):
     email_address: str = Field(index=True, unique=True)
     display_name: str = ""
     is_active: bool = True
+    backfill_enabled: bool = Field(default=True, sa_column_kwargs={"server_default": "true"})
+    backfill_span: str | None = None
     created_at: datetime = Field(
         default_factory=utcnow, sa_column=utc_datetime_column()
     )

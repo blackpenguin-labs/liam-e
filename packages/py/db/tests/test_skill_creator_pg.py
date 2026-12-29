@@ -61,7 +61,10 @@ def test_concurrent_confirms_and_builtin_sync_create_exactly_one_skill(pg_db):
         assert stored.proposal_status == "done"
         assert proposals.proposal_view(stored).result.skill_id == created[0].id
         builtins = [row.slug for row in await skill_definition.list_skills() if row.origin == "builtin"]
-        assert sorted(builtins) == ["daily_briefing", "skill_creator"]
+        assert sorted(builtins) == sorted([
+            "daily_briefing", "skill_creator", "mail_rules", "folders_labels",
+            "inbox_cleanup", "newsletters", "replies", "plan_from_mail",
+        ])
     asyncio.run(run())
 
 

@@ -2,7 +2,7 @@
 
 import { type Client, type ClientMeta, formDataBodySerializer, type Options as Options2, type RequestResult, type ServerSentEventsResult, type TDataShape } from './client';
 import { client } from './client.gen';
-import type { AgentAccessDisableData, AgentAccessDisableErrors, AgentAccessDisableResponses, AgentAccessEnableData, AgentAccessEnableErrors, AgentAccessEnableResponses, AgentAccessGetData, AgentAccessGetErrors, AgentAccessGetResponses, AudioCapabilitiesGetData, AudioCapabilitiesGetErrors, AudioCapabilitiesGetResponses, AudioDeviceTestGetData, AudioDeviceTestGetResponses, AudioDeviceTestInferenceData, AudioDeviceTestInferenceErrors, AudioDeviceTestInferenceResponses, AudioDeviceTestRecordData, AudioDeviceTestRecordResponses, AudioDeviceTestSampleData, AudioDeviceTestSampleResponses, AudioLiveSpeechData, AudioLiveSpeechResponses, AudioLiveStatusData, AudioLiveStatusErrors, AudioLiveStatusResponses, AudioSettingsDisableData, AudioSettingsDisableErrors, AudioSettingsDisableResponses, AudioSettingsEnableData, AudioSettingsEnableErrors, AudioSettingsEnableResponses, AudioSettingsGetData, AudioSettingsGetErrors, AudioSettingsGetResponses, AudioSpeechData, AudioSpeechErrors, AudioSpeechResponses, AudioTranscribeData, AudioTranscribeErrors, AudioTranscribeResponses, AudioVoicePreviewData, AudioVoicePreviewResponses, AudioVoicesListData, AudioVoicesListResponses, CalendarEventCreateData, CalendarEventCreateErrors, CalendarEventCreateResponses, CalendarEventDeleteData, CalendarEventDeleteErrors, CalendarEventDeleteResponses, CalendarEventUpdateData, CalendarEventUpdateErrors, CalendarEventUpdateResponses, CalendarFeedSubscribeData, CalendarFeedSubscribeErrors, CalendarFeedSubscribeResponses, CalendarFeedValidateData, CalendarFeedValidateErrors, CalendarFeedValidateResponses, CalendarFeedValidationDiscardData, CalendarFeedValidationDiscardErrors, CalendarFeedValidationDiscardResponses, CalendarGoogleAccountAuthorizeData, CalendarGoogleAccountAuthorizeErrors, CalendarGoogleAccountAuthorizeResponses, CalendarGoogleAccountCallbackData, CalendarGoogleAccountDisconnectData, CalendarGoogleAccountDisconnectErrors, CalendarGoogleAccountDisconnectResponses, CalendarGoogleAccountGetData, CalendarGoogleAccountGetResponses, CalendarGoogleCalendarsListData, CalendarGoogleCalendarsListResponses, CalendarGoogleConnectData, CalendarGoogleConnectErrors, CalendarGoogleConnectResponses, CalendarOccurrenceGetData, CalendarOccurrenceGetErrors, CalendarOccurrenceGetResponses, CalendarOccurrenceLiveData, CalendarOccurrenceLiveErrors, CalendarOccurrenceLiveResponses, CalendarOccurrencesListData, CalendarOccurrencesListErrors, CalendarOccurrencesListResponses, CalendarSettingsGetData, CalendarSettingsGetResponses, CalendarSettingsUpdateData, CalendarSettingsUpdateErrors, CalendarSettingsUpdateResponses, CalendarSourceDeleteData, CalendarSourceDeleteErrors, CalendarSourceDeleteResponses, CalendarSourcesListData, CalendarSourcesListResponses, CalendarSourceSyncData, CalendarSourceSyncErrors, CalendarSourceSyncResponses, CalendarSourceUpdateData, CalendarSourceUpdateErrors, CalendarSourceUpdateResponses, CalendarWriteCheckData, CalendarWriteCheckErrors, CalendarWriteCheckResponses, CalendarWriteGetData, CalendarWriteGetErrors, CalendarWriteGetResponses, ChatApprovalDisableData, ChatApprovalDisableErrors, ChatApprovalDisableResponses, ChatApprovalEnableData, ChatApprovalEnableErrors, ChatApprovalEnableResponses, ChatApprovalsGetData, ChatApprovalsGetErrors, ChatApprovalsGetResponses, ChatConversationsListData, ChatConversationsListResponses, ChatConversationUpdateData, ChatConversationUpdateErrors, ChatConversationUpdateResponses, ChatHistoryData, ChatHistoryErrors, ChatHistoryResponses, ChatMailReferenceGetData, ChatMailReferenceGetErrors, ChatMailReferenceGetResponses, ChatModelSettingsGetData, ChatModelSettingsGetResponses, ChatModelSettingsUpdateData, ChatModelSettingsUpdateErrors, ChatModelSettingsUpdateResponses, ChatModelsListData, ChatModelsListResponses, ChatProposalAttachmentUploadData, ChatProposalAttachmentUploadErrors, ChatProposalAttachmentUploadResponses, ChatProposalCancelData, ChatProposalCancelErrors, ChatProposalCancelResponses, ChatProposalCheckData, ChatProposalCheckErrors, ChatProposalCheckResponses, ChatProposalConfirmData, ChatProposalConfirmErrors, ChatProposalConfirmResponses, ChatProposalSaveDraftData, ChatProposalSaveDraftErrors, ChatProposalSaveDraftResponses, ChatSettingsGetData, ChatSettingsGetResponses, ChatSettingsUpdateData, ChatSettingsUpdateErrors, ChatSettingsUpdateResponses, ChatStreamData, ChatStreamErrors, ChatStreamResponse, ChatStreamResponses, ChatTaskSettingsGetData, ChatTaskSettingsGetResponses, ChatTaskSettingsUpdateData, ChatTaskSettingsUpdateErrors, ChatTaskSettingsUpdateResponses, ChatTurnData, ChatTurnErrors, ChatTurnResponses, GoogleTasksAuthorizeData, GoogleTasksAuthorizeErrors, GoogleTasksAuthorizeResponses, GoogleTasksCallbackData, GoogleTasksDisconnectData, GoogleTasksDisconnectErrors, GoogleTasksDisconnectResponses, GoogleTasksExportCheckData, GoogleTasksExportCheckErrors, GoogleTasksExportCheckResponses, GoogleTasksExportCreateData, GoogleTasksExportCreateErrors, GoogleTasksExportCreateResponses, GoogleTasksExportPreviewData, GoogleTasksExportPreviewErrors, GoogleTasksExportPreviewResponses, GoogleTasksGetData, GoogleTasksGetResponses, GoogleTasksListsData, GoogleTasksListsResponses, GoogleTasksRefreshData, GoogleTasksRefreshErrors, GoogleTasksRefreshResponses, GoogleTasksSelectData, GoogleTasksSelectErrors, GoogleTasksSelectResponses, GoogleTasksSnapshotData, GoogleTasksSnapshotResponses, GoogleTasksWriteCheckData, GoogleTasksWriteCheckErrors, GoogleTasksWriteCheckResponses, GoogleTasksWriteData, GoogleTasksWriteErrors, GoogleTasksWriteResponses, HealthData, HealthResponses, LiamMailAccountsData, LiamMailAccountsErrors, LiamMailAccountsResponses, LiamMailReadData, LiamMailReadErrors, LiamMailReadResponses, LiamMailSearchData, LiamMailSearchErrors, LiamMailSearchResponses, LiamMailSummaryData, LiamMailSummaryErrors, LiamMailSummaryResponses, MailAccountConnectConnectorData, MailAccountConnectConnectorErrors, MailAccountConnectConnectorResponses, MailAccountConnectImapData, MailAccountConnectImapErrors, MailAccountConnectImapResponses, MailAccountDeleteData, MailAccountDeleteErrors, MailAccountDeleteResponses, MailAccountOauthAuthorizeData, MailAccountOauthAuthorizeErrors, MailAccountOauthAuthorizeResponses, MailAccountOauthCallbackData, MailAccountOauthCallbackErrors, MailAccountOptionsData, MailAccountOptionsResponses, MailAccountProviderFoldersListData, MailAccountProviderFoldersListErrors, MailAccountProviderFoldersListResponses, MailAccountRetryProviderActionsData, MailAccountRetryProviderActionsErrors, MailAccountRetryProviderActionsResponses, MailAccountsListData, MailAccountsListResponses, MailAccountSyncData, MailAccountSyncErrors, MailAccountSyncResponses, MailAccountUpdateData, MailAccountUpdateErrors, MailAccountUpdateResponses, MailActionsUndoData, MailActionsUndoErrors, MailActionsUndoResponses, MailConnectorsListData, MailConnectorsListResponses, MailConnectorToolsListData, MailConnectorToolsListErrors, MailConnectorToolsListResponses, MailFilingAssignData, MailFilingAssignErrors, MailFilingAssignResponses, MailFilingQuickActionsData, MailFilingQuickActionsResponses, MailFolderCreateAndAssignData, MailFolderCreateAndAssignErrors, MailFolderCreateAndAssignResponses, MailFolderCreateData, MailFolderCreateErrors, MailFolderCreateResponses, MailFolderDeleteData, MailFolderDeleteErrors, MailFolderDeleteResponses, MailFoldersListData, MailFoldersListResponses, MailFoldersPageData, MailFoldersPageErrors, MailFoldersPageResponses, MailFolderUpdateData, MailFolderUpdateErrors, MailFolderUpdateResponses, MailMessageActionData, MailMessageActionErrors, MailMessageActionResponses, MailMessageGetData, MailMessageGetErrors, MailMessageGetResponses, MailMessageHtmlGetData, MailMessageHtmlGetErrors, MailMessageHtmlGetResponses, MailMessageInsightData, MailMessageInsightErrors, MailMessageInsightResponses, MailMessageOriginalData, MailMessageOriginalErrors, MailMessageOriginalResponses, MailMessagesBulkActionData, MailMessagesBulkActionErrors, MailMessagesBulkActionResponses, MailMessagesListData, MailMessagesListErrors, MailMessagesListResponses, MailRuleApplyData, MailRuleApplyErrors, MailRuleApplyResponses, MailRuleCreateData, MailRuleCreateErrors, MailRuleCreateFromMessageData, MailRuleCreateFromMessageErrors, MailRuleCreateFromMessageResponses, MailRuleCreateResponses, MailRuleDeleteData, MailRuleDeleteErrors, MailRuleDeleteResponses, MailRuleRunsListData, MailRuleRunsListErrors, MailRuleRunsListResponses, MailRulesListData, MailRulesListResponses, MailRulesPreviewData, MailRulesPreviewErrors, MailRulesPreviewResponses, MailRuleUpdateData, MailRuleUpdateErrors, MailRuleUpdateResponses, MailSummaryData, MailSummaryErrors, MailSummaryResponses, MailSyncAllData, MailSyncAllErrors, MailSyncAllResponses, McpSettingsGetData, McpSettingsGetResponses, McpSettingsUpdateData, McpSettingsUpdateErrors, McpSettingsUpdateResponses, PreferenceCandidateProposeData, PreferenceCandidateProposeErrors, PreferenceCandidateProposeResponses, PreferenceCandidatesListData, PreferenceCandidatesListErrors, PreferenceCandidatesListResponses, PreferenceContextGetData, PreferenceContextGetErrors, PreferenceContextGetResponses, PreferenceCreateData, PreferenceCreateErrors, PreferenceCreateResponses, PreferenceDeleteData, PreferenceDeleteErrors, PreferenceDeleteResponses, PreferencesListData, PreferencesListResponses, PreferenceUpdateData, PreferenceUpdateErrors, PreferenceUpdateResponses, PromptCreateData, PromptCreateErrors, PromptCreateResponses, PromptDeleteData, PromptDeleteErrors, PromptDeleteResponses, PromptGetData, PromptGetErrors, PromptGetResponses, PromptsListData, PromptsListErrors, PromptsListResponses, PromptUpdateData, PromptUpdateErrors, PromptUpdateResponses, SettingsGetData, SettingsGetResponses, SettingsUiBrowserLocaleConfirmData, SettingsUiBrowserLocaleConfirmErrors, SettingsUiBrowserLocaleConfirmResponses, SettingsUiGetData, SettingsUiGetErrors, SettingsUiGetResponses, SettingsUiUpdateData, SettingsUiUpdateErrors, SettingsUiUpdateResponses, SettingsUpdateData, SettingsUpdateErrors, SettingsUpdateResponses, SkillCreateData, SkillCreateErrors, SkillCreateResponses, SkillDeleteData, SkillDeleteErrors, SkillDeleteResponses, SkillGetData, SkillGetErrors, SkillGetResponses, SkillsListData, SkillsListErrors, SkillsListResponses, SkillToolsListData, SkillToolsListErrors, SkillToolsListResponses, SkillUpdateData, SkillUpdateErrors, SkillUpdateResponses, TasksArchiveData, TasksArchiveErrors, TasksArchiveResponses, TasksCreateData, TasksCreateErrors, TasksCreateResponses, TasksDeleteData, TasksDeleteErrors, TasksDeleteResponses, TasksGetData, TasksGetErrors, TasksGetResponses, TasksListData, TasksListErrors, TasksListResponses, TasksOccurrenceCompleteData, TasksOccurrenceCompleteErrors, TasksOccurrenceCompleteResponses, TasksOccurrenceReopenData, TasksOccurrenceReopenErrors, TasksOccurrenceReopenResponses, TasksOccurrenceSkipData, TasksOccurrenceSkipErrors, TasksOccurrenceSkipResponses, TasksOccurrencesListData, TasksOccurrencesListErrors, TasksOccurrencesListResponses, TasksPreviewData, TasksPreviewErrors, TasksPreviewResponses, TasksReconcileData, TasksReconcileErrors, TasksReconcileResponses, TasksUpdateData, TasksUpdateErrors, TasksUpdateResponses } from './types.gen';
+import type { AgentAccessDisableData, AgentAccessDisableErrors, AgentAccessDisableResponses, AgentAccessEnableData, AgentAccessEnableErrors, AgentAccessEnableResponses, AgentAccessGetData, AgentAccessGetErrors, AgentAccessGetResponses, AudioCapabilitiesGetData, AudioCapabilitiesGetErrors, AudioCapabilitiesGetResponses, AudioDeviceTestGetData, AudioDeviceTestGetResponses, AudioDeviceTestInferenceData, AudioDeviceTestInferenceErrors, AudioDeviceTestInferenceResponses, AudioDeviceTestRecordData, AudioDeviceTestRecordResponses, AudioDeviceTestSampleData, AudioDeviceTestSampleResponses, AudioLiveSpeechData, AudioLiveSpeechResponses, AudioLiveStatusData, AudioLiveStatusErrors, AudioLiveStatusResponses, AudioSettingsDisableData, AudioSettingsDisableErrors, AudioSettingsDisableResponses, AudioSettingsEnableData, AudioSettingsEnableErrors, AudioSettingsEnableResponses, AudioSettingsGetData, AudioSettingsGetErrors, AudioSettingsGetResponses, AudioSpeechData, AudioSpeechErrors, AudioSpeechResponses, AudioTranscribeData, AudioTranscribeErrors, AudioTranscribeResponses, AudioVoicePreviewData, AudioVoicePreviewResponses, AudioVoicesListData, AudioVoicesListResponses, CalendarEventCreateData, CalendarEventCreateErrors, CalendarEventCreateResponses, CalendarEventDeleteData, CalendarEventDeleteErrors, CalendarEventDeleteResponses, CalendarEventUpdateData, CalendarEventUpdateErrors, CalendarEventUpdateResponses, CalendarFeedSubscribeData, CalendarFeedSubscribeErrors, CalendarFeedSubscribeResponses, CalendarFeedValidateData, CalendarFeedValidateErrors, CalendarFeedValidateResponses, CalendarFeedValidationDiscardData, CalendarFeedValidationDiscardErrors, CalendarFeedValidationDiscardResponses, CalendarGoogleAccountAuthorizeData, CalendarGoogleAccountAuthorizeErrors, CalendarGoogleAccountAuthorizeResponses, CalendarGoogleAccountCallbackData, CalendarGoogleAccountDisconnectData, CalendarGoogleAccountDisconnectErrors, CalendarGoogleAccountDisconnectResponses, CalendarGoogleAccountGetData, CalendarGoogleAccountGetResponses, CalendarGoogleCalendarsListData, CalendarGoogleCalendarsListResponses, CalendarGoogleConnectData, CalendarGoogleConnectErrors, CalendarGoogleConnectResponses, CalendarOccurrenceGetData, CalendarOccurrenceGetErrors, CalendarOccurrenceGetResponses, CalendarOccurrenceLiveData, CalendarOccurrenceLiveErrors, CalendarOccurrenceLiveResponses, CalendarOccurrencesListData, CalendarOccurrencesListErrors, CalendarOccurrencesListResponses, CalendarSettingsGetData, CalendarSettingsGetResponses, CalendarSettingsUpdateData, CalendarSettingsUpdateErrors, CalendarSettingsUpdateResponses, CalendarSourceDeleteData, CalendarSourceDeleteErrors, CalendarSourceDeleteResponses, CalendarSourcesListData, CalendarSourcesListResponses, CalendarSourceSyncData, CalendarSourceSyncErrors, CalendarSourceSyncResponses, CalendarSourceUpdateData, CalendarSourceUpdateErrors, CalendarSourceUpdateResponses, CalendarWriteCheckData, CalendarWriteCheckErrors, CalendarWriteCheckResponses, CalendarWriteGetData, CalendarWriteGetErrors, CalendarWriteGetResponses, ChatApprovalDisableData, ChatApprovalDisableErrors, ChatApprovalDisableResponses, ChatApprovalEnableData, ChatApprovalEnableErrors, ChatApprovalEnableResponses, ChatApprovalsGetData, ChatApprovalsGetErrors, ChatApprovalsGetResponses, ChatConversationsListData, ChatConversationsListResponses, ChatConversationUpdateData, ChatConversationUpdateErrors, ChatConversationUpdateResponses, ChatHistoryData, ChatHistoryErrors, ChatHistoryResponses, ChatMailReferenceGetData, ChatMailReferenceGetErrors, ChatMailReferenceGetResponses, ChatModelSettingsGetData, ChatModelSettingsGetResponses, ChatModelSettingsUpdateData, ChatModelSettingsUpdateErrors, ChatModelSettingsUpdateResponses, ChatModelsListData, ChatModelsListResponses, ChatProposalAttachmentUploadData, ChatProposalAttachmentUploadErrors, ChatProposalAttachmentUploadResponses, ChatProposalCancelData, ChatProposalCancelErrors, ChatProposalCancelResponses, ChatProposalCheckData, ChatProposalCheckErrors, ChatProposalCheckResponses, ChatProposalConfirmData, ChatProposalConfirmErrors, ChatProposalConfirmResponses, ChatProposalSaveDraftData, ChatProposalSaveDraftErrors, ChatProposalSaveDraftResponses, ChatSettingsGetData, ChatSettingsGetResponses, ChatSettingsUpdateData, ChatSettingsUpdateErrors, ChatSettingsUpdateResponses, ChatStreamData, ChatStreamErrors, ChatStreamResponse, ChatStreamResponses, ChatTaskSettingsGetData, ChatTaskSettingsGetResponses, ChatTaskSettingsUpdateData, ChatTaskSettingsUpdateErrors, ChatTaskSettingsUpdateResponses, ChatTurnData, ChatTurnErrors, ChatTurnResponses, GoogleTasksAuthorizeData, GoogleTasksAuthorizeErrors, GoogleTasksAuthorizeResponses, GoogleTasksCallbackData, GoogleTasksDisconnectData, GoogleTasksDisconnectErrors, GoogleTasksDisconnectResponses, GoogleTasksExportCheckData, GoogleTasksExportCheckErrors, GoogleTasksExportCheckResponses, GoogleTasksExportCreateData, GoogleTasksExportCreateErrors, GoogleTasksExportCreateResponses, GoogleTasksExportPreviewData, GoogleTasksExportPreviewErrors, GoogleTasksExportPreviewResponses, GoogleTasksGetData, GoogleTasksGetResponses, GoogleTasksListsData, GoogleTasksListsResponses, GoogleTasksRefreshData, GoogleTasksRefreshErrors, GoogleTasksRefreshResponses, GoogleTasksSelectData, GoogleTasksSelectErrors, GoogleTasksSelectResponses, GoogleTasksSnapshotData, GoogleTasksSnapshotResponses, GoogleTasksWriteCheckData, GoogleTasksWriteCheckErrors, GoogleTasksWriteCheckResponses, GoogleTasksWriteData, GoogleTasksWriteErrors, GoogleTasksWriteResponses, HealthData, HealthResponses, LiamMailAccountsData, LiamMailAccountsErrors, LiamMailAccountsResponses, LiamMailReadData, LiamMailReadErrors, LiamMailReadResponses, LiamMailSearchData, LiamMailSearchErrors, LiamMailSearchResponses, LiamMailSummaryData, LiamMailSummaryErrors, LiamMailSummaryResponses, MailAccountConnectConnectorData, MailAccountConnectConnectorErrors, MailAccountConnectConnectorResponses, MailAccountConnectImapData, MailAccountConnectImapErrors, MailAccountConnectImapResponses, MailAccountDeleteData, MailAccountDeleteErrors, MailAccountDeleteResponses, MailAccountOauthAuthorizeData, MailAccountOauthAuthorizeErrors, MailAccountOauthAuthorizeResponses, MailAccountOauthCallbackData, MailAccountOauthCallbackErrors, MailAccountOptionsData, MailAccountOptionsResponses, MailAccountProviderFoldersListData, MailAccountProviderFoldersListErrors, MailAccountProviderFoldersListResponses, MailAccountProviderLabelsListData, MailAccountProviderLabelsListErrors, MailAccountProviderLabelsListResponses, MailAccountRetryProviderActionsData, MailAccountRetryProviderActionsErrors, MailAccountRetryProviderActionsResponses, MailAccountsListData, MailAccountsListResponses, MailAccountSyncData, MailAccountSyncErrors, MailAccountSyncResponses, MailAccountUpdateData, MailAccountUpdateErrors, MailAccountUpdateResponses, MailActionsUndoData, MailActionsUndoErrors, MailActionsUndoResponses, MailConnectorsListData, MailConnectorsListResponses, MailConnectorToolsListData, MailConnectorToolsListErrors, MailConnectorToolsListResponses, MailFilingAssignData, MailFilingAssignErrors, MailFilingAssignResponses, MailFilingQuickActionsData, MailFilingQuickActionsResponses, MailFolderCreateAndAssignData, MailFolderCreateAndAssignErrors, MailFolderCreateAndAssignResponses, MailFolderCreateData, MailFolderCreateErrors, MailFolderCreateResponses, MailFolderDeleteData, MailFolderDeleteErrors, MailFolderDeleteResponses, MailFoldersListData, MailFoldersListResponses, MailFoldersPageData, MailFoldersPageErrors, MailFoldersPageResponses, MailFolderUpdateData, MailFolderUpdateErrors, MailFolderUpdateResponses, MailMessageActionData, MailMessageActionErrors, MailMessageActionResponses, MailMessageAttachmentGetData, MailMessageAttachmentGetErrors, MailMessageAttachmentGetResponses, MailMessageGetData, MailMessageGetErrors, MailMessageGetResponses, MailMessageHtmlGetData, MailMessageHtmlGetErrors, MailMessageHtmlGetResponses, MailMessageInsightData, MailMessageInsightErrors, MailMessageInsightResponses, MailMessageOriginalData, MailMessageOriginalErrors, MailMessageOriginalResponses, MailMessageReplyData, MailMessageReplyErrors, MailMessageReplyResponses, MailMessagesBulkActionData, MailMessagesBulkActionErrors, MailMessagesBulkActionResponses, MailMessagesListData, MailMessagesListErrors, MailMessagesListResponses, MailRuleApplyData, MailRuleApplyErrors, MailRuleApplyResponses, MailRuleCreateData, MailRuleCreateErrors, MailRuleCreateFromMessageData, MailRuleCreateFromMessageErrors, MailRuleCreateFromMessageResponses, MailRuleCreateResponses, MailRuleDeleteData, MailRuleDeleteErrors, MailRuleDeleteResponses, MailRuleRunsListData, MailRuleRunsListErrors, MailRuleRunsListResponses, MailRulesListData, MailRulesListResponses, MailRulesPreviewData, MailRulesPreviewErrors, MailRulesPreviewResponses, MailRuleUpdateData, MailRuleUpdateErrors, MailRuleUpdateResponses, MailSetupGetData, MailSetupGetErrors, MailSetupGetResponses, MailSetupPreferencesData, MailSetupPreferencesErrors, MailSetupPreferencesResponses, MailSetupSkillsRoutinesData, MailSetupSkillsRoutinesErrors, MailSetupSkillsRoutinesResponses, MailSetupTopicsData, MailSetupTopicsErrors, MailSetupTopicsResponses, MailSummaryData, MailSummaryErrors, MailSummaryResponses, MailSyncAllData, MailSyncAllErrors, MailSyncAllResponses, McpClientRevokeData, McpClientRevokeErrors, McpClientRevokeResponses, McpClientsListData, McpClientsListResponses, McpConsentGetData, McpConsentGetErrors, McpConsentGetResponses, McpSettingsGetData, McpSettingsGetResponses, McpSettingsUpdateData, McpSettingsUpdateErrors, McpSettingsUpdateResponses, NotificationReadData, NotificationReadErrors, NotificationReadResponses, NotificationSettingsGetData, NotificationSettingsGetErrors, NotificationSettingsGetResponses, NotificationSettingsUpdateData, NotificationSettingsUpdateErrors, NotificationSettingsUpdateResponses, NotificationsListData, NotificationsListErrors, NotificationsListResponses, NotificationsReadAllData, NotificationsReadAllResponses, PreferenceCandidateProposeData, PreferenceCandidateProposeErrors, PreferenceCandidateProposeResponses, PreferenceCandidatesListData, PreferenceCandidatesListErrors, PreferenceCandidatesListResponses, PreferenceContextGetData, PreferenceContextGetErrors, PreferenceContextGetResponses, PreferenceCreateData, PreferenceCreateErrors, PreferenceCreateResponses, PreferenceDeleteData, PreferenceDeleteErrors, PreferenceDeleteResponses, PreferencesListData, PreferencesListResponses, PreferenceUpdateData, PreferenceUpdateErrors, PreferenceUpdateResponses, PromptCreateData, PromptCreateErrors, PromptCreateResponses, PromptDeleteData, PromptDeleteErrors, PromptDeleteResponses, PromptGetData, PromptGetErrors, PromptGetResponses, PromptsListData, PromptsListErrors, PromptsListResponses, PromptUpdateData, PromptUpdateErrors, PromptUpdateResponses, PushDetailsUpdateData, PushDetailsUpdateErrors, PushDetailsUpdateResponses, PushGetData, PushGetResponses, PushSubscribeData, PushSubscribeErrors, PushSubscribeResponses, PushSubscriptionCheckData, PushSubscriptionCheckErrors, PushSubscriptionCheckResponses, PushTestData, PushTestErrors, PushTestResponses, PushUnsubscribeData, PushUnsubscribeErrors, PushUnsubscribeResponses, RoutineCreateData, RoutineCreateErrors, RoutineCreateResponses, RoutineDeleteData, RoutineDeleteErrors, RoutineDeleteResponses, RoutinePauseData, RoutinePauseErrors, RoutinePauseResponses, RoutinePreviewData, RoutinePreviewErrors, RoutinePreviewResponses, RoutineResumeData, RoutineResumeErrors, RoutineResumeResponses, RoutineRunNowData, RoutineRunNowErrors, RoutineRunNowResponses, RoutineRunsListData, RoutineRunsListErrors, RoutineRunsListResponses, RoutinesListData, RoutinesListErrors, RoutinesListResponses, RoutineUpdateData, RoutineUpdateErrors, RoutineUpdateResponses, SettingsGetData, SettingsGetResponses, SettingsUiBrowserLocaleConfirmData, SettingsUiBrowserLocaleConfirmErrors, SettingsUiBrowserLocaleConfirmResponses, SettingsUiGetData, SettingsUiGetErrors, SettingsUiGetResponses, SettingsUiUpdateData, SettingsUiUpdateErrors, SettingsUiUpdateResponses, SettingsUpdateData, SettingsUpdateErrors, SettingsUpdateResponses, SkillCreateData, SkillCreateErrors, SkillCreateResponses, SkillDeleteData, SkillDeleteErrors, SkillDeleteResponses, SkillGetData, SkillGetErrors, SkillGetResponses, SkillsListData, SkillsListErrors, SkillsListResponses, SkillToolsListData, SkillToolsListErrors, SkillToolsListResponses, SkillUpdateData, SkillUpdateErrors, SkillUpdateResponses, TasksArchiveData, TasksArchiveErrors, TasksArchiveResponses, TasksCreateData, TasksCreateErrors, TasksCreateResponses, TasksDeleteData, TasksDeleteErrors, TasksDeleteResponses, TasksGetData, TasksGetErrors, TasksGetResponses, TasksListData, TasksListErrors, TasksListResponses, TasksNoteUpdateData, TasksNoteUpdateErrors, TasksNoteUpdateResponses, TasksOccurrenceCompleteData, TasksOccurrenceCompleteErrors, TasksOccurrenceCompleteResponses, TasksOccurrenceReopenData, TasksOccurrenceReopenErrors, TasksOccurrenceReopenResponses, TasksOccurrenceSkipData, TasksOccurrenceSkipErrors, TasksOccurrenceSkipResponses, TasksOccurrencesListData, TasksOccurrencesListErrors, TasksOccurrencesListResponses, TasksPreviewData, TasksPreviewErrors, TasksPreviewResponses, TasksReconcileData, TasksReconcileErrors, TasksReconcileResponses, TasksUpdateData, TasksUpdateErrors, TasksUpdateResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -406,7 +406,7 @@ export const chatProposalCheck = <ThrowOnError extends boolean = false>(options:
 /**
  * Confirm
  *
- * Führt die ausgewählten Einträge eines offenen Vorschlags nach Bestätigung aus.
+ * Führt nach Bestätigung die ausgewählten Einträge oder die aktuellen Treffer der gespeicherten Suche aus.
  */
 export const chatProposalConfirm = <ThrowOnError extends boolean = false>(options: Options<ChatProposalConfirmData, ThrowOnError>): RequestResult<ChatProposalConfirmResponses, ChatProposalConfirmErrors, ThrowOnError> => (options.client ?? client).post<ChatProposalConfirmResponses, ChatProposalConfirmErrors, ThrowOnError>({
     url: '/api/v1/chat/proposals/{proposal_id}/confirm',
@@ -640,14 +640,15 @@ export const mailAccountOptions = <ThrowOnError extends boolean = false>(options
  * Delete a mail account together with its credentials, synced messages and sync state.
  *
  * ``account_id`` selects the account; the data cannot be restored. Answers 204 on success and
- * 404 for an unknown account.
+ * 404 for an unknown account. All rows go in one transaction, so a failed delete changes
+ * nothing and can be repeated.
  */
 export const mailAccountDelete = <ThrowOnError extends boolean = false>(options: Options<MailAccountDeleteData, ThrowOnError>): RequestResult<MailAccountDeleteResponses, MailAccountDeleteErrors, ThrowOnError> => (options.client ?? client).delete<MailAccountDeleteResponses, MailAccountDeleteErrors, ThrowOnError>({ url: '/api/v1/mail/accounts/{account_id}', ...options });
 
 /**
  * Update Account
  *
- * Rename an existing account.
+ * Rename an account or change its historical mail import.
  */
 export const mailAccountUpdate = <ThrowOnError extends boolean = false>(options: Options<MailAccountUpdateData, ThrowOnError>): RequestResult<MailAccountUpdateResponses, MailAccountUpdateErrors, ThrowOnError> => (options.client ?? client).patch<MailAccountUpdateResponses, MailAccountUpdateErrors, ThrowOnError>({
     url: '/api/v1/mail/accounts/{account_id}',
@@ -674,6 +675,16 @@ export const mailAccountUpdate = <ThrowOnError extends boolean = false>(options:
  * no folder list for it.
  */
 export const mailAccountProviderFoldersList = <ThrowOnError extends boolean = false>(options: Options<MailAccountProviderFoldersListData, ThrowOnError>): RequestResult<MailAccountProviderFoldersListResponses, MailAccountProviderFoldersListErrors, ThrowOnError> => (options.client ?? client).get<MailAccountProviderFoldersListResponses, MailAccountProviderFoldersListErrors, ThrowOnError>({ url: '/api/v1/mail/accounts/{account_id}/provider-folders', ...options });
+
+/**
+ * List the user labels of one Gmail account
+ *
+ * Read the account's user labels live from Gmail, for the rule editor's label choice.
+ *
+ * Answers 409 ``provider_action_unsupported`` when the account cannot write Gmail labels (only
+ * own-OAuth Gmail can), so the web shows no label list for it.
+ */
+export const mailAccountProviderLabelsList = <ThrowOnError extends boolean = false>(options: Options<MailAccountProviderLabelsListData, ThrowOnError>): RequestResult<MailAccountProviderLabelsListResponses, MailAccountProviderLabelsListErrors, ThrowOnError> => (options.client ?? client).get<MailAccountProviderLabelsListResponses, MailAccountProviderLabelsListErrors, ThrowOnError>({ url: '/api/v1/mail/accounts/{account_id}/provider-labels', ...options });
 
 /**
  * Allow another Gmail action attempt after reconnecting in Studio
@@ -718,7 +729,9 @@ export const mailConnectorsList = <ThrowOnError extends boolean = false>(options
  *
  * The connector keeps the OAuth credentials inside Mistral, so the app stores no secret; the
  * account's e-mail address is derived from a one-message ``search_threads`` call when the
- * connector offers that tool and otherwise stays a placeholder. Answers 201, or 503 without an
+ * connector offers that tool and otherwise stays a placeholder. Registering an account again
+ * under an address derived that way ends its sign-in episode when the credential its sync uses
+ * reads that mailbox too (``docs/agents/worker-and-sync.md``, Notifications). Answers 201, or 503 without an
  * account when the app has no Mistral credential of its own, and 503 ``connectors_unavailable`` in the selfhosted profile.
  */
 export const mailAccountConnectConnector = <ThrowOnError extends boolean = false>(options: Options<MailAccountConnectConnectorData, ThrowOnError>): RequestResult<MailAccountConnectConnectorResponses, MailAccountConnectConnectorErrors, ThrowOnError> => (options.client ?? client).post<MailAccountConnectConnectorResponses, MailAccountConnectConnectorErrors, ThrowOnError>({ url: '/api/v1/mail/connectors/{name}/connect', ...options });
@@ -801,15 +814,14 @@ export const mailFolderUpdate = <ThrowOnError extends boolean = false>(options: 
 });
 
 /**
- * List the synced inbox
+ * List indexed messages by folder
  *
  * List messages with filters and an opaque cursor for the next page.
  *
- * ``folder`` is a built-in folder (INBOX, ARCHIVE, TRASH) or the key of a named provider
+ * ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider
  * folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
- * exactly one ``account_id`` because folder keys are only unique per account. Named folder
- * keys are private per-account names, so that filter stays browser-only: agent callers keep
- * the built-in folders.
+ * exactly one ``account_id`` because folder keys are only unique per account. Sent mail
+ * and named folder filters are browser-only.
  */
 export const mailMessagesList = <ThrowOnError extends boolean = false>(options?: Options<MailMessagesListData, ThrowOnError>): RequestResult<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError> => (options?.client ?? client).get<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError>({ url: '/api/v1/mail/messages', ...options });
 
@@ -853,6 +865,16 @@ export const mailMessageAction = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
+ * Download one attachment of a message
+ *
+ * Fetch one attachment from the provider, without storing it or changing the read status.
+ *
+ * Browser-only. The bytes come from a stranger: the content type follows the leading bytes,
+ * never the sender's declaration, and the response is never rendered on this origin.
+ */
+export const mailMessageAttachmentGet = <ThrowOnError extends boolean = false>(options: Options<MailMessageAttachmentGetData, ThrowOnError>): RequestResult<MailMessageAttachmentGetResponses, MailMessageAttachmentGetErrors, ThrowOnError> => (options.client ?? client).get<MailMessageAttachmentGetResponses, MailMessageAttachmentGetErrors, ThrowOnError>({ url: '/api/v1/mail/messages/{message_id}/attachments/{index}', ...options });
+
+/**
  * Read bounded HTML for a browser mail view
  */
 export const mailMessageHtmlGet = <ThrowOnError extends boolean = false>(options: Options<MailMessageHtmlGetData, ThrowOnError>): RequestResult<MailMessageHtmlGetResponses, MailMessageHtmlGetErrors, ThrowOnError> => (options.client ?? client).get<MailMessageHtmlGetResponses, MailMessageHtmlGetErrors, ThrowOnError>({ url: '/api/v1/mail/messages/{message_id}/html', ...options });
@@ -870,6 +892,21 @@ export const mailMessageInsight = <ThrowOnError extends boolean = false>(options
  * Fetch the original without storing it or changing its read status.
  */
 export const mailMessageOriginal = <ThrowOnError extends boolean = false>(options: Options<MailMessageOriginalData, ThrowOnError>): RequestResult<MailMessageOriginalResponses, MailMessageOriginalErrors, ThrowOnError> => (options.client ?? client).get<MailMessageOriginalResponses, MailMessageOriginalErrors, ThrowOnError>({ url: '/api/v1/mail/messages/{message_id}/original', ...options });
+
+/**
+ * Send an owner-written reply
+ *
+ * Browser only. A request ID identifies one confirmed send, including all its retries.
+ */
+export const mailMessageReply = <ThrowOnError extends boolean = false>(options: Options<MailMessageReplyData, ThrowOnError>): RequestResult<MailMessageReplyResponses, MailMessageReplyErrors, ThrowOnError> => (options.client ?? client).post<MailMessageReplyResponses, MailMessageReplyErrors, ThrowOnError>({
+    ...formDataBodySerializer,
+    url: '/api/v1/mail/messages/{message_id}/reply',
+    ...options,
+    headers: {
+        'Content-Type': null,
+        ...options.headers
+    }
+});
 
 /**
  * List Rules
@@ -968,6 +1005,103 @@ export const mailSyncAll = <ThrowOnError extends boolean = false>(options: Optio
 });
 
 /**
+ * List notifications, newest first, with the unread count
+ */
+export const notificationsList = <ThrowOnError extends boolean = false>(options?: Options<NotificationsListData, ThrowOnError>): RequestResult<NotificationsListResponses, NotificationsListErrors, ThrowOnError> => (options?.client ?? client).get<NotificationsListResponses, NotificationsListErrors, ThrowOnError>({ url: '/api/v1/notifications', ...options });
+
+/**
+ * Whether Web Push is set up, and the key to subscribe with
+ */
+export const pushGet = <ThrowOnError extends boolean = false>(options?: Options<PushGetData, ThrowOnError>): RequestResult<PushGetResponses, unknown, ThrowOnError> => (options?.client ?? client).get<PushGetResponses, unknown, ThrowOnError>({ url: '/api/v1/notifications/push', ...options });
+
+/**
+ * Whether this browser is subscribed, and its lock screen choice
+ */
+export const pushSubscriptionCheck = <ThrowOnError extends boolean = false>(options: Options<PushSubscriptionCheckData, ThrowOnError>): RequestResult<PushSubscriptionCheckResponses, PushSubscriptionCheckErrors, ThrowOnError> => (options.client ?? client).post<PushSubscriptionCheckResponses, PushSubscriptionCheckErrors, ThrowOnError>({
+    url: '/api/v1/notifications/push/check',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Show or hide details on this device's lock screen
+ */
+export const pushDetailsUpdate = <ThrowOnError extends boolean = false>(options: Options<PushDetailsUpdateData, ThrowOnError>): RequestResult<PushDetailsUpdateResponses, PushDetailsUpdateErrors, ThrowOnError> => (options.client ?? client).post<PushDetailsUpdateResponses, PushDetailsUpdateErrors, ThrowOnError>({
+    url: '/api/v1/notifications/push/details',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Subscribe this browser to Web Push
+ */
+export const pushSubscribe = <ThrowOnError extends boolean = false>(options: Options<PushSubscribeData, ThrowOnError>): RequestResult<PushSubscribeResponses, PushSubscribeErrors, ThrowOnError> => (options.client ?? client).post<PushSubscribeResponses, PushSubscribeErrors, ThrowOnError>({
+    url: '/api/v1/notifications/push/subscribe',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Send a test message to this browser
+ */
+export const pushTest = <ThrowOnError extends boolean = false>(options: Options<PushTestData, ThrowOnError>): RequestResult<PushTestResponses, PushTestErrors, ThrowOnError> => (options.client ?? client).post<PushTestResponses, PushTestErrors, ThrowOnError>({
+    url: '/api/v1/notifications/push/test',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Stop Web Push for this browser
+ */
+export const pushUnsubscribe = <ThrowOnError extends boolean = false>(options: Options<PushUnsubscribeData, ThrowOnError>): RequestResult<PushUnsubscribeResponses, PushUnsubscribeErrors, ThrowOnError> => (options.client ?? client).post<PushUnsubscribeResponses, PushUnsubscribeErrors, ThrowOnError>({
+    url: '/api/v1/notifications/push/unsubscribe',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Mark every unread notification read
+ */
+export const notificationsReadAll = <ThrowOnError extends boolean = false>(options?: Options<NotificationsReadAllData, ThrowOnError>): RequestResult<NotificationsReadAllResponses, unknown, ThrowOnError> => (options?.client ?? client).post<NotificationsReadAllResponses, unknown, ThrowOnError>({ url: '/api/v1/notifications/read-all', ...options });
+
+/**
+ * Which notifications are turned on
+ */
+export const notificationSettingsGet = <ThrowOnError extends boolean = false>(options?: Options<NotificationSettingsGetData, ThrowOnError>): RequestResult<NotificationSettingsGetResponses, NotificationSettingsGetErrors, ThrowOnError> => (options?.client ?? client).get<NotificationSettingsGetResponses, NotificationSettingsGetErrors, ThrowOnError>({ url: '/api/v1/notifications/settings', ...options });
+
+/**
+ * Turn a kind of notification on or off
+ */
+export const notificationSettingsUpdate = <ThrowOnError extends boolean = false>(options: Options<NotificationSettingsUpdateData, ThrowOnError>): RequestResult<NotificationSettingsUpdateResponses, NotificationSettingsUpdateErrors, ThrowOnError> => (options.client ?? client).patch<NotificationSettingsUpdateResponses, NotificationSettingsUpdateErrors, ThrowOnError>({
+    url: '/api/v1/notifications/settings',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Mark one notification read
+ */
+export const notificationRead = <ThrowOnError extends boolean = false>(options: Options<NotificationReadData, ThrowOnError>): RequestResult<NotificationReadResponses, NotificationReadErrors, ThrowOnError> => (options.client ?? client).post<NotificationReadResponses, NotificationReadErrors, ThrowOnError>({ url: '/api/v1/notifications/{notification_id}/read', ...options });
+
+/**
  * List Preferences
  */
 export const preferencesList = <ThrowOnError extends boolean = false>(options?: Options<PreferencesListData, ThrowOnError>): RequestResult<PreferencesListResponses, unknown, ThrowOnError> => (options?.client ?? client).get<PreferencesListResponses, unknown, ThrowOnError>({ url: '/api/v1/preferences', ...options });
@@ -1061,6 +1195,86 @@ export const promptUpdate = <ThrowOnError extends boolean = false>(options: Opti
         ...options.headers
     }
 });
+
+/**
+ * List the routines with their latest run
+ */
+export const routinesList = <ThrowOnError extends boolean = false>(options?: Options<RoutinesListData, ThrowOnError>): RequestResult<RoutinesListResponses, RoutinesListErrors, ThrowOnError> => (options?.client ?? client).get<RoutinesListResponses, RoutinesListErrors, ThrowOnError>({ url: '/api/v1/routines', ...options });
+
+/**
+ * Create an active routine
+ */
+export const routineCreate = <ThrowOnError extends boolean = false>(options: Options<RoutineCreateData, ThrowOnError>): RequestResult<RoutineCreateResponses, RoutineCreateErrors, ThrowOnError> => (options.client ?? client).post<RoutineCreateResponses, RoutineCreateErrors, ThrowOnError>({
+    url: '/api/v1/routines',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Preview the next planned times of a routine schedule
+ */
+export const routinePreview = <ThrowOnError extends boolean = false>(options: Options<RoutinePreviewData, ThrowOnError>): RequestResult<RoutinePreviewResponses, RoutinePreviewErrors, ThrowOnError> => (options.client ?? client).post<RoutinePreviewResponses, RoutinePreviewErrors, ThrowOnError>({
+    url: '/api/v1/routines/preview',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Delete a routine and its runs
+ */
+export const routineDelete = <ThrowOnError extends boolean = false>(options: Options<RoutineDeleteData, ThrowOnError>): RequestResult<RoutineDeleteResponses, RoutineDeleteErrors, ThrowOnError> => (options.client ?? client).delete<RoutineDeleteResponses, RoutineDeleteErrors, ThrowOnError>({
+    url: '/api/v1/routines/{routine_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Change a routine
+ */
+export const routineUpdate = <ThrowOnError extends boolean = false>(options: Options<RoutineUpdateData, ThrowOnError>): RequestResult<RoutineUpdateResponses, RoutineUpdateErrors, ThrowOnError> => (options.client ?? client).patch<RoutineUpdateResponses, RoutineUpdateErrors, ThrowOnError>({
+    url: '/api/v1/routines/{routine_id}',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Pause a routine; no version needed
+ */
+export const routinePause = <ThrowOnError extends boolean = false>(options: Options<RoutinePauseData, ThrowOnError>): RequestResult<RoutinePauseResponses, RoutinePauseErrors, ThrowOnError> => (options.client ?? client).post<RoutinePauseResponses, RoutinePauseErrors, ThrowOnError>({ url: '/api/v1/routines/{routine_id}/pause', ...options });
+
+/**
+ * Resume a paused routine
+ */
+export const routineResume = <ThrowOnError extends boolean = false>(options: Options<RoutineResumeData, ThrowOnError>): RequestResult<RoutineResumeResponses, RoutineResumeErrors, ThrowOnError> => (options.client ?? client).post<RoutineResumeResponses, RoutineResumeErrors, ThrowOnError>({
+    url: '/api/v1/routines/{routine_id}/resume',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Queue one run of the routine now
+ */
+export const routineRunNow = <ThrowOnError extends boolean = false>(options: Options<RoutineRunNowData, ThrowOnError>): RequestResult<RoutineRunNowResponses, RoutineRunNowErrors, ThrowOnError> => (options.client ?? client).post<RoutineRunNowResponses, RoutineRunNowErrors, ThrowOnError>({ url: '/api/v1/routines/{routine_id}/run', ...options });
+
+/**
+ * List the runs of a routine, newest first
+ */
+export const routineRunsList = <ThrowOnError extends boolean = false>(options: Options<RoutineRunsListData, ThrowOnError>): RequestResult<RoutineRunsListResponses, RoutineRunsListErrors, ThrowOnError> => (options.client ?? client).get<RoutineRunsListResponses, RoutineRunsListErrors, ThrowOnError>({ url: '/api/v1/routines/{routine_id}/runs', ...options });
 
 /**
  * Get Settings
@@ -1265,9 +1479,80 @@ export const mcpSettingsUpdate = <ThrowOnError extends boolean = false>(options:
 });
 
 /**
+ * List Clients
+ */
+export const mcpClientsList = <ThrowOnError extends boolean = false>(options?: Options<McpClientsListData, ThrowOnError>): RequestResult<McpClientsListResponses, unknown, ThrowOnError> => (options?.client ?? client).get<McpClientsListResponses, unknown, ThrowOnError>({ url: '/api/v1/settings/mcp/clients', ...options });
+
+/**
+ * Consent
+ */
+export const mcpConsentGet = <ThrowOnError extends boolean = false>(options: Options<McpConsentGetData, ThrowOnError>): RequestResult<McpConsentGetResponses, McpConsentGetErrors, ThrowOnError> => (options.client ?? client).get<McpConsentGetResponses, McpConsentGetErrors, ThrowOnError>({ url: '/api/v1/settings/mcp/consent', ...options });
+
+/**
+ * Revoke Client
+ */
+export const mcpClientRevoke = <ThrowOnError extends boolean = false>(options: Options<McpClientRevokeData, ThrowOnError>): RequestResult<McpClientRevokeResponses, McpClientRevokeErrors, ThrowOnError> => (options.client ?? client).post<McpClientRevokeResponses, McpClientRevokeErrors, ThrowOnError>({
+    url: '/api/v1/settings/mcp/revoke',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Mail Setup
+ *
+ * List chat-granted accounts and optionally analyse their indexed mail.
+ */
+export const mailSetupGet = <ThrowOnError extends boolean = false>(options?: Options<MailSetupGetData, ThrowOnError>): RequestResult<MailSetupGetResponses, MailSetupGetErrors, ThrowOnError> => (options?.client ?? client).get<MailSetupGetResponses, MailSetupGetErrors, ThrowOnError>({ url: '/api/v1/settings/setup', ...options });
+
+/**
+ * Mail Setup Preferences
+ *
+ * Analyse excerpts of indexed sent mail for the model recipient confirmed by the browser.
+ */
+export const mailSetupPreferences = <ThrowOnError extends boolean = false>(options: Options<MailSetupPreferencesData, ThrowOnError>): RequestResult<MailSetupPreferencesResponses, MailSetupPreferencesErrors, ThrowOnError> => (options.client ?? client).post<MailSetupPreferencesResponses, MailSetupPreferencesErrors, ThrowOnError>({
+    url: '/api/v1/settings/setup/preferences',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Mail Setup Skills Routines
+ *
+ * Propose custom skills and read-only routines from a bounded summary of indexed mail.
+ */
+export const mailSetupSkillsRoutines = <ThrowOnError extends boolean = false>(options: Options<MailSetupSkillsRoutinesData, ThrowOnError>): RequestResult<MailSetupSkillsRoutinesResponses, MailSetupSkillsRoutinesErrors, ThrowOnError> => (options.client ?? client).post<MailSetupSkillsRoutinesResponses, MailSetupSkillsRoutinesErrors, ThrowOnError>({
+    url: '/api/v1/settings/setup/skills-routines',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Mail Setup Topics
+ *
+ * Suggest app folders and labels from metadata for the confirmed model recipient.
+ */
+export const mailSetupTopics = <ThrowOnError extends boolean = false>(options: Options<MailSetupTopicsData, ThrowOnError>): RequestResult<MailSetupTopicsResponses, MailSetupTopicsErrors, ThrowOnError> => (options.client ?? client).post<MailSetupTopicsResponses, MailSetupTopicsErrors, ThrowOnError>({
+    url: '/api/v1/settings/setup/topics',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
  * Get Ui Settings
  *
- * The confirmed settings, initializing the canonical defaults on first read.
+ * The confirmed settings, optionally initializing the canonical defaults on first read.
  */
 export const settingsUiGet = <ThrowOnError extends boolean = false>(options?: Options<SettingsUiGetData, ThrowOnError>): RequestResult<SettingsUiGetResponses, SettingsUiGetErrors, ThrowOnError> => (options?.client ?? client).get<SettingsUiGetResponses, SettingsUiGetErrors, ThrowOnError>({ url: '/api/v1/settings/ui', ...options });
 
@@ -1461,6 +1746,18 @@ export const tasksUpdate = <ThrowOnError extends boolean = false>(options: Optio
  */
 export const tasksArchive = <ThrowOnError extends boolean = false>(options: Options<TasksArchiveData, ThrowOnError>): RequestResult<TasksArchiveResponses, TasksArchiveErrors, ThrowOnError> => (options.client ?? client).post<TasksArchiveResponses, TasksArchiveErrors, ThrowOnError>({
     url: '/api/v1/tasks/{series_id}/archive',
+    ...options,
+    headers: {
+        'Content-Type': 'application/json',
+        ...options.headers
+    }
+});
+
+/**
+ * Change the note for a task series
+ */
+export const tasksNoteUpdate = <ThrowOnError extends boolean = false>(options: Options<TasksNoteUpdateData, ThrowOnError>): RequestResult<TasksNoteUpdateResponses, TasksNoteUpdateErrors, ThrowOnError> => (options.client ?? client).patch<TasksNoteUpdateResponses, TasksNoteUpdateErrors, ThrowOnError>({
+    url: '/api/v1/tasks/{series_id}/note',
     ...options,
     headers: {
         'Content-Type': 'application/json',

@@ -19,6 +19,15 @@ blocked until access is proven. The Uvicorn access log removes query strings for
 `/api/mcp`, OAuth callbacks and mail search alike), even if the log entry format changes; gateway and
 proxy logs must independently receive the same protection before release. The export is reproduced with `bunx nx run api:gen-agent-openapi`.
 
+## Self-hosted MCP
+
+Only the native transport uses `SelfhostMcpVerifier` with the configured `SELFHOST_OWNER`.
+The HTTP facade stays closed. Discovery and protocol endpoints are mounted outside OpenAPI
+only for the self-hosted profile. The proxy and owner checks protect consent. The registry
+locks the switch row before issuing or rotating credentials. Turning off invalidates pending
+requests and existing grants by revision. See [self-hosted OAuth](../mcp.md#self-hosted-oauth).
+Gateway behavior below applies to Studio.
+
 ## Agent access switch
 
 The owner's switch "Zugriff von außen" / "Outside access" (#197, table `agent_access`) is the
@@ -109,8 +118,8 @@ row means off.
   owner's own browser session (`api/owner_access.py`, binding `AUDIO_STUDIO_OWNER`) and the
   current revision. Both changes take the same row lock. All three switch operations are
   browser-only.
-  The audio switches (#228) follow the same rules: `audio_settings_disable` is the only other
-  operation in `ALWAYS_ALLOWED_OPERATIONS`, so turning audio off never waits for the Users API, and
+  The always-allowed operations are `agent_access_disable`, `audio_settings_disable` and
+  `chat_approval_disable`. Turning audio off never waits for the Users API, and
   `audio_settings_get` is in `BROWSER_ONLY_GET_OPERATIONS`, so no agent reads the switches or the
   stored device-check results ([audio.md](audio.md#audio-switches-228)).
 
@@ -150,7 +159,13 @@ hides the notice on `/settings/access`), while workspace-key callers can already
   from `mcp_settings.effective_account_ids()` (503 `mcp_grant_unavailable` on DB failure).
 - **Grant (`mcp_settings`):** installation-wide account list managed under "Mailkonten für MCP" on `/settings/access`
   (`GET`/`PATCH /api/v1/settings/mcp`, browser-only GET and mutating PATCH), intersected with
-  active accounts and cleaned up in the same transaction when `mail_account.delete_account` runs.
+  chat-eligible accounts and cleaned up in the same transaction when `mail_account.delete_account` runs.
+- **Chat rule for agent reads (owner decision 2026-12-26):** agent reads follow the chat rule for an
+  unverified Studio connector mailbox ([mail.md](mail.md), "Studio mail connector binding"). The grant
+  accepts and returns only accounts `chat_settings.eligibility` calls `eligible` (active, and for a
+  connector verified and not inbox-only), and the settings list offers only those. `liam_mail_search`,
+  `liam_mail_read` and `liam_mail_summary` leave out rows with `unverified_connector`; reading one
+  by ID answers `404 message_not_found` like a missing mail.
 - **Guards:** `apps/api/tests/test_mcp_transport.py` verifies the closed non-OpenAPI route/mount
   inventory, both protocol eras, access/security rejections, side-effect spies, and log privacy;
   `apps/api/tests/test_mcp_verifier.py` drives the real `StudioMcpReadVerifier` binding and the

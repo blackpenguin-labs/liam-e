@@ -13,5 +13,5 @@ function Inbox() {
   const navigate = useNavigate()
   const split = breakpoint === 'desktop' || breakpoint === 'wide'
   const list = <section aria-label={texts.inbox.mails} className="le-inbox-list"><MailList onOpen={id => { void navigate({ to: '/mail/$messageId', params: { messageId: id }, search: true }) }} /></section>
-  return <MailActionsProvider><div className="le-inbox">{(split || location.pathname === '/mail') && list}{split ? <div className="le-inbox-reading"><Outlet /></div> : location.pathname !== '/mail' ? <Outlet /> : null}</div></MailActionsProvider>
+  return <MailActionsProvider><div className="le-inbox">{(split || location.pathname === '/mail') && list}{(split || location.pathname !== '/mail') && <div className="le-inbox-reading"><Outlet /></div>}</div></MailActionsProvider>
 }

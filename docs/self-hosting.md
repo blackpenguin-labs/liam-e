@@ -10,11 +10,14 @@ Self-hosting moves duties to you that Studio otherwise covers: the identity prov
 updates and the server itself. Read [What you are responsible for](#what-you-are-responsible-for)
 before you put real mail into it.
 
+Before connecting mail, run the [synthetic model checks](../tools/model_checks/README.md)
+to test the workflows you plan to use.
+
 ## What runs
 
 | Service | Image | Role |
 | --- | --- | --- |
-| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; asks oauth2-proxy before every request, then routes `/api/*` to the API and everything else to the web app. |
+| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; checks browser sign-in through oauth2-proxy and passes the public MCP routes below directly to the API. |
 | `oauth2-proxy` | `quay.io/oauth2-proxy/oauth2-proxy` | OIDC client of your identity provider; handles `/oauth2/*` (sign-in, callback, sign-out). |
 | `api` | built from `deploy/docker/Dockerfile.api` (`api` target) | FastAPI with the mail worker, `DEPLOYMENT_PROFILE=selfhosted`. |
 | `web` | built from `deploy/docker/Dockerfile.web` (`runtime` target) | The web app; calls `/api` on its own origin. |
@@ -22,7 +25,7 @@ before you put real mail into it.
 | `migrate` | same as `api` | Runs `alembic upgrade heads` on every start and exits. |
 | `ollama` | `ollama/ollama` | Optional model server, only with `--profile ollama`. |
 
-The API trusts a request only when Caddy forwards it with the shared proxy secret and the OIDC
+The API trusts a browser identity only when Caddy forwards it with the shared proxy secret and the OIDC
 subject of the bound owner. Caddy removes any `X-Auth-Request-*` and `X-Liam-Proxy-Secret` header a
 client sends before it asks oauth2-proxy. The details are in
 [providers-and-operations.md](providers-and-operations.md#credentials-and-configuration) under
@@ -185,7 +188,60 @@ mode turns on once a language passed the live recognition and the speech check, 
 such languages. Without the settings or the check it stays off, and the audio settings say what is
 missing.
 
+## Notifications on your devices (optional)
+
+liam-e can notify a browser or the installed web app when something new happens, for example when
+an account needs a new sign-in, even while the app is closed. It uses Web Push: the API sends an
+encrypted message to the push service of the browser's maker, which wakes the device. Without the
+three settings below this stays off, and the list of notifications in the app works unchanged.
+
+Create a key pair once. The private key is a secret file; the last command prints the public key:
+
+```bash
+cd deploy/selfhost
+openssl ecparam -name prime256v1 -genkey -noout -out secrets/optional/push_vapid_private_key
+chmod 0444 secrets/optional/push_vapid_private_key
+openssl ec -in secrets/optional/push_vapid_private_key -pubout -outform DER 2>/dev/null |
+  tail -c 65 | base64 | tr -d '=\n' | tr '/+' '_-'
+```
+
+Then set in `deploy/selfhost/.env` and start the stack again:
+
+- `PUSH_VAPID_PRIVATE_KEY_FILE=/run/secrets/optional/push_vapid_private_key`
+- `PUSH_VAPID_PUBLIC_KEY` is the printed line.
+- `PUSH_VAPID_SUBJECT` is a `mailto:` address at which a push service can reach you about your
+  server, or the `https://` address of your site without a path. Push services refuse requests
+  without one.
+
+On each device, open „Einstellungen → Benachrichtigungen“, choose „Auf diesem Gerät einschalten“
+and allow notifications when the browser asks. „Test senden“ sends one to that device.
+
+- **iPhone and iPad** receive notifications only in the app on the Home Screen, from iOS and iPadOS
+  16.4 on ([WebKit](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)): in
+  Safari choose „Teilen“ → „Zum Home-Bildschirm“, open liam-e from there and turn them on.
+- **Outbound access.** The `api` container needs outbound HTTPS to the push services of the
+  browsers you use, for example `fcm.googleapis.com` (Chrome),
+  `updates.push.services.mozilla.com` (Firefox), `*.push.apple.com` (Safari, iPhone, iPad) and
+  `*.notify.windows.com` (Edge). The address comes from the browser; the app sends only to public
+  `https` addresses and follows no redirect.
+- **What a message holds.** By default only the kind and the count („Für ein Konto ist eine neue
+  Anmeldung nötig.“), never a sender, subject or mail text. With „Details auf dem Sperrbildschirm
+  zeigen“ that device also gets the name of the account concerned. The message is encrypted for the
+  device; the push service sees the device's address, the time and the size.
+- **Stored data.** Up to 20 devices; each subscription is stored encrypted with
+  `mail_token_encryption_key`. A device whose push service reports it gone is removed after that
+  one attempt.
+- **Keep the key pair.** A new one ends every subscription: each device has to turn notifications on
+  again. Its settings page shows it as off until then, and the app sends it nothing.
+- With a key pair that does not belong together, or a contact in another form, notifications stay
+  off and the `api` log says `push=misconfigured` with the reason, never the value.
+
 ## 4. Connect mail
+
+On the Accounts page you can turn the import of older mail on or off for each account and
+choose how far back it goes. Accounts without a custom span use `MAIL_BACKFILL_DAYS` from
+`deploy/selfhost/.env` (365 by default). Zero stops the import for every account. Shortening
+the span or stopping the import keeps mail already indexed.
 
 - **IMAP (iCloud, Yahoo and others).** Enter the account's app password directly in the app's
   connect form; liam-e checks the login and stores the password encrypted, and no secret file is
@@ -217,9 +273,78 @@ revoke the grant of the whole OAuth client and Gmail would stop too; to end it t
 app under "Third-party apps" in your Google account (this also ends its Gmail access). Changes to events still need your confirmation in the calendar or on a proposal card.
 Without the client settings the option stays hidden.
 
+## 6. Connect Google Tasks (optional)
+
+Google Tasks has its own OAuth settings and its own grant, separate from mail and calendar. You can
+use the same Google OAuth client as for Gmail or a second one. In the Google Cloud project of that
+client:
+
+1. Enable the Google Tasks API.
+2. Add the scope `https://www.googleapis.com/auth/tasks` to the consent screen.
+3. Add the redirect URI `https://<LIAM_DOMAIN>/api/v1/google-tasks/callback`.
+
+Store the client secret and a new encryption key for the Tasks tokens as files:
+
+```bash
+cd deploy/selfhost
+IFS= read -rsp 'Google Tasks client secret: ' tasks_secret &&
+  printf '%s' "$tasks_secret" > secrets/optional/google_tasks_oauth_client_secret
+printf '\n'
+unset tasks_secret
+# Keeps an existing key: a new one would make a stored grant unreadable.
+[ -s secrets/optional/google_tasks_token_encryption_key ] ||
+  python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode(), end="")' \
+    > secrets/optional/google_tasks_token_encryption_key
+chmod 0444 secrets/optional/google_tasks_*
+```
+
+Then set in `deploy/selfhost/.env` and start the stack again:
+
+- `GOOGLE_TASKS_OAUTH_CLIENT_ID` is the client's ID.
+- `GOOGLE_TASKS_OAUTH_CLIENT_SECRET_FILE=/run/secrets/optional/google_tasks_oauth_client_secret`
+- `GOOGLE_TASKS_TOKEN_ENCRYPTION_KEY_FILE=/run/secrets/optional/google_tasks_token_encryption_key`
+
+Connect under „Einstellungen → Aufgaben“ and choose the lists. Back up the key with the other
+secrets: without it you have to connect again. Disconnecting removes the local grant and the cached
+lists only. To revoke it at Google, remove the app under "Third-party apps" in your Google account.
+That revokes the grant of the whole OAuth client: if you reuse the Gmail client, Gmail and Google
+Calendar access ends too. This path has not been tested live against Google with a self-hosted
+installation.
+
+## 7. Connect an MCP client (optional)
+
+In **Settings → Outside access**, turn on the switch and save the mail accounts you want to
+share. The initial selection is empty. Add `https://<LIAM_DOMAIN>/api/mcp` to your MCP client
+as a Streamable HTTP server with OAuth. Start sign-in there, sign in through your usual OIDC
+provider and check both the client name and the redirect host before allowing access. Only
+approve a sign-in you started. Claude Code uses a local callback with a changing port. A live
+sign-in with that client remains to be checked after release.
+
+Every connected client can list, search, count and read indexed inbox mail from the selected
+accounts. Changes to the selection apply to every client. The client and its model can keep
+what they read. Use a session without tools that can change or send data. In **Connected MCP
+clients**, revoke access for one client to remove its registration. Turning off outside access
+disconnects all clients. Turning it back on requires fresh consent.
+
+If you replace Caddy, preserve the public host and pass only the following paths directly to
+the API without OIDC, cookies, proxy secret or identity headers. Preserve the Bearer header
+for the MCP transport.
+
+- `/api/mcp`
+- `/.well-known/oauth-protected-resource/api/mcp`
+- `/.well-known/oauth-authorization-server`
+- `/api/oauth/register`
+- `/api/oauth/token`
+
+Keep `/api/oauth/authorize`, `/mcp-consent`, the settings and every other app route behind
+sign-in. Preserve the authorization GET query across login. Restrict consent to the configured
+origin, block framing and keep query strings, headers, bodies and redirect locations out of logs.
+Only liam-e issues MCP tokens. The proxy login identifies the owner. See the [protocol and
+token lifetimes](mcp.md#self-hosted-oauth).
+
 ## What is different from Studio
 
-- No Studio connectors, no MCP access (`/api/mcp` and `/api/agent-read` answer 401), no log
+- No Studio connectors, no agent read facade (`/api/agent-read` stays closed), no log
   export unless you set `TELEMETRY_ENABLED=true`. Without a `TELEMETRY_ENDPOINT` of your own the
   export then goes to Mistral's public endpoint, where it stays idle without a `MISTRAL_API_KEY`.
   With the key set it travels as the bearer, and only to the API origin that `MISTRAL_BASE_URL`
@@ -266,6 +391,11 @@ project is `liam-e-selfhost`, separate from the development stack in `compose.ya
 for one never touch the other's containers or volumes. Images are pinned by
 digest in the compose file; updating them is a change to that file.
 
+The update that adds the mail search columns rewrites the mail index once, so `migrate` runs
+longer than usual (about a minute and a half per 60,000 mails in a test) and the index takes about twice
+the space. It creates the `pg_trgm` extension, which the `db` image includes
+([details](providers-and-operations.md)).
+
 Google calendars connected through the own sign-in before PR #301 used a different connection
 identity: after that update they show "Verbindung prüfen". Remove them under "Settings → Calendar"
 and connect them again with "Connect Google Calendar". The calendar view no longer shows their
@@ -290,6 +420,6 @@ again before using dictation or read-aloud.
 
 `bash tools/selfhost_smoke.sh` starts an isolated Compose project with temporary synthetic secrets
 and mock OIDC and chat servers. It checks the published ports, deep-link sign-in, owner-only API
-access, a chat turn and proxy log filtering. It uses Docker Compose, curl, jq and Python 3. CI runs
+access, the public MCP routes, a chat turn and proxy log filtering. It uses Docker Compose, curl, jq and Python 3. CI runs
 it on ready pull requests. Real identity providers, public certificates and mail sync are outside
 this test.

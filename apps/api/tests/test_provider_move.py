@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage, folder_key_within_limit
+from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MAX_PROVIDER_DESTINATION_NAME_CHARS, MailMessage, folder_key_within_limit
 from fastapi import HTTPException
 
 from api.mail import action_backends, action_capabilities, actions, agent, agent_tools, proposals, providers, service, transport
 from api.mail.agent_tools import TurnContext, execute_tool
-from api.mail.provider_folders import ProviderFolder
+from api.mail.provider_folders import ProviderFolder, graph_folders
 from test_chat_proposals import store  # noqa: F401
 
 pytestmark = pytest.mark.anyio
@@ -25,6 +25,58 @@ async def setup_mail(fake_store, provider):
                        rfc_message_id="<synthetic@example.org>")
     fake_store.messages[mail.id] = mail
     return account, mail, ctx
+
+
+@pytest.mark.parametrize(("kind", "later_move"), [
+    ("move", None), ("archive", None), ("trash", None),
+    ("move", "move"), ("move", "archive"), ("archive", "move"), ("archive", "trash"),
+])
+async def test_folder_undo_after_opening_mail(fake_store, monkeypatch, kind, later_move):
+    account, mail, _ = await setup_mail(fake_store, "microsoft")
+    writes = []
+
+    def handle(request):
+        writes.append((request.method, request.url.path.split("/me/messages/")[1], json.loads(request.content)))
+        return httpx.Response(200, json={"id": f"message-{len(writes)}"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    if kind == "move":
+        action = await actions.apply_provider_move(mail, account, ProviderFolder(id="first", name="Invoices"))
+    else:
+        action = await actions.apply_action(mail.id, kind)
+    if later_move == "move":
+        await actions.apply_provider_move(mail, account, ProviderFolder(id="second", name="Receipts"))
+    elif later_move:
+        if later_move == "archive":
+            # A sync observed an external return to the inbox before the user archived it.
+            await fake_store.set_message_state(mail.id, folder="INBOX")
+        await actions.apply_action(mail.id, later_move)
+    assert not mail.is_read
+    uid = mail.provider_uid
+    read = await actions.apply_action(mail.id, "mark_read")
+    assert mail.is_read and writes[-1] == ("PATCH", uid, {"isRead": True})
+    folder = mail.folder
+    writes.clear()
+
+    undo = await actions.undo_actions([action.id], now=datetime.now(UTC))
+    if later_move:
+        assert undo.skipped == [action.id]
+        assert action.undone_at is None
+        assert mail.folder == folder and mail.is_read
+        assert not writes
+        return
+
+    assert undo.restored == [action.id]
+    assert mail.folder == "INBOX" and mail.is_read
+    assert writes == [("POST", f"{uid}/move", {"destinationId": "inbox"})]
+    assert (await actions.undo_actions([action.id], now=datetime.now(UTC))).skipped == [action.id]
+    uid = mail.provider_uid
+    writes.clear()
+    assert (await actions.undo_actions([read.id], now=datetime.now(UTC))).restored == [read.id]
+    assert mail.folder == "INBOX" and not mail.is_read
+    assert writes == [("PATCH", uid, {"isRead": False})]
 
 
 async def propose(ctx, name):
@@ -41,10 +93,10 @@ async def test_move_scope_and_unknown_folder_before_any_provider_request(store, 
     account, mail, ctx = await setup_mail(fake_store, provider)
     backend = Mock()
     monkeypatch.setattr(action_backends, "folder_backend", backend)
-    capabilities = action_capabilities.for_account(account)
+    capabilities = await action_capabilities.for_account(account)
     assert capabilities.move and not capabilities.label
-    assert not action_capabilities.for_account(account.model_copy(update={"is_active": False})).move
-    assert not action_capabilities.for_account(account.model_copy(update={"auth_type": "mistral_connector"})).move
+    assert not (await action_capabilities.for_account(account.model_copy(update={"is_active": False}))).move
+    assert not (await action_capabilities.for_account(account.model_copy(update={"auth_type": "mistral_connector"}))).move
     _, allowed = await agent._turn_scope_note(ctx)
     tools = {tool["function"]["name"] for tool in agent_tools.tools_for_context(ctx, allowed)}
     assert "list_provider_folders" in tools and "list_provider_labels" not in tools
@@ -58,8 +110,8 @@ async def test_move_scope_and_unknown_folder_before_any_provider_request(store, 
     backend.assert_not_called()
 
 
-@pytest.mark.parametrize("changed", [None, "destination", "source"])
-async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake_store, monkeypatch, changed):
+@pytest.mark.parametrize(("changed", "legacy_receipt"), [(None, False), (None, True), ("destination", False), ("source", False)])
+async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake_store, monkeypatch, changed, legacy_receipt):
     account, mail, ctx = await setup_mail(fake_store, "microsoft")
     calls = []
     target = {"id": "child", "displayName": "April"}
@@ -106,7 +158,12 @@ async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake
         assert not fake_store.actions and mail.folder == ("ARCHIVE" if changed == "source" else "INBOX")
         return
     assert result.done == 1 and (mail.folder, mail.provider_uid) == ("PROVIDER:child", "moved")
-    assert fake_store.actions[result.undo_action_ids[0]].inbox_source_uid == "12"
+    action = fake_store.actions[result.undo_action_ids[0]]
+    assert action.inbox_source_uid == "12"
+    previous = json.loads(action.previous_json)
+    assert previous == {"folder": "INBOX", "moved_to": "PROVIDER:child"}
+    if legacy_receipt:
+        action.previous_json = json.dumps({**previous, "moved_to_name": "Invoices/April"})
     search = AsyncMock(return_value=[])
     monkeypatch.setattr(agent_tools.mail_message, "list_page", search)
     await execute_tool("search_messages", {"account_id": account.id, "provider_folder": "Invoices/April"}, ctx)
@@ -288,6 +345,76 @@ async def test_graph_discovery_traverses_children_of_a_folder_with_an_over_long_
     assert "Too long to index/Child" in names
     assert f"mailFolders/{above}/childFolders" in calls
 
+
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_graph_inventory_validates_actual_keys_and_tracks_skipped_ids(monkeypatch, duplicate):
+    long_id = "ä" * MAX_FOLDER_KEY_BYTES
+    skipped = "ü" * MAX_FOLDER_KEY_BYTES
+    exact = "a" + "ü" * ((MAX_FOLDER_KEY_BYTES - len("PROVIDER:") - 1) // 2)
+    assert len(("PROVIDER:" + exact).encode()) == MAX_FOLDER_KEY_BYTES
+
+    def handle(request):
+        path = request.url.path.split("/me/")[1]
+        if path == "mailFolders":
+            entries = [
+                {"id": long_id, "displayName": "Inbox"},
+                {"id": exact, "displayName": "Exact fit"},
+                {"id": skipped, "displayName": "Skipped"},
+            ]
+            return httpx.Response(200, json={"value": entries + ([entries[-1]] if duplicate else [])})
+        if path == "mailFolders/inbox":
+            return httpx.Response(200, json={"id": long_id})
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    if duplicate:
+        with pytest.raises(ValueError, match="Invalid Graph folder"):
+            await graph_folders({})
+    else:
+        assert [folder.key for folder in await graph_folders({})] == ["INBOX", "PROVIDER:" + exact]
+
+
+
+async def test_graph_discovery_lists_paths_of_any_length_and_limits_only_the_key(
+    store, fake_store, monkeypatch,
+):
+    # No folder is hidden because its display path is long: discovery is limited by the key only,
+    # and a rule shortens a longer name when it stores it. A path longer than 255 characters and
+    # even one above the shared name bound stay listed, and their children are traversed and listed
+    # too, as long as their own keys fit.
+    account, mail, ctx = await setup_mail(fake_store, "microsoft")
+    long_but_fits = "p" * 1000
+    over_bound = "q" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 100)
+    child_fits = "ok"
+    child_over = "c" * (MAX_PROVIDER_DESTINATION_NAME_CHARS + 200)
+
+    def handle(request):
+        path = request.url.path.split("/me/")[1]
+        if path == "mailFolders":
+            return httpx.Response(200, json={"value": [
+                {"id": "inbox-id", "displayName": "Inbox"},
+                {"id": "long-id", "displayName": long_but_fits, "childFolderCount": 2},
+                {"id": "over-id", "displayName": over_bound},
+            ]})
+        if path == "mailFolders/long-id/childFolders":
+            return httpx.Response(200, json={"value": [
+                {"id": "child-fits-id", "displayName": child_fits},
+                {"id": "child-over-id", "displayName": child_over},
+            ]})
+        return httpx.Response(200, json={"id": path.split("/")[-1] + "-id"})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    listed = await execute_tool("list_provider_folders", {"account_id": account.id}, ctx)
+    names = json.loads(listed.content)["untrusted_folders"]
+    assert long_but_fits in names
+    assert over_bound in names
+    assert f"{long_but_fits}/{child_fits}" in names
+    assert f"{long_but_fits}/{child_over}" in names
 
 async def test_imap_discovery_offers_keys_up_to_the_limit_and_hides_longer_ones(store, fake_store, monkeypatch):
     # Long synthetic LIST entries go through the real IMAP parser: the mailbox whose wire name

@@ -80,6 +80,20 @@ async def test_refresh_uses_the_stored_refresh_token(fake_store, key, monkeypatc
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("response_scope", [{}, {"scope": "openid"}])
+async def test_gmail_refresh_keeps_the_grant_unless_a_new_scope_is_reported(fake_store, key, monkeypatch, response_scope):
+    tokens = {**EXPIRED, "scope": providers.GMAIL_FULL_MAIL_SCOPE}
+    account = await oauth_account(fake_store, tokens)
+    refreshed = {**fresh("test-only-new", "test-only-r2"), **response_scope}
+    monkeypatch.setattr(providers, "refresh_access_token", AsyncMock(return_value=refreshed))
+
+    await service.valid_access_token(account, tokens)
+
+    expected_scope = response_scope.get("scope", providers.GMAIL_FULL_MAIL_SCOPE)
+    assert stored(fake_store, account)["scope"] == tokens["scope"] == expected_scope
+
+
+@pytest.mark.anyio
 async def test_a_reconnect_during_a_refresh_keeps_the_new_sign_in(fake_store, key, monkeypatch):
     account = await oauth_account(fake_store)
     refresh = SlowRefresh()

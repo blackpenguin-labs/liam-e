@@ -11,26 +11,23 @@ from typing import Any, Literal
 
 import httpx
 from db.accessors import chat_settings
-from db.accessors import mail_insight as insight_access
-from db.accessors import mail_action as action_access
 from db.accessors import mail_account as account_access
 from db.accessors import mail_credential as credential_access
 from db.accessors import mail_message as message_access
-from db.accessors import mail_job as job_access
 from db.accessors import mail_sync_state as sync_state_access
 from db.models.mail_account import MailAccount, gmail_studio
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
 from env.mail import env as mail_env
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field, model_validator, field_validator
+from pydantic import BaseModel, Field, StrictBool, model_validator, field_validator
 from utils.mistral import MistralNotConfiguredError
 
 from api.calendar import google_oauth
 from api.errors import quiet_validation_route, refuse
 from api.mail import action_backends, action_capabilities, actions, connectors, crypto, oauth_intents, provider_folders, providers, secrets, transport
 from api.mail.netguard import BlockedAddressError
-from api.mail import jobs
+from api.mail import backfill, jobs
 from api.routers.api.v1.mail.summary import AccountSummaryOut, account_summary
 from api.mail.state import color_indexes
 from api.mail.service import AccountConflictError, check_imap_login, token_gate, upsert_account
@@ -44,7 +41,17 @@ _QuietConnectRoute = quiet_validation_route(
 )
 
 
+class BackfillChoice(BaseModel, extra="forbid"):
+    enabled: StrictBool
+    span: Literal["30d", "90d", "1y", "5y", "all"] | None = Field(description="Null follows the deployment default.")
+
+
+class BackfillOut(BackfillChoice):
+    default_days: int = Field(description="Zero disables the import for all accounts.")
+
+
 class AccountOut(AccountSummaryOut):
+    backfill: BackfillOut | None = None
     chat_eligibility: chat_settings.ChatEligibility | None = None
     auth_type: str
     is_active: bool
@@ -56,7 +63,12 @@ class AccountOut(AccountSummaryOut):
 async def account_out(account: MailAccount, accounts: list[MailAccount], unread: dict[str, int]) -> AccountOut:
     sync_state = await sync_state_access.get_state(account.id)
     summary = await account_summary(account, color_indexes(accounts), unread, sync_state)
+    history = None
+    if backfill.available(account, sync_state):
+        history = BackfillOut(enabled=account.backfill_enabled, span=account.backfill_span,
+                              default_days=backfill.env.mail_backfill_days)
     return AccountOut(**summary.model_dump(), chat_eligibility=chat_settings.eligibility(account, sync_state), auth_type=account.auth_type, is_active=account.is_active,
+                      backfill=history,
                       created_at=account.created_at, updated_at=account.updated_at,
                       message_count=await message_access.count_for_account(account.id))
 
@@ -80,7 +92,7 @@ class NamedProviderFolderOut(BaseModel):
     """One named folder at the provider; ``key`` is the ``folder`` filter of the message list."""
 
     key: str
-    name: str
+    name: str = Field(description="Empty when the display name of an indexed folder is unavailable.")
 
 
 @router.get("/{account_id}/provider-folders", operation_id="mail_account_provider_folders_list",
@@ -119,14 +131,46 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
     listed = {folder.key for folder in named}
     # The byte limit guards new moves and discovery, not reading: merge in the stored keys the
     # live list no longer offers, so a folder that already holds indexed mail stays selectable.
-    stored = [key for key in await message_access.stored_provider_folders(account_id) if key not in listed]
+    stored = await message_access.stored_provider_folders(account_id)
+    if account.provider == providers.MICROSOFT:
+        # Graph keys are opaque. A name from an earlier listing or move may have been renamed.
+        names = {folder.key: folder.name for folder in folders if folder.special is None}
+    else:
+        names = {key: provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):]) for key in stored}
     return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in named] + [
-        NamedProviderFolderOut(key=key, name=provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):]))
-        for key in stored
+        NamedProviderFolderOut(key=key, name=names.get(key, ""))
+        for key in stored if key not in listed
     ]
 
 
-class AccountUpdateIn(BaseModel):
+class NamedProviderLabelOut(BaseModel):
+    """One user label at the provider; ``id`` is the provider's own label id."""
+
+    id: str
+    name: str
+
+
+@router.get("/{account_id}/provider-labels", operation_id="mail_account_provider_labels_list",
+            summary="List the user labels of one Gmail account")
+async def list_provider_labels(account_id: str) -> list[NamedProviderLabelOut]:
+    """Read the account's user labels live from Gmail, for the rule editor's label choice.
+
+    Answers 409 ``provider_action_unsupported`` when the account cannot write Gmail labels (only
+    own-OAuth Gmail can), so the web shows no label list for it.
+    """
+    account = await account_access.get_account(account_id)
+    if account is None:
+        raise refuse(404, "account_not_found", "Das Konto ist nicht mehr da.")
+    await action_capabilities.require_action(account, "label")
+    labels = await action_backends.LabelBackend(account).list_user_labels()
+    return [NamedProviderLabelOut(id=label_id, name=name) for label_id, name in labels.items()]
+
+
+class AccountBackfillUpdateIn(BaseModel, extra="forbid"):
+    backfill: BackfillChoice
+
+
+class AccountUpdateIn(BaseModel, extra="forbid"):
     display_name: str = Field(min_length=1, max_length=80)
 
     @field_validator("display_name", mode="before")
@@ -329,11 +373,15 @@ async def connect_imap(body: ImapConnectRequest) -> AccountOut:
             409, "account_exists",
             "Diese Adresse ist schon über einen anderen Weg verbunden. Entferne das Konto zuerst, wenn du die Verbindung wechseln willst.",
         ) from error
-    await credential_access.store_credential(
-        account_id=account.id,
-        kind="imap_password",
-        encrypted_payload=encrypted_payload,
-    )
+    # The login was just checked: storing its password also ends an expired sign-in, in one commit.
+    try:
+        await credential_access.store_sign_in(
+            account_id=account.id,
+            kind="imap_password",
+            encrypted_payload=encrypted_payload,
+        )
+    except account_access.AccountGone as error:
+        raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.") from error
     return await current_account_out(account)
 
 
@@ -370,6 +418,8 @@ async def oauth_authorize(
     )
     try:
         url, state = await oauth_intents.start(provider, redirect_uri=redirect_uri, account_id=account_id)
+    except account_access.AccountGone as error:
+        raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.") from error
     except (crypto.TokenEncryptionNotConfiguredError, ValueError) as error:
         raise refuse(
             503, "encryption_not_configured",
@@ -428,9 +478,14 @@ async def oauth_callback(provider: Literal["google", "microsoft"], code: str | N
             account = await upsert_account(provider=provider, auth_type="oauth2", email_address=email_address)
         except AccountConflictError:
             return redirect("error", "account_exists")
-    # Wait for a running refresh, so its result cannot replace the tokens of this sign-in.
-    async with token_gate(account.id):
-        await credential_access.store_credential(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
+    # Wait for a running refresh, so its result cannot replace the tokens of this sign-in. Both
+    # ways in (a new connection and the reconnect of one account) end an expired sign-in with it.
+    try:
+        async with token_gate(account.id):
+            await credential_access.store_sign_in(account_id=account.id, kind="oauth2_tokens", encrypted_payload=encrypted_tokens)
+            action_capabilities.invalidate_gmail_grant_hint(account.id)
+    except account_access.AccountGone:
+        return redirect("error", "oauth_state_invalid")
     await jobs.enqueue_sync(account.id)
     return redirect("connected", account.id)
 
@@ -455,9 +510,18 @@ async def account_options() -> AccountOptionsOut:
 
 
 @router.patch("/{account_id}", operation_id="mail_account_update")
-async def update_account(account_id: str, body: AccountUpdateIn) -> AccountOut:
-    """Rename an existing account."""
-    account = await account_access.update_display_name(account_id, body.display_name)
+async def update_account(account_id: str, body: AccountUpdateIn | AccountBackfillUpdateIn) -> AccountOut:
+    """Rename an account or change its historical mail import."""
+    if isinstance(body, AccountBackfillUpdateIn):
+        account = await account_access.get_account(account_id)
+        if account is not None:
+            if not backfill.available(account, await sync_state_access.get_state(account_id)):
+                raise refuse(409, "backfill_unavailable", "Für dieses Konto kannst du keine älteren Mails abrufen.")
+            account = await account_access.update_backfill(
+                account_id, enabled=body.backfill.enabled, span=body.backfill.span,
+            )
+    else:
+        account = await account_access.update_display_name(account_id, body.display_name)
     if account is None:
         raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.")
     return await current_account_out(account)
@@ -473,17 +537,12 @@ async def delete_account(account_id: str) -> None:
     """Delete a mail account together with its credentials, synced messages and sync state.
 
     ``account_id`` selects the account; the data cannot be restored. Answers 204 on success and
-    404 for an unknown account.
+    404 for an unknown account. All rows go in one transaction, so a failed delete changes
+    nothing and can be repeated.
     """
     deleted = await account_access.delete_account(account_id)
     if not deleted:
         raise refuse(404, "account_not_found", "Das Konto gibt es nicht mehr.")
-    await insight_access.delete_for_account(account_id)
-    await message_access.delete_for_account(account_id)
-    await action_access.delete_for_account(account_id)
-    await job_access.delete_for_account(account_id)
-    await credential_access.delete_for_account(account_id)
-    await sync_state_access.delete_for_account(account_id)
 
 
 @router.post(

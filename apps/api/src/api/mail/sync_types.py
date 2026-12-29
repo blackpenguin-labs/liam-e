@@ -1,10 +1,13 @@
 """Shared helpers for provider message parsers."""
 
 import hashlib
+import imaplib
 import json
 import re
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal
 from email.utils import getaddresses
 from collections.abc import Awaitable, Callable
@@ -13,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from api.mail import connector_throttle
 from api.mail.headers import sender_address
 
 
@@ -22,6 +26,8 @@ class SyncChanges:
     read_updates: dict[str, bool] = field(default_factory=dict)
     flag_updates: dict[str, bool] = field(default_factory=dict)
     moved_out: list[str] = field(default_factory=list)
+    # The part of moved_out the provider reports as gone for good.
+    deleted: set[str] = field(default_factory=set)
     cursor: str = ""
     full_rebuild: bool = False
     initial_pending: bool = False
@@ -32,11 +38,36 @@ class SyncChanges:
     restored_members: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     confirmed_inbox: set[str] = field(default_factory=set)
     trashed: set[str] = field(default_factory=set)
+    # Set where a provider answer is parsed: an entry was left out because its message or thread ID
+    # cannot be put into a request or bound in a query (`usable_id`). The left-out entry may have
+    # named any stored mail, so such a page only adds or updates the mail it could use
+    # (`keep_additions`), and the sync keeps its old scan position.
+    incomplete: bool = False
     imap_undeleted: dict[str, str] = field(default_factory=dict)
     # A reversible IMAP flag keeps its physical INBOX identity outside the visible lists.
     imap_hidden: dict[str, str] = field(default_factory=dict)
     imap_new_hidden: list[dict[str, Any]] = field(default_factory=list)
     imap_retired: dict[str, str] = field(default_factory=dict)
+    # IMAP only, by UID: when the server took the mail in (INTERNALDATE). A row's ``internal_date``
+    # is the sender's ``Date`` header there, which says nothing about delivery.
+    imap_delivered_at: dict[str, datetime] = field(default_factory=dict)
+
+    def keep_additions(self) -> None:
+        """Reduce an incomplete page to what it adds or updates.
+
+        Nothing leaves its folder because of such a page: it names no mail as moved, trashed,
+        deleted or hidden. A mail the page saw leave the inbox is not stored as inbox mail
+        either; nothing is done for it. Nor does a row come back because of it: a mail whose
+        IMAP row is hidden by a flag is left out, so that row is not restored."""
+        left = (set(self.moved_out) - self.confirmed_inbox) | self.imap_undeleted.keys()
+        self.upserts = [row for row in self.upserts if row["provider_uid"] not in left]
+        self.imap_undeleted = {}
+        self.moved_out = []
+        self.deleted = set()
+        self.trashed = set()
+        self.imap_hidden = {}
+        self.imap_new_hidden = []
+        self.imap_retired = {}
 
     def moved_from_inbox(self, uid: str, labels) -> None:
         self.moved_out.append(uid)
@@ -76,9 +107,102 @@ def addresses(value: str) -> str:
     return json.dumps([address for _, address in getaddresses([value]) if address])
 
 
+# What no Postgres text value takes: U+0000, and a surrogate, which is half a character and has no
+# UTF-8 form. The JSON columns never hold either: ``json.dumps`` writes both as escapes.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+# Subject and From are part of every search vector, and a vector has a size limit.
+MAX_HEADER_CHARS = 2_000
+# An address has at most 64 characters before the "@" and 255 after it (RFC 5321). The column has a
+# B-tree index, whose entries are bounded, so anything longer is no address and is stored as none.
+MAX_ADDRESS_CHARS = 320
+# The provider's own ids. They are compared with the provider's answers and sent back to it (a
+# Studio connector reads a mail again by its thread, a reply names its thread), so they are never
+# cleaned: a changed id would name another mail or none.
+_IDENTITY = frozenset({"folder", "provider_uid", "imap_uidvalidity", "thread_id"})
+# The ids a mail states in its own headers: its Message-ID and the Message-IDs it refers to. A
+# stored mail is recognised by them (a copy in another folder, a moved mail) and a reply names
+# them, always by comparing whole values. Without the characters the database refuses, two
+# different values could become the same one, so a value the index cannot hold is stored as none.
+_STATED_IDS = ("rfc_message_id", "references")
+
+
+def unstorable(value: object) -> bool:
+    """Whether the value is no text, or holds a character no Postgres text value takes."""
+    return not isinstance(value, str) or bool(_UNSTORABLE.search(value))
+
+
+@dataclass
+class PollFlag:
+    """Whether a provider answer of one poll left an entry out (`usable_id`). It is only ever set.
+
+    One flag lives as long as its poll, and each provider's parser sets it. A poll can drop the
+    page it was building and build another: a scan that starts over after an expired
+    continuation, a rebuild after a refused history or delta link, a continuation that fails and
+    is deferred, a fallback to an earlier checkpoint. The page built last does not know the entry
+    an earlier answer left out. The flag does, and `mark` hands it to the page that is published.
+    It holds no mail: a page that is dropped takes the mail it read with it, and the page that is
+    published holds only what its own run read."""
+
+    incomplete: bool = False
+
+    def left_out(self) -> None:
+        """An entry of an answer was left out because its ID cannot be used."""
+        self.incomplete = True
+
+    def mark(self, changes: SyncChanges) -> None:
+        """Mark the page that is published incomplete when an answer of the poll left an entry out."""
+        if self.incomplete:
+            changes.incomplete = True
+
+
+def usable_id(value: object) -> bool:
+    """Whether a provider's message or thread ID can be put into a request and bound in a query:
+    text that is not empty and holds no character Postgres refuses."""
+    return isinstance(value, str) and bool(value) and not _UNSTORABLE.search(value)
+
+
+def absent_id(value: object) -> bool:
+    """Whether an entry states no message ID at all: the field is missing, null or empty.
+
+    Such an entry names no mail. It is skipped without marking the poll incomplete, as before
+    `usable_id` existed: nothing can be asked, stored or inferred for it. An ID that is stated but
+    cannot be used (no text, or text the database refuses) is not absent."""
+    return value is None or (isinstance(value, str) and not value)
+
+
+def storable(row: dict[str, Any]) -> dict[str, Any]:
+    """The parsed mail as the index can hold it. Every provider parser returns its row through this:
+    mail is untrusted input, and the database refuses a row it cannot hold.
+
+    The provider's ids stay as they came; the sync does nothing about one the database cannot
+    take. The ids the mail states itself are stored as they came or not at all (``_STATED_IDS``).
+    A row the database refuses all the same is left out by the write
+    (``mail_message.upsert_message``).
+
+    A body that loses characters here is no longer proven whole: two mails whose bodies differ
+    only in those characters are stored with the same text. Such a row loses ``body_complete``,
+    the proof by which two rows are taken for one mail (``mail_message._same_mail``)."""
+    if row.get("body_complete") and (unstorable(row.get("body_text"))
+                                     or (row.get("html_status") == "available" and unstorable(row.get("body_html")))):
+        row["body_complete"] = False
+    for key in _STATED_IDS:
+        if key in row and unstorable(row[key]):
+            row[key] = ""
+    for key, value in row.items():
+        if isinstance(value, str) and key not in _IDENTITY:
+            row[key] = _UNSTORABLE.sub("", value)
+    for key in ("subject", "sender"):
+        if key in row:
+            row[key] = row[key][:MAX_HEADER_CHARS]
+    if len(row.get("sender_address", "")) > MAX_ADDRESS_CHARS:
+        row["sender_address"] = ""
+    return row
+
+
 def common(sender: str, headers: dict[str, str]) -> dict[str, Any]:
     return {
-        'sender_address': sender_address(sender),
+        # Read from the header as it is stored: the header parser gives up on half a surrogate pair.
+        'sender_address': sender_address(_UNSTORABLE.sub("", sender)),
         'rfc_message_id': headers.get('message-id', ''),
         'references': headers.get('references', ''),
         'list_unsubscribe': headers.get('list-unsubscribe', ''),
@@ -87,8 +211,15 @@ def common(sender: str, headers: dict[str, str]) -> dict[str, Any]:
 
 
 # Bump whenever body extraction changes: sync re-reads indexed bodies stored with an older version.
+# An archive row without a provider ID is never re-read and keeps its old text. The history scan
+# recognizes its mail only by comparing texts of one extraction, so a history row of IMAP or Graph
+# also carries its text as each earlier version stored it (`mail_message.EARLIER_TEXTS`, by
+# version; `earlier_texts` in sync_imap and sync_graph; whole texts only, never one the limit
+# cuts). Keep the extraction a bump replaces available there; without it such a mail gets a
+# second archive row.
 BODY_VERSION = 1
-# Independent HTML extraction revision; text search and insight versions remain unchanged.
+# Minimum revision for the independent HTML display refresh. Full IMAP and Graph parses
+# record HTML_IDENTITY_VERSION so history can distinguish evidence from a display refresh.
 HTML_VERSION = 1
 HTML_MAX_CHARS = 200_000
 
@@ -117,12 +248,15 @@ _PRE = "\ue000"
 # nesting is no real mail, only work. Openings beyond it are only counted (`overflow`), so their end
 # tags close them and not the tracked ones around them. The rest of the parse is linear.
 _MAX_SKIP_DEPTH = 32
+_QUOTE_MARKERS = frozenset({
+    "gmail_quote", "gmail_quote_container", "yahoo_quoted", "moz-cite-prefix", "moz-forward-container", "protonmail_quote",
+})
 
 
 class _TextExtractor(HTMLParser):
     """Collects text; block elements owe line breaks that are written only before the next text."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, omit_quotes: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self.out: list[str] = []
         self.skip: list[str] = []
@@ -131,8 +265,29 @@ class _TextExtractor(HTMLParser):
         self.breaks = 0  # 1 = new line, 2 = new paragraph
         self.bullet = False
         self.started = False  # body content has begun: a stray <head> after it is ignored
+        self.omit_quotes = omit_quotes
+        self.quote_tag = ""
+        self.quote_depth = 0
+        self.quote_tail = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.omit_quotes:
+            if self.quote_tail:
+                return
+            if self.quote_depth:
+                self.quote_depth += tag == self.quote_tag
+                return
+            markers = {word.lower() for key, value in attrs if key in ("class", "id") for word in (value or "").split()}
+            if "divrplyfwdmsg" in markers:
+                self.out.append("\n>\n")
+                self.quote_tail = True  # Outlook's reply header can end before the quoted body.
+                return
+            if tag == "blockquote" or not _QUOTE_MARKERS.isdisjoint(markers):
+                self.quote_tag = tag
+                self.quote_depth = 1
+                # Preserve the boundary so evidence cannot span across a removed quotation.
+                self.out.append("\n>\n")
+                return
         if tag == "body":
             # A <head> left open by broken markup must not hide the whole mail.
             self.skip.clear()
@@ -163,9 +318,16 @@ class _TextExtractor(HTMLParser):
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         # A self-closed <style/> or <pre/> holds nothing; opening it would hide or reflow the rest.
         if tag not in _SKIPPED and tag != "pre":
+            depth = self.quote_depth
             self.handle_starttag(tag, attrs)
+            self.quote_depth = depth
 
     def handle_endtag(self, tag: str) -> None:
+        if self.quote_tail:
+            return
+        if self.quote_depth:
+            self.quote_depth -= tag == self.quote_tag
+            return
         if tag in _SKIPPED:
             if self.overflow[tag]:
                 self.overflow[tag] -= 1  # the innermost such element is an untracked one
@@ -183,7 +345,7 @@ class _TextExtractor(HTMLParser):
             self.bullet = False  # an item without text (an image) leaves no bullet behind
 
     def handle_data(self, data: str) -> None:
-        if self.skip:
+        if self.skip or self.quote_depth or self.quote_tail:
             return
         # Outside <pre>, source line breaks and indentation are layout, not text.
         text = _PRE + data.replace("\r\n", "\n").replace("\n", "\n" + _PRE) if self.pre else re.sub(r"[ \t\r\n\f]+", " ", data)
@@ -201,9 +363,9 @@ class _TextExtractor(HTMLParser):
         self.out.append(text)
 
 
-def html_to_text(html: str, *, _retries: int = 2) -> str:
-    """Readable plain text from a mail's HTML: no markup, styles, scripts or comments; paragraphs kept."""
-    parser = _TextExtractor()
+def html_to_text(html: str, *, omit_quotes: bool = False, _retries: int = 2) -> str:
+    """Readable plain text from mail HTML. With omit_quotes, a '>' line marks each removed quote."""
+    parser = _TextExtractor(omit_quotes=omit_quotes)
     parser.feed(html)
     parser.close()
     text = _INVISIBLE.sub("", "".join(parser.out)).replace("\xa0", " ")
@@ -214,7 +376,8 @@ def html_to_text(html: str, *, _retries: int = 2) -> str:
     if not result and _retries and parser.skip and parser.skip[0] in ("title", "head"):
         # An unclosed <title> swallows everything after it (browsers do the same); a mail without
         # any text is worse than one whose title shows up as its first line.
-        return html_to_text(re.sub(rf"<{parser.skip[0]}\b[^>]*>", "", html, count=1, flags=re.IGNORECASE), _retries=_retries - 1)
+        return html_to_text(re.sub(rf"<{parser.skip[0]}\b[^>]*>", "", html, count=1, flags=re.IGNORECASE),
+                            omit_quotes=omit_quotes, _retries=_retries - 1)
     return result
 
 
@@ -270,16 +433,135 @@ def attachment_key(provider_id: Any) -> str | None:
     return "original-id-" + hashlib.sha256(provider_id.encode()).hexdigest()
 
 
-def gmail_attachment_key(part: dict[str, Any]) -> str | None:
-    # Inline files have a stable MIME part ID but no separate attachment resource.
+def gmail_legacy_attachment_key(part: dict[str, Any]) -> str | None:
+    """The key older cards carry: Gmail's ``attachmentId``, which Gmail does not promise to keep stable."""
     attachment_id = (part.get("body") or {}).get("attachmentId")
     if isinstance(attachment_id, str) and attachment_id:
         return attachment_key("attachment:" + attachment_id)
+    return None
+
+
+def gmail_attachment_key(part: dict[str, Any]) -> str | None:
+    """Key a Gmail file by its MIME ``partId``, which is fixed by the message structure.
+
+    Only a part without a ``partId`` falls back to the ``attachmentId``.
+    """
     part_id = part.get("partId")
-    return attachment_key("part:" + part_id) if isinstance(part_id, str) and part_id else None
+    if isinstance(part_id, str) and part_id:
+        return attachment_key("part:" + part_id)
+    return gmail_legacy_attachment_key(part)
 
 
 def attachments(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{'id': attachment_key(item.get('id')), 'name': item.get('name') or item.get('filename') or '',
              'size': item.get('size', 0),
              'content_type': item.get('contentType') or item.get('content_type') or ''} for item in items]
+
+
+class HistoryCursorExpired(Exception):
+    """Only a rejected listing continuation can restart a folder scan."""
+
+
+# Client errors (4xx) in answer to the request for one mail that speak of the account or the
+# provider all the same: the sign-in (Gmail also refuses a quota with 403), a timeout and a rate
+# limit.
+_ACCOUNT_STATUSES = frozenset({401, 403, 408, 429})
+# Failures that never belong to one mail or thread, whatever was being read:
+# - a request that got no answer (timeout, lost connection, any other transport failure);
+# - an IMAP command the server rejects as such (BAD) and a connection it closed;
+# - a Studio connector that is rate limited (the pause after a 429 or 503).
+_ACCOUNT_ERRORS = (httpx.HTTPError, OSError, imaplib.IMAP4.error, connector_throttle.RateLimited)
+
+
+def concerns_account(error: Exception, *, connector: bool = False) -> bool:
+    """Whether a failure while one mail or thread was read says something about the whole account.
+
+    This is the one place that decides it, for every provider and for every step of the history
+    import: a page, a sweep and the check of loaded mail. Only these stop a step: a refused
+    sign-in, a rate limit, a server error and a transport failure (`_ACCOUNT_STATUSES`, every
+    status outside 4xx, `_ACCOUNT_ERRORS`). The step is retried, since the next item would fail
+    the same way. Any other failure belongs to the item that was being read: a client error the
+    provider answers for it alone, an answer of another shape than the one owed, or an ID or
+    content the code cannot handle.
+    """
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        return not 400 <= status < 500 or status in _ACCOUNT_STATUSES
+    # Studio can report a missing permission as non-JSON text with HTTP 200.
+    if connector and isinstance(error, json.JSONDecodeError):
+        return True
+    return isinstance(error, _ACCOUNT_ERRORS)
+
+
+@contextmanager
+def one_mail(skipped: list[str], *, connector: bool = False):
+    """Everything the history import does for one item of a page, a sweep or a check runs in here.
+
+    An item is one mail, one thread of a Studio connector with all its mails, or one entry of an
+    answer that lists several. An item whose read, ID or parsing fails for a reason of its own
+    is left out: the block ends, ``skipped`` gains a reason code that holds nothing of the mail,
+    and the caller goes on with the next item. On a page or a sweep the item is not loaded; in a
+    check nothing is known about it and its rows stay. The step itself goes through, so what it
+    did for the other items and its position are stored. A failure that concerns the whole
+    account (`concerns_account`) is raised and fails the step, which is then retried.
+    """
+    try:
+        yield
+    except Exception as error:
+        if concerns_account(error, connector=connector):
+            raise
+        status = f" {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
+        skipped.append(type(error).__name__ + status)
+
+
+@dataclass(frozen=True)
+class HistoryRequest:
+    """One bounded page of a fixed [since, until) window, in Unix seconds."""
+
+    folder: str
+    since: int | None
+    until: int
+    limit: int
+    max_body_chars: int
+    cursor: str = ""
+    # Graph only: the window was listed before. The listing asks for IDs and dates, and the
+    # page holds only the mail the index does not hold yet (`backfill.SWEEP_INTERVAL`).
+    sweep: bool = False
+
+    @contextmanager
+    def listing(self):
+        try:
+            yield
+        except httpx.HTTPStatusError as error:
+            if self.cursor and error.response.status_code in (400, 410):
+                raise HistoryCursorExpired from None
+            raise
+
+    def contains(self, date: datetime | None) -> bool:
+        return bool(date and date.tzinfo and date.timestamp() < self.until
+                    and (self.since is None or self.since <= date.timestamp()))
+
+    def gmail_query(self) -> str:
+        scope = {"INBOX": "in:inbox", "SENT": "in:sent", "ARCHIVE": "-in:inbox -in:sent"}[self.folder]
+        after = f" after:{self.since - 1}" if self.since is not None else ""
+        return f"{scope} -in:drafts -in:chats -in:spam -in:trash{after} before:{self.until}"
+
+    def matches_labels(self, labels: list[str]) -> bool:
+        if {"TRASH", "SPAM", "DRAFT", "CHAT"}.intersection(labels):
+            return False
+        return self.folder == ("INBOX" if "INBOX" in labels else "SENT" if "SENT" in labels else "ARCHIVE")
+
+
+@dataclass
+class HistoryPage:
+    # Columns of the mail. An IMAP row outside the inbox and a Graph archive row also have
+    # `mail_message.EARLIER_TEXTS`, which is no column.
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    cursor: str = ""
+    watermark: str = ""
+    # IMAP archive and sent only: the UIDVALIDITY the page was read in. Rows the index holds
+    # from another generation of that mailbox no longer name a mail
+    # (`mail_message.retire_imap_generation`).
+    generation: str = ""
+    # One reason code for each mail or thread the page left out because it could not be read (`one_mail`).
+    skipped: list[str] = field(default_factory=list)

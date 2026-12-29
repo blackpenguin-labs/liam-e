@@ -232,8 +232,10 @@ def test_rule_cards_target_the_listed_version_and_only_the_focused_account(pg_db
             assert (await mail_rule.get(rule.id)).version == version
             return card
 
+        edits = {"position": 9, "name": "New", "newsletter": True, "except_subject_contains": ["Invoice", "Receipt"],
+                 "sender_address": ["one@example.test", "two@example.test"]}
         for version, action in enumerate(("update", "pause", "resume", "delete"), 1):
-            card = await propose(action, version, **({"position": 9, "name": "New"} if action == "update" else {}))
+            card = await propose(action, version, **(edits if action == "update" else {}))
             done = await proposals.confirm(card.id, selected_ids=[])
             assert done.proposal_status == "done" and proposals.proposal_view(done).result.rule_id == rule.id
             current = await mail_rule.get(rule.id)
@@ -242,6 +244,8 @@ def test_rule_cards_target_the_listed_version_and_only_the_focused_account(pg_db
             else:
                 assert current.version == version + 1 and current.is_active == (action != "pause")
                 assert current.name == "New" and current.position == 9 and current.archive
+                assert current.newsletter and current.sender_address == edits["sender_address"]
+                assert current.except_subject_contains == edits["except_subject_contains"]
             assert (await mail_rule.get(sibling.id)).version == 1
             with pytest.raises(proposals.ProposalStateError):
                 await proposals.confirm(card.id, selected_ids=[])

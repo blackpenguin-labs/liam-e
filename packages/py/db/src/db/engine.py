@@ -5,15 +5,21 @@ The engine is created lazily so importing this module never opens a connection
 """
 
 import asyncio
+import os
+from contextlib import suppress
+from secrets import randbits
 
 from env.db import env
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 _engine: AsyncEngine | None = None
 _session_maker: async_sessionmaker[AsyncSession] | None = None
 _readiness_engine: AsyncEngine | None = None
+_claim_session: tuple[int, int, AsyncConnection] | None = None
+_claim_registration = asyncio.Lock()
 
 # Keep below the API readiness probe's timeout (3s), or the probe gives up first and a reachable
 # database reads as unready.
@@ -48,7 +54,7 @@ def get_session_maker() -> async_sessionmaker[AsyncSession]:
 
 
 def _get_readiness_engine() -> AsyncEngine:
-    """``NullPool`` so this engine connects per call and can never queue behind the app pool."""
+    """``NullPool`` for dedicated connections outside the app pool."""
     global _readiness_engine
     if _readiness_engine is None:
         _readiness_engine = create_async_engine(
@@ -57,6 +63,47 @@ def _get_readiness_engine() -> AsyncEngine:
             poolclass=NullPool,
         )
     return _readiness_engine
+
+
+def proposal_lock_parts(key: int) -> dict[str, int]:
+    return {"high": key >> 32, "low": (key & 0xFFFFFFFF) - 0x80000000}
+
+
+async def proposal_claim_lock() -> int:
+    """Hold one session advisory lock per process on a dedicated, unpooled connection."""
+    global _claim_session
+    async with _claim_registration:
+        pid = os.getpid()
+        if _claim_session is not None and _claim_session[0] == pid:
+            _, key, connection = _claim_session
+            try:
+                # A disconnected session cannot protect a new claim. Never reconnect
+                # under a key already published by an earlier session.
+                await connection.execute(text("SELECT 1"))
+                await connection.commit()
+                return key
+            except BaseException as error:
+                _claim_session = None
+                with suppress(Exception):
+                    await connection.close()
+                if not isinstance(error, DBAPIError):
+                    raise
+
+        # The two-integer key space keeps these locks separate from the app's bigint locks.
+        connection = await _get_readiness_engine().connect()
+        try:
+            while True:
+                key = randbits(63)
+                if await connection.scalar(text("SELECT pg_try_advisory_lock(:high, :low)"),
+                                           proposal_lock_parts(key)):
+                    break
+            await connection.commit()
+        except BaseException:
+            with suppress(Exception):
+                await connection.close()
+            raise
+        _claim_session = (pid, key, connection)
+        return key
 
 
 async def ping(timeout_s: float = _PING_TIMEOUT_S) -> bool:
@@ -91,7 +138,11 @@ async def readiness_ping(timeout_s: float = _PING_TIMEOUT_S) -> bool:
 
 
 async def dispose_engine() -> None:
-    global _engine, _session_maker, _readiness_engine
+    global _engine, _session_maker, _readiness_engine, _claim_session, _claim_registration
+    if _claim_session is not None:
+        await _claim_session[2].close()
+        _claim_session = None
+    _claim_registration = asyncio.Lock()
     if _engine is not None:
         await _engine.dispose()
         _engine = None

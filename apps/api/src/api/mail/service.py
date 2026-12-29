@@ -119,9 +119,13 @@ async def valid_access_token(account: MailAccount, tokens: dict[str, Any]) -> st
                 raise CredentialError(
                     f"Account {account.email_address} has no refresh token; reconnect it via OAuth"
                 )
-            current = await providers.refresh_access_token(
+            refreshed = await providers.refresh_access_token(
                 account.provider, refresh_token=current["refresh_token"]
             )
+            # An omitted scope on refresh means the previous grant still applies.
+            if account.provider == providers.GOOGLE and "scope" in current:
+                refreshed.setdefault("scope", current["scope"])
+            current = refreshed
             await save_tokens(account, current)
     tokens.clear()
     tokens.update(current)

@@ -4,16 +4,22 @@ from datetime import datetime
 
 from sqlalchemy import delete, select, update
 
+from db.accessors.mail_account import lock_for_write
 from db.engine import get_session_maker
 from db.models.mail_action import MailAction
 
 
 async def record(*, message_id: str, account_id: str, kind: str, previous_json: str) -> MailAction:
     row = MailAction(message_id=message_id, account_id=account_id, kind=kind, previous_json=previous_json)
+    await save(row)
+    return row
+
+
+async def save(row: MailAction) -> None:
     async with get_session_maker()() as session:
+        await lock_for_write(session, row.account_id)
         session.add(row)
         await session.commit()
-        return row
 
 
 async def get_many(ids: list[str]) -> list[MailAction]:
@@ -36,9 +42,12 @@ async def release(action_id: str) -> None:
         await session.commit()
 
 
-async def latest_open(message_id: str) -> MailAction | None:
+async def latest_open(message_id: str, *, excluding: frozenset[str] = frozenset()) -> MailAction | None:
     async with get_session_maker()() as session:
-        statement = select(MailAction).where(MailAction.message_id == message_id, MailAction.undone_at.is_(None)).order_by(MailAction.created_at.desc(), MailAction.id.desc()).limit(1)
+        statement = select(MailAction).where(MailAction.message_id == message_id, MailAction.undone_at.is_(None))
+        if excluding:
+            statement = statement.where(MailAction.kind.not_in(excluding))
+        statement = statement.order_by(MailAction.created_at.desc(), MailAction.id.desc()).limit(1)
         return (await session.execute(statement)).scalar_one_or_none()
 
 

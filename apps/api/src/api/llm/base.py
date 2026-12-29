@@ -37,6 +37,10 @@ class ChatProviderResponseError(RuntimeError):
     """The model server's answer could not be read as a complete chat completion."""
 
 
+class ChatCompletionTruncated(ChatProviderResponseError):
+    """The output budget ran out before the provider finished the answer."""
+
+
 class ChatProvider(Protocol):
     name: str
     capabilities: ProviderCapabilities
@@ -60,13 +64,16 @@ class ChatProvider(Protocol):
     async def complete(self, *, model: str, messages: list[dict[str, Any]], json_object: bool = False,
                        max_tokens: int | None = None,
                        resend_allowed: Callable[[], Awaitable[bool]] | None = None,
-                       json_schema: dict[str, Any] | None = None) -> Any:
+                       json_schema: dict[str, Any] | None = None, thinking_budget: int | None = None) -> Any:
         """Complete a chat without tools and return the answer's message content.
 
         ``json_schema`` (``{"name": ..., "schema": ...}``) describes the JSON answer for a provider
         that sends a schema in JSON mode (the OpenAI-compatible ``json_schema`` format, which LM Studio
         requires): the server's grammar then enforces the shape. Callers validate the answer either way.
 
-        ``resend_allowed`` re-checks the caller's grant before a provider sends the same data a second
-        time (the OpenAI-compatible JSON-format fallback); a provider that never resends ignores it."""
+        A strict schema requests schema-first JSON. ``thinking_budget`` limits reasoning on servers
+        supporting that extension. Neither option changes the defaults of other completions.
+
+        ``resend_allowed`` re-checks the caller's grant before every JSON-format retry.
+        A provider that never resends ignores it."""
         ...

@@ -81,6 +81,10 @@ class TaskPatched(BaseModel):
     revision_id: str
 
 
+class TaskNoteIn(SeriesVersionIn):
+    description: str = Field(max_length=10000, description='Note for the whole series; an empty string clears it.')
+
+
 class DeleteIn(SeriesVersionIn):
     confirm_history_loss: bool = Field(default=False, strict=True)
 
