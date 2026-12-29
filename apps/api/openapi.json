@@ -1843,9 +1843,36 @@
             "title": "Proposal Status",
             "type": "string"
           },
+          "queue_position": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Position"
+          },
+          "queue_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Total"
+          },
           "role": {
             "title": "Role",
             "type": "string"
+          },
+          "skipped_proposals": {
+            "default": 0,
+            "title": "Skipped Proposals",
+            "type": "integer"
           },
           "stopped": {
             "title": "Stopped",

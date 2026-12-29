@@ -1,5 +1,6 @@
 """The message history of one conversation."""
 
+import json
 from typing import Annotated
 
 from db.accessors import chat_conversation as conversation_access
@@ -84,15 +85,39 @@ async def history(
     # Routines are browser-only (#304, #305): their names and prompts are the owner's private text.
     if external and any(row.tool_name in {"list_rules", "propose_rule", "list_routines", "propose_routine"} for row in rows):
         raise agent_operation_refused()
-    messages = visible_messages(rows)
-    contexts = await context_access.get_contexts({m.context_id for m in messages if m.context_id})
-    if any(getattr(context, "google_tasks_scope_json", "{}") != "{}" for context in contexts.values()):
-        await require_google_tasks_owner(request)
+    if external:
+        # Hiding an unpublished card must not expose the surrounding answer
+        # when the kind itself makes the conversation browser-only.
+        for row in rows:
+            if row.proposal_status in message_access.UNPUBLISHED:
+                try:
+                    kind = json.loads(row.proposal_json)["kind"]
+                except (ValueError, KeyError, TypeError):
+                    raise agent_operation_refused() from None
+                if not isinstance(kind, str) or kind in BROWSER_ONLY_PROPOSAL_KINDS:
+                    raise agent_operation_refused()
+
+    async def authorized_messages(rows):
+        messages = visible_messages(rows)
+        contexts = await context_access.get_contexts({m.context_id for m in messages if m.context_id})
+        if any(getattr(context, "google_tasks_scope_json", "{}") != "{}" for context in contexts.values()):
+            await require_google_tasks_owner(request)
+        return messages, contexts
+
+    messages, contexts = await authorized_messages(rows)
+    if not external:
+        advanced = False
+        for index, row in enumerate(messages):
+            if row.role == "proposal" and row.proposal_status == "running":
+                messages[index] = await message_access.end_interrupted_proposal(row)
+                if messages[index].proposal_status in ("failed", "partial", "done") and message_access.queue_progress(row)[1]:
+                    advanced = True
+        if advanced:
+            # Recovery may have published another card from a calendar clarification.
+            messages, contexts = await authorized_messages(await message_access.list_messages(conversation_id))
     replaced = await context_access.replaced_feed_contexts(contexts)
     result = []
     for message in messages:
-        if not external and message.role == "proposal" and message.proposal_status == "running":
-            message = await message_access.end_interrupted_proposal(message)
         output = to_message_out(message)
         if external and output.proposal:
             output.proposal = _agent_proposal(output.proposal)

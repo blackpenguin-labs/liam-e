@@ -596,7 +596,9 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   // Still running after RUNNING_UNKNOWN_MS: the stored status stays, the card of every kind says that the outcome is unknown.
   const unknownOutcome = proposal && runningLong && <Notice tone="info">{texts.proposal.runningLong}</Notice>
   return <>
+    {current.queue_position != null && current.queue_total != null && <p className="le-hint" role="status">{texts.proposal.queuePosition(current.queue_position, current.queue_total)}</p>}
     {renderCard()}
+    {Boolean(current.skipped_proposals) && <Notice tone="info">{texts.proposal.skippedProposals(current.skipped_proposals!)}</Notice>}
     {/* This tab's own request has not answered: the card still reads as before the click, and the hint stands below it. */}
     {current.proposal_status !== 'running' && unknownOutcome}
     {unchanged && <Notice tone="info">{texts.proposal.statusUnchanged}</Notice>}
@@ -606,6 +608,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
 
   function renderCard() {
     if (!proposal) return null
+    if (current.proposal_status === 'replaced') return <p className="le-hint">{texts.proposal.replaced}</p>
     if (oldGrant && current.proposal_status === 'pending') return <>
       <Notice tone="info" action={busy ? undefined : { label: texts.controls.cancel, onClick: () => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) } }}>{skillRevoked ? texts.skills.cancelOnly : proposal.kind === 'calendar' ? texts.calendarSettings.cancelOnly : texts.chatAccounts.cancelOnly}</Notice>
       {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}

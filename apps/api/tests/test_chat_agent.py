@@ -26,7 +26,9 @@ pytestmark = pytest.mark.anyio
 @pytest.fixture
 async def store(fake_store, monkeypatch):
     conversations, rows = {}, []
-    monkeypatch.setattr(agent.models_catalog, 'list_chat_models', AsyncMock(return_value=[]))
+    # Routers imported during a turn bind list_chat_models by name. Stub its input
+    # so those routes cannot retain this fixture's empty catalog after teardown.
+    monkeypatch.setattr(agent.models_catalog, '_workspace_cards', AsyncMock(return_value=[]))
     async def create(**kw):
         c = ChatConversation(**kw); conversations[c.id] = c; return c
     async def get(id): return conversations.get(id)
@@ -36,7 +38,15 @@ async def store(fake_store, monkeypatch):
     async def get_message(id): return next((r for r in rows if r.id == id), None)
     async def list_messages(id): return [r for r in rows if r.conversation_id == id]
     async def replace_card(card):
+        from db.accessors import calendar_proposal_queue
         for r in rows:
+            if (r.conversation_id == card.conversation_id and r.proposal_status == 'pending'
+                    and card.context_id and card.context_id == r.context_id):
+                calendar_proposal_queue.enqueue(NS(add=rows.append), r, card)
+                return card
+        for r in rows:
+            if r.conversation_id == card.conversation_id and r.proposal_status == 'queued':
+                r.proposal_status = 'superseded'
             if r.conversation_id == card.conversation_id and r.proposal_status == 'pending':
                 r.proposal_status = 'cancelled'
                 r.extras_json = json.dumps({**json.loads(r.extras_json or '{}'),
@@ -1513,6 +1523,7 @@ async def test_calendar_edit_does_not_set_a_target_for_the_next_create(store, mo
             text=text, resolved_context=(conversation, snapshot, None)) if e.event == 'proposal']
     assert [c.source_id for c in await turn('Set the title of the meeting in the Work calendar to Budget review.')] == ['work']
     assert 'calendar_clarification' not in json.loads(store.rows[-1].extras_json)
+    snapshot = store.snapshot('next-create', calendar_scope_json='["work","personal"]')
     assert [c.source_id for c in await turn('Schedule lunch for Friday at noon.')] == ['personal']
 
 
@@ -1937,12 +1948,12 @@ async def test_unsubscribe_merges_across_an_intervening_action_but_starts_fresh_
     events, fake = await run(store, monkeypatch, [[call(ids[0], 'call1'), archive, call(ids[1], 'call3', 2)], ['Fertig']],
                              resolved_context=(conversation, store.snapshot('first-turn'), None))
     assert events[-1].event == 'done'
-    first, intervening, merged = [row for row in store.rows if row.role == 'proposal']
-    assert first.proposal_status == intervening.proposal_status == 'cancelled'
+    merged, intervening = [row for row in store.rows if row.role == 'proposal']
+    assert intervening.proposal_status == 'queued'
     assert merged.proposal_status == 'pending'
     assert [item.id for item in proposal_view(merged).items] == ids[:2]
     results = [json.loads(message['content']) for message in fake.requests[-1]['messages'] if message['role'] == 'tool']
-    assert [entry['status'] for entry in results] == ['replaced', 'replaced', 'pending']
+    assert [entry['status'] for entry in results] == ['pending', 'queued', 'pending']
 
     events, _ = await run(store, monkeypatch, [[call(ids[2], 'call4')], ['Fertig']],
                           resolved_context=(conversation, store.snapshot('second-turn'), None))
@@ -2049,7 +2060,19 @@ async def test_owner_cancelled_unsubscribe_is_not_replaced_or_reused(store, monk
     assert results[2]['skipped_senders'][0]['reason'] == 'proposal_not_pending'
 
 
-async def test_replaced_action_results_refresh_across_rounds_and_on_history_replay(store, monkeypatch):
+async def test_model_rounds_are_separated_in_stream_and_history(store, monkeypatch):
+    events, _ = await run(store, monkeypatch, [
+        ['50 ', 'Mails.', chunk('search_messages', {})],
+        [chunk('search_messages', {}, 'call2')],
+        ['Die ', 'Prüfung.'],
+    ])
+    assert events[-1].event == 'done'
+    streamed = ''.join(event.text for event in events if event.event == 'delta')
+    assert streamed == '50 Mails.\n\nDie Prüfung.'
+    assert (await chat_message.get_message(events[-1].message_id)).content == streamed
+
+
+async def test_queued_action_results_refresh_across_rounds_and_on_history_replay(store, monkeypatch):
     mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
     store.mail.messages[mail.id] = mail
     conversation = await store.create()
@@ -2070,17 +2093,28 @@ async def test_replaced_action_results_refresh_across_rounds_and_on_history_repl
                 for message in request['messages'] if message['role'] == 'tool'
                 for entry in [json.loads(message['content'])]}
 
-    assert statuses(fake.requests[1]) == {first.id: 'replaced', second.id: 'pending'}
-    assert statuses(fake.requests[2]) == {first.id: 'replaced', second.id: 'replaced', third.id: 'pending'}
+    assert statuses(fake.requests[1]) == {first.id: 'pending', second.id: 'queued'}
+    assert statuses(fake.requests[2]) == {first.id: 'pending', second.id: 'queued', third.id: 'queued'}
+    card, = [e.message for e in events if e.event == 'proposal']
+    assert (card.id, card.queue_position, card.queue_total) == (first.id, 1, 3)
+    assert [r.id for r in agent.visible_messages(store.rows) if r.role == 'proposal'] == [first.id]
     assert all(json.loads(row.content)['status'] == 'proposed' for row in store.rows if row.role == 'tool')
     legacy = next(row for row in store.rows if row.role == 'tool')
     legacy.content = json.dumps({**json.loads(legacy.content), 'status': 'pending'})
+
+    events, followup = await run(store, monkeypatch, [['Drei Vorschläge.']],
+        resolved_context=(conversation, store.snapshot('question-only'), None))
+    assert events[-1].event == 'done' and not any(event.event == 'proposal' for event in events)
+    assert statuses(followup.requests[0]) == {first.id: 'pending', second.id: 'queued', third.id: 'queued'}
+    assert chat_message.queue_progress(first) == (1, 3, 0)
 
     events, fake = await run(store, monkeypatch, [[call('archive', 'call4')], ['Fertig']],
         resolved_context=(conversation, second_context, None))
     assert events[-1].event == 'done'
     fourth = next(row for row in reversed(store.rows) if row.role == 'proposal')
-    assert third.proposal_status == 'cancelled'
+    assert first.proposal_status == 'cancelled'
+    assert agent.to_message_out(first).proposal_status == 'replaced'
+    assert second.proposal_status == third.proposal_status == 'superseded'
     assert fourth.proposal_status == 'pending' and fourth.context_id == second_context.id
     assert statuses(fake.requests[-1]) == {first.id: 'replaced', second.id: 'replaced',
                                            third.id: 'replaced', fourth.id: 'pending'}

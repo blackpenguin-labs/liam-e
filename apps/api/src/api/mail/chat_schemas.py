@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 from typing import Literal
 
+from db.accessors import chat_message
 from db.models.chat_message import ChatMessage
 from pydantic import BaseModel, Field, ValidationError
 
@@ -68,6 +69,9 @@ class ChatMessageOut(BaseModel):
     claimed_at: datetime | None = None
     proposal: Proposal | None
     proposal_status: str
+    queue_position: int | None = None
+    queue_total: int | None = None
+    skipped_proposals: int = 0
     stopped: bool
     extras: ChatExtrasOut
     context: ContextOut | None = None
@@ -77,20 +81,22 @@ def to_message_out(message: ChatMessage) -> ChatMessageOut:
     proposal = proposal_view(message)
     status = ""
     if message.role == "proposal":
-        status = message.proposal_status
+        status = "replaced" if chat_message.proposal_replacement(message) is not None else message.proposal_status
     elif message.role == "draft":
         status = {"sent": "done", "failed": "failed", "cancelled": "cancelled", "pending": "cancelled"}.get(json.loads(message.draft_json).get("status"), "cancelled")
     try:
         extras = ChatExtrasOut.model_validate_json(message.extras_json) if message.extras_json else ChatExtrasOut()
     except ValidationError:
-        if not proposal or proposal.kind != "calendar":
+        if not proposal:
             raise
         # The confirmed command lives in proposal_json. A damaged queue cannot hide the card.
         extras = ChatExtrasOut()
+    position, total, skipped = chat_message.queue_progress(message)
     return ChatMessageOut(
         id=message.id, conversation_id=message.conversation_id, role=message.role,
         content=message.content, tool_name=message.tool_name, created_at=message.created_at,
         claimed_at=message.claimed_at,
         proposal=proposal, proposal_status=status, stopped=message.stopped,
+        queue_position=position, queue_total=total, skipped_proposals=skipped,
         extras=extras,
     )

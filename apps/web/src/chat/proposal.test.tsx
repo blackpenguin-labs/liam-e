@@ -49,6 +49,24 @@ function setup(initial: ChatMessageOut, clock?: { now: () => number; setTimeout:
 }
 afterEach(() => { cleanup(); mock.restore() })
 
+test('a pending proposal shows its position, then reports any skipped cards on cancellation', async () => {
+  const result = { ...message('cancelled'), skipped_proposals: 1 }
+  spyOn(sdk, 'chatProposalCancel').mockResolvedValue({ data: result } as never)
+  setup({ ...message(), queue_position: 1, queue_total: 3 })
+  expect(await screen.findByText('Vorschlag 1 von 3')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  expect(await screen.findByText(de.proposal.cancelled)).toBeTruthy()
+  expect(screen.getByText(de.proposal.skippedProposals(1))).toBeTruthy()
+  expect(screen.queryByText('Vorschlag 1 von 3')).toBeNull()
+})
+
+test('a replacement is distinct from an owner cancellation and has no confirmation', async () => {
+  setup(message('replaced'))
+  expect(await screen.findByText(de.proposal.replaced)).toBeTruthy()
+  expect(screen.queryByText(de.proposal.cancelled)).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
+})
+
 test('a lost confirmation response locks the card until history reports the result', async () => {
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
   let finishHistory!: (rows: ChatMessageOut[]) => void

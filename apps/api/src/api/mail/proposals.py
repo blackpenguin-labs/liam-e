@@ -12,6 +12,7 @@ from datetime import datetime
 from itertools import batched
 from typing import Annotated, Any, Awaitable, Callable, Coroutine, Literal, Sequence
 
+from db.accessors import calendar_proposal_queue
 from db.accessors import chat_approval as approval_access
 from db.accessors import chat_settings, mail_unsubscribe_attempt as attempts
 from db.accessors import chat_message as message_access
@@ -29,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy.exc import IntegrityError
 
-from api.mail import action_capabilities
+from api.mail import action_capabilities, queued_proposals
 from api.mail.provider_folders import FolderProtectedError, ProviderFolder, resolve as resolve_folder
 from api.mail import provider_destinations
 from api.mail.actions import DestinationExistsError
@@ -48,6 +49,9 @@ from api.calendar.proposals import CalendarCommand
 from api.calendar import writes as calendar_writes
 from api.routines.command import RoutineCommand
 from api.skills.types import SKILL_CREATOR_SLUG, SkillDraft, SkillEdit
+
+# All settlement paths, including interrupted claims, use the same typed validation.
+calendar_proposal_queue.validate_command = queued_proposals.eligible
 
 logger = logging.getLogger(__name__)
 ProposalKind = Literal["send", "archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label",
@@ -467,6 +471,8 @@ async def _get_proposal(proposal_id: str) -> ChatMessage:
     message = await message_access.get_message(proposal_id)
     if message is None or message.role != "proposal":
         raise ProposalNotFoundError
+    if message.proposal_status in message_access.UNPUBLISHED:
+        raise ProposalStateError
     return message
 
 
@@ -722,15 +728,13 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
             return stored
         # Certainly nothing was stored: the card is open again, unchanged and with its uploads.
         # If a newer card took the conversation's one open slot while this save ran, it ends as
-        # cancelled instead. Which of the two is decided before the write, so the card gets one
-        # final write. A card that takes the slot between the look and the write makes the
-        # database refuse the reopening: that is logged like every failed final write, and the
-        # card stays running for the hint.
+        # cancelled instead. The write also checks the replacement marker under lock.
         slot_taken = await message_access.open_proposal(claimed.conversation_id) is not None
         stored = await message_access.set_proposal(
             proposal_id, proposal_json=stored_json, proposal_status="cancelled" if slot_taken else "pending",
             expected_statuses=("running",))
-        if slot_taken and stored is not None:
+        if stored is not None and stored.proposal_status == "cancelled":
+            slot_taken = True
             await draft_attachment_access.delete_for_proposal(proposal_id)
         return stored
 
@@ -756,6 +760,13 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     return ending.stored
 
 
+def same_unsubscribe_route(item: ProposalItem, sender: newsletters.NewsletterSender) -> bool:
+    """Publication and confirmation both require the exact verified message and route."""
+    return (sender.method == item.method and sender.link == item.target
+            and getattr(sender, "message_id", None) == item.message_id
+            and newsletters.route_usable(sender.method, sender.link))
+
+
 async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set[str]) -> None:
     account_id, _, address = item.id.partition("|")
     attempt_id = await attempts.begin(account_id, address, item.method or "none")
@@ -769,9 +780,7 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set
         outcome.error_code = "unsubscribe_failed"
     if sender and account:
         # Confirmation must still name the same route and exact verified message.
-        if (sender.method != item.method or sender.link != item.target
-                or getattr(sender, "message_id", None) != item.message_id
-                or not newsletters.route_usable(sender.method, sender.link)):
+        if not same_unsubscribe_route(item, sender):
             outcome.error_code = "item_changed"
         else:
             try:

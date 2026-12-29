@@ -31,7 +31,9 @@ class ChatMessage(SQLModel, table=True):
     tool_payload_json: str = ""
     draft_json: str = ""
     proposal_json: str = ""
-    proposal_status: str = ""  # pending, running, done, partial, failed, unknown or cancelled
+    # Published cards move from pending to running and a result, or to cancelled.
+    # Unpublished cards are queued, skipped or superseded.
+    proposal_status: str = ""
     stopped: bool = False
     extras_json: str = ""  # mails, suggestions and model
     # When the card was claimed (set with ``proposal_status = 'running'``); empty on older rows.

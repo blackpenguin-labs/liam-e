@@ -259,13 +259,51 @@ permanently delete mail, empty the trash or unsubscribe.
 Repeated unsubscribe calls in one turn share a card and keep the first 50 distinct senders
 with usable routes. The tool reports missing senders, unusable routes, overflow and additions
 refused because the card closed. Chat history displays these omissions, including on stopped
-answers, and only names addresses resolved by the server. A new turn still replaces the earlier
-pending card. Other mail actions keep separate selections because their filters, provider
-destinations, label changes and confirmation requirements belong to the individual proposal.
-Combining those cards could change what the owner authorizes. When a later card takes the open
-slot, the model sees the earlier tool result as replaced. A card the owner cancelled stays
-cancelled. Tool history records proposal creation and uses the card's current status on replay.
-Older cancelled cards without a recorded cause are replayed as cancelled.
+answers, and only names addresses resolved by the server.
+
+## Confirmation queue (#722)
+
+One conversation has at most one pending card. The first proposal of a turn takes that slot.
+Later proposals from the same turn wait in tool order, each with its own ID, payload and context.
+Only repeated unsubscribe calls share a selection. The model sees each tool result with the
+current status on replay, including `queued`, `skipped` and `replaced`. Nonempty model rounds
+get a paragraph break in both the stream and the stored answer when they would otherwise run
+together.
+
+**A new user message alone leaves the pending card and its queue intact.** A new independent
+proposal that takes the slot in a later turn replaces that card and discards its unpublished
+successors. It cannot interrupt a claimed write or bring its old queue back when the write ends.
+A calendar clarification can continue the original sequence. Preference candidates keep their
+separate review path when a different turn holds the slot. The browser labels a recorded
+replacement separately from an owner's cancellation. Older cancellations without a recorded
+cause still read as cancelled.
+
+`chat_message` stores the waiting cards as `queued`. The current card's private
+`calendar_followups` list in `extras_json` holds their IDs and contexts. Earlier embedded
+appointment commands are still readable. History, the turn response and the stream show only
+published cards, with position and total while the sequence is open. The browser reloads history
+after a decision. Confirmation, draft saving, cancellation, uploads and receipt checks cannot
+act on a waiting card.
+
+Cancellation or a settled result (`done`, `partial` or `failed`) advances the queue once in
+the same transaction, including recovery of interrupted claims. An uncertain calendar or Google
+Tasks write waits for its receipt check. A refusal that leaves the current card pending keeps
+the queue with it. Publication checks the original context, grants, routine restrictions and
+the command's targets and versions again. Each unavailable or unverifiable proposal is skipped
+and counted on the preceding card. Provider reads for a queued command have a five-second
+timeout. The checks at confirmation still apply. A queued card always waits for its own click.
+
+The queue uses the existing settlement paths. Local changes call
+`finish_proposal_in_session`. Provider results, saved drafts and receipt checks use
+`set_proposal`. Owner cancellation uses `cancel_proposal` or `preference_candidate.erase`.
+Browser history can settle abandoned claims through `end_interrupted_proposal`. All of them
+call `calendar_proposal_queue.release` under the same transaction lock. Replacement closes
+the sequence without releasing a successor.
+
+`test_proposal_queue_pg.py` and `test_calendar_chat_pg.py` cover publication and recovery,
+including legacy appointments. `test_chat_history_agent_view.py` checks history access and the
+five card endpoints. `test_chat_agent.py` checks tool replay, visible messages and streamed
+events. `proposal.test.tsx` checks the browser's progress, replacement and cancellation states.
 
 ## Standing approvals
 
@@ -287,8 +325,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   `standing_kind`) reads the approval again under a row lock in its own transaction, so an approval
   withdrawn between the first look and the claim leaves the card pending. The claim's own update
   records `standing_approval: true` on the card, so a calendar or Google Tasks card recovered by
-  its check after a cancelled stream keeps it. Only a card stored in a turn runs this way: an appointment card
-  published later from the calendar queue waits for its click.
+  its check after a cancelled stream keeps it. Only a card offered directly during the turn runs this way. A card
+  published later from the queue waits for its click.
 - **What the model hears.** The tool result carries `standing_approval: true`, names the card's
   status instead of `pending` and says that the action ran. Only that flag, taken from the card's
   own record, says so: a status other than `pending` alone never does, and without the flag the
@@ -340,9 +378,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   (a refused draft save, an unsubscribe card with a manual step) may be
   claimed again by then. A failed one is logged as `proposal_end_failed` with the card ID, the
   kind and the error class. A card it leaves `running` follows the recovery and hint below.
-  A refused draft save looks before that one write whether a newer card holds the conversation's open slot, and
-  then ends as cancelled instead of reopening; a reopening the database refuses all the same is
-  such a failed write and is not followed by a second one. A claim that commits while its
+  A refused draft save checks the open slot and the replacement marker under the write lock.
+  A replaced draft stays closed even if its successor has already settled. A claim that commits while its
   acknowledgement is lost also leaves a `running` card for the same recovery and hint.
   Confirmations that claim and change in one transaction (task, filing, rule, preference, skill,
   routine) need none of this: a rollback leaves the card pending.

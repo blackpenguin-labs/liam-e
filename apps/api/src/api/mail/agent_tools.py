@@ -420,9 +420,11 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
     if continuing and not ctx.calendar_sequence_id:
         ctx.calendar_sequence_id = ctx.calendar_choice.sequence_id
     if pending_card is not None:
+        if pending_card.proposal_status not in ('pending', 'queued'):
+            return result({'error': 'proposal_not_pending'})
         row = await chat_message.set_proposal(
             pending_card.id, proposal_json=proposal.model_dump_json(context={'storage': True}),
-            proposal_status='pending', expected_statuses=('pending',))
+            proposal_status=pending_card.proposal_status, expected_statuses=(pending_card.proposal_status,))
         if row is None:
             return result({'error': 'proposal_not_pending'})
     elif create and ctx.calendar_sequence_id:
@@ -434,13 +436,13 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
     elif len(parts) > 1 or (continuing and ctx.calendar_choice.appointments):
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id,
                                               extras_json=calendar_proposal_queue.sequence_extras())
-        ctx.calendar_sequence_id = row.id
+        ctx.calendar_sequence_id = json.loads(row.extras_json or "{}").get("queued_behind", row.id)
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
     # A kind the owner approved once for all runs through the confirm path right away; any other
     # card, and one whose claim was refused, stays pending for the owner's click. A routine run
     # never takes that path: its cards always wait for the click (the claim refuses it as well).
-    if not ctx.unattended and proposal.kind != 'unsubscribe':
+    if row.proposal_status == 'pending' and not ctx.unattended and proposal.kind != 'unsubscribe':
         row = await proposals.confirm_by_standing_approval(row)
     payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
@@ -452,6 +454,9 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
         payload['standing_approval'] = True
         payload['note'] = ('The owner approved this kind of action once for all, so it ran without a confirmation. '
                            'The card shows the outcome; report it and do not ask the owner to confirm.')
+    if row.proposal_status == 'queued':
+        payload.update(status='queued', requires_confirmation=True,
+                       note='This proposal will have its own confirmation card after the preceding card is resolved.')
     if proposal.excluded_accounts:
         payload['excluded_accounts'] = proposal.excluded_accounts
     if proposal.search is not None:
@@ -469,12 +474,8 @@ async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome
         return result({'error': 'sender_not_found'})
 
     previous = await chat_message.get_message(ctx.unsubscribe_proposal_id) if ctx.unsubscribe_proposal_id else None
-    pending = previous is not None and previous.proposal_status == 'pending'
-    replacement = chat_message.proposal_replacement(previous) if previous is not None else None
-    replaced_here = replacement is not None and replacement.get('context_id') == ctx.context_id
-    # Carry a selection across an intervening card of this turn only. A resolved card
-    # or one displaced by another turn cannot be brought back by a later tool call.
-    card = proposals.proposal_view(previous) if pending or replaced_here else None
+    pending = previous is not None and previous.proposal_status in ('pending', 'queued')
+    card = proposals.proposal_view(previous) if pending else None
     items = {item.id: item for item in card.items} if card else {}
     added: dict[str, str] = {}
     skipped: dict[str, SkippedUnsubscribeOut] = {}
@@ -507,8 +508,8 @@ async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome
     elif pending and not added:
         current = await chat_message.get_message(previous.id)
         outcome = result({'error': 'proposal_not_pending'})
-        if current is not None and current.proposal_status == 'pending':
-            outcome = result({'proposal_id': current.id, 'status': 'pending',
+        if current is not None and current.proposal_status in ('pending', 'queued'):
+            outcome = result({'proposal_id': current.id, 'status': current.proposal_status,
                               'note': 'The existing unsubscribe card still requires confirmation.'},
                              proposal_message=current)
     else:
@@ -796,7 +797,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         except (ValueError, CandidateGone, InvalidPreference, PreferenceConflict):
             return result({'error': 'preference_invalid_or_unavailable'})
         return result({'candidate_id': candidate.id, 'proposal_id': card.id if card else candidate.proposal_id,
-                       'status': candidate.status, 'requires_confirmation': True}, proposal_message=card)
+                       'status': card.proposal_status if card else candidate.status, 'requires_confirmation': True}, proposal_message=card)
     if name in ('search_google_tasks', 'propose_google_task'):
         from api.tasks import google_chat, google_connection
         scope = ctx.google_tasks_scope

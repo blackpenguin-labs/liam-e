@@ -131,7 +131,7 @@ async def prepare(arguments, ctx):
         if not re.match(direct_request, source.content):
             raise preferences.InvalidPreference
         row = await candidates.create(session, conversation_id=ctx.conversation_id, **data.model_dump())
-        card = await candidates.open_card(session, row) if row.status == 'pending' else None
+        card = await candidates.open_card(session, row, from_turn=True) if row.status == 'pending' else None
         await session.commit()
         return row, card
 
