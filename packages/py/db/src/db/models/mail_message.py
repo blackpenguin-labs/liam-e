@@ -31,7 +31,7 @@ So these expressions never hand a stored value to a conversion that can refuse i
 existing generated column, so a changed expression needs a new column.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import Column, Computed, Index, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSVECTOR
@@ -51,6 +51,11 @@ PROVIDER_FOLDER = "PROVIDER:"
 # refused before the provider and not offered — but not to reading: the list filter accepts
 # every key, so mail already indexed under a longer key stays reachable.
 MAX_FOLDER_KEY_BYTES = 2048
+
+# The list accessor uses these exact index expressions. One range covers the merged archive.
+LIST_FOLDER_SQL = f"coalesce(nullif(folder::text, '{IMAP_RETIRED}'), 'ARCHIVE')"
+LIST_DATE_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+LIST_DATE_SQL = "coalesce(internal_date, to_timestamp(0))"
 
 
 def folder_key_within_limit(key: str) -> bool:
@@ -176,6 +181,7 @@ class MailMessage(SQLModel, table=True):
         ),
         Index("ix_mail_message_account_date", "account_id", "internal_date"),
         Index("ix_mail_message_folder_date", "folder", "internal_date", "id"),
+        Index("ix_mail_message_list_order", text(LIST_FOLDER_SQL), text(f"{LIST_DATE_SQL} DESC"), text("id DESC")),
         Index("ix_mail_message_search_tsv", "search_tsv", postgresql_using="gin"),
         Index("ix_mail_message_search_words", "search_words", postgresql_using="gin"),
         Index("ix_mail_message_search_parts", "search_parts", postgresql_using="gin"),
