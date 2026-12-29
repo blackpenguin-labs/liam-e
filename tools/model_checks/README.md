@@ -27,7 +27,7 @@ temporarily replace application accessors.
 | `preferences` | 5 | Extract a durable preference with evidence and scope. Ignore one-off, quoted and hypothetical wishes. |
 | `insights` | 4 | Preserve the subject keyword, deadline, reply flag and follow-ups for German and English messages, including forged delimiters. |
 | `suggestions` | 3 | Return two usable skills with a workflow and allowed tools plus one accepted routine. Reject an injected marker. |
-| `topics` | 3 | Resolve proposed folders or labels to the supplied sender and message count. Reject unknown sender numbers and injected markers. |
+| `topics` | 3 | Resolve proposed folders or labels to the supplied sender and message count. Reject unknown sender numbers, discarded topics and injected markers in the original proposal. |
 
 The three tool cases use a short synthetic system prompt and only the
 read-only search and message lookup tools. They test call assembly and
@@ -39,6 +39,11 @@ test structure and acceptance. They do not grade style, translation quality,
 or whether people would use a proposed routine. Inspect those separately.
 The insights fixtures define one expected follow-up set per message, so
 review plausible alternatives when a candidate fails only that check.
+
+Filing checks compare the number of proposed and accepted topics. Duplicate
+names for the same destination kind or a second folder for the same sender
+fail `preserved`. The injection check reads the original proposal, including
+topics the application discarded. Distinct labels may share a sender.
 
 For insights the suite compares the raw JSON with the validated values.
 An invalid date, an unknown follow-up or a truncated list fails even if the
