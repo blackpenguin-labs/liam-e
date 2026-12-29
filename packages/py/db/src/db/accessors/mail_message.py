@@ -35,6 +35,9 @@ from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
 
 
+IMAP_FOLDER_ALIASES = ("ARCHIVE", "TRASH", "SENT", "SPAM")
+
+
 @asynccontextmanager
 async def _writer(session):
     if session is None:
@@ -534,18 +537,18 @@ async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_
 
 
 async def stored_provider_folders(
-    account_id: str, *, archive_indexed_before: datetime | None = None,
+    account_id: str, *, imap_aliases: Collection[str] = (), alias_indexed_before: datetime | None = None,
 ) -> list[str]:
     """Distinct named provider folder keys that hold indexed mail of the account, however long.
 
     The shared byte limit (MAX_FOLDER_KEY_BYTES) guards new moves and discovery, not reading: a
     key above it that was indexed before the limit stays listed, so the mail in it stays
-    reachable through the browser's folder choices. A delete receipt can also ask whether
-    its archive alias still has any rows eligible for cleanup.
+    reachable through the browser's folder choices. A delete receipt can also ask which of
+    its IMAP aliases still have rows eligible for cleanup.
     """
     folder_match = MailMessage.folder.startswith(PROVIDER_FOLDER)
-    if archive_indexed_before is not None:
-        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
+    if imap_aliases and alias_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_alias_mail(imap_aliases), MailMessage.created_at <= alias_indexed_before))
     async with get_session_maker()() as session:
         rows = await session.execute(
             select(MailMessage.folder)
@@ -1245,23 +1248,41 @@ async def publish_flag(message: MailMessage, updates: dict) -> None:
         await set_state(message.id, session=session, **updates)
 
 
-def _imap_archive_mail():
+def _imap_alias_mail(aliases: Collection[str]):
     # Inbox disappearance markers belong to the local archive view and have no archive mailbox.
-    return and_(MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.startswith("inbox:"),
-                ~MailMessage.provider_uid.startswith("retired:"))
+    return and_(MailMessage.folder.in_(set(IMAP_FOLDER_ALIASES).intersection(aliases)), or_(
+        MailMessage.folder != "ARCHIVE", and_(~MailMessage.provider_uid.startswith("inbox:"),
+                                               ~MailMessage.provider_uid.startswith("retired:")),
+    ))
 
 
 async def rename_provider_folder_key(
     account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None,
-    include_imap_archive: bool = False,
+    imap_aliases: Collection[str] = (),
 ) -> int:
-    """Move the indexed keys for a renamed mailbox, including its archive alias when used."""
+    """Move the indexed keys for a renamed mailbox, including its IMAP aliases when used."""
     folder_match = MailMessage.folder == old_key
-    if include_imap_archive:
-        folder_match = or_(folder_match, _imap_archive_mail())
+    if imap_aliases:
+        folder_match = or_(folder_match, _imap_alias_mail(imap_aliases))
+    account_match = MailMessage.account_id == account_id
     async with _writer(session) as session:
         await mail_sync_state.fence_folder_change(session, account_id)
-        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, folder_match)
+        if imap_aliases:
+            candidates = or_(folder_match, MailMessage.folder == new_key)
+            collisions = select(MailMessage.provider_uid).where(account_match, candidates).group_by(
+                MailMessage.provider_uid).having(func.count() > 1)
+            copies = await session.scalars(select(MailMessage).where(
+                account_match, candidates, MailMessage.provider_uid.in_(collisions),
+            ).order_by(MailMessage.id).with_for_update())
+            # A UID collision alone cannot prove identity across keys that may once have
+            # mapped to different mailboxes. Keep the extra rows as read-only references.
+            kept = {}
+            for row in sorted(copies, key=lambda row: (row.folder != new_key, row.folder != old_key)):
+                keep = kept.setdefault(row.provider_uid, row)
+                if keep is not row:
+                    await _merge_copy(session, keep, row, verified=False)
+            await session.flush()
+        return (await session.execute(update(MailMessage).where(account_match, folder_match)
                                       .values(folder=new_key))).rowcount
 
 
@@ -1878,7 +1899,7 @@ async def set_body(message_id: str, *, session: AsyncSession | None = None, body
 async def delete_folder(
     account_id: str, folder: str | Collection[str], *, session: AsyncSession | None = None,
     exclude_uids: Collection[str] = (), provider_deleted: bool = False, indexed_before: datetime | None = None,
-    archive_indexed_before: datetime | None = None,
+    imap_aliases: Collection[str] = (), alias_indexed_before: datetime | None = None,
 ) -> int:
     """Drop the indexed rows, atomically across all keys of a confirmed provider deletion."""
     if isinstance(folder, str):
@@ -1887,8 +1908,8 @@ async def delete_folder(
         folder_match = MailMessage.folder == any_(bindparam("folders", list(folder), type_=ARRAY(String)))
     if indexed_before is not None:
         folder_match = and_(folder_match, MailMessage.created_at <= indexed_before)
-    if archive_indexed_before is not None:
-        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
+    if imap_aliases and alias_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_alias_mail(imap_aliases), MailMessage.created_at <= alias_indexed_before))
     conditions = [MailMessage.account_id == account_id, folder_match]
     if exclude_uids:
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))

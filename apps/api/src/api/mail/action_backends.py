@@ -344,6 +344,10 @@ async def _graph_sibling_names(headers: dict[str, str], folder_id: str) -> list[
     return [folder.name for folder in await graph_folders(headers, all_keys=True, siblings_of=folder_id)]
 
 
+class _FolderAlreadyAbsent(LookupError):
+    """The provider reports that this exact folder no longer exists."""
+
+
 class GraphBackend:
     def __init__(self, account: MailAccount):
         self.account = account
@@ -438,6 +442,8 @@ class GraphBackend:
         async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
             response = await client.get(f"/me/mailFolders/{quote(folder_id, safe='')}",
                                         params={"$select": "totalItemCount,childFolderCount"})
+            if response.status_code == 404:
+                raise _FolderAlreadyAbsent()
             response.raise_for_status()
             data = response.json()
             try:
@@ -455,7 +461,10 @@ class GraphBackend:
         headers = await _headers(self.account)
         async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers) as client:
             if not deletes_mail:
-                messages, children = await self.folder_item_count(folder_id)
+                try:
+                    messages, children = await self.folder_item_count(folder_id)
+                except _FolderAlreadyAbsent:
+                    return
                 if messages is None or children is None or messages or children:
                     raise FolderNotEmptyError(folder_id)
             try:
@@ -463,7 +472,7 @@ class GraphBackend:
             except httpx.TransportError as error:
                 raise ActionDeleteUnconfirmedError() from error
             if response.status_code == 404:
-                raise LookupError("Graph folder not found")
+                return
             if response.status_code in (400, 409) and not deletes_mail:
                 raise FolderNotEmptyError(folder_id)
             if response.status_code == 408 or response.status_code >= 500:
@@ -560,9 +569,31 @@ def _quoted(value: str) -> str:
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
+class _ImapMailboxNotListed(LookupError):
+    """The mailbox did not appear in the IMAP listing of mutable folders."""
+
+
+class _ImapMailboxNotSelectable(RuntimeError):
+    """IMAP refused to select the mailbox."""
+
+
+class ImapTemporarilyUnavailable(RuntimeError):
+    """The IMAP server returned a temporary availability response code."""
+
+
+_IMAP_TEMPORARY_REPLIES = (b"[UNAVAILABLE]", b"[INUSE]")
+_IMAP_ACCESS_REFUSED = (b"[NOPERM]", b"[AUTHORIZATIONFAILED]", b"[AUTHENTICATIONFAILED]", b"[PRIVACYREQUIRED]")
+
+
+def _imap_has_reply_code(data, codes: tuple[bytes, ...]) -> bool:
+    return any(isinstance(line, bytes) and line.upper().startswith(codes) for line in data or ())
+
+
 def _ok(result):
     status, data = result
     if status != "OK":
+        if status == "NO" and _imap_has_reply_code(data, _IMAP_TEMPORARY_REPLIES):
+            raise ImapTemporarilyUnavailable()
         raise RuntimeError("IMAP command failed")
     return data
 
@@ -578,10 +609,10 @@ _FOLDER_NAME_FALLBACKS = {
 }
 
 
-def _folder(folder: str, listing: list) -> str:
+def _folder(folder: str, listing: list, *, strict: bool = False) -> str:
     if folder == "INBOX":
         return "INBOX"
-    parsed = imap_mailboxes(listing)
+    parsed = imap_mailboxes(listing, strict=strict)
     if folder.startswith(PROVIDER_FOLDER):
         wire = folder.removeprefix(PROVIDER_FOLDER)
         if any(name == wire for _, name in parsed):
@@ -811,7 +842,12 @@ class ImapBackend:
     def _connection(self, host: str, port: int, password: str):
         connection = transport.open_imap(host, port)
         try:
-            _ok(connection.login(self.account.email_address, password))
+            try:
+                _ok(connection.login(self.account.email_address, password))
+            except imaplib.IMAP4.error as error:
+                if _imap_has_reply_code([str(error).encode("utf-8", "replace")], _IMAP_TEMPORARY_REPLIES):
+                    raise ImapTemporarilyUnavailable() from error
+                raise
             yield connection
         finally:
             with suppress(imaplib.IMAP4.error, OSError):
@@ -841,6 +877,20 @@ class ImapBackend:
         self, *, all_keys: bool = False, mutable_only: bool = False, protected_ids: set[str] | None = None,
     ) -> list[ProviderFolder]:
         return await asyncio.to_thread(self._list_folders, *await self._credentials(), all_keys, mutable_only, protected_ids)
+
+    async def indexed_folder_aliases(self, wire: str) -> list[str]:
+        """All app keys that resolve to this mailbox on the ordinary LIST used to index mail."""
+        return await asyncio.to_thread(self._indexed_folder_aliases, *await self._credentials(), wire)
+
+    def _indexed_folder_aliases(self, host: str, port: int, password: str, wire: str) -> list[str]:
+        with self._connection(host, port, password) as connection:
+            listing = _ok(connection.list('""', '"*"'))
+        aliases = []
+        for key in message_access.IMAP_FOLDER_ALIASES:
+            with suppress(ActionUnsupportedError):
+                if _folder(key, listing, strict=True) == wire:
+                    aliases.append(key)
+        return aliases
 
     def _list_folders(
         self, host: str, port: int, password: str, all_keys: bool, mutable_only: bool, protected_ids: set[str] | None,
@@ -900,6 +950,8 @@ class ImapBackend:
         ``None`` when the OK carries no count (``OK [None]``): unknown is not empty.
         """
         status, data = connection.select(_quoted(wire), readonly=True)
+        if status == "NO" and not _imap_has_reply_code(data, _IMAP_ACCESS_REFUSED):
+            raise _ImapMailboxNotSelectable("IMAP mailbox not selectable")
         if status != "OK":
             raise RuntimeError("IMAP mailbox not selectable")
         if data and isinstance(data[0], bytes) and data[0].isdigit():
@@ -957,6 +1009,12 @@ class ImapBackend:
     def _listed_mailboxes(connection) -> set[str]:
         return {wire for _, wire in imap_mailboxes(_ok(connection.list('""', '"*"')), strict=True)}
 
+    def _mailbox_still_listed(self, connection, wire: str) -> bool:
+        try:
+            return wire in self._listed_mailboxes(connection)
+        except (imaplib.IMAP4.error, OSError, RuntimeError, ValueError) as error:
+            raise ActionDeleteUnconfirmedError() from error
+
     @staticmethod
     def _require_mutable_mailbox(listing: list, wire: str) -> None:
         protected_ids: set[str] = set()
@@ -964,31 +1022,35 @@ class ImapBackend:
         if wire in protected_ids:
             raise FolderProtectedError()
         if not any(entry == wire for _, entry in mailboxes):
-            raise LookupError("IMAP mailbox not found")
+            raise _ImapMailboxNotListed("IMAP mailbox not found")
 
     def _delete_mailbox(self, host: str, port: int, password: str, wire: str, deletes_mail: bool) -> None:
         with self._connection(host, port, password) as connection:
             listing = _listing_with_roles(connection)
-            self._require_mutable_mailbox(listing, wire)
-            if not deletes_mail:
-                # An unknown count refuses too: emptiness must be positively established, not assumed.
-                count = self._mailbox_message_count(connection, wire)
-                if count is None or count:
-                    raise FolderNotEmptyError(wire)
             try:
-                status, _ = connection.delete(_quoted(wire))
+                self._require_mutable_mailbox(listing, wire)
+                if not deletes_mail:
+                    # An unknown count refuses too: emptiness must be positively established, not assumed.
+                    count = self._mailbox_message_count(connection, wire)
+                    if count is None or count:
+                        raise FolderNotEmptyError(wire)
+            except (_ImapMailboxNotListed, _ImapMailboxNotSelectable):
+                if self._mailbox_still_listed(connection, wire):
+                    raise
+                return
+            try:
+                status, data = connection.delete(_quoted(wire))
             except (imaplib.IMAP4.abort, OSError, RuntimeError, ValueError) as error:
                 raise ActionDeleteUnconfirmedError() from error
             except imaplib.IMAP4.error:
                 # imaplib raises its base error for tagged BAD and abort for a lost reply.
                 raise RuntimeError("IMAP DELETE failed") from None
-            if status in ("NO", "BAD"):
+            if status == "BAD" or (status == "NO" and _imap_has_reply_code(data, _IMAP_ACCESS_REFUSED)):
                 raise RuntimeError("IMAP DELETE failed")
-            try:
-                still_listed = wire in self._listed_mailboxes(connection)
-            except (imaplib.IMAP4.error, OSError, RuntimeError, ValueError) as error:
-                raise ActionDeleteUnconfirmedError() from error
-            if status != "OK" or still_listed:
+            still_listed = self._mailbox_still_listed(connection, wire)
+            if status == "NO" and still_listed:
+                raise RuntimeError("IMAP DELETE failed")
+            if status not in ("OK", "NO") or still_listed:
                 raise ActionDeleteUnconfirmedError()
 
     async def move(self, message: MailMessage, folder: str, *, target_id: str | None = None) -> dict:

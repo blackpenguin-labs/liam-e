@@ -28,6 +28,52 @@ def test_reclaimed_job_fences_old_completion(pg_db):
     asyncio.run(run())
 
 
+def test_cancel_closes_open_jobs_and_fences_old_claims(pg_db):
+    async def run():
+        from db.accessors import mail_job
+        from db.engine import get_session_maker
+        from db.models.mail_job import MailJob
+
+        now = datetime.now(UTC) + timedelta(seconds=1)
+        stale = timedelta(minutes=5)
+        queued = await mail_job.enqueue("cleanup", {}, dedupe_key="cleanup:queued", run_after=now + stale)
+        running = await mail_job.enqueue("cleanup", {}, dedupe_key="cleanup:running")
+        assert not await mail_job.enqueue("cleanup", {}, dedupe_key=queued.dedupe_key)
+        claim = await mail_job.claim_next(now, stale_after=stale)
+        assert claim.id == running.id and claim.locked_at == now
+        async with get_session_maker().begin() as session:
+            mail_job.queue_verified_insights(session, "a", ["m1", "m2"], 1)
+        refresh_claim = await mail_job.claim_next(now, stale_after=stale)
+        assert refresh_claim.status == mail_job.RUNNING_REFRESH
+        ready_refresh = await mail_job.claim_next(now, stale_after=stale)
+        assert await mail_job.defer(ready_refresh.id, ready_refresh.attempts, run_after=now + stale)
+
+        cancelled_ids = [queued.id, claim.id, refresh_claim.id, ready_refresh.id]
+        for job_id in cancelled_ids:
+            await mail_job.cancel(job_id)
+            await mail_job.cancel(job_id)
+        for old_claim in (claim, refresh_claim):
+            assert not await mail_job.finish(old_claim.id, old_claim.attempts)
+            assert not await mail_job.fail(old_claim.id, old_claim.attempts, "Error", retry_at=now)
+            assert not await mail_job.renew(old_claim.id, old_claim.attempts)
+            assert not await mail_job.defer(old_claim.id, old_claim.attempts, run_after=now)
+        assert await mail_job.claim_next(now + 2 * stale, stale_after=stale) is None
+
+        replacement = await mail_job.enqueue("cleanup", {}, dedupe_key=queued.dedupe_key)
+        assert replacement.id != queued.id
+        replacement_claim = await mail_job.claim_next(now + 2 * stale, stale_after=stale)
+        assert replacement_claim.id == replacement.id
+        assert await mail_job.finish(replacement.id, replacement_claim.attempts)
+        await mail_job.cancel(replacement.id)
+        async with get_session_maker()() as session:
+            for job_id in cancelled_ids:
+                row = await session.get(MailJob, job_id)
+                assert (row.status, row.locked_at) == ("cancelled", None)
+            assert (await session.get(MailJob, replacement.id)).status == "done"
+
+    asyncio.run(run())
+
+
 def test_deferred_job_waits_keeps_its_attempts_and_fences_old_claims(pg_db):
     async def run():
         from db.accessors import mail_account, mail_job
@@ -384,6 +430,84 @@ def test_stored_provider_folders_are_distinct_and_account_scoped(pg_db):
         assert await m.stored_provider_folders("a") == ["PROVIDER:one", old_key]
         assert await m.stored_provider_folders("b") == ["PROVIDER:two"]
         assert await m.stored_provider_folders("missing") == []
+
+    asyncio.run(run())
+
+
+def test_imap_alias_index_queries_keep_local_and_unrelated_mail(pg_db):
+    async def run():
+        from db.accessors import mail_account, mail_message as m, mail_reference_snapshot
+        from db.engine import get_session_maker
+        from db.models.mail_action import MailAction
+        from db.models.mail_filing import MailFiling
+        from db.models.mail_insight import MailInsight
+        from db.models.mail_label_assignment import MailLabelAssignment
+        from db.models.mail_message import MailMessage
+        from db.models.mail_unsubscribe_verdict import MailUnsubscribeVerdict
+
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
+        other = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
+        now = datetime.now(UTC)
+        past = now - timedelta(seconds=1)
+        aliases = m.IMAP_FOLDER_ALIASES
+        named = MailMessage(account_id=account.id, folder="PROVIDER:old", provider_uid="12:1", created_at=past)
+        collision = MailMessage(account_id=account.id, folder="SENT", provider_uid=named.provider_uid,
+                                subject="Stored copy", created_at=past)
+        indexed = [MailMessage(account_id=account.id, folder=alias, provider_uid=f"12:{index}", created_at=past)
+                   for index, alias in enumerate(aliases, start=2)]
+        retained = [MailMessage(account_id=account.id, folder="ARCHIVE", provider_uid=uid, created_at=past)
+                    for uid in ("inbox:13:1", "retired:13:2")]
+        retained.append(MailMessage(account_id=other.id, folder="ARCHIVE", provider_uid="12:2", created_at=past))
+        later = MailMessage(account_id=account.id, folder="TRASH", provider_uid="14:1", created_at=now + timedelta(seconds=1))
+
+        def dependents(message):
+            return (
+                MailFiling(message_id=message.id, folder_id="filed"),
+                MailLabelAssignment(message_id=message.id, label_id="marked"),
+                MailInsight(message_id=message.id, model="synthetic"),
+                MailAction(message_id=message.id, account_id=message.account_id, kind="read", previous_json="{}"),
+                MailUnsubscribeVerdict(message_id=message.id, account_id=message.account_id, fingerprint="synthetic",
+                                       rule_version=1, passed=False, checked_at=now, expires_at=now + timedelta(days=1)),
+            )
+
+        removed_dependents = dependents(indexed[1])
+        kept_dependents = dependents(later)
+        async with get_session_maker().begin() as session:
+            session.add_all([named, collision, *indexed, *retained, later, *removed_dependents, *kept_dependents])
+
+        assert await m.stored_provider_folders(account.id) == ["PROVIDER:old"]
+        assert await m.stored_provider_folders(account.id, imap_aliases=aliases, alias_indexed_before=now) == sorted([
+            "PROVIDER:old", *aliases,
+        ])
+        assert await m.stored_provider_folders(account.id, imap_aliases=["SENT"], alias_indexed_before=now) == ["PROVIDER:old", "SENT"]
+
+        assert await m.rename_provider_folder_key(account.id, "PROVIDER:old", "PROVIDER:new", imap_aliases=["ARCHIVE", "SENT"]) == 3
+        for row in (named, indexed[0], indexed[2]):
+            assert (await m.get_message(row.id)).folder == "PROVIDER:new"
+        assert await m.get_message(collision.id) is None
+        assert (await mail_reference_snapshot.read(collision.id)).subject == collision.subject
+        assert await m.delete_folder(account.id, ["PROVIDER:new"], provider_deleted=True, indexed_before=now,
+                                     imap_aliases=["TRASH"], alias_indexed_before=now) == 4
+        assert await m.delete_folder(account.id, ["PROVIDER:new"], provider_deleted=True, indexed_before=now,
+                                     imap_aliases=["TRASH"], alias_indexed_before=now) == 0
+        assert await m.stored_provider_folders(account.id, imap_aliases=aliases, alias_indexed_before=now) == ["SPAM"]
+        for row in (named, *indexed[:3]):
+            assert await m.get_message(row.id) is None
+        for row in (*retained, later, indexed[3]):
+            assert (await m.get_message(row.id)).folder == row.folder
+        async with get_session_maker()() as session:
+            for filing, label, insight, action, verdict in (removed_dependents, kept_dependents):
+                found = (
+                    await session.get(MailFiling, filing.message_id),
+                    await session.get(MailLabelAssignment, (label.message_id, label.label_id)),
+                    await session.get(MailInsight, insight.id),
+                    await session.get(MailAction, action.id),
+                    await session.get(MailUnsubscribeVerdict, verdict.message_id),
+                )
+                if filing.message_id == later.id:
+                    assert all(row is not None for row in found)
+                else:
+                    assert all(row is None for row in found)
 
     asyncio.run(run())
 

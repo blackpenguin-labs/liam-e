@@ -131,8 +131,10 @@ must both match the live folder; when the id is gone there is no fallback to ano
 happens to carry the name. IMAP and Graph use `folder_protected` for a matched protected
 folder. Renaming never touches the mail inside (Gmail `users.labels.patch`,
 Graph `PATCH displayName`, IMAP `RENAME`); after an IMAP `RENAME` the indexed `PROVIDER:` folder
-keys are rewritten to the new wire name. If ordinary IMAP LIST mapped the mailbox to the
-app's `ARCHIVE` key, its archive rows also follow the rename. Deleting a Gmail label removes
+keys are rewritten to the new wire name. Rows under `ARCHIVE`, `TRASH`, `SENT` and `SPAM`
+follow the rename whenever the ordinary IMAP LIST used for indexing resolves that key to the
+same mailbox. When such rows collide on the indexed UID, extra copies remain available as
+read-only references. Deleting a Gmail label removes
 only the label and keeps the mail; deleting a Graph or IMAP folder is refused while it is
 not empty (`folder_not_empty` at
 proposal and again at confirmation) unless the card states `deletes_mail: true`, which makes the
@@ -142,15 +144,17 @@ with a readonly `SELECT ... EXISTS`. A confirmed Graph deletion removes the fold
 subfolders and their contents. An IMAP delete targets the selected mailbox and its contents.
 The local cleanup retires the deleted folder keys and their indexed mail, insights, undo records,
 filings and label assignments for that account. It checks Graph descendants by ID so a folder
-moved out of the tree is kept. The confirmation queues the exact keys before contacting the
-provider. A lost reply triggers a read-back, and the worker retries incomplete index cleanup
-after verifying absence. A definite refusal cancels the queued cleanup. Temporary lookup or
-database errors get up to three attempts in all. A permanent error or an original folder that
-still exists ends recovery, with a recorded error code and a log without mail data. The worker
+moved out of the tree is kept. Confirmation queues the exact folder IDs and aliases before it
+dispatches DELETE. A Graph 404 establishes absence for the exact ID. An IMAP NO without an explicit
+access denial triggers a strict LIST to distinguish a vanished mailbox from a refusal. A lost reply
+triggers a read-back, and the worker retries incomplete index cleanup after verifying absence. A definite refusal cancels
+the queued cleanup. Temporary lookup or database errors and a folder still present during
+recovery get up to three attempts in all. A permanent error or exhausted retries end recovery
+with a recorded error code and a log without mail data. The worker
 never issues another delete. If the provider confirmed the delete but index cleanup failed, the card
 reports that the folder was deleted and the picker may still show it until cleanup finishes.
-Recovery uses the recorded folder IDs and the pre-delete cutoff for rows under a deleted
-IMAP mailbox's `ARCHIVE` alias. Local inbox disappearance markers stay in the archive view.
+Recovery uses the recorded folder IDs and IMAP aliases. The pre-delete cutoff preserves alias
+rows indexed after dispatch began. Local inbox disappearance markers stay in the archive view.
 A missing entry in ordinary folder discovery alone does not establish a delete. Like creation,
 rename and delete have deliberately no REST route
 and are never covered by a standing approval.
