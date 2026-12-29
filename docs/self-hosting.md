@@ -10,6 +10,9 @@ Self-hosting moves duties to you that Studio otherwise covers: the identity prov
 updates and the server itself. Read [What you are responsible for](#what-you-are-responsible-for)
 before you put real mail into it.
 
+Before connecting mail, run the [synthetic model checks](../tools/model_checks/README.md)
+to test the workflows you plan to use.
+
 ## What runs
 
 | Service | Image | Role |
