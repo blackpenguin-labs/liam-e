@@ -5,19 +5,22 @@ import { errorCode, unwrap } from '../api/unwrap'
 import { Button, Notice, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { PreferenceDialog } from '../settings/Preferences'
+import { useFilingUndo, type FilingState } from './useFilingUndo'
 
-export function CreateFilingDialog({ messageId, kind, onClose, onSuccess }: { messageId: string; kind: 'folder' | 'label'; onClose(): void; onSuccess(): void }) {
+export function CreateFilingDialog({ messageId, message, kind, onClose, onSuccess }: { messageId: string; message?: FilingState; kind: 'folder' | 'label'; onClose(): void; onSuccess?(): void }) {
   const { texts } = useI18n(), t = texts.mailFiling
-  const client = useQueryClient()
+  const client = useQueryClient(), offerUndo = useFilingUndo()
   const [name, setName] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState<string>()
   const pending = useRef(false)
   const save = async () => {
     if (pending.current || !name.trim()) return
     pending.current = true; setBusy(true); setError(undefined)
     try {
-      await unwrap(mailFolderCreateAndAssign({ body: { message_id: messageId, name: name.trim(), kind }, throwOnError: true }))
+      const created = await unwrap(mailFolderCreateAndAssign({ body: { message_id: messageId, name: name.trim(), kind }, throwOnError: true }))
       for (const key of ['mail-folders', 'mail-quick-actions', 'messages', 'message', 'summary']) void client.invalidateQueries({ queryKey: [key] })
-      onSuccess(); onClose()
+      offerUndo([messageId], message ? [message] : [], kind === 'folder' ? { folder_id: created.id! } : { add_labels: [created.id!] },
+        kind === 'folder' ? t.movedToFolder(created.name) : t.labelAdded(created.name))
+      onSuccess?.(); onClose()
     } catch (failure) { setError(errorCode(failure) ?? 'request_failed') } finally { pending.current = false; setBusy(false) }
   }
   return <PreferenceDialog title={kind === 'folder' ? t.createFolderForMail : t.createLabelForMail} close={() => { if (!busy) onClose() }}>

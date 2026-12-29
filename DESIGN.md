@@ -588,7 +588,10 @@ Quoted German labels in this section are UI text.
   „Weiterleiten“ asks for a draft and the assistant asks for the recipient there; „Newsletter
   abbestellen“ is disabled with a notice where the mail names no unsubscribe method. „Als Spam
   markieren“ is an individual action (§9.2): the mail immediately disappears from the list and the
-  notice offers „Rückgängig“. „Original anzeigen“ opens a dialog with headers and source, read-only
+  notice offers „Rückgängig“. In the opened mail every filing tag is a chip with a × that removes that folder or label. Each
+  filing change, from a tag, the „Zuordnen“ menu, a quick action or „anlegen und zuordnen“, is
+  named in the inbox toast with „Rückgängig“ (§9.2), and a checked label in the menu says that
+  choosing it removes it. „Original anzeigen“ opens a dialog with headers and source, read-only
   and in the normal font; it fetches both from the provider only on opening and stores nothing.
   It belongs to its mail: when the mail changes, e.g. through „Zurück“ in the browser, it closes.
   For accounts that do not supply the original (connector), the entry is disabled with a notice.

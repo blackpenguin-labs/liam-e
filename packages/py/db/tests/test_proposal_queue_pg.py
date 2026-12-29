@@ -160,10 +160,12 @@ def test_interrupted_claim_publishes_next_card_on_the_same_history_read(pg_db, m
     asyncio.run(run())
 
 
-def test_unavailable_provider_does_not_block_draft_or_reopen_it_after_replacement(pg_db, monkeypatch):
+@pytest.mark.parametrize("operation", ["send", "save_draft"])
+def test_unavailable_provider_does_not_block_draft_or_reopen_it_after_replacement(pg_db, monkeypatch, operation):
     from unittest.mock import AsyncMock
 
-    from api.mail import provider_destinations
+    from api.mail import provider_destinations, quotes
+    from db.accessors import mail_draft_attachment
 
     async def run():
         ctx = await turn()
@@ -179,13 +181,51 @@ def test_unavailable_provider_does_not_block_draft_or_reopen_it_after_replacemen
         assert to_message_out(await proposals.cancel(first.id)).skipped_proposals == 1
         read.assert_awaited_once()
         assert (await chat_message.open_proposal(ctx.conversation_id)).id == draft.id
-        assert await chat_message.claim_proposal(draft.id, operation="save_draft")
-        replacement = await proposals.create_proposal(ctx.conversation_id, proposals.proposal_view(first), context_id="later")
-        await proposals.cancel(replacement.id)
-        closed = await chat_message.set_proposal(draft.id, proposal_json=draft.proposal_json,
-                                                  proposal_status="pending", expected_statuses=("running",))
+        await mail_draft_attachment.add(proposal_id=draft.id, name="Note.txt", content_type="text/plain", content=b"Note")
+        await task(ctx)
+
+        async def fail_after_replacement(*args, **kwargs):
+            replacement = await proposals.create_proposal(ctx.conversation_id, proposals.proposal_view(first), context_id="later")
+            await proposals.cancel(replacement.id)
+            raise quotes.QuoteReadError("provider_timeout")
+
+        monkeypatch.setattr(proposals.send, "send_message", fail_after_replacement)
+        monkeypatch.setattr(proposals.drafts, "save_draft", fail_after_replacement)
+        with pytest.raises(proposals.ProposalStateError):
+            if operation == "send":
+                await proposals.confirm(draft.id, selected_ids=[])
+            else:
+                await proposals.save_draft(draft.id)
+        closed = await chat_message.get_message(draft.id)
         assert to_message_out(closed).proposal_status == "replaced"
         assert not await chat_message.open_proposal(ctx.conversation_id)
+        assert not await mail_draft_attachment.list_for_proposal(draft.id)
+    asyncio.run(run())
+
+
+def test_queued_forward_rechecks_the_quoted_original_before_publication(pg_db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from db.accessors import mail_message
+
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        monkeypatch.setattr(proposals.drafts, "account_supports_drafts", AsyncMock(return_value=True))
+        cards = []
+        for html in ("<b>Original</b>", "<i>Original</i>"):
+            mail = await mail_message.upsert_message(account_id=ctx.account_ids[0], folder="INBOX", provider_uid="one",
+                body_text="Original", body_html=html, html_status="available", html_version=1)
+            result = await agent_tools.execute_tool("create_draft", {
+                "mode": "forward", "reply_to_message_id": mail.id, "to": ["reader@example.org"], "body": "See below",
+            }, ctx)
+            cards.append(result.proposal_message)
+        stale, current = cards
+        assert proposals.proposal_view(stale).draft.quote_format == "html"
+        assert to_message_out(await proposals.cancel(first.id)).skipped_proposals == 1
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == current.id
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.save_draft(stale.id)
     asyncio.run(run())
 
 

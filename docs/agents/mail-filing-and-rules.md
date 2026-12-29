@@ -11,6 +11,10 @@ display order never changes rule evaluation order.
 Folder settings fetch the complete inventory through browser-only, ID-cursor pages of at most 100,
 then sort and filter it before displaying 20 rows per page. The existing complete inventory remains
 available to filing and chat; settings changes invalidate both cached reads.
+Filing records no `MailAction`. The inbox offers Undo in the browser instead:
+`apps/web/src/mail/useFilingUndo.ts` derives from the state before the change which requests bring
+it back, and a newer filing change of a mail drops its older Undo. Filing confirmed through a chat
+card has no Undo.
 Desktop inbox shortcuts use `apps/web/src/mail/inboxShortcuts.ts` as the shared definition for
 handling, hints and the visible overview. Filing-menu headers show V and L once rather than on
 every destination. V opens folders, L opens labels and ? opens the overview;

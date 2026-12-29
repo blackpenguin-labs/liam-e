@@ -21,7 +21,7 @@ import base64
 import imaplib
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from email.message import EmailMessage
 from typing import Any, Iterator, Sequence
 
@@ -29,7 +29,7 @@ import httpx
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import attachments as attachments_module, connectors, providers, send, service, transport
+from api.mail import attachments as attachments_module, connectors, providers, quotes, send, service, transport
 from api.mail.attachments import ResolvedAttachment
 from api.mail.seed_ids import is_seed_account
 
@@ -134,7 +134,7 @@ async def _save_gmail(token: str, message: EmailMessage, reply_to: MailMessage |
         return {"status": "saved", "via": "gmail", "id": draft_id}
 
 
-async def _save_graph(token: str, *, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None,
+async def _save_graph(token: str, *, quoted: quotes.Quote, to: list[str], cc: Sequence[str], subject: str, body: str, reply_to: MailMessage | None,
                       forward_of: MailMessage | None, reply_all: bool, attachments: Sequence[ResolvedAttachment]) -> dict[str, Any]:
     payload = send._graph_payload(to=to, cc=cc, subject=subject, body=body)
     headers = {"Authorization": f"Bearer {token}"}
@@ -147,7 +147,7 @@ async def _save_graph(token: str, *, to: list[str], cc: Sequence[str], subject: 
             _accepted(await _answered(client.post("/me/messages", json=payload, headers=headers)))
             return {"status": "saved", "via": "graph"}
         try:
-            draft_id = await _answered(send._graph_create_draft(client, headers, original, reply=reply_to is not None, reply_all=reply_all))
+            draft_id, draft_body = await _answered(send._graph_create_draft(client, headers, original, reply=reply_to is not None, reply_all=reply_all))
         except httpx.HTTPStatusError as error:
             if _ambiguous(error.response.status_code):
                 raise DraftUnconfirmedError() from None
@@ -156,7 +156,7 @@ async def _save_graph(token: str, *, to: list[str], cc: Sequence[str], subject: 
             # Accepted, but the answer names no draft: it cannot be completed or removed.
             raise DraftUnconfirmedError() from None
         try:
-            await send._graph_fill_draft(client, headers, draft_id, payload, attachments)
+            await send._graph_fill_draft(client, headers, draft_id, draft_body, payload, attachments, quoted)
         except Exception:
             # The provider draft exists but is not what the card shows (it still has the
             # original's recipients and files). Remove it, so a failed save leaves no draft.
@@ -231,7 +231,7 @@ async def save_draft(
     account: MailAccount, *, to: list[str], cc: Sequence[str] = (), subject: str,
     body: str, reply_to: MailMessage | None = None, forward_of: MailMessage | None = None,
     reply_all: bool = False, credentials: dict[str, Any] | None = None,
-    attachments: Sequence[ResolvedAttachment] = (),
+    attachments: Sequence[ResolvedAttachment] = (), quoted: quotes.Quote | None = None,
 ) -> dict[str, Any]:
     """Store one confirmed draft in the account's drafts folder; provider failures are mapped by the caller."""
     if is_seed_account(account.id):
@@ -239,11 +239,14 @@ async def save_draft(
     if not provider_stores_drafts(account):
         raise DraftsUnsupportedError()
     subject = send.prefixed_subject(subject, reply_to=reply_to, forward_of=forward_of)
+    quoted = quoted or send.quotation(account, reply_to or forward_of)
     credentials = credentials if credentials is not None else await service.load_credentials(account)
     if account.provider == providers.MICROSOFT:
-        token = await service.valid_access_token(account, credentials)
-        return await _save_graph(token, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all, attachments=attachments)
-    message = send._message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, attachments=attachments)
+        with quotes.provider_read() if quoted.format != "plain" else nullcontext():
+            token = await service.valid_access_token(account, credentials)
+        return await _save_graph(token, quoted=quoted, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all, attachments=attachments)
+    message = await send._message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to,
+                                  forward_of=forward_of, attachments=attachments, quoted=quoted)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
         return await _save_gmail(token, message, reply_to)

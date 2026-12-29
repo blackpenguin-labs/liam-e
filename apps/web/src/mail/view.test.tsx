@@ -13,8 +13,9 @@ import { de } from '../i18n/de'
 
 const originalMatchMedia = window.matchMedia, originalFetch = globalThis.fetch
 const mail = { id: 'm1', account_id: 'a', folder: 'inbox', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
-const preview = { sender: 'ich@example.com', to: ['team@example.org'], cc: ['anna@example.com'], subject: 'Re: Termin', quote: 'Anna schrieb:\n> Original', revision: 'revision' }
+const preview = { quote_format: 'html' as const, sender: 'ich@example.com', to: ['team@example.org'], cc: ['anna@example.com'], subject: 'Re: Termin', quote: 'Anna schrieb:\n> Original', revision: 'revision' }
 function setup({ reply = preview, mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, attachments = mail.attachments, folder = mail.folder, calendarDefault = 's' as string | null }: { reply?: typeof preview; calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; attachments?: typeof mail.attachments; folder?: string } = {}) {
+  spyOn(sdk, 'mailMessageQuoteImages').mockResolvedValue({ data: 'omitted' } as never)
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   let request: Record<string, unknown> | undefined
@@ -1016,6 +1017,8 @@ test.each([{ mobile: false, all: false }, { mobile: true, all: true }])('manual 
   expect(Boolean(editor.queryByText(preview.cc[0]!))).toBe(all)
   expect(editor.getByText(preview.subject)).toBeTruthy()
   expect(editor.getByRole('blockquote').textContent).toBe(preview.quote)
+  expect(editor.getByText(de.controls.quoteFormat.html, { exact: false })).toBeTruthy()
+  expect(await editor.findByText(de.controls.quoteImages.omitted)).toBeTruthy()
   const button = editor.getByRole('button', { name: de.controls.send }) as HTMLButtonElement
   expect(button.disabled).toBe(true)
   const field = editor.getByLabelText(de.mail.replyBody)

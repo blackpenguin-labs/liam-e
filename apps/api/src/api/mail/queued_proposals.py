@@ -143,8 +143,11 @@ async def eligible(session, context, payload: dict, card_id: str) -> bool:
             return False
         if not draft.reply_to_message_id:
             return draft.mode == "new"
-        source = await mail_message.get_message(draft.reply_to_message_id, session)
-        return bool(source and not source.unverified_connector and source.account_id == draft.account_id)
+        source = await mail_message.get_message(draft.reply_to_message_id, session, include_html=draft.quote_format != "plain")
+        if not source or source.unverified_connector or source.account_id != draft.account_id:
+            return False
+        return draft.quote_format == "plain" or proposals.quote_matches(
+            draft, await mail_account.get_account(draft.account_id, session), source)
     if destination := card.destination_rename or card.destination_delete:
         return await queue.current_targets(session, destination=destination)
     if card.provider_destination:

@@ -670,6 +670,7 @@ test('a reply-all draft shows every recipient and the quoted mail before sending
   setup(initial)
   expect(await screen.findByText('An: anna@example.org')).toBeTruthy()
   expect(screen.getByText('Kopie: ben@example.org, cara@example.org')).toBeTruthy()
+  expect(screen.getByText(/Das Zitat wird als reiner Text gesendet/)).toBeTruthy()
   const quote = screen.getByRole('blockquote', { name: 'Zitierte Mail – wird mitgesendet' })
   expect(quote.textContent).toBe('Am 3.11. um 09:00 schrieb Anna:\n> Termin am Montag?')
   expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
@@ -1026,7 +1027,7 @@ test('an uncertain Google deletion offers a read-back only', async () => {
 
 function sendMessage(attachments: NonNullable<NonNullable<ChatMessageOut['proposal']>['draft']>['attachments'], supported = true): ChatMessageOut {
   const base = message()
-  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
+  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote_format: 'source', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
   return base
 }
 
@@ -1037,16 +1038,55 @@ const forwardAttachments = [
 
 test('a forward card lists the original attachments by name and confirms only the selected ones', async () => {
   const initial = sendMessage(forwardAttachments)
+  initial.proposal!.draft!.quote_revision = 'revision'
+  const check = spyOn(sdk, 'mailMessageQuoteImages').mockResolvedValue({ data: 'omitted' } as never)
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done' } })) as never)
   setup(initial)
   expect(await screen.findByText('Abrechnung_2025.pdf')).toBeTruthy()
   expect(screen.getByText('Foto.png')).toBeTruthy()
+  expect(screen.getByText(/Die Mail übernimmt die Formatierung/)).toBeTruthy()
+  expect(await screen.findByText(de.controls.quoteImages.omitted)).toBeTruthy()
+  expect(check.mock.calls[0]?.[0].query).toEqual({ revision: 'revision', proposal_id: 'p' })
   expect(screen.getByText(/212/)).toBeTruthy()
   const checkboxes = screen.getAllByRole('checkbox')
   expect(checkboxes).toHaveLength(2)
   fireEvent.click(checkboxes[1]!)
+  expect(screen.getByText(de.controls.quoteImages.excluded, { exact: false })).toBeTruthy()
+  expect(check).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
   await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Hallo', attachment_ids: ['original-0'] }, throwOnError: true }))
+})
+
+test.each([
+  ['provider_timeout', de.proposalErrors.provider_timeout],
+  ['provider_rate_limited', de.errors.provider_rate_limited],
+  ['credentials_invalid', de.proposalErrors.credentials_invalid],
+  ['quote_read_failed', de.proposalErrors.quote_read_failed],
+])('a failed original read (%s) keeps the edited send card and selection', async (code, text) => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => { throw { detail: { code } } }) as never)
+  setup(sendMessage(forwardAttachments))
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Bearbeitet' } })
+  fireEvent.click(screen.getAllByRole('checkbox')[1]!)
+  fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
+  expect(await screen.findByText(text)).toBeTruthy()
+  expect(screen.getByDisplayValue('Bearbeitet')).toBeTruthy()
+  expect((screen.getAllByRole('checkbox')[1] as HTMLInputElement).checked).toBe(false)
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
+  expect(confirm).toHaveBeenCalledTimes(1)
+})
+
+test.each([
+  ['provider_timeout', de.proposalErrors.provider_timeout],
+  ['credentials_invalid', de.errors.auth_expired],
+  ['unknown', de.controls.quoteImages.unknown],
+  ['outlook', de.controls.quoteImages.outlook],
+])('an inconclusive image preview explains the limitation (%s)', async (status, text) => {
+  const initial = sendMessage([])
+  initial.proposal!.draft!.quote_revision = 'revision'
+  spyOn(sdk, 'mailMessageQuoteImages').mockResolvedValue({ data: status } as never)
+  setup(initial)
+  expect(await screen.findByText(text)).toBeTruthy()
+  expect(screen.queryByText(de.controls.quoteImages.omitted)).toBeNull()
 })
 
 test('the send card uploads browser files and shows the returned attachment', async () => {
@@ -1135,6 +1175,7 @@ test('an upload leaves the draft text and the attachment selection editable', as
 })
 
 test.each([
+  ['quote_unavailable', 'Die ursprüngliche Mail ließ sich nicht vollständig übernehmen. Es wurde nichts gesendet. Öffne die Mail beim Anbieter.'],
   ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
   ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
   ['draft_account_gone', 'Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist.'],

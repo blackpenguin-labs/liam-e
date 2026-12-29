@@ -743,7 +743,7 @@ async def test_send_replaces_body_and_preserves_quote(store, monkeypatch):
     monkeypatch.setattr(proposals.send, "send_message", send)
     row = await proposals.create_proposal("chat", proposal)
     await proposals.confirm(row.id, selected_ids=[], body="Neue Antwort")
-    assert send.call_args.kwargs["body"] == "Neue Antwort\n\n> Original"
+    assert send.call_args.kwargs["quoted"].plain(send.call_args.kwargs["body"]) == "Neue Antwort\n\n> Original"
     assert send.call_args.kwargs["reply_to"] is original
     assert send.call_args.kwargs["reply_all"] is True
 

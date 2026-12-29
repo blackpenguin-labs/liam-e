@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict
 
 from api.errors import quiet_validation_route, refuse
-from api.mail import action_capabilities, proposals
+from api.mail import action_capabilities, proposals, quotes
 from api.mail.chat_schemas import ChatMessageOut, to_message_out
 from api.mail.uploads import read_uploads
 from api.preferences.candidates import PreferenceDecision
@@ -61,16 +61,25 @@ class ProposalSaveDraftIn(BaseModel):
     attachment_ids: list[str] = []
 
 
+_READ_REFUSALS = {
+    "credentials_invalid": (409, "Melde dich unter Konten erneut an, um die Mail zu senden."),
+    "provider_timeout": (504, "Der Abruf der ursprünglichen Mail hat zu lange gedauert. Versuch es noch mal."),
+    "provider_rate_limited": (429, "Der Mailanbieter begrenzt gerade die Anfragen. Versuch es in Kürze erneut."),
+    "quote_read_failed": (502, "Die ursprüngliche Mail ließ sich nicht abrufen. Versuch es später erneut."),
+    "host_not_allowed": (409, "Der Mailserver dieses Kontos ist nicht freigegeben."),
+}
+
 # Certain failures of "save as draft": the card stays open, so the answer names the next step.
 _DRAFT_SAVE_REFUSALS = {
+    **_READ_REFUSALS,
     "draft_save_failed": (502, "Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal."),
     "draft_save_unsupported": (409, "Für dieses Konto lassen sich hier keine Entwürfe speichern."),
     "draft_credentials_invalid": (409, "Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an."),
     "draft_account_gone": (409, "Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist."),
     "item_gone": (409, "Die Mail ist nicht mehr da."),
+    "quote_unavailable": (409, "Die ursprüngliche Mail ließ sich nicht vollständig übernehmen. Öffne sie beim Anbieter."),
     "attachment_unavailable": (409, "Ein Anhang ließ sich nicht mehr abrufen. Es wurde nichts gespeichert."),
     "attachment_unsupported": (409, "Anhänge sind für dieses Konto nicht verfügbar."),
-    "host_not_allowed": (409, "Der Mailserver dieses Kontos ist nicht freigegeben."),
 }
 
 
@@ -103,6 +112,9 @@ async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
             attachment_ids=body.attachment_ids, manual_attempt_id=body.manual_attempt_id,
             acknowledge=body.acknowledge,
         )
+    except quotes.QuoteReadError as error:
+        status, text = _READ_REFUSALS[error.code]
+        raise refuse(status, error.code, text) from None
     except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalSelectionError, proposals.ProposalContextRevokedError) as error:
         _refuse(error)
 

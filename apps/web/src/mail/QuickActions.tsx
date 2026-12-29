@@ -1,19 +1,18 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { mailFilingAssign, mailFilingQuickActions } from '../api/generated/sdk.gen'
-import type { MessageListItemOut } from '../api/generated/types.gen'
 import { unwrap } from '../api/unwrap'
 import { Button, Notice, Tooltip } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { useBreakpoint } from '../shell/useBreakpoint'
 import { sortDestinations } from './filingOrder'
+import { filingQueryKeys, useFilingUndo, type FilingState } from './useFilingUndo'
 
 export const quickActionsQuery = () => ({ queryKey: ['mail-quick-actions'], queryFn: () => unwrap(mailFilingQuickActions({ throwOnError: true })), staleTime: 30_000, refetchOnWindowFocus: 'always' as const })
 
-type FilingState = Pick<MessageListItemOut, 'id' | 'app_folder_id' | 'app_label_ids'>
 export function useQuickActions(messages: FilingState[], onSuccess?: () => void) {
   const { texts, locale } = useI18n(), t = texts.mailFiling
-  const client = useQueryClient(), query = useQuery(quickActionsQuery()), breakpoint = useBreakpoint()
+  const client = useQueryClient(), query = useQuery(quickActionsQuery()), breakpoint = useBreakpoint(), offerUndo = useFilingUndo()
   const [busy, setBusy] = useState(false), [error, setError] = useState(false)
   const rows = query.data ?? []
   const order = new Map(sortDestinations(rows.map(row => row.destination), locale).map((row, index) => [row.id, index]))
@@ -24,9 +23,12 @@ export function useQuickActions(messages: FilingState[], onSuccess?: () => void)
     if (busy || !messages.length) return
     setBusy(true); setError(false)
     try {
-      await unwrap(mailFilingAssign({ body: { message_ids: messages.map(message => message.id), ...(kind === 'folder' ? { folder_id: id } : { add_labels: [id] }) }, throwOnError: true }))
+      const ids = messages.map(message => message.id), name = rows.find(row => row.destination.id === id)?.destination.name ?? ''
+      const change = kind === 'folder' ? { folder_id: id } : { add_labels: [id] }
+      await unwrap(mailFilingAssign({ body: { message_ids: ids, ...change }, throwOnError: true }))
+      offerUndo(ids, messages, change, kind === 'folder' ? t.movedToFolder(name) : t.labelAdded(name))
       onSuccess?.()
-      for (const key of ['messages', 'message', 'summary', 'mail-quick-actions']) void client.invalidateQueries({ queryKey: [key] })
+      for (const key of filingQueryKeys) void client.invalidateQueries({ queryKey: [key] })
     } catch { setError(true); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }) } finally { setBusy(false) }
   }
   return { actions, file, busy, error, setError, query, t, texts }

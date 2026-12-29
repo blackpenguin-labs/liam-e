@@ -21,7 +21,11 @@ type Retry = { label: string; resume: (onAdmitted: () => void) => void }
 type RetryNotice = { id: number; text: string; label: string; retry: () => void }
 type Change = { key: QueryKey; page: number; index: number; row: MessageListItemOut }
 type GroupItem = { actionId: string; messageId: string; changes: Change[]; previousRead?: boolean; subject?: string }
-export type UndoEntry = GroupItem & { kind: Kind; group?: GroupItem[]; partial?: boolean; wrap?: boolean; text: string; label: string; deadline: number; pending: boolean }
+type Entry = { actionId: string; messageId: string; partial?: boolean; wrap?: boolean; text: string; label: string; deadline: number; pending: boolean }
+type ActionEntry = Entry & GroupItem & { kind: Kind; group?: GroupItem[]; revert?: undefined }
+// Filing has no action record on the server: its Undo writes the previous folder and labels back.
+type FilingEntry = Entry & { messageIds: string[]; revert: () => Promise<void> }
+export type UndoEntry = ActionEntry | FilingEntry
 const LIMIT = 20
 const rateLimit = z.object({ detail: z.object({ retryable: z.literal(true) }) })
 const partialFolder = z.object({ detail: z.object({ folder: z.enum(['INBOX', 'TRASH', 'ARCHIVE', 'SPAM']), reconciled: z.boolean().optional() }) })
@@ -356,15 +360,28 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
     onAdmitted?.()
     return work
   }
+  const filingCount = useRef(0)
+  // A newer filing change of a mail drops its older Undo, which would overwrite the newer state.
+  const filed = (messageIds: string[], text: string, label: string, revert?: () => Promise<void>) => {
+    const touched = new Set(messageIds)
+    const rest = entriesRef.current.filter(entry => !(entry.revert && entry.messageIds.some(id => touched.has(id)))
+      && (entry.pending || entry.deadline > clock.now()))
+    if (!revert || rest.length + reservations.current >= LIMIT) { publish(rest); notify(text, 'success'); return }
+    setNotice(null)
+    publish([...rest, { actionId: `filing-${++filingCount.current}`, messageId: messageIds[0]!, messageIds, text, label, deadline: clock.now() + 10_000, pending: false, revert }])
+  }
   const undo = (actionId?: string) => {
     const selected = actionId ? entriesRef.current.find(entry => entry.actionId === actionId) : entriesRef.current.at(-1)
     if (!selected || selected.pending) return Promise.resolve()
     if (clock.now() >= selected.deadline) { publish(entriesRef.current.filter(entry => entry !== selected)); return Promise.resolve() }
     publish(entriesRef.current.map(entry => entry === selected ? { ...entry, pending: true } : entry))
+    if (selected.revert) return selected.revert()
+      .catch((error: Error) => { notify(error.message) })
+      .finally(() => { publish(entriesRef.current.filter(entry => entry.actionId !== selected.actionId)) })
     const group = selected.group ?? [{ actionId: selected.actionId, messageId: selected.messageId, changes: selected.changes, previousRead: selected.previousRead, subject: selected.subject }]
     return submitUndo(selected, group)
   }
-  const notifyUndoRetry = (selected: UndoEntry, group: GroupItem[], text: string) => {
+  const notifyUndoRetry = (selected: ActionEntry, group: GroupItem[], text: string) => {
     notify(text, 'danger', true, {
       label: retryLabel(selected.kind, group.map(item => item.subject), !!selected.group, true),
       resume: onAdmitted => {
@@ -373,7 +390,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
       },
     })
   }
-  const submitUndo = (selected: UndoEntry, group: GroupItem[], manualRetry = false): Promise<void> => {
+  const submitUndo = (selected: ActionEntry, group: GroupItem[], manualRetry = false): Promise<void> => {
     const executeUndo = async () => {
       ++pending.current
       const controller = new AbortController()
@@ -444,7 +461,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
     void work.finally(() => { for (const item of group) if (queues.current.get(item.messageId) === work) queues.current.delete(item.messageId); setQueueVersion(version => version + 1) })
     return work
   }
-  return { run, runBulk, undo, notify, notice, retryNotices, dismissRetryNotice, permissionNotice, dismissPermissionNotice, entries, checkCapacity, isBusy: (id: string) => queues.current.has(id), capacityAvailable: entries.filter(entry => entry.pending || entry.deadline > clock.now()).length + reserved < LIMIT }
+  return { run, runBulk, undo, filed, notify, notice, retryNotices, dismissRetryNotice, permissionNotice, dismissPermissionNotice, entries, checkCapacity, isBusy: (id: string) => queues.current.has(id), capacityAvailable: entries.filter(entry => entry.pending || entry.deadline > clock.now()).length + reserved < LIMIT }
 }
 
 const MailActionsContext = createContext<ReturnType<typeof useMailActions> | null>(null)
@@ -453,6 +470,9 @@ export function MailActionsProvider({ children, clock }: { children: ReactNode; 
   const actions = useMailActions({ clock })
   return createElement(MailActionsContext.Provider, { value: actions }, children)
 }
+
+// Filing also renders without the inbox provider; it then offers no Undo.
+export const useFiledNotice = () => useContext(MailActionsContext)?.filed
 
 export function useMailActionsContext() {
   const actions = useContext(MailActionsContext)

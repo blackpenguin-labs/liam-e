@@ -15,7 +15,7 @@ from api.mail import connectors, proposals, send, service, transport
 
 
 def original():
-    return MailMessage(account_id="a", provider_uid="provider-id", subject="Nebenkostenabrechnung 2025", sender="Hausverwaltung Kurz <info@hv-kurz.example>", sender_address="info@hv-kurz.example", rfc_message_id="original@example.org", references="<older@example.org>", thread_id="thread", body_text="Hallo\n\nText", internal_date=datetime(2026, 11, 13, 7, 57, tzinfo=timezone.utc), recipients_json=json.dumps(["mira@example.org", "toni@example.org"]), cc_json=json.dumps(["TONI@example.org", "info@hv-kurz.example", "lea@example.org"]))
+    return MailMessage(account_id="a", provider_uid="provider-id", html_status="absent", subject="Nebenkostenabrechnung 2025", sender="Hausverwaltung Kurz <info@hv-kurz.example>", sender_address="info@hv-kurz.example", rfc_message_id="original@example.org", references="<older@example.org>", thread_id="thread", body_text="Hallo\n\nText", internal_date=datetime(2026, 11, 13, 7, 57, tzinfo=timezone.utc), recipients_json=json.dumps(["mira@example.org", "toni@example.org"]), cc_json=json.dumps(["TONI@example.org", "info@hv-kurz.example", "lea@example.org"]))
 
 
 def test_quote_original_format():
@@ -187,7 +187,7 @@ async def test_connector_reply_passes_reply_to_message_id(monkeypatch):
     call = AsyncMock(return_value="sent")
     monkeypatch.setattr(connectors, "call_write_tool", call)
     await send.send_message(MailAccount(provider="gmail", auth_type=connectors.CONNECTOR), to=["info@hv-kurz.example"], cc=["lea@example.org"], subject="Hallo", body="Text", reply_to=original())
-    assert call.call_args.args[2] == {"to": ["info@hv-kurz.example"], "cc": ["lea@example.org"], "subject": "Re: Hallo", "body": "Text", "replyToMessageId": "provider-id"}
+    assert call.call_args.args[2] == {"to": ["info@hv-kurz.example"], "cc": ["lea@example.org"], "subject": "Re: Hallo", "body": "Text\n\n" + send.quote_original(original()), "replyToMessageId": "provider-id"}
 
 
 @pytest.mark.anyio
@@ -214,7 +214,7 @@ async def test_connector_forward_is_new_mail(monkeypatch):
     call = AsyncMock(return_value="sent")
     monkeypatch.setattr(connectors, "call_write_tool", call)
     await send.send_message(MailAccount(provider="gmail", auth_type=connectors.CONNECTOR), to=["toni@example.org"], subject="Hallo", body="Text", forward_of=original())
-    assert call.call_args.args[2] == {"to": ["toni@example.org"], "subject": "Wg: Hallo", "body": "Text"}
+    assert call.call_args.args[2] == {"to": ["toni@example.org"], "subject": "Wg: Hallo", "body": "Text\n\n" + send.quote_original(original())}
 
 
 @pytest.mark.anyio

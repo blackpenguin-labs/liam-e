@@ -67,6 +67,8 @@ class ResolvedAttachment:
     # The provider's stable ID of an original attachment (Graph attachment id, Gmail attachmentId),
     # used to recognize its copy on a Graph forward draft; uploads have none.
     attachment_id: str | None = None
+    original: bool = False
+    inline_cid: str | None = None
 
 
 def limits() -> tuple[int, int, int]:
@@ -116,7 +118,7 @@ def mime_parts(content_type: str) -> tuple[str, str]:
 
 
 def attach_to_message(message: EmailMessage, attachments: list[ResolvedAttachment]) -> None:
-    """Turn the plain-text message into multipart/mixed with one part per attachment."""
+    """Turn the message into multipart/mixed with one part per attachment."""
     for attachment in attachments:
         maintype, subtype = mime_parts(attachment.content_type)
         message.add_attachment(attachment.data, maintype=maintype, subtype=subtype, filename=attachment.name)
@@ -391,7 +393,9 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
             raise AttachmentUnavailableError()
         if isinstance(item.get("size"), int) and len(data) != item["size"]:
             raise AttachmentUnavailableError()
-        return ResolvedAttachment(name=name, content_type=str(item.get("contentType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=str(attachment_id))
+        cid = str(detail.get("contentId") or "").strip("<>") if detail.get("isInline") is True else None
+        return ResolvedAttachment(name=name, content_type=str(item.get("contentType") or DEFAULT_CONTENT_TYPE),
+                                  data=data, attachment_id=str(attachment_id), inline_cid=cid)
 
 
 async def _download_graph(client: httpx.AsyncClient, url: str, headers: dict[str, str], item: dict[str, Any], name: str) -> ResolvedAttachment:
@@ -464,7 +468,7 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         raise AttachmentUnavailableError()
     connection = transport.open_imap(host, port)
     try:
-        _ok(connection.login(account.email_address, password))
+        service.login_for_original(connection, account.email_address, password)
         listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
         _ok(connection.select(_quoted(_folder(message.folder, listing)), readonly=True))
         try:

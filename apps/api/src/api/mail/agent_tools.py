@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_backends, action_capabilities, actions, provider_destinations, provider_folders, providers
-from api.mail import attachments, headers, insights, newsletters, proposals, send, state
+from api.mail import attachments, headers, insights, newsletters, proposals, quotes, send, state
 from api.mail import drafts
 from api.mail.chat_events import StatusEvent
 from api.mail.chat_schemas import SkippedUnsubscribeOut
@@ -934,7 +934,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
     verified_messages = {}
     for id in ids:
         if id and id not in verified_messages:
-            row = await mail_message.get_message(id)
+            if name == 'create_draft' and id == arguments.get('reply_to_message_id'):
+                row = await mail_message.get_message(id, include_html=True)
+            else:
+                row = await mail_message.get_message(id)
             if row is None or row.account_id not in scope or row.unverified_connector:
                 return result({'error': 'message_not_found'})
             verified_messages[id] = row
@@ -1285,6 +1288,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
                 content_type=entry['content_type'], source='original', selected=True, index=entry['index'])
                 for entry in attachments.draft_attachments_of_original(original)]
         draft = proposals.SendDraft(account_id=account.id, mode=mode, to=to, cc=cc, subject=arguments.get('subject') or (original.subject if original else ''), body=arguments.get('body', ''), quote=send.quote_original(original) if original else '', reply_to_message_id=original.id if original else None, attachments=draft_attachments, attachments_supported=supported)
+        if original:
+            draft.quote_format = quotes.preview_format(account, original)
+            if draft.quote_format != "plain":
+                draft.quote_revision = quotes.revision(original)
         draft.draft_save_supported = await drafts.account_supports_drafts(account)
         return await _proposal(ctx, proposals.Proposal(kind='send', reason=reason, items=[], draft=draft))
     if name == 'show_mails':

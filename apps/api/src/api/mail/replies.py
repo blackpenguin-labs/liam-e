@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
-from api.mail import attachments, connector_mailbox, connector_write_results, netguard, send, service, transport
+from api.mail import attachments, connector_mailbox, connector_write_results, netguard, quotes, send, service, transport
 from api.mail.headers import plain_address
 from api.mail.seed_ids import is_seed_account
 
@@ -31,6 +31,7 @@ class ReplyPreview(BaseModel):
     cc: list[str] = Field(description="Additional recipients for Reply all only.")
     subject: str
     quote: str
+    quote_format: quotes.QuoteFormat = "plain"
     revision: str
 
 
@@ -43,7 +44,7 @@ class ReplyRequest(BaseModel):
 
 
 class ReplyResult(BaseModel):
-    status: Literal["sent", "unconfirmed", "failed", "attachment_unsupported", "credentials_invalid", "host_not_allowed"]
+    status: Literal["sent", "unconfirmed", "failed", "quote_unavailable", "attachment_unsupported", quotes.ReadFailure]
 
 
 def _digest(*values: object) -> str:
@@ -65,9 +66,10 @@ def preview(message: MailMessage, account: MailAccount | None) -> ReplyPreview |
     cc = [address for address in cc if plain_address(address)]
     subject = send.prefixed_subject(message.subject, reply_to=message, forward_of=None)
     quote = send.quote_original(message)
+    quote_format = quotes.preview_format(account, message)
     revision = _digest(account.id, account.email_address, message.id, message.provider_uid, message.thread_id,
-                       message.rfc_message_id, message.references, to, cc, subject, quote)
-    return ReplyPreview(sender=account.email_address, to=to, cc=cc, subject=subject, quote=quote, revision=revision)
+                       message.rfc_message_id, message.references, to, cc, subject, quote, quote_format, quotes.revision(message))
+    return ReplyPreview(sender=account.email_address, to=to, cc=cc, subject=subject, quote=quote, quote_format=quote_format, revision=revision)
 
 
 async def _dispatch(account: MailAccount, message: MailMessage, draft: ReplyPreview, request: ReplyRequest,
@@ -76,8 +78,12 @@ async def _dispatch(account: MailAccount, message: MailMessage, draft: ReplyPrev
     try:
         await send.send_message(
             account, to=draft.to, cc=draft.cc if all_recipients else [], subject=draft.subject,
-            body=request.body + "\n\n" + draft.quote, reply_to=message, reply_all=all_recipients, attachments=files,
+            body=request.body, reply_to=message, reply_all=all_recipients, attachments=files,
         )
+    except quotes.QuoteReadError as error:
+        return ReplyResult(status=error.code)
+    except quotes.QuoteUnavailable:
+        return ReplyResult(status="quote_unavailable")
     except attachments.AttachmentsUnsupportedError:
         return ReplyResult(status="attachment_unsupported")
     except (service.CredentialError, smtplib.SMTPAuthenticationError, connector_mailbox.MailboxUnavailable):
@@ -90,7 +96,7 @@ async def _dispatch(account: MailAccount, message: MailMessage, draft: ReplyPrev
         if error.response.status_code == 408 or error.response.is_server_error:
             return ReplyResult(status="unconfirmed")
         return ReplyResult(status="failed")
-    except (send.SeedAccountError, connector_write_results.WriteRefused,
+    except (send.SeedAccountError, send.GraphDraftFailed, attachments.AttachmentUnavailableError, connector_write_results.WriteRefused,
             smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused, httpx.ConnectError, httpx.ConnectTimeout):
         return ReplyResult(status="failed")
     except Exception:
@@ -122,7 +128,7 @@ async def submit(message_id: str, request: ReplyRequest, files: list[attachments
     existing = await mail_action.get_many([action_id])
     if existing:
         return replay(existing[0])
-    message = await mail_message.get_message(message_id)
+    message = await mail_message.get_message(message_id, include_html=True)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     account = await mail_account.get_account(message.account_id)
