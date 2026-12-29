@@ -18,6 +18,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `notification` — one in-app notification: `kind`, `params_json` (IDs and counts only, never mail text), the in-app `target` path, a unique `dedupe_key`, `created_at`, `read_at` and `dismissed_at`. The unique key is the database's guard against a producer storing one event twice; it is never changed or released, and the entry about an expired sign-in carries the account's `auth_epoch` in it ([worker-and-sync.md](worker-and-sync.md#notifications)).
 - `push_subscription` — one browser the owner subscribed to Web Push: the unique `endpoint_hash` (SHA-256 of the endpoint URL), `encrypted_payload` (the endpoint, the browser's two keys and the VAPID public key the browser subscribed with, Fernet-encrypted like a mail credential; a row counts as subscribed only while that key is the configured one), `details` (whether this device's notifications may name what they are about) and both timestamps. Subscribing again with the same endpoint replaces the keys and keeps `details`; only the newest 20 rows are kept ([worker-and-sync.md](worker-and-sync.md#web-push)).
 - `mail_unsubscribe_attempt` — one confirmed sender selection with account, sender address, method, attempt time, outcome and optional completion time. No unsubscribe URL or mail body. Removing the account removes its attempts.
+- `mail_unsubscribe_verdict` — one display check per indexed message. Its account, rule version and fingerprint bind the result to the original's indexed identity, sender, both unsubscribe headers and URL. It stores the verdict and its timestamps. Removing the message or account removes the verdict.
 - `mail_action` — executed action with `previous_json` and `undone_at` for undo. A direct reply
   uses a namespaced request ID as the primary key, sets `undone_at` on insert to exclude it from
   undo and keeps only a request digest and the send outcome in `previous_json`.
@@ -80,7 +81,7 @@ workers and sync also use the installation lock because a scoped rule can have r
 earlier scope.
 
 - Removed by account ID: `mail_message`, `mail_credential`, `mail_sync_state`, `mail_oauth_intent`,
-  `mail_action`, `mail_unsubscribe_attempt`, `mail_rule_run`, `mail_rule` (only rules of this
+  `mail_action`, `mail_unsubscribe_attempt`, `mail_unsubscribe_verdict`, `mail_rule_run`, `mail_rule` (only rules of this
   account), `mail_job` (payload `account_id`) and, through its foreign key, `mail_reference_snapshot`.
 - Removed by mail ID: `mail_filing` and `mail_label_assignment` of the account's indexed mail and of
   its mail kept only as a reference snapshot; `mail_insight` of its indexed mail and every insight

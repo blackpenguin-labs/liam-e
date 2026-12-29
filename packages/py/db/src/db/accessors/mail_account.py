@@ -104,7 +104,7 @@ async def update_backfill(account_id: str, *, enabled: bool, span: str | None) -
 
 
 async def delete_account(account_id: str) -> bool:
-    from db.accessors import chat_settings, mcp_settings, user_preference
+    from db.accessors import chat_settings, mail_unsubscribe_verdict, mcp_settings, user_preference
     from db.models.mail_action import MailAction
     from db.models.mail_credential import MailCredential
     from db.models.mail_filing import MailFiling
@@ -161,6 +161,7 @@ async def delete_account(account_id: str) -> bool:
         await session.execute(delete(MailLabelAssignment).where(
             or_(MailLabelAssignment.message_id.in_(message_ids), MailLabelAssignment.message_id.in_(snapshot_ids))))
         await session.execute(delete(MailMessage).where(MailMessage.account_id == account_id))
+        await mail_unsubscribe_verdict.delete_for_account(session, account_id)
         await session.execute(delete(MailAction).where(MailAction.account_id == account_id))
         await session.execute(delete(MailJob).where(cast(MailJob.payload_json, JSONB)["account_id"].astext == account_id))
         await session.execute(delete(MailCredential).where(MailCredential.account_id == account_id))

@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import mail_account, mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
+from db.accessors import mail_account, mail_reference_snapshot, mail_rule_run, mail_sync_state, mail_unsubscribe_verdict, notification
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
@@ -562,9 +562,11 @@ async def delete_for_account(account_id: str) -> None:
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         result = await session.execute(
-            select(MailMessage).where(MailMessage.account_id == account_id)
+            select(MailMessage).where(MailMessage.account_id == account_id).order_by(MailMessage.id).with_for_update()
         )
-        for message in result.scalars().all():
+        messages = result.scalars().all()
+        await mail_unsubscribe_verdict.delete_for_messages(session, [message.id for message in messages])
+        for message in messages:
             await session.delete(message)
         await session.commit()
 
@@ -1537,6 +1539,7 @@ async def _merge_copy(session, keep: MailMessage, duplicate: MailMessage, *, ver
     await session.execute(delete(MailFiling).where(MailFiling.message_id == duplicate.id))
     await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == duplicate.id))
     await session.execute(delete(MailInsight).where(MailInsight.message_id == duplicate.id))
+    await mail_unsubscribe_verdict.delete_for_messages(session, [duplicate.id])
     await session.delete(duplicate)
 
 
@@ -1882,8 +1885,9 @@ async def delete_folder(
         if provider_deleted:
             await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(ids)))
             await session.execute(delete(MailAction).where(MailAction.message_id.in_(ids)))
-        result = await session.execute(delete(MailMessage).where(*conditions))
-        return result.rowcount
+        removed = (await session.scalars(delete(MailMessage).where(*conditions).returning(MailMessage.id))).all()
+        await mail_unsubscribe_verdict.delete_for_messages(session, removed)
+        return len(removed)
 
 
 async def find_by_rfc_message_id(account_id: str, rfc_message_id: str) -> MailMessage | None:
@@ -2199,6 +2203,7 @@ def _mail_keys(rows: Collection[Mapping]):
 
 
 async def _delete_rows(session: AsyncSession, ids: Collection[str]) -> None:
+    await mail_unsubscribe_verdict.delete_for_messages(session, ids)
     for chunk in batched(sorted(ids), 1_000):
         for model, column in ((MailInsight, MailInsight.message_id), (MailAction, MailAction.message_id),
                               (MailFiling, MailFiling.message_id), (MailLabelAssignment, MailLabelAssignment.message_id),
