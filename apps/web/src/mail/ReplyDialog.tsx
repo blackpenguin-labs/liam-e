@@ -8,6 +8,7 @@ import type { MailMessageReplyData, ReplyPreview } from '../api/generated/types.
 import { errorCode } from '../api/unwrap'
 import { Button, IconButton, Notice, TextField } from '../ds'
 import { FilePicker } from '../ds/FilePicker'
+import { QuotePreview } from '../ds/QuotePreview'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 import { formatBytes } from '../i18n/format'
@@ -92,6 +93,7 @@ export function ReplyDialog({ editor, onClose, onSent }: { editor: ReplyEditor; 
       const code = errorCode(result.error)
       const http = result.response?.status
       if (status === 'failed') setError(texts.proposalErrors.send_failed)
+      else if (status === 'quote_unavailable') setError(texts.proposalErrors.quote_unavailable)
       else if (status === 'attachment_unsupported') setError(texts.proposalErrors.attachment_unsupported)
       else if (status === 'credentials_invalid') setError(texts.proposalErrors.credentials_invalid)
       else if (status === 'host_not_allowed') setError(texts.errors.host_not_allowed)
@@ -132,10 +134,7 @@ export function ReplyDialog({ editor, onClose, onSent }: { editor: ReplyEditor; 
             <IconButton icon="x" label={texts.mail.removeFile(file.name)} disabled={locked} onClick={() => setFiles(files.filter((_, n) => n !== index))} />
           </li>)}
         </ul>}
-        <figure className="le-confirm-quote">
-          <figcaption className="le-hint">{texts.controls.quoted}</figcaption>
-          <blockquote tabIndex={0} aria-label={texts.controls.quoted}>{preview.quote}</blockquote>
-        </figure>
+        <QuotePreview quote={preview.quote} format={preview.quote_format} />
       </div>
       {unconfirmed && <Notice tone="info">{texts.proposalErrors.send_unconfirmed}</Notice>}
       {error && <Notice tone="danger">{error}</Notice>}

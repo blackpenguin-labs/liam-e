@@ -342,6 +342,21 @@ days later (default 7) sets `still_sending`. Each answer keeps the snapshot from
 The follow-up buttons send a contextual request for an unsubscribe or mail rule proposal.
 Both need explicit confirmation. Retry requires a currently usable inbox route.
 
+## Replies and forwards
+
+The editor and send card show a text preview and the quote format. Connector accounts,
+plain originals and cards stored before the format field use the displayed plain quote.
+For formatted or still unknown originals, the revision binds the stored HTML and delivery
+identity without putting HTML in chat. The owner's text stays separate until assembly.
+
+Gmail and SMTP sends and Gmail and IMAP drafts share the MIME builder. It keeps the text
+alternative and uses `quotes.py` to sanitize HTML and resolve referenced inline images.
+Missing HTML or a CID requires a bounded, read-only original through `original.fetch_raw`.
+Graph uses the sanitized provider draft below the owner's text and reconciles its inline
+images alongside the selected files. An unavailable formatted quote or missing required
+image stops dispatch with `quote_unavailable`. If a failed Graph save cannot remove the
+unfinished draft, the existing `draft_save_unconfirmed` outcome takes precedence.
+
 ## Drafts at the provider
 
 The send card offers „Als Entwurf speichern“ next to „Senden“ (#347).

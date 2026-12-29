@@ -29,7 +29,7 @@ PDF = b"%PDF-1.4 fake invoice bytes"
 
 def original(**fields):
     message = MailMessage(
-        account_id="a", provider_uid="provider-id", subject="Nebenkostenabrechnung 2025",
+        account_id="a", provider_uid="provider-id", html_status="absent", subject="Nebenkostenabrechnung 2025",
         sender="Hausverwaltung Kurz <info@hv-kurz.example>", sender_address="info@hv-kurz.example",
         rfc_message_id="original@example.org", references="<older@example.org>", thread_id="thread",
         body_text="Hallo\n\nText", internal_date=datetime(2026, 11, 13, 7, 57, tzinfo=timezone.utc),
@@ -548,7 +548,7 @@ async def test_saving_settles_the_card_with_one_draft_and_sends_nothing(store, f
     provider.saved.assert_awaited_once()
     provider.sent.assert_not_awaited()
     kwargs = provider.saved.call_args.kwargs
-    assert kwargs["to"] == ["info@hv-kurz.example"] and kwargs["body"] == "Geänderte Antwort\n\nZitat"
+    assert kwargs["to"] == ["info@hv-kurz.example"] and kwargs["quoted"].plain(kwargs["body"]) == "Geänderte Antwort\n\nZitat"
     assert kwargs["reply_to"].id == "orig" and kwargs["forward_of"] is None and kwargs["reply_all"] is False
     # The settled card cannot store a second draft, and it can no longer be sent either.
     with pytest.raises(proposals.ProposalStateError):
@@ -955,3 +955,34 @@ async def test_route_rejects_unknown_fields_and_missing_cards(client, store, pro
     assert client.post(f"/proposals/{card.id}/save-draft", json={"selected_ids": []}).status_code == 422
     assert client.post("/proposals/missing/save-draft", json={}).status_code == 404
     provider.saved.assert_not_awaited()
+
+
+@pytest.mark.parametrize("save", [False, True])
+async def test_chat_card_keeps_html_through_edit_and_claim(store, fake_store, monkeypatch, save):
+    from datetime import date
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    mail = fake_store.messages["orig"]
+    mail.account_id = store.id
+    mail.html_status = "available"
+    mail.body_html = "<table><tr><td>Original</td></tr></table>"
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={"id": "result"}))
+    outcome = await execute_tool("create_draft", {
+        "mode": "forward", "reply_to_message_id": mail.id, "to": ["reader@example.org"], "body": "Old",
+    }, TurnContext("chat", None, date.today(), account_ids=[store.id]))
+    card = outcome.proposal_message
+    assert proposals.proposal_view(card).draft.quote_format == "html"
+    assert "<table>" not in card.proposal_json and not requests
+    if save:
+        result = await proposals.save_draft(card.id, body="Edited")
+    else:
+        result = await proposals.confirm(card.id, selected_ids=[], body="Edited")
+    assert result.proposal_status == "done"
+    request, = requests
+    assert request.url.path == ("/drafts" if save else "/messages/send")
+    payload = json.loads(request.content)
+    encoded = (payload["message"] if save else payload)["raw"]
+    mime = message_from_bytes(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    html, = [part.get_payload(decode=True) for part in mime.walk() if part.get_content_type() == "text/html"]
+    assert b"<div>Edited</div>" in html and b"<blockquote><table>" in html and b"Old" not in html

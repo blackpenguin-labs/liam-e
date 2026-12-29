@@ -4787,6 +4787,10 @@ export type ReplyPreview = {
      */
     quote: string;
     /**
+     * Quote Format
+     */
+    quote_format?: 'plain' | 'html' | 'source';
+    /**
      * Revision
      */
     revision: string;
@@ -4811,7 +4815,7 @@ export type ReplyResult = {
     /**
      * Status
      */
-    status: 'sent' | 'unconfirmed' | 'failed' | 'attachment_unsupported' | 'credentials_invalid' | 'host_not_allowed';
+    status: 'sent' | 'unconfirmed' | 'failed' | 'quote_unavailable' | 'attachment_unsupported' | 'credentials_invalid' | 'host_not_allowed';
 };
 
 /**
@@ -6026,6 +6030,14 @@ export type SendDraft = {
      * Quote
      */
     quote: string;
+    /**
+     * Quote Format
+     */
+    quote_format?: 'plain' | 'html' | 'source';
+    /**
+     * Quote Revision
+     */
+    quote_revision?: string | null;
     /**
      * Reply To Message Id
      */

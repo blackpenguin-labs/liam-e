@@ -477,7 +477,7 @@ class FakeStore:
         monkeypatch.setattr(mail_credential, "delete_for_account", delete_credentials)
         monkeypatch.setattr(mail_sync_state, "delete_for_account", delete_state)
 
-    async def get_message(self, message_id):
+    async def get_message(self, message_id, *, include_html=False):
         row = self.messages.get(message_id)
         if row is None:
             target = (await self.resolve_aliases([message_id])).get(message_id)

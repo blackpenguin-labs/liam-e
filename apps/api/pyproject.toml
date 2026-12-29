@@ -41,6 +41,7 @@ dependencies = [
     # Web Push payload encryption (RFC 8291) and, through py-vapid, the VAPID token (RFC 8292).
     # Its HTTP clients are never used: sending goes through api.mail.netguard.
     "pywebpush>=2.5.0",
+    "nh3>=0.3.8",
 ]
 
 [build-system]

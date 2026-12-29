@@ -8,6 +8,7 @@ stored. There is no other way to execute a proposal.
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime
 from itertools import batched
 from typing import Annotated, Any, Awaitable, Callable, Coroutine, Literal, Sequence
@@ -37,7 +38,7 @@ from api.mail.seed_ids import is_seed_account
 from api.mail import attachments as attachments_module
 from api.mail import drafts
 from api.mail.rule_schemas import NewFilingDestination, RuleCommand, RuleIn
-from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, send, service, transport
+from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, quotes, send, service, transport
 from api.errors import refuse
 from api.tasks import google_chat, google_connection, google_provider, google_write
 from api.tasks import patch as task_patch
@@ -134,6 +135,9 @@ class SendDraft(BaseModel):
     subject: str
     body: str
     quote: str
+    # Legacy cards confirmed only the stored plain quote.
+    quote_format: quotes.QuoteFormat = "plain"
+    quote_revision: str | None = None
     reply_to_message_id: str | None
     attachments: list[DraftAttachment] = Field(default_factory=list)
     # False when the account's transport cannot send attachments; the card says so.
@@ -556,10 +560,21 @@ async def _resolve_attachments(draft: SendDraft, account, original) -> list:
             if account.provider != providers.IMAP and attachment.id == f"original-{attachment.index}":
                 if sum(item.source == "original" and item.name == attachment.name for item in draft.attachments) != 1:
                     raise attachments_module.AttachmentUnavailableError()
-            resolved.append(await attachments_module.fetch_original(
+            file = await attachments_module.fetch_original(
                 account, original, index=attachment.index if attachment.index is not None else 0,
-                name=attachment.name, draft_id=attachment.id))
+                name=attachment.name, draft_id=attachment.id)
+            resolved.append(replace(file, original=True))
     return resolved
+
+
+def _confirmed_quote(draft: SendDraft, account, original) -> quotes.Quote:
+    if draft.quote_format != "plain":
+        if (original is None or original.account_id != account.id or original.unverified_connector
+                or draft.quote_revision != quotes.revision(original)
+                or send.quotation(account, original) != quotes.Quote(draft.quote, draft.quote_format)):
+            raise quotes.QuoteUnavailable()
+    excluded = frozenset(file.name for file in draft.attachments if file.source == "original" and not file.selected)
+    return quotes.Quote(draft.quote, draft.quote_format, excluded)
 
 
 async def _send(draft: SendDraft, result: ProposalResult) -> None:
@@ -577,10 +592,11 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
             return
         original = None
         if draft.mode != "new":
-            original = await mail_access.get_message(draft.reply_to_message_id) if draft.reply_to_message_id else None
+            original = await mail_access.get_message(draft.reply_to_message_id, include_html=True) if draft.reply_to_message_id else None
             if original is None:
                 fail("item_gone")
                 return
+        quoted = _confirmed_quote(draft, account, original)
         try:
             resolved = await _resolve_attachments(draft, account, original) if draft.attachments else []
         except attachments_module.AttachmentsUnsupportedError:
@@ -591,7 +607,7 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
             return
         await send.send_message(
             account, to=draft.to, cc=draft.cc, subject=draft.subject,
-            body=draft.body + ("\n\n" + draft.quote if draft.quote else ""),
+            body=draft.body, quoted=quoted,
             reply_to=original if draft.mode in {"reply", "reply_all"} else None,
             forward_of=original if draft.mode == "forward" else None,
             reply_all=draft.mode == "reply_all",
@@ -611,6 +627,8 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
     except (send.SendUnconfirmed, write_result.WriteUnconfirmed):
         logger.warning("send_unconfirmed")
         fail("send_unconfirmed")
+    except quotes.QuoteUnavailable:
+        fail("quote_unavailable")
     except send.SeedAccountError:
         fail("send_failed")
     except Exception as error:
@@ -642,13 +660,14 @@ async def _store_draft(draft: SendDraft) -> None:
             raise DraftSaveError("draft_save_unsupported")
         original = None
         if draft.mode != "new":
-            original = await mail_access.get_message(draft.reply_to_message_id) if draft.reply_to_message_id else None
+            original = await mail_access.get_message(draft.reply_to_message_id, include_html=True) if draft.reply_to_message_id else None
             if original is None:
                 raise DraftSaveError("item_gone")
+        quoted = _confirmed_quote(draft, account, original)
         resolved = await _resolve_attachments(draft, account, original) if draft.attachments else []
         await drafts.save_draft(
             account, to=draft.to, cc=draft.cc, subject=draft.subject,
-            body=draft.body + ("\n\n" + draft.quote if draft.quote else ""),
+            body=draft.body, quoted=quoted,
             reply_to=original if draft.mode in {"reply", "reply_all"} else None,
             forward_of=original if draft.mode == "forward" else None,
             reply_all=draft.mode == "reply_all",
@@ -664,6 +683,8 @@ async def _store_draft(draft: SendDraft) -> None:
         raise DraftSaveError("attachment_unsupported") from None
     except attachments_module.AttachmentUnavailableError:
         raise DraftSaveError("attachment_unavailable") from None
+    except quotes.QuoteUnavailable:
+        raise DraftSaveError("quote_unavailable") from None
     except drafts.DraftsUnsupportedError:
         raise DraftSaveError("draft_save_unsupported") from None
     except Exception as error:

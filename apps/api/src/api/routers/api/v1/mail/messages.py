@@ -234,8 +234,12 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
     return MessageActionOut(action_id=action.id, message=list_item(message, colors, insights.get(message.id), filing.get(message.id)))
 
 
-async def _read_message(message_id: str, request: Request | None) -> MailMessage | None:
-    message = await message_access.get_message(message_id)
+async def _read_message(message_id: str, request: Request | None, *, preview: bool = False) -> MailMessage | None:
+    if preview and not (request and agent_caller(request)):
+        # Bind the browser's reply revision to HTML without returning it in the detail.
+        message = await message_access.get_message(message_id, include_html=True)
+    else:
+        message = await message_access.get_message(message_id)
     if request is not None and agent_caller(request) and message is not None and message.folder == "SENT":
         raise agent_operation_refused()
     return message
@@ -342,7 +346,7 @@ async def get_message(message_id: str, request: Request = None) -> MessageDetail
     per-account mailbox and is never returned, to browser and agent callers alike. The reader
     uses the category to hide the actions the backend refuses in a named folder.
     """
-    message = await _read_message(message_id, request)
+    message = await _read_message(message_id, request, preview=True)
     local_reference = message is None
     if local_reference:
         message = await mail_reference_snapshot.read(message_id)

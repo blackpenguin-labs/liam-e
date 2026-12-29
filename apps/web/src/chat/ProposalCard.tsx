@@ -150,6 +150,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'provider_failed': return texts.errors.provider_failed
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
+    case 'quote_unavailable': return texts.proposalErrors.quote_unavailable
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'interrupted': return texts.proposalErrors.interrupted
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed

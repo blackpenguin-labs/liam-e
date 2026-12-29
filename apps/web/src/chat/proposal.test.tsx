@@ -652,6 +652,7 @@ test('a reply-all draft shows every recipient and the quoted mail before sending
   setup(initial)
   expect(await screen.findByText('An: anna@example.org')).toBeTruthy()
   expect(screen.getByText('Kopie: ben@example.org, cara@example.org')).toBeTruthy()
+  expect(screen.getByText(/Das Zitat wird als reiner Text gesendet/)).toBeTruthy()
   const quote = screen.getByRole('blockquote', { name: 'Zitierte Mail – wird mitgesendet' })
   expect(quote.textContent).toBe('Am 3.11. um 09:00 schrieb Anna:\n> Termin am Montag?')
   expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
@@ -1008,7 +1009,7 @@ test('an uncertain Google deletion offers a read-back only', async () => {
 
 function sendMessage(attachments: NonNullable<NonNullable<ChatMessageOut['proposal']>['draft']>['attachments'], supported = true): ChatMessageOut {
   const base = message()
-  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
+  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote_format: 'source', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
   return base
 }
 
@@ -1023,6 +1024,7 @@ test('a forward card lists the original attachments by name and confirms only th
   setup(initial)
   expect(await screen.findByText('Abrechnung_2025.pdf')).toBeTruthy()
   expect(screen.getByText('Foto.png')).toBeTruthy()
+  expect(screen.getByText(/Die Mail übernimmt die Formatierung/)).toBeTruthy()
   expect(screen.getByText(/212/)).toBeTruthy()
   const checkboxes = screen.getAllByRole('checkbox')
   expect(checkboxes).toHaveLength(2)
@@ -1117,6 +1119,7 @@ test('an upload leaves the draft text and the attachment selection editable', as
 })
 
 test.each([
+  ['quote_unavailable', 'Die ursprüngliche Mail ließ sich nicht vollständig übernehmen. Es wurde nichts gesendet. Öffne die Mail beim Anbieter.'],
   ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
   ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
   ['draft_account_gone', 'Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist.'],

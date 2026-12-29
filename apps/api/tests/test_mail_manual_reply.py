@@ -12,7 +12,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 from sqlalchemy.exc import IntegrityError
 
-from api.mail import attachments, replies, send, service, transport
+from api.mail import attachments, original, replies, send, service, transport
 from api.mail.seed_ids import SEED_ACCOUNT_IDS
 
 PATH = "/api/v1/mail/messages/original"
@@ -24,7 +24,7 @@ def smtp(fake_store, monkeypatch):
     account = MailAccount(id="account", auth_type="imap_password", provider="imap", email_address="me@example.org")
     fake_store.accounts[account.id] = account
     fake_store.messages["original"] = MailMessage(
-        id="original", account_id=account.id, provider_uid="1", subject="Meeting", body_text="Original text",
+        id="original", account_id=account.id, provider_uid="1", subject="Meeting", body_text="Original text", html_status="absent",
         sender="Alex", sender_address="alex@example.org", reply_to_json='["team@example.org"]',
         recipients_json='["ME@example.org", "other@example.org"]', cc_json='["OTHER@example.org", "team@example.org"]',
         rfc_message_id="current@example.org", references="<earlier@example.org>",
@@ -198,3 +198,19 @@ def test_receipt_write_failure_keeps_acceptance_and_blocks_replay(client, fake_s
     assert submit(client, fields).json() == {"status": "sent"}
     assert submit(client, fields).json() == {"status": "unconfirmed"}
     smtp.send_message.assert_called_once()
+
+
+def test_changed_html_requires_a_fresh_preview_and_failed_reads_replay_without_sending(client, fake_store, smtp, monkeypatch):
+    message = fake_store.messages["original"]
+    message.html_status = "available"
+    message.body_html = "<p>First</p>"
+    fields = form(client)
+    message.body_html = '<img src="cid:missing">'
+    assert submit(client, fields).status_code == 409
+    read = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(original, "fetch_raw", read)
+    fields = form(client)
+    for _ in range(2):
+        assert submit(client, fields).json() == {"status": "quote_unavailable"}
+    read.assert_awaited_once()
+    smtp.send_message.assert_not_called()

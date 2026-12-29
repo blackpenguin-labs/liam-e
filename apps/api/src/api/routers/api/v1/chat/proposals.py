@@ -66,6 +66,7 @@ _DRAFT_SAVE_REFUSALS = {
     "draft_credentials_invalid": (409, "Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an."),
     "draft_account_gone": (409, "Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist."),
     "item_gone": (409, "Die Mail ist nicht mehr da."),
+    "quote_unavailable": (409, "Die ursprüngliche Mail ließ sich nicht vollständig übernehmen. Öffne sie beim Anbieter."),
     "attachment_unavailable": (409, "Ein Anhang ließ sich nicht mehr abrufen. Es wurde nichts gespeichert."),
     "attachment_unsupported": (409, "Anhänge sind für dieses Konto nicht verfügbar."),
     "host_not_allowed": (409, "Der Mailserver dieses Kontos ist nicht freigegeben."),
