@@ -187,9 +187,9 @@ async def test_graph_reply_draft_comes_from_create_reply_and_is_not_sent(monkeyp
                             reply_to=original(), reply_all=reply_all, credentials={})
     # The provider's reply draft carries the conversation and its threading headers.
     assert [(request.method, request.url.path) for request in requests] == [
-        ("POST", f"/me/messages/provider-id/{operation}"), ("PATCH", "/me/messages/draft-id"), ("GET", "/me/messages/draft-id/attachments")]
+        ("POST", f"/me/messages/provider-id/{operation}"), ("GET", "/me/messages/draft-id/attachments"), ("PATCH", "/me/messages/draft-id")]
     assert never_sent(requests)
-    patched = json.loads(requests[1].content)
+    patched = json.loads(requests[2].content)
     assert patched["subject"] == "Re: Nebenkostenabrechnung 2025"
     assert patched["toRecipients"] == [{"emailAddress": {"address": "info@hv-kurz.example"}}] and patched["bccRecipients"] == []
 
@@ -241,6 +241,8 @@ async def test_graph_removes_a_half_filled_draft_so_a_failed_save_leaves_none(mo
             return httpx.Response(201, json={"id": "draft-id"})
         if request.method == "PATCH":
             return httpx.Response(500, json={})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": []})
         return httpx.Response(204)
     requests = http_fake(monkeypatch, handle)
     with pytest.raises(httpx.HTTPStatusError):
@@ -303,6 +305,8 @@ async def test_graph_accepted_writes_with_an_unreadable_answer_are_never_refused
 
 
 class FakeDraftIMAP:
+    capabilities = ()
+
     def __init__(self, listing, *, append=("OK", [b"APPEND completed"]), list_status="OK"):
         self.listing = listing
         self.list_status = list_status

@@ -1069,6 +1069,20 @@ test('no extra recipients hides reply all and a refusal keeps text and files thr
   expect(send).toHaveBeenCalledTimes(1)
 })
 
+test.each(['quote_too_large', 'message_too_large', 'attachment_too_large'] as const)('reply names the size refusal (%s) and keeps the editor open', async code => {
+  setup()
+  spyOn(sdk, 'mailMessageReply').mockResolvedValue({
+    error: { detail: { code } }, response: new Response(null, { status: 413 }),
+  } as never)
+  fireEvent.click(await screen.findByRole('button', { name: de.mail.reply }))
+  const field = screen.getByLabelText(de.mail.replyBody) as HTMLTextAreaElement
+  fireEvent.change(field, { target: { value: 'Noch da' } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  await screen.findByText(de.proposalErrors[code])
+  expect(field.value).toBe('Noch da')
+  expect(field.readOnly).toBe(false)
+})
+
 test.each(['unconfirmed', 'network'])('a lost send outcome keeps a copy without offering another send (%s)', async failure => {
   setup({ mobile: true })
   const send = spyOn(sdk, 'mailMessageReply')

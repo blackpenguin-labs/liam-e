@@ -653,6 +653,8 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
         fail("send_unconfirmed")
     except quotes.QuoteUnavailable:
         fail("quote_unavailable")
+    except attachments_module.MessageSizeError as error:
+        fail(error.code)
     except send.SeedAccountError:
         fail("send_failed")
     except Exception as error:
@@ -711,6 +713,8 @@ async def _store_draft(draft: SendDraft) -> None:
         raise DraftSaveError("attachment_unavailable") from None
     except quotes.QuoteUnavailable:
         raise DraftSaveError("quote_unavailable") from None
+    except attachments_module.MessageSizeError as error:
+        raise DraftSaveError(error.code) from None
     except drafts.DraftsUnsupportedError:
         raise DraftSaveError("draft_save_unsupported") from None
     except Exception as error:

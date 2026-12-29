@@ -1026,7 +1026,7 @@ test('a forward card lists the original attachments by name and confirms only th
   setup(initial)
   expect(await screen.findByText('Abrechnung_2025.pdf')).toBeTruthy()
   expect(screen.getByText('Foto.png')).toBeTruthy()
-  expect(screen.getByText(/Die Mail übernimmt die Formatierung/)).toBeTruthy()
+  expect(screen.getByText(de.controls.quoteFormat.source, { exact: false })).toBeTruthy()
   expect(await screen.findByText(de.controls.quoteImages.omitted)).toBeTruthy()
   expect(check.mock.calls[0]?.[0].query).toEqual({ revision: 'revision', proposal_id: 'p' })
   expect(screen.getByText(/212/)).toBeTruthy()
@@ -1158,6 +1158,8 @@ test('an upload leaves the draft text and the attachment selection editable', as
 
 test.each([
   ['quote_unavailable', 'Die ursprüngliche Mail ließ sich nicht vollständig übernehmen. Es wurde nichts gesendet. Öffne die Mail beim Anbieter.'],
+  ['quote_too_large', de.proposalErrors.quote_too_large],
+  ['message_too_large', de.proposalErrors.message_too_large],
   ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
   ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
   ['draft_account_gone', 'Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist.'],

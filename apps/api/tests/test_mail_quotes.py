@@ -1,6 +1,7 @@
 """Outbound quote fidelity and refusal paths, with synthetic MIME and Graph drafts."""
 
 import base64
+import imaplib
 import json
 from email import policy
 from email.message import EmailMessage
@@ -58,6 +59,8 @@ def http(monkeypatch, handler):
 
 def mail_servers(monkeypatch):
     smtp, imap = Mock(), Mock()
+    smtp.esmtp_features = {}
+    imap.capabilities = ()
     imap.login.return_value = imap.append.return_value = ("OK", [])
     imap.list.return_value = ("OK", [b'(\\Drafts) "/" "Drafts"'])
     monkeypatch.setattr(transport, "open_smtp", lambda *a, **kw: smtp)
@@ -107,6 +110,7 @@ async def test_mime_send_and_saved_draft(monkeypatch, provider, save, mode):
     http(monkeypatch, handler)
     smtp, imap = mail_servers(monkeypatch)
     files = [attachments.ResolvedAttachment("note.txt", "text/plain", b"upload")]
+    monkeypatch.setattr(attachments, "limits", lambda: (len(PNG), 10, len(PNG) + len(files[0].data)))
     if mode == "forward":
         files.append(attachments.ResolvedAttachment("logo.png", "image/png", PNG, original=True))
     await (drafts.save_draft if save else send.send_message)(account, **args(mode, mail), attachments=files)
@@ -115,7 +119,7 @@ async def test_mime_send_and_saved_draft(monkeypatch, provider, save, mode):
     assert [part.get_content_type() for part in mime.walk()] == [
         "multipart/mixed", "multipart/alternative", "text/plain", "multipart/related", "text/html", "image/png", "text/plain"]
     _, _, plain, _, rich, image, upload = mime.walk()
-    assert plain.get_content() == OWNER + "\n\n" + send.quote_original(mail) + "\n"
+    assert plain.get_content().replace("\r\n", "\n") == OWNER + "\n\n" + send.quote_original(mail) + "\n"
     check_html(rich.get_content())
     assert "Alex &lt;alex@example.org&gt; schrieb:</div><blockquote>" in rich.get_content()
     assert image["Content-ID"] == "<picture>" and image.get_content_disposition() == "inline"
@@ -202,10 +206,11 @@ async def test_send_and_save_card_fail_before_dispatch(monkeypatch, case, caplog
     monkeypatch.setattr(service, "valid_access_token", dispatch)
     result = proposals.ProposalResult()
     await proposals._send(card, result)
-    assert [item.code for item in result.failed] == ["quote_unavailable"]
+    code = "quote_too_large" if case == "truncated" else "quote_unavailable"
+    assert [item.code for item in result.failed] == [code]
     with pytest.raises(proposals.DraftSaveError) as error:
         await proposals._store_draft(card)
-    assert error.value.code == "quote_unavailable"
+    assert error.value.code == code
     if case in {"other_account", "changed", "html_changed"}:
         read.assert_not_awaited()
     else:
@@ -374,18 +379,27 @@ async def test_graph_refused_sign_in_precedes_draft_and_send(monkeypatch, save):
     assert error.value.code == "credentials_invalid" and not requests
 
 
-async def test_imap_login_failure_reading_original_does_not_dispatch(monkeypatch, caplog):
-    import imaplib
-
+@pytest.mark.parametrize("diagnostic,code", [
+    ("[AUTHENTICATIONFAILED] private diagnostic", "credentials_invalid"),
+    ("[UNAVAILABLE] private diagnostic", "quote_read_failed"),
+    ("[AUTHENTICATIONFAILED] temporarily unavailable", "quote_read_failed"),
+    ("private diagnostic", "quote_read_failed"),
+])
+@pytest.mark.parametrize("read_attachment", [False, True])
+async def test_imap_login_failure_reading_original_does_not_dispatch(monkeypatch, caplog, diagnostic, code, read_attachment):
     smtp, imap = mail_servers(monkeypatch)
-    imap.login.side_effect = imaplib.IMAP4.error("private diagnostic")
+    imap.login.side_effect = imaplib.IMAP4.error(diagnostic)
     account = MailAccount(id="a", provider="imap")
     mail = message()
     mail.imap_uidvalidity = "1"
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value=args("reply", mail)["credentials"]))
     with pytest.raises(quotes.QuoteReadError) as error:
-        await send.send_message(account, **args("reply", mail))
-    assert error.value.code == "credentials_invalid" and "private diagnostic" not in caplog.text
+        if read_attachment:
+            with quotes.provider_read():
+                await attachments.fetch_original(account, mail, index=0, name="document.pdf")
+        else:
+            await send.send_message(account, **args("reply", mail))
+    assert error.value.code == code and "private diagnostic" not in caplog.text
     imap.logout.assert_called_once()
     imap.select.assert_not_called()
     smtp.send_message.assert_not_called()
@@ -397,3 +411,122 @@ async def test_graph_deselected_id_stays_excluded_even_if_draft_omits_filename()
     quoted = quotes.Quote("Text", "html", excluded_ids=frozenset({attachment_key("file")}))
     item = {"id": "file", "contentId": "picture", "isInline": True, "contentType": "image/png", "size": len(PNG)}
     assert not quotes.graph_images([item], {"picture"}, quoted)
+
+
+@pytest.mark.parametrize("provider", ["google", "imap", "microsoft"])
+@pytest.mark.parametrize("save", [False, True])
+async def test_files_and_inline_images_share_one_budget_before_writing(monkeypatch, provider, save):
+    file = attachments.ResolvedAttachment("document.txt", "text/plain", b"sample")
+    total = len(PNG) + len(file.data)
+    monkeypatch.setattr(attachments, "limits", lambda: (total, 10, total - 1))
+    monkeypatch.setattr(original, "fetch_raw", AsyncMock(return_value=(source(), False)))
+    smtp, imap = mail_servers(monkeypatch)
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/createForward"):
+            return httpx.Response(201, json={"id": "draft", "body": {"contentType": "html", "content": HTML}})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": [
+                {"id": "inline", "contentId": "picture", "isInline": True,
+                 "contentType": "image/png", "size": len(PNG)},
+            ]})
+        return httpx.Response(204)
+
+    http(monkeypatch, handler)
+    with pytest.raises(attachments.MessageSizeError) as error:
+        await (drafts.save_draft if save else send.send_message)(
+            MailAccount(id="a", provider=provider), **args("forward", message()), attachments=[file])
+    assert error.value.code == "attachment_too_large"
+    smtp.send_message.assert_not_called()
+    imap.append.assert_not_called()
+    assert requests == ([
+        ("POST", "/me/messages/original/createForward"), ("GET", "/me/messages/draft/attachments"),
+        ("DELETE", "/me/messages/draft"),
+    ] if provider == "microsoft" else [])
+
+
+@pytest.mark.parametrize("save", [False, True])
+async def test_large_quote_is_refused_before_graph_patch_or_send(monkeypatch, save):
+    # The character count fits the limit while the UTF-8 bytes do not.
+    html = "<p>" + "ä" * 20 + "</p>"
+    monkeypatch.setattr(quotes, "_MAX_HTML", len(html))
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/createReply"):
+            return httpx.Response(201, json={"id": "draft", "body": {"contentType": "html", "content": html}})
+        return httpx.Response(204)
+
+    http(monkeypatch, handler)
+    with pytest.raises(attachments.MessageSizeError) as error:
+        await (drafts.save_draft if save else send.send_message)(
+            MailAccount(id="a", provider="microsoft"), **args("reply", message()))
+    assert error.value.code == "quote_too_large"
+    assert requests == [("POST", "/me/messages/original/createReply"), ("DELETE", "/me/messages/draft")]
+
+
+@pytest.mark.parametrize("provider", ["google", "imap"])
+@pytest.mark.parametrize("save", [False, True])
+async def test_wire_size_limit_includes_mime_encoding_before_write(monkeypatch, provider, save):
+    limit = 900
+    monkeypatch.setattr(send, "GMAIL_MAX_MIME_BYTES", limit)
+    requests = []
+    http(monkeypatch, requests.append)
+    smtp, imap = mail_servers(monkeypatch)
+    smtp.esmtp_features["size"] = str(limit)
+    imap.capabilities = ("APPENDLIMIT=" + str(limit),)
+    file = attachments.ResolvedAttachment("document.bin", "application/octet-stream", b"x" * 750)
+    with pytest.raises(attachments.MessageSizeError) as error:
+        await (drafts.save_draft if save else send.send_message)(
+            MailAccount(id="a", provider=provider, email_address="owner@example.org"),
+            **args("reply", message("absent")), attachments=[file])
+    assert error.value.code == "message_too_large"
+    assert not requests
+    smtp.send_message.assert_not_called()
+    imap.append.assert_not_called()
+
+
+@pytest.mark.parametrize("save", [False, True])
+@pytest.mark.parametrize("copied", [False, True])
+async def test_graph_limits_new_attachment_uploads_but_can_keep_existing_file(monkeypatch, save, copied):
+    file = attachments.ResolvedAttachment("document.txt", "text/plain", b"sample", attachment_id="file", original=True)
+    monkeypatch.setattr(attachments, "GRAPH_SINGLE_UPLOAD_BYTES", len(file.data))
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path))
+        if request.url.path.endswith("/createForward"):
+            return httpx.Response(201, json={"id": "draft"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": [{"id": "file"}] if copied else []})
+        return httpx.Response(204)
+
+    http(monkeypatch, handler)
+    call = (drafts.save_draft if save else send.send_message)(
+        MailAccount(id="a", provider="microsoft"), **args("forward", message("absent")), attachments=[file])
+    if copied:
+        await call
+    else:
+        with pytest.raises(attachments.MessageSizeError) as error:
+            await call
+        assert error.value.code == "attachment_too_large"
+    assert requests[:2] == [("POST", "/me/messages/original/createForward"), ("GET", "/me/messages/draft/attachments")]
+    expected = [("PATCH", "/me/messages/draft")] if copied else [("DELETE", "/me/messages/draft")]
+    if copied and not save:
+        expected.append(("POST", "/me/messages/draft/send"))
+    assert requests[2:] == expected
+
+
+async def test_connector_forward_checks_total_before_write(monkeypatch):
+    call = AsyncMock()
+    monkeypatch.setattr(connectors, "call_write_tool", call)
+    monkeypatch.setattr(attachments, "limits", lambda: (10, 10, 10))
+    files = [attachments.ResolvedAttachment("document.txt", "text/plain", b"sample")] * 2
+    with pytest.raises(attachments.MessageSizeError) as error:
+        await send.send_message(MailAccount(id="a", provider="gmail", auth_type=connectors.CONNECTOR),
+                                **args("forward", message()), attachments=files)
+    assert error.value.code == "attachment_too_large"
+    call.assert_not_awaited()

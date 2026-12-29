@@ -127,8 +127,8 @@ class Sanitized:
 
 
 def sanitize(html: str, *, resolved: AbstractSet[str] | None = None) -> Sanitized:
-    if resolved is None and len(html) > _MAX_HTML:
-        raise QuoteUnavailable()
+    if resolved is None and (len(html) > _MAX_HTML or len(html.encode("utf-8")) > _MAX_HTML):
+        raise attachments.MessageSizeError("quote_too_large")
     cids: set[str] = set()
     omitted = False
 
@@ -178,9 +178,9 @@ def sanitize(html: str, *, resolved: AbstractSet[str] | None = None) -> Sanitize
     return Sanitized(clean, cids, omitted)
 
 
-def graph_images(items: list[dict[str, Any]], cids: set[str], quote: Quote) -> dict[str, str]:
+def graph_images(items: list[dict[str, Any]], cids: set[str], quote: Quote) -> dict[str, tuple[str, int]]:
     """Only referenced inline raster images may bypass ordinary file selection."""
-    found: dict[str, str] = {}
+    found: dict[str, tuple[str, int]] = {}
     per_file, _, maximum = attachments.limits()
     total = 0
     for item in items:
@@ -207,7 +207,7 @@ def graph_images(items: list[dict[str, Any]], cids: set[str], quote: Quote) -> d
         if type(size) is not int or not 0 < size <= min(per_file, maximum - total):
             continue
         total += size
-        found[cid] = str(item["id"])
+        found[cid] = (str(item["id"]), size)
     return found
 
 
@@ -284,9 +284,9 @@ async def mime_quote(account: MailAccount, message: MailMessage, quote: Quote) -
             # IMAP can refuse a command or return no literal without a transport error.
             raise QuoteReadError("quote_read_failed") from None
         if truncated:
-            raise QuoteUnavailable()
+            raise attachments.MessageSizeError("quote_too_large")
         return await asyncio.to_thread(_from_source, raw, message, quote, stored)
-    except QuoteReadError:
+    except (QuoteReadError, attachments.MessageSizeError):
         raise
     except Exception:
         # A malformed or incomplete source can contain private text.

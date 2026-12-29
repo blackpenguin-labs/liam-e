@@ -31,7 +31,7 @@ from email.errors import (
 )
 from email.message import EmailMessage
 from email.parser import BytesParser
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -45,10 +45,24 @@ from api.mail.sync_types import attachment_key, gmail_attachment_key, gmail_lega
 
 logger = logging.getLogger(__name__)
 
-# Upper bound when reading one original attachment back from a provider. Gmail refuses raw
-# messages beyond 25 MiB, so a larger original could never be dispatched through it anyway.
+# Upper bound when reading one original attachment or quote source back from a provider.
 MAX_FETCH_BYTES = 25 * 1024 * 1024
+GRAPH_SINGLE_UPLOAD_BYTES = 3 * 1024 * 1024
 DEFAULT_CONTENT_TYPE = "application/octet-stream"
+SizeFailure = Literal["quote_too_large", "attachment_too_large", "message_too_large"]
+SIZE_FAILURE_MESSAGES: dict[str, str] = {
+    "quote_too_large": "Die ursprüngliche Mail ist zu groß, um sie als Zitat zu übernehmen.",
+    "attachment_too_large": "Eine Datei oder die Anhänge zusammen mit den eingebetteten Bildern sind zu groß.",
+    "message_too_large": "Die gesamte Mail ist zu groß für den Versandweg.",
+}
+
+
+class MessageSizeError(RuntimeError):
+    """A local preflight rejected the message before dispatch."""
+
+    def __init__(self, code: SizeFailure):
+        self.code = code
+        super().__init__(code)
 
 
 class AttachmentUnavailableError(RuntimeError):
@@ -74,6 +88,11 @@ class ResolvedAttachment:
 def limits() -> tuple[int, int, int]:
     """(per-file bytes, file count, total bytes) for browser uploads on one card."""
     return (mail_env.mail_attachment_max_bytes, mail_env.mail_attachment_max_count, mail_env.mail_attachment_max_total_bytes)
+
+
+def check_total_bytes(total: int) -> None:
+    if total > limits()[2]:
+        raise MessageSizeError("attachment_too_large")
 
 
 def sanitize_name(name: str | None) -> str:
@@ -125,6 +144,9 @@ def attach_to_message(message: EmailMessage, attachments: list[ResolvedAttachmen
 
 
 def graph_attachment(attachment: ResolvedAttachment) -> dict[str, Any]:
+    # Larger files need a separate Graph upload session.
+    if len(attachment.data) >= GRAPH_SINGLE_UPLOAD_BYTES:
+        raise MessageSizeError("attachment_too_large")
     return {
         "@odata.type": "#microsoft.graph.fileAttachment",
         "name": attachment.name,
@@ -258,6 +280,13 @@ def _decode(data: str) -> bytes:
         raise AttachmentUnavailableError() from None
 
 
+def _check_fetch_size(size: Any, *, download: bool) -> None:
+    if isinstance(size, int) and size > MAX_FETCH_BYTES:
+        if download:
+            raise AttachmentUnavailableError()
+        raise MessageSizeError("attachment_too_large")
+
+
 def _same_name(provider_name: Any, name: str) -> bool:
     """Compare a provider's attachment name with the sanitized draft entry name."""
     return sanitize_name(provider_name if isinstance(provider_name, str) else None) == sanitize_name(name)
@@ -342,8 +371,7 @@ async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: 
         body = part.get("body") or {}
         attachment_id = body.get("attachmentId")
         size = body.get("size")
-        if isinstance(size, int) and size > MAX_FETCH_BYTES:
-            raise AttachmentUnavailableError()
+        _check_fetch_size(size, download=download)
         if attachment_id:
             response = await client.get(f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
             response.raise_for_status()
@@ -355,7 +383,8 @@ async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: 
         if not empty and (not isinstance(encoded, str) or not encoded):
             raise AttachmentUnavailableError()
         data = b"" if empty else _decode(encoded)
-        if (not data and not empty) or len(data) > MAX_FETCH_BYTES:
+        _check_fetch_size(len(data), download=download)
+        if not data and not empty:
             raise AttachmentUnavailableError()
         if isinstance(size, int) and len(data) != size:
             raise AttachmentUnavailableError()
@@ -368,8 +397,7 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
         items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments", headers)
         item = _original_item(items, key=key, name=name, gmail=False)
-        if isinstance(item.get("size"), int) and item["size"] > MAX_FETCH_BYTES:
-            raise AttachmentUnavailableError()
+        _check_fetch_size(item.get("size"), download=download)
         attachment_id = item.get("id")
         if not attachment_id:
             raise AttachmentUnavailableError()
@@ -389,7 +417,8 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
             data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             raise AttachmentUnavailableError() from None
-        if not data or len(data) > MAX_FETCH_BYTES:
+        _check_fetch_size(len(data), download=download)
+        if not data:
             raise AttachmentUnavailableError()
         if isinstance(item.get("size"), int) and len(data) != item["size"]:
             raise AttachmentUnavailableError()
@@ -481,12 +510,14 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         # verified against that size, so a truncated read can never become a partial file.
         sized = _ok(connection.uid("FETCH", uid, "(RFC822.SIZE)"))
         size = _rfc822_size(sized)
-        if size is None or size > MAX_FETCH_BYTES:
+        _check_fetch_size(size, download=download)
+        if size is None:
             raise AttachmentUnavailableError()
         data = _ok(connection.uid("FETCH", uid, "(BODY.PEEK[])"))
         raw = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
         if raw is None or len(raw) < size:
             raise AttachmentUnavailableError()
+        _check_fetch_size(len(raw), download=download)
     finally:
         try:
             connection.logout()
@@ -506,8 +537,9 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         # The parser decodes broken Base64 to whatever is left, even to nothing.
         if download and any(isinstance(defect, _BASE64_DEFECTS) for defect in part.defects):
             raise AttachmentUnavailableError()
-    if not isinstance(payload, bytes) or (not payload and not download) or len(payload) > MAX_FETCH_BYTES:
+    if not isinstance(payload, bytes) or (not payload and not download):
         raise AttachmentUnavailableError()
+    _check_fetch_size(len(payload), download=download)
     return ResolvedAttachment(name=name, content_type=parts[index].get_content_type() or DEFAULT_CONTENT_TYPE, data=payload)
 
 

@@ -927,10 +927,16 @@ async def test_fetch_original_from_imap_never_returns_a_partial_file(monkeypatch
 @pytest.mark.anyio
 async def test_fetch_original_from_imap_refuses_an_oversized_message(monkeypatch):
     raw = _imap_raw()
-    _imap_patches(monkeypatch, FakeAttachmentIMAP(raw, declared_size=attachments.MAX_FETCH_BYTES + 1))
+    connection = FakeAttachmentIMAP(raw, declared_size=attachments.MAX_FETCH_BYTES + 1)
+    _imap_patches(monkeypatch, connection)
     message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    account = MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org")
+    with pytest.raises(attachments.MessageSizeError) as error:
+        await attachments.fetch_original(account, message, index=0, name="Abrechnung_2025.pdf")
+    assert error.value.code == "attachment_too_large"
     with pytest.raises(attachments.AttachmentUnavailableError):
-        await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="Abrechnung_2025.pdf")
+        await attachments.fetch_original(account, message, index=0, name="Abrechnung_2025.pdf", download=True)
+    assert connection.commands == ["fetch", "fetch"]
 
 
 @pytest.mark.anyio

@@ -99,6 +99,7 @@ export function ReplyDialog({ editor, onClose, onSent }: { editor: ReplyEditor; 
       else if (status === 'credentials_invalid') setError(texts.proposalErrors.credentials_invalid)
       else if (status === 'host_not_allowed') setError(texts.errors.host_not_allowed)
       else if (isIdentityRefusal(result.error)) setError(texts.errors.caller_identity_unavailable)
+      else if (code === 'quote_too_large' || code === 'message_too_large' || code === 'attachment_too_large') setError(texts.proposalErrors[code])
       else if (http === 413 || code === 'attachment_limit') setError(texts.mail.replyFiles)
       else if (http === 404 || http === 409) setError(texts.mail.replyChanged)
       else if (http === 403 || http === 401) setError(texts.proposalErrors.credentials_invalid)

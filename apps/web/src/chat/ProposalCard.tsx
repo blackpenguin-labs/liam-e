@@ -152,7 +152,7 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
     case 'provider_rate_limited': return texts.errors.provider_rate_limited
     case 'provider_timeout': case 'quote_read_failed': return texts.proposalErrors[code]
-    case 'quote_unavailable': return texts.proposalErrors.quote_unavailable
+    case 'quote_unavailable': case 'quote_too_large': case 'message_too_large': return texts.proposalErrors[code]
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'interrupted': return texts.proposalErrors.interrupted
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed

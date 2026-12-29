@@ -327,14 +327,16 @@ async def quote_images(message_id: str, revision: str, response: Response,
             if draft is None or draft.revision != revision or draft.quote_format == "plain":
                 return "unknown"
             quoted = quotes.Quote(draft.quote, draft.quote_format)
+        if account.provider == providers.MICROSOFT:
+            return "outlook"
         result = await quotes.mime_quote(account, message, quoted)
     except quotes.QuoteReadError as error:
         return error.code
-    except quotes.QuoteUnavailable:
+    except (quotes.QuoteUnavailable, attachments.MessageSizeError):
         return "unknown"
     if result and result.omitted:
         return "omitted"
-    return "outlook" if account.provider == providers.MICROSOFT else "checked"
+    return "checked"
 
 
 @router.get("/{message_id}/attachments/{index}", operation_id="mail_message_attachment_get", summary="Download one attachment of a message",

@@ -206,6 +206,11 @@ def test_imap_short_read_below_declared_size_is_incomplete(monkeypatch, declared
                                        'host', 993, 'password', original.MAX_EXACT_BYTES)
     assert result is truncated
     assert len(raw) == min(len(literal), original.MAX_EXACT_BYTES)
+    if len(literal) < declared <= original.MAX_EXACT_BYTES:
+        with pytest.raises(RuntimeError, match="Incomplete IMAP message"):
+            original._imap_fetch(SimpleNamespace(email_address='a'),
+                                 SimpleNamespace(folder='INBOX', provider_uid='12'),
+                                 'host', 993, 'password', original.MAX_EXACT_BYTES, exact=True)
 
 
 def test_unresolvable_imap_folder_returns_409(client, monkeypatch, imap_connection):

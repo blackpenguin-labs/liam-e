@@ -11,6 +11,7 @@ import json
 import smtplib
 from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import timezone
+from email import policy
 from email.message import EmailMessage
 from email.utils import formatdate
 from typing import Any, AsyncIterator, Callable, Coroutine, Sequence
@@ -37,6 +38,17 @@ class GraphDraftFailed(RuntimeError):
 
 class SendUnconfirmed(RuntimeError):
     """The provider may have accepted the send."""
+
+
+# Bound the assembled MIME used in Gmail's raw field, before its outer base64 encoding.
+GMAIL_MAX_MIME_BYTES = 25 * 1024 * 1024
+
+
+def gmail_raw(message: EmailMessage) -> str:
+    raw = message.as_bytes()
+    if len(raw) > GMAIL_MAX_MIME_BYTES:
+        raise attachments_module.MessageSizeError("message_too_large")
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
 def reply_recipients(original: MailMessage, account: MailAccount, *, reply_all: bool) -> tuple[list[str], list[str]]:
@@ -102,6 +114,7 @@ async def _message(account: MailAccount, *, to: list[str], cc: Sequence[str], su
         message["In-Reply-To"] = reference
         message["References"] = f"{reply_to.references} {reference}".strip()
     message.set_content(quoted.plain(body))
+    inline: list[ResolvedAttachment] = []
     if original and quoted.format != "plain":
         inline = await quotes.add_alternative(message, account, original, quoted, body)
         # A named inline image may also be in the forward's file list. Do not duplicate it
@@ -109,6 +122,7 @@ async def _message(account: MailAccount, *, to: list[str], cc: Sequence[str], su
         if inline:
             attachments = [file for file in attachments if not (file.original and any(
                 file.name == image.name and file.data == image.data for image in inline))]
+    attachments_module.check_total_bytes(sum(len(file.data) for file in (*attachments, *inline)))
     if attachments:
         attachments_module.attach_to_message(message, list(attachments))
     return message
@@ -124,6 +138,11 @@ def _send_smtp(account: MailAccount, credentials: dict[str, Any], message: Email
             # smtplib encodes commands as ASCII; the codec error quotes the offending
             # character of the password, so answer like a rejected login without chaining it.
             raise service.CredentialError("SMTP login rejected") from None
+        limit = server.esmtp_features.get("size")
+        if isinstance(limit, str) and limit.isascii() and limit.isdecimal() and int(limit) > 0:
+            utf8 = not all(address.isascii() for address in (account.email_address, *to, *cc))
+            if len(message.as_bytes(policy=policy.SMTP.clone(utf8=utf8))) > int(limit):
+                raise attachments_module.MessageSizeError("message_too_large")
         try:
             refused = server.send_message(message, to_addrs=[*to, *cc])
             # SMTP can accept some recipients and refuse others. Repeating the whole
@@ -254,7 +273,7 @@ async def _send_client(base_url: str) -> AsyncIterator[httpx.AsyncClient]:
 
 
 async def _send_gmail(token: str, message: EmailMessage, reply_to: MailMessage | None, accepted: asyncio.Event) -> dict[str, Any]:
-    payload = {"raw": base64.urlsafe_b64encode(message.as_bytes()).decode().rstrip("=")}
+    payload = {"raw": gmail_raw(message)}
     if reply_to and reply_to.thread_id:
         payload["threadId"] = reply_to.thread_id
     async with _send_client(providers.GMAIL_API) as client:
@@ -307,7 +326,7 @@ async def _graph_body(client: httpx.AsyncClient, headers: dict[str, str], draft_
                 return quotes.sanitize(draft_body["content"])
             if kind != "text" or quoted.format == "html":
                 raise quotes.QuoteUnavailable()
-        except quotes.QuoteReadError:
+        except (quotes.QuoteReadError, attachments_module.MessageSizeError):
             raise
         except Exception:
             raise quotes.QuoteUnavailable() from None
@@ -332,34 +351,30 @@ async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], 
             raise attachments_module.AttachmentUnavailableError()
         return items
 
-    existing = None
+    existing = await list_files()
     inline = {}
     if rich is not None:
         # The PATCH must already omit any CID the provider draft cannot keep.
-        existing = await list_files()
         inline = quotes.graph_images(existing, rich.cids, quoted)
         payload["body"] = {"contentType": "HTML", "content": quotes.owner_html(owner) + rich.resolved_html(inline.keys())}
     else:
         payload["body"]["content"] = quoted.plain(owner)
+    inline_ids = {item_id for item_id, _ in inline.values()}
+    files = [file for file in attachments if file.attachment_id not in inline_ids and file.inline_cid not in inline]
+    wanted_ids = inline_ids | {file.attachment_id for file in files if file.attachment_id}
+    existing_ids = {str(item["id"]) for item in existing}
+    attachments_module.check_total_bytes(
+        sum(size for _, size in inline.values()) + sum(len(file.data) for file in files))
+    uploads = [attachments_module.graph_attachment(file) for file in files if file.attachment_id not in existing_ids]
     response = await client.patch(f"/me/messages/{draft_id}", json=payload, headers=headers)
     response.raise_for_status()
-    if existing is None:
-        existing = await list_files()
-    wanted_ids = {attachment.attachment_id for attachment in attachments if attachment.attachment_id}
-    wanted_ids.update(inline.values())
-    kept: set[str] = set()
     for item in existing:
         item_id = item["id"]
-        if str(item_id) in wanted_ids:
-            kept.add(str(item_id))
-        else:
+        if str(item_id) not in wanted_ids:
             response = await client.delete(f"/me/messages/{draft_id}/attachments/{quote(str(item_id), safe='')}", headers=headers)
             response.raise_for_status()
-    for attachment in attachments:
-        # Graph can assign a new attachment ID to the copy on the draft.
-        if attachment.attachment_id in kept or attachment.inline_cid in inline:
-            continue
-        response = await client.post(f"/me/messages/{draft_id}/attachments", json=attachments_module.graph_attachment(attachment), headers=headers)
+    for upload in uploads:
+        response = await client.post(f"/me/messages/{draft_id}/attachments", json=upload, headers=headers)
         response.raise_for_status()
 
 
@@ -379,11 +394,13 @@ async def _send_graph(token: str, *, quoted: quotes.Quote, to: list[str], cc: Se
                 if draft_id:
                     with suppress(Exception):
                         await client.delete(f"/me/messages/{draft_id}", headers=headers)
-                if isinstance(error, (quotes.QuoteReadError, quotes.QuoteUnavailable, attachments_module.AttachmentUnavailableError)):
+                if isinstance(error, (quotes.QuoteReadError, quotes.QuoteUnavailable,
+                                      attachments_module.AttachmentUnavailableError, attachments_module.MessageSizeError)):
                     raise
                 raise GraphDraftFailed() from None
             await _post_send(client, f"/me/messages/{draft_id}/send", headers=headers, accepted=accepted)
         else:
+            attachments_module.check_total_bytes(sum(len(file.data) for file in attachments))
             if attachments:
                 payload["attachments"] = [attachments_module.graph_attachment(attachment) for attachment in attachments]
             await _post_send(client, "/me/sendMail", json={"message": payload}, headers=headers, accepted=accepted)
@@ -416,6 +433,7 @@ async def send_message(
     subject = prefixed_subject(subject, reply_to=reply_to, forward_of=forward_of)
     quoted = quoted or quotation(account, reply_to or forward_of)
     if account.auth_type == connectors.CONNECTOR:
+        attachments_module.check_total_bytes(sum(len(file.data) for file in attachments))
         payload = {"to": to, "subject": subject, "body": quoted.plain(body)}
         if cc:
             payload["cc"] = list(cc)

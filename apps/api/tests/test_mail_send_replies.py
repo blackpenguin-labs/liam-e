@@ -228,8 +228,8 @@ async def test_graph_reply_uses_create_reply_then_send(monkeypatch, mode, operat
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
     await send.send_message(MailAccount(provider="microsoft"), to=["toni@example.org"], cc=["lea@example.org"], subject="Hallo", body="Antwort", reply_to=original() if mode != "forward" else None, forward_of=original() if mode == "forward" else None, reply_all=mode == "reply_all", credentials={})
-    assert [(r.method, r.url.path) for r in requests] == [("POST", f"/me/messages/provider-id/{operation}"), ("PATCH", "/me/messages/draft-id"), ("GET", "/me/messages/draft-id/attachments"), ("POST", "/me/messages/draft-id/send")]
-    assert json.loads(requests[1].content)["ccRecipients"] == [{"emailAddress": {"address": "lea@example.org"}}]
+    assert [(r.method, r.url.path) for r in requests] == [("POST", f"/me/messages/provider-id/{operation}"), ("GET", "/me/messages/draft-id/attachments"), ("PATCH", "/me/messages/draft-id"), ("POST", "/me/messages/draft-id/send")]
+    assert json.loads(requests[2].content)["ccRecipients"] == [{"emailAddress": {"address": "lea@example.org"}}]
 
 
 @pytest.mark.anyio
@@ -277,7 +277,7 @@ async def test_graph_reply_clears_provider_copied_bcc(monkeypatch):
     monkeypatch.setattr(send.httpx, "AsyncClient", lambda **kwargs: client)
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
     await send.send_message(MailAccount(provider="microsoft"), to=["support@hv-kurz.example"], cc=[], subject="Hallo", body="Antwort", reply_to=with_reply_to("support@hv-kurz.example"), credentials={})
-    patch = json.loads(requests[1].content)
+    patch = next(json.loads(request.content) for request in requests if request.method == "PATCH")
     assert patch["toRecipients"] == [{"emailAddress": {"address": "support@hv-kurz.example"}}]
     assert patch["ccRecipients"] == patch["bccRecipients"] == []
 

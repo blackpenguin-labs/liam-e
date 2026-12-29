@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict
 
 from api.errors import quiet_validation_route, refuse
-from api.mail import action_capabilities, proposals, quotes
+from api.mail import action_capabilities, attachments, proposals, quotes
 from api.mail.chat_schemas import ChatMessageOut, to_message_out
 from api.mail.uploads import read_uploads
 from api.preferences.candidates import PreferenceDecision
@@ -70,6 +70,7 @@ _READ_REFUSALS = {
 # Certain failures of "save as draft": the card stays open, so the answer names the next step.
 _DRAFT_SAVE_REFUSALS = {
     **_READ_REFUSALS,
+    **{code: (413, message) for code, message in attachments.SIZE_FAILURE_MESSAGES.items()},
     "draft_save_failed": (502, "Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal."),
     "draft_save_unsupported": (409, "Für dieses Konto lassen sich hier keine Entwürfe speichern."),
     "draft_credentials_invalid": (409, "Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an."),
