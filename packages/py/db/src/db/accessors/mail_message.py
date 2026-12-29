@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import accumulate, batched
 
 from sqlalchemy import (
-    Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
+    DateTime, Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
     literal_column, not_, or_, select, table, text, tuple_, update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, distinct_on, insert
@@ -26,7 +26,10 @@ from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import HTML_IDENTITY_VERSION, IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage
+from db.models.mail_message import (
+    HTML_IDENTITY_VERSION, IMAP_RETIRED, LIST_DATE_EPOCH, LIST_DATE_SQL, LIST_FOLDER_SQL, PROVIDER_FOLDER,
+    SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage,
+)
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
@@ -1168,10 +1171,16 @@ async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection
 
 
 async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None) -> list[MailMessage]:
-    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+    # Keep both index expressions literal so they also match under a generic prepared plan.
+    date_key = literal_column(LIST_DATE_SQL, DateTime(timezone=True))
+    folder_key = literal_column(LIST_FOLDER_SQL, String)
+    indexed = folder_key == ("ARCHIVE" if folder == IMAP_RETIRED else folder)
     # App classifications span the locally indexed inbox and archive; trash remains separate.
-    indexed = MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED)) if folder == "INBOX" and (app_folder_id or app_label_id) else _listed_folder(folder)
+    if folder == "INBOX" and (app_folder_id or app_label_id):
+        indexed = folder_key.in_(("INBOX", "ARCHIVE"))
     stmt = select(MailMessage).where(indexed)
+    if folder == IMAP_RETIRED:
+        stmt = stmt.where(MailMessage.folder == IMAP_RETIRED)
     filing = select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id)
     if app_folder_id is not None:
         stmt = stmt.where(exists(filing.where(MailFiling.folder_id == app_folder_id)))
@@ -1191,7 +1200,7 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
     if with_attachments:
         stmt = stmt.where(MailMessage.has_attachments.is_(True))
     if before is not None:
-        stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or datetime(1970, 1, 1, tzinfo=UTC), before[1]))
+        stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or LIST_DATE_EPOCH, before[1]))
     if query:
         stmt = stmt.where(await _text_matches(query))
     stmt = stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)

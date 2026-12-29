@@ -222,6 +222,51 @@ def test_delete_duplicate_only_merges_same_identified_mail(pg_db):
     asyncio.run(run())
 
 
+def test_inbox_page_uses_list_order_index_with_generic_plan(pg_db):
+    async def run():
+        from db.accessors import mail_message
+        from db.engine import get_engine
+        from db.models.mail_message import MailMessage
+        from sqlalchemy import event, func, insert, literal, literal_column, select
+
+        engine = get_engine()
+        series = func.generate_series(1, 6000).table_valued("n").render_derived()
+        rows = select(literal_column("n::text"), literal("a"), literal("INBOX"), literal_column("n::text"),
+                      literal_column("TIMESTAMPTZ '2026-01-01 00:00:00+00' + n * INTERVAL '1 minute'"))
+        async with engine.begin() as conn:
+            await conn.execute(insert(MailMessage.__table__).from_select(
+                ["id", "account_id", "folder", "provider_uid", "internal_date"], rows.select_from(series)))
+            await conn.exec_driver_sql("ANALYZE mail_message")
+
+        statements = []
+
+        def capture(conn, cursor, statement, params, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            assert len(await mail_message.list_page(hide_filed=True)) == 50
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture)
+        sql, = statements
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+            await conn.exec_driver_sql("PREPARE inbox_page AS " + sql)
+            plan = (await conn.exec_driver_sql(
+                "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE inbox_page ('INBOX', 50)")).scalar_one()[0]["Plan"]
+            await conn.exec_driver_sql("DEALLOCATE inbox_page")
+
+        def nodes(node):
+            yield node
+            for child in node.get("Plans", []):
+                yield from nodes(child)
+
+        assert any(node.get("Index Name") == "ix_mail_message_list_order" and node["Actual Rows"] == 50
+                   for node in nodes(plan)), plan
+        assert not any(node["Node Type"] in {"Sort", "Incremental Sort"} for node in nodes(plan)), plan
+    asyncio.run(run())
+
+
 def test_list_page_pages_with_cursor_without_gaps(pg_db):
     async def run():
         from db.accessors import mail_message as m
@@ -240,15 +285,37 @@ def test_list_page_pages_with_cursor_without_gaps(pg_db):
 def test_list_page_pages_through_null_dates(pg_db):
     async def run():
         from db.accessors import mail_message as m
-        now = datetime.now(UTC)
-        rows = [await m.upsert_message(account_id="a", folder="INBOX", provider_uid=str(i), internal_date=now - timedelta(days=i) if i < 2 else None) for i in range(5)]
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        dates = [epoch + timedelta(days=1), None, epoch, None, epoch - timedelta(days=1)]
+        rows = [await m.upsert_message(account_id="a", folder="INBOX", provider_uid=str(i), internal_date=when)
+                for i, when in enumerate(dates)]
         pages = []
         before = None
         while page := await m.list_page(before=before, limit=2):
             pages.extend(page)
             before = (page[-1].internal_date, page[-1].id)
-        expected = sorted(rows[:2], key=lambda x: (x.internal_date, x.id), reverse=True) + sorted(rows[2:], key=lambda x: x.id, reverse=True)
+        expected = sorted(rows, key=lambda x: (x.internal_date or epoch, x.id), reverse=True)
         assert [x.id for x in pages] == [x.id for x in expected]
+    asyncio.run(run())
+
+
+def test_list_page_folder_filters_keep_archive_and_retired_in_one_order(pg_db):
+    async def run():
+        from db.accessors import mail_message as m
+        from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER
+
+        provider_folder = PROVIDER_FOLDER + "Example"
+        folders = ["ARCHIVE", IMAP_RETIRED, "ARCHIVE", "SENT", "TRASH", provider_folder, provider_folder]
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        rows = [await m.upsert_message(account_id="b" if i == 6 else "a", folder=folder,
+                                       provider_uid=str(i), internal_date=start + timedelta(days=i))
+                for i, folder in enumerate(folders)]
+        first = (await m.list_page(folder="ARCHIVE", limit=1))[0]
+        assert first.id == rows[2].id
+        rest = await m.list_page(folder="ARCHIVE", before=(first.internal_date, first.id))
+        assert [row.id for row in rest] == [rows[1].id, rows[0].id]
+        for folder, index in [(IMAP_RETIRED, 1), ("SENT", 3), ("TRASH", 4), (provider_folder, 5)]:
+            assert [row.id for row in await m.list_page(folder=folder, account_ids=["a"])] == [rows[index].id]
     asyncio.run(run())
 
 
