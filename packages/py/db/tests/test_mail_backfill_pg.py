@@ -23,7 +23,8 @@ pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG
 
 def test_gmail_resumes_beyond_first_hundred_without_delivery_effects(pg_db, monkeypatch):
     now = datetime.now(UTC)
-    date = int((now - timedelta(hours=1)).timestamp())
+    date = int((now - timedelta(days=3)).timestamp())
+    triage_since = now - timedelta(days=4)
     owner = "owner@example.test"
     listings = []
 
@@ -60,7 +61,7 @@ def test_gmail_resumes_beyond_first_hundred_without_delivery_effects(pg_db, monk
         account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address=owner)
         account.created_at = now - timedelta(days=2)
         await mail_account.touch_account(account)
-        await notification_settings.update(1, important_mail=True, now=account.created_at)
+        await notification_settings.update(1, important_mail=True, now=triage_since)
         await mail_rule.create(name="Read", account_id=account.id, mark_read=True)
         await mail_sync_state.save_state(account_id=account.id, cursor="live")
         async with mail_message.writing() as session:
@@ -81,7 +82,7 @@ def test_gmail_resumes_beyond_first_hundred_without_delivery_effects(pg_db, monk
         assert await mail_message.count_unread() == {account.id: 5}
         assert not await mail_message.count_unread(folder="SENT")
         assert not await mail_message.newsletter_senders(sender_address=owner)
-        assert not await mail_message.unread_without_insight(since=account.created_at, limit=20)
+        assert not await mail_message.unread_without_insight(since=triage_since, limit=20)
         assert all(m.backfilled and not m.important_candidate_at for m in await mail_message.list_page(unread_only=True))
         assert len(await mail_message.list_page(folder="ARCHIVE")) == 1
         sent, = await mail_message.list_page(folder="SENT", query="receipt")

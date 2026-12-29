@@ -2358,9 +2358,9 @@ async def test_account_span_replaces_the_default_and_resets_only_a_different_win
     assert list(follow_up.pages) == ["SENT", "ARCHIVE"]
 
 
-@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+@pytest.mark.parametrize("checkpoint", ["saved", "legacy", "missing", "missing_before_delta"])
 @pytest.mark.parametrize("rebuild", [False, True])
-async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypatch, fake_store, legacy_checkpoint, rebuild):
+async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypatch, fake_store, checkpoint, rebuild):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -2426,6 +2426,7 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     dates = {"old": STAMP - timedelta(days=45), "arrival": later_round - timedelta(seconds=1)}
     if rebuild:
         dates["gap"] = STAMP - timedelta(hours=1)
+    if rebuild or checkpoint == "missing_before_delta":
         dates["during-rebuild"] = STAMP + timedelta(seconds=1)
 
     def respond(request):
@@ -2437,9 +2438,12 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
             if request.url.params["startHistoryId"] == "expired":
                 return httpx.Response(404)
             if request.url.params["startHistoryId"] == "1":
-                # The poll captured its history before this arrival and returns after it.
+                # The poll returns after the arrival. It either captured its history earlier
+                # or stops at a page limit before reaching that delivery.
                 now = later_round
-                events = [{"id": "2", "messagesAdded": [{"message": {"id": "during-rebuild"}}]}] if rebuild else []
+                events = [{"id": "2", "messagesAdded": [{"message": {"id": "during-rebuild"}}]}] if "during-rebuild" in dates else []
+                if checkpoint == "missing_before_delta":
+                    return httpx.Response(200, json={"historyId": "3", "history": events, "nextPageToken": "more"})
                 return httpx.Response(200, json={"historyId": "2", "history": events})
             assert request.url.params["startHistoryId"] == "2"
             return httpx.Response(200, json={"historyId": "3", "history": [
@@ -2471,10 +2475,14 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     if rebuild:
         assert fake_store.messages["gap"].backfilled
     now = dates["arrival"] - timedelta(seconds=1)
+    if checkpoint == "missing_before_delta":
+        fake_store.states[owner.id].backfill_cursor = ""
+        now = later_round
+        monkeypatch.setattr(sync.mail_env, "mail_sync_page_size", 1)
     rules.reset_mock()
     result = await sync._sync_account(owner)
     assert result.status == "ok"
-    if rebuild:
+    if "during-rebuild" in dates:
         assert result.new_message_ids == ["during-rebuild"]
         rules.assert_awaited_once_with(None, owner.id, ["during-rebuild"])
         assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 1
@@ -2482,14 +2490,17 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     state = fake_store.states[owner.id]
     saved = json.loads(state.backfill_cursor)
     assert "INBOX" not in saved["pages"] and saved["started"] == int(later_round.timestamp())
-    if legacy_checkpoint:
+    if checkpoint == "legacy":
         saved.pop("gmail_inbox_until", None)
         state.backfill_cursor = json.dumps(saved)
+    if checkpoint == "missing":
+        state.backfill_cursor = ""
 
     now += backfill.PAGE_DELAY
     owner.backfill_span = "90d"
     rules.reset_mock()
     await backfill.run_page(owner)
+    assert "arrival" not in fake_store.messages
     assert fake_store.messages["old"].backfilled
     assert fake_store.messages["old"].important_candidate_at is None
     rules.assert_not_awaited()
@@ -2505,13 +2516,15 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     assert (await triggers.notify_important_mail(owner.id, now=now)).stored == 0
 
 
-def test_gmail_legacy_sync_without_import_checkpoint_lists_up_to_last_sync():
+def test_gmail_legacy_sync_without_import_checkpoint_lists_inbox_up_to_account_creation():
     owner = account("google")
-    owner.created_at = STAMP - timedelta(days=1)
+    owner.created_at = STAMP - timedelta(hours=2)
     progress = backfill.Progress.resume("", owner, STAMP + timedelta(seconds=20), last_sync_at=STAMP)
     request = replace(PAGE, folder="INBOX", since=progress.window("INBOX")[0], until=progress.window("INBOX")[1])
-    assert request.contains(STAMP - timedelta(hours=1))
+    assert request.contains(owner.created_at - timedelta(seconds=1))
+    assert not request.contains(STAMP - timedelta(seconds=1))
     assert not request.contains(STAMP)
+    assert progress.window("SENT")[1] == progress.window("ARCHIVE")[1] == int(STAMP.timestamp())
 
 
 def test_widening_a_legacy_gmail_first_scan_reuses_its_open_inbox_window():
