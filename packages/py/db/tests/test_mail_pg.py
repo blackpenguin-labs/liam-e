@@ -368,6 +368,49 @@ def test_action_release_and_latest_open(pg_db):
     asyncio.run(run())
 
 
+def test_count_newsletter_senders_uses_inbox_headers_and_latest_connector_promotions(pg_db):
+    async def run():
+        from db.accessors import mail_account, mail_message, mail_sync_state
+
+        regular = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="regular@example.test")
+        connector = await mail_account.create_account(provider="gmail", auth_type="mistral_connector", email_address="connector@example.test")
+        promotions = '["CATEGORY_PROMOTIONS"]'
+        older = datetime(2025, 1, 1, tzinfo=UTC)
+        newer = older + timedelta(days=1)
+        rows = [
+            ("1", regular, "news", dict(list_unsubscribe="unusable older header", internal_date=older)),
+            ("2", regular, "news", dict(internal_date=newer)),
+            ("3", regular, "news", dict(list_unsubscribe="another header", internal_date=older)),
+            ("4", connector, "news", dict(list_unsubscribe="header", labels_json=promotions)),
+            ("5", regular, "orders", dict(labels_json=promotions)),
+            ("6", regular, "archived", dict(folder="ARCHIVE", list_unsubscribe="header")),
+            ("7", connector, "shop", dict(labels_json=promotions, internal_date=older)),
+            ("8", connector, "shop", dict(internal_date=newer, unverified_connector=True)),
+            ("9", connector, "old-promo", dict(labels_json=promotions, internal_date=older)),
+            ("10", connector, "old-promo", dict(labels_json='["CATEGORY_UPDATES"]', internal_date=newer)),
+            ("11", connector, "legacy", dict(labels_json="invalid JSON")),
+            ("12", connector, "object", dict(labels_json='{"CATEGORY_PROMOTIONS": 1}')),
+            ("13", connector, "unverified", dict(list_unsubscribe="header", unverified_connector=True)),
+            ("14", regular, "", dict(list_unsubscribe="header")),
+            ("15", connector, "promo", dict(labels_json=promotions)),
+        ]
+        state = await mail_sync_state.save_state(account_id=connector.id, connector_verified=True)
+        async with mail_sync_state.sync_transaction(connector.id, state, verified=True) as (session, _):
+            for uid, account, address, fields in rows:
+                folder = fields.pop("folder", "INBOX")
+                await mail_message.upsert_message(session=session, account_id=account.id, folder=folder,
+                                                  provider_uid=uid, sender_address=f"{address}@example.test" if address else "",
+                                                  **fields)
+
+        count = mail_message.count_newsletter_senders
+        assert await count() == 4  # regular/news, connector/news, connector/unverified, connector/promo
+        assert await count(account_ids=[regular.id], chat_only=True) == 1
+        assert await count(account_ids=[connector.id], chat_only=True) == 3  # news, shop, promo
+        assert await count(account_ids=[], chat_only=True) == 0
+
+    asyncio.run(run())
+
+
 def test_newsletter_senders_takes_headers_from_newest_mail(pg_db):
     async def run():
         from db.accessors import mail_message as m

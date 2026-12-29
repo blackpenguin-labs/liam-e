@@ -322,7 +322,7 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
             # chat listing: a card is never offered for a one-click route confirmation refuses.
             method, link, error_code, message_id = await _resolve_route(accounts.get(row.account_id), row, chat_only=chat_only)
         else:
-            # The polling summary only counts senders; the header-derived route is listed as is.
+            # List the header-derived route when verification was not requested.
             method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
             error_code = message_id = None
         sender = _sender(row, accounts.get(row.account_id), method, link, error_code, message_id)

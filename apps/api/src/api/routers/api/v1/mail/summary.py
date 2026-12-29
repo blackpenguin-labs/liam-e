@@ -7,7 +7,7 @@ from db.accessors import chat_settings, mail_account, mail_job, mail_message, ma
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from api.mail import action_capabilities, newsletters, state
+from api.mail import action_capabilities, state
 from api.mail.action_capabilities import MailActionCapabilities
 
 router = APIRouter()
@@ -58,5 +58,5 @@ async def mail_summary(chat_scope: bool = False) -> MailSummaryOut:
     unread = await mail_message.count_unread(folder="INBOX", account_ids=ids, chat_only=chat_scope)
     summaries = [await account_summary(a, colors, unread, await mail_sync_state.get_state(a.id)) for a in accounts]
     dates = [a.last_sync_at for a in summaries if a.last_sync_at is not None]
-    senders = await newsletters.find_newsletters(account_ids=ids, chat_only=chat_scope)
-    return MailSummaryOut(mail_scope_version=version, unread_total=sum(a.unread for a in summaries), accounts=summaries, last_sync_at=max(dates, default=None), newsletter_senders=len(senders))
+    sender_count = await mail_message.count_newsletter_senders(account_ids=ids, chat_only=chat_scope)
+    return MailSummaryOut(mail_scope_version=version, unread_total=sum(a.unread for a in summaries), accounts=summaries, last_sync_at=max(dates, default=None), newsletter_senders=sender_count)

@@ -309,8 +309,13 @@ def test_find_newsletters_ignores_category_updates_on_connector_accounts(monkeyp
 
 
 def test_summary_counts_newsletter_senders(client, fake_store, monkeypatch):
-    monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[sender('none', None)]))
-    assert client.get('/api/v1/mail/summary').json()['newsletter_senders'] == 1
+    count = AsyncMock(return_value=3)
+    listing = AsyncMock(side_effect=AssertionError('The summary must only query the count'))
+    monkeypatch.setattr(mail_message, 'count_newsletter_senders', count)
+    monkeypatch.setattr(mail_message, 'newsletter_senders', listing)
+    assert client.get('/api/v1/mail/summary').json()['newsletter_senders'] == 3
+    count.assert_awaited_once_with(account_ids=None, chat_only=False)
+    listing.assert_not_awaited()
 
 
 # --- RFC 8058: one-click requires a valid DKIM signature over both unsubscribe headers ---

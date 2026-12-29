@@ -185,6 +185,8 @@ class MailMessage(SQLModel, table=True):
               postgresql_where=text("cardinality(connector_alias_ids) > 0")),
         Index("ix_mail_message_important_candidate", "account_id",
               postgresql_where=text("important_candidate_at IS NOT NULL")),
+        Index("ix_mail_message_inbox_unsubscribe_sender", "account_id", "sender_address",
+              postgresql_where=text("folder = 'INBOX' AND sender_address <> '' AND list_unsubscribe <> ''")),
     )
 
     id: str = Field(default_factory=new_id, primary_key=True)
