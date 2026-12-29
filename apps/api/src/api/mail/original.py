@@ -39,7 +39,7 @@ def parse_headers(raw: bytes) -> list[dict[str, str]]:
 def _imap_fetch(account, message, host, port, password, max_bytes, expected=None):
     connection = transport.open_imap(host, port)
     try:
-        _ok(connection.login(account.email_address, password))
+        service.login_for_original(connection, account.email_address, password)
         listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
         folder = _folder(message.folder, listing)
         _ok(connection.select(_quoted(folder), readonly=True))

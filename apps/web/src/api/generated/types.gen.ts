@@ -4815,7 +4815,7 @@ export type ReplyResult = {
     /**
      * Status
      */
-    status: 'sent' | 'unconfirmed' | 'failed' | 'quote_unavailable' | 'attachment_unsupported' | 'credentials_invalid' | 'host_not_allowed';
+    status: 'sent' | 'unconfirmed' | 'failed' | 'quote_unavailable' | 'attachment_unsupported' | 'credentials_invalid' | 'provider_timeout' | 'provider_rate_limited' | 'quote_read_failed' | 'host_not_allowed';
 };
 
 /**
@@ -10738,6 +10738,47 @@ export type MailMessageOriginalResponses = {
 };
 
 export type MailMessageOriginalResponse = MailMessageOriginalResponses[keyof MailMessageOriginalResponses];
+
+export type MailMessageQuoteImagesData = {
+    body?: never;
+    path: {
+        /**
+         * Message Id
+         */
+        message_id: string;
+    };
+    query: {
+        /**
+         * Revision
+         */
+        revision: string;
+        /**
+         * Proposal Id
+         */
+        proposal_id?: string | null;
+    };
+    url: '/api/v1/mail/messages/{message_id}/quote-images';
+};
+
+export type MailMessageQuoteImagesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailMessageQuoteImagesError = MailMessageQuoteImagesErrors[keyof MailMessageQuoteImagesErrors];
+
+export type MailMessageQuoteImagesResponses = {
+    /**
+     * Response Mail Message Quote Images
+     *
+     * Successful Response
+     */
+    200: 'omitted' | 'checked' | 'unknown' | 'outlook' | 'credentials_invalid' | 'provider_timeout' | 'provider_rate_limited' | 'quote_read_failed' | 'host_not_allowed';
+};
+
+export type MailMessageQuoteImagesResponse = MailMessageQuoteImagesResponses[keyof MailMessageQuoteImagesResponses];
 
 export type MailMessageReplyData = {
     /**

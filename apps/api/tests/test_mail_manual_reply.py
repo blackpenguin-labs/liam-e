@@ -211,6 +211,29 @@ def test_changed_html_requires_a_fresh_preview_and_failed_reads_replay_without_s
     monkeypatch.setattr(original, "fetch_raw", read)
     fields = form(client)
     for _ in range(2):
-        assert submit(client, fields).json() == {"status": "quote_unavailable"}
+        assert submit(client, fields).json() == {"status": "provider_timeout"}
     read.assert_awaited_once()
+    smtp.send_message.assert_not_called()
+
+
+def test_inline_check_is_browser_only_bound_to_preview_and_has_no_send_effect(client, fake_store, smtp, monkeypatch):
+    message = fake_store.messages["original"]
+    message.html_status = "available"
+    message.body_html = '<p>Table</p><img src="cid:gone">'
+    get = PATH + "/quote-images"
+    revision = form(client)["revision"]
+    read = AsyncMock(side_effect=[(b"Subject: original\r\n\r\nbody", False), TimeoutError()])
+    monkeypatch.setattr(original, "fetch_raw", read)
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    params = {"revision": revision}
+    assert client.get(get, headers={"x-api-key": str(uuid4())}, params=params).status_code == 403
+    read.assert_not_awaited()
+    result = client.get(get, params=params)
+    assert result.json() == "omitted" and result.headers["cache-control"] == "no-store"
+    assert client.get(get, params=params).json() == "provider_timeout"
+    message.body_html = '<img src="cid:different">'
+    assert client.get(get, params=params).json() == "unknown"
+    message.body_html = "<b>Text</b>"
+    assert client.get(get, params={"revision": form(client)["revision"]}).json() == "checked"
+    assert read.await_count == 2 and not fake_store.actions
     smtp.send_message.assert_not_called()

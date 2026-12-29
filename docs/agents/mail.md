@@ -349,13 +349,25 @@ plain originals and cards stored before the format field use the displayed plain
 For formatted or still unknown originals, the revision binds the stored HTML and delivery
 identity without putting HTML in chat. The owner's text stays separate until assembly.
 
+The open editor or pending card checks inline images through the browser-only
+`mail_message_quote_images` GET. It checks the revision and, for cards, the live context
+and bound original. Only the result reaches the browser. The preview distinguishes an
+omitted image from an inconclusive check. It cannot inspect a future Outlook draft.
+
 Gmail and SMTP sends and Gmail and IMAP drafts share the MIME builder. It keeps the text
 alternative and uses `quotes.py` to sanitize HTML and resolve referenced inline images.
 Missing HTML or a CID requires a bounded, read-only original through `original.fetch_raw`.
 Graph uses the sanitized provider draft below the owner's text and reconciles its inline
-images alongside the selected files. An unavailable formatted quote or missing required
-image stops dispatch with `quote_unavailable`. If a failed Graph save cannot remove the
-unfinished draft, the existing `draft_save_unconfirmed` outcome takes precedence.
+images alongside the selected files. Both paths consider up to 100 distinct inline image
+references independently of the upload count, with the per-file and total byte limits.
+Missing, invalid, oversized and deselected images lose their source in the quote. An
+ordinary attachment can travel only as a selected file.
+
+An unavailable formatted body stops dispatch with `quote_unavailable`. A provider read
+failure before dispatch keeps the cause and reopens the card with its uploads under the
+same single-slot rule as a refused draft save. A retry needs another click and a new claim.
+If a failed Graph save cannot remove the unfinished draft, the existing
+`draft_save_unconfirmed` outcome takes precedence.
 
 ## Drafts at the provider
 

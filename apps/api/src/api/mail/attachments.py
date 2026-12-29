@@ -468,7 +468,7 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
         raise AttachmentUnavailableError()
     connection = transport.open_imap(host, port)
     try:
-        _ok(connection.login(account.email_address, password))
+        service.login_for_original(connection, account.email_address, password)
         listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
         _ok(connection.select(_quoted(_folder(message.folder, listing)), readonly=True))
         try:

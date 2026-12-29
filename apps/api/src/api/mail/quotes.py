@@ -3,27 +3,68 @@
 import asyncio
 import base64
 import hashlib
+import imaplib
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from html import escape
-from typing import Any, Literal
+from typing import AbstractSet, Any, Literal
 from urllib.parse import unquote
 
+import httpx
 import nh3
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import attachments, connectors, original
+from api.mail import attachments, connectors, netguard, original, service, transport
+from api.mail.sync_types import attachment_key
 
 QuoteFormat = Literal["plain", "html", "source"]
 
 
 class QuoteUnavailable(Exception):
     """The original cannot be included as advertised. Nothing has been dispatched."""
+
+
+ReadFailure = Literal["credentials_invalid", "provider_timeout", "provider_rate_limited", "quote_read_failed", "host_not_allowed"]
+
+
+class QuoteReadError(Exception):
+    """A provider read failed before dispatch. Only the public cause leaves the read."""
+
+    def __init__(self, code: ReadFailure):
+        self.code = code
+        super().__init__(code)
+
+
+@contextmanager
+def provider_read() -> Iterator[None]:
+    """Scope retryable errors to reads. A lost write response must never reopen a card."""
+    try:
+        yield
+    except service.CredentialError:
+        raise QuoteReadError("credentials_invalid") from None
+    except (TimeoutError, httpx.TimeoutException):
+        raise QuoteReadError("provider_timeout") from None
+    except httpx.HTTPStatusError as error:
+        from api.mail.drafts import authentication_failed
+
+        if authentication_failed(error):
+            raise QuoteReadError("credentials_invalid") from None
+        if error.response.status_code == 429:
+            raise QuoteReadError("provider_rate_limited") from None
+        if error.response.status_code in {408, 504}:
+            raise QuoteReadError("provider_timeout") from None
+        raise QuoteReadError("quote_read_failed") from None
+    except (httpx.RequestError, OSError, imaplib.IMAP4.error, netguard.ResolutionFailedError):
+        raise QuoteReadError("quote_read_failed") from None
+    except (transport.MailHostNotAllowedError, netguard.BlockedAddressError):
+        raise QuoteReadError("host_not_allowed") from None
 
 
 def preview_format(account: MailAccount, message: MailMessage) -> QuoteFormat:
@@ -46,6 +87,7 @@ class Quote:
     text: str
     format: QuoteFormat
     excluded_names: frozenset[str] = frozenset()
+    excluded_ids: frozenset[str] = frozenset()
 
     def plain(self, owner: str) -> str:
         return owner + "\n\n" + self.text if self.text else owner
@@ -66,17 +108,32 @@ _STYLES = set("""
 _LITERAL = re.compile(r"""[a-zA-Z0-9 #.,%'"_-]+|rgba?\([0-9.,% ]+\)""")
 _CID = re.compile(r"[a-zA-Z0-9._+@=-]{1,250}")
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+# Independent of the number of files the owner can upload to a card.
+MAX_INLINE_IMAGES = 100
 _MAX_HTML = 2_000_000
 
 
-def sanitize(html: str) -> tuple[str, set[str]]:
-    if len(html) > _MAX_HTML:
+@dataclass(frozen=True)
+class Sanitized:
+    html: str
+    cids: set[str]
+    omitted: bool
+
+    def resolved_html(self, resolved: AbstractSet[str]) -> str:
+        """Drop unresolved sources through the HTML parser, preserving alt text and layout."""
+        if self.cids == resolved:
+            return self.html
+        return sanitize(self.html, resolved=resolved).html
+
+
+def sanitize(html: str, *, resolved: AbstractSet[str] | None = None) -> Sanitized:
+    if resolved is None and len(html) > _MAX_HTML:
         raise QuoteUnavailable()
     cids: set[str] = set()
-    invalid_cid = False
+    omitted = False
 
     def attribute(_tag: str, name: str, value: str) -> str | None:
-        nonlocal invalid_cid
+        nonlocal omitted
         if name == "style":
             safe = []
             for declaration in value.split(";"):
@@ -91,8 +148,9 @@ def sanitize(html: str) -> tuple[str, set[str]]:
             value = value.strip()
             if value.lower().startswith("cid:"):
                 cid = unquote(value[4:])
-                if not _CID.fullmatch(cid):
-                    invalid_cid = True
+                if (not _CID.fullmatch(cid) or (resolved is not None and cid not in resolved)
+                        or (cid not in cids and len(cids) >= MAX_INLINE_IMAGES)):
+                    omitted = True
                     return None
                 cids.add(cid)
                 return "cid:" + cid
@@ -115,9 +173,9 @@ def sanitize(html: str) -> tuple[str, set[str]]:
         clean_content_tags={"script", "style", "template", "title", "iframe", "object", "svg", "math", "form"},
         attribute_filter=attribute, url_schemes={"http", "https", "mailto", "tel", "cid"}, url_relative="deny",
     )
-    if invalid_cid or not clean.strip() or len(cids) > attachments.limits()[1]:
+    if not clean.strip():
         raise QuoteUnavailable()
-    return clean, cids
+    return Sanitized(clean, cids, omitted)
 
 
 def graph_images(items: list[dict[str, Any]], cids: set[str], quote: Quote) -> dict[str, str]:
@@ -130,28 +188,26 @@ def graph_images(items: list[dict[str, Any]], cids: set[str], quote: Quote) -> d
         if item.get("isInline") is not True or cid not in cids:
             continue
         kind = str(item.get("contentType", "")).lower()
-        if (kind not in IMAGE_TYPES or cid in found
-                or attachments.sanitize_name(item.get("name")) in quote.excluded_names):
-            raise QuoteUnavailable()
-        size = item.get("size", 0)
+        name = item.get("name")
+        if (kind not in IMAGE_TYPES or cid in found or (name is not None and not isinstance(name, str))
+                or attachments.sanitize_name(name) in quote.excluded_names
+                or attachment_key(item.get("id")) in quote.excluded_ids):
+            continue
+        size = item.get("size")
         if "contentBytes" in item:
             if not isinstance(item["contentBytes"], str) or len(item["contentBytes"]) > 4 * ((per_file + 2) // 3):
-                raise QuoteUnavailable()
+                continue
             try:
                 data = base64.b64decode(item["contentBytes"], validate=True)
             except (ValueError, TypeError):
-                raise QuoteUnavailable() from None
+                continue
             if attachments.viewable_type(data) != kind:
-                raise QuoteUnavailable()
+                continue
             size = len(data)
-        if not isinstance(size, int) or not 0 <= size <= per_file:
-            raise QuoteUnavailable()
+        if type(size) is not int or not 0 < size <= min(per_file, maximum - total):
+            continue
         total += size
-        if total > maximum:
-            raise QuoteUnavailable()
         found[cid] = str(item["id"])
-    if found.keys() != cids:
-        raise QuoteUnavailable()
     return found
 
 
@@ -166,10 +222,14 @@ def _parts(message: EmailMessage):
         yield message
 
 
-MimeQuote = tuple[str, dict[str, attachments.ResolvedAttachment]]
+@dataclass(frozen=True)
+class MimeQuote:
+    html: str
+    images: dict[str, attachments.ResolvedAttachment]
+    omitted: bool
 
 
-def _from_source(raw: bytes, message: MailMessage, quote: Quote, stored: tuple[str, set[str]] | None) -> MimeQuote | None:
+def _from_source(raw: bytes, message: MailMessage, quote: Quote, stored: Sanitized | None) -> MimeQuote | None:
     parsed = BytesParser(policy=policy.default).parsebytes(raw)
     if parsed.defects or not raw.strip():
         raise QuoteUnavailable()
@@ -186,26 +246,24 @@ def _from_source(raw: bytes, message: MailMessage, quote: Quote, stored: tuple[s
         if part.defects:
             raise QuoteUnavailable()
         stored = sanitize(html)
-    clean, cids = stored
+    cids = stored.cids
     images = {}
     total = 0
     per_file, _, maximum = attachments.limits()
     for part in _parts(parsed):
         cid = str(part.get("Content-ID", "")).strip("<>")
-        if cid not in cids:
+        if cid not in cids or cid in images or part.get_content_type() not in IMAGE_TYPES:
+            continue
+        name = attachments.sanitize_name(part.get_filename())
+        if name in quote.excluded_names:
             continue
         data = part.get_payload(decode=True)
-        name = attachments.sanitize_name(part.get_filename())
-        if (cid in images or name in quote.excluded_names or not data or part.defects or len(data) > per_file
-                or part.get_content_type() not in IMAGE_TYPES or attachments.viewable_type(data) != part.get_content_type()):
-            raise QuoteUnavailable()
+        if (not data or part.defects or len(data) > min(per_file, maximum - total)
+                or attachments.viewable_type(data) != part.get_content_type()):
+            continue
         total += len(data)
-        if total > maximum:
-            raise QuoteUnavailable()
         images[cid] = attachments.ResolvedAttachment(name, part.get_content_type(), data)
-    if images.keys() != cids:
-        raise QuoteUnavailable()
-    return clean, images
+    return MimeQuote(stored.resolved_html(images.keys()), images, stored.omitted or cids != images.keys())
 
 
 async def mime_quote(account: MailAccount, message: MailMessage, quote: Quote) -> MimeQuote | None:
@@ -213,17 +271,25 @@ async def mime_quote(account: MailAccount, message: MailMessage, quote: Quote) -
     try:
         if message.html_status == "available" and message.body_html:
             stored = sanitize(message.body_html)
-            if not stored[1]:
-                return stored[0], {}
+            if not stored.cids:
+                return MimeQuote(stored.html, {}, stored.omitted)
         else:
             stored = None
-        raw, truncated = await original.fetch_raw(account, message, exact=True, max_bytes=attachments.MAX_FETCH_BYTES)
+        try:
+            with provider_read():
+                raw, truncated = await original.fetch_raw(account, message, exact=True, max_bytes=attachments.MAX_FETCH_BYTES)
+        except original.ActionUnsupportedError:
+            raise QuoteUnavailable() from None
+        except RuntimeError:
+            # IMAP can refuse a command or return no literal without a transport error.
+            raise QuoteReadError("quote_read_failed") from None
         if truncated:
             raise QuoteUnavailable()
         return await asyncio.to_thread(_from_source, raw, message, quote, stored)
+    except QuoteReadError:
+        raise
     except Exception:
-        # A failed read or decode is a certain pre-dispatch failure. Provider diagnostics
-        # and decoding errors can contain private text.
+        # A malformed or incomplete source can contain private text.
         raise QuoteUnavailable() from None
 
 
@@ -232,11 +298,10 @@ async def add_alternative(mail: EmailMessage, account: MailAccount, message: Mai
     result = await mime_quote(account, message, quote)
     if result is None:
         return []
-    clean, images = result
     attribution = escape(quote.text.partition("\n")[0])
-    mail.add_alternative(f"{owner_html(owner)}<div>{attribution}</div><blockquote>{clean}</blockquote>", subtype="html")
+    mail.add_alternative(f"{owner_html(owner)}<div>{attribution}</div><blockquote>{result.html}</blockquote>", subtype="html")
     html = mail.get_payload()[-1]
-    for cid, image in images.items():
+    for cid, image in result.images.items():
         html.add_related(image.data, maintype="image", subtype=image.content_type.split("/")[1],
                          cid=f"<{cid}>", disposition="inline")
-    return list(images.values())
+    return list(result.images.values())

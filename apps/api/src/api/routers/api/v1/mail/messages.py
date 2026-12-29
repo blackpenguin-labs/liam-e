@@ -7,7 +7,7 @@ import json
 from urllib.parse import quote, urlsplit
 import logging
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from db.accessors import mail_account as account_access
 from db.accessors import mail_insight as insight_access
@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, replies
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, proposals, providers, quotes, replies
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.mail.uploads import read_uploads
@@ -302,6 +302,39 @@ async def get_message_html(message_id: str, response: Response) -> MessageHtmlOu
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     response.headers["Cache-Control"] = "no-store"
     return MessageHtmlOut(html=message.body_html if message.html_status == "available" else None)
+
+
+@router.get("/{message_id}/quote-images", operation_id="mail_message_quote_images", summary="Check inline images for an open quote preview")
+async def quote_images(message_id: str, revision: str, response: Response,
+                       proposal_id: str | None = None) -> Literal["omitted", "checked", "unknown", "outlook", quotes.ReadFailure]:
+    """Read only the original. Outlook's actual reply draft exists only after confirmation."""
+    response.headers["Cache-Control"] = "no-store"
+    message = await message_access.get_message(message_id, include_html=True)
+    if message is None or message.unverified_connector:
+        return "unknown"
+    account = await account_access.get_account(message.account_id)
+    if account is None or not account.is_active or not original.available(account, message):
+        return "unknown"
+    try:
+        if proposal_id is not None:
+            if revision != quotes.revision(message):
+                return "unknown"
+            quoted = await proposals.preview_quote(proposal_id, account, message)
+            if quoted is None:
+                return "unknown"
+        else:
+            draft = replies.preview(message, account)
+            if draft is None or draft.revision != revision or draft.quote_format == "plain":
+                return "unknown"
+            quoted = quotes.Quote(draft.quote, draft.quote_format)
+        result = await quotes.mime_quote(account, message, quoted)
+    except quotes.QuoteReadError as error:
+        return error.code
+    except quotes.QuoteUnavailable:
+        return "unknown"
+    if result and result.omitted:
+        return "omitted"
+    return "outlook" if account.provider == providers.MICROSOFT else "checked"
 
 
 @router.get("/{message_id}/attachments/{index}", operation_id="mail_message_attachment_get", summary="Download one attachment of a message",

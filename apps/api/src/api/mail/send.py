@@ -9,7 +9,7 @@ import asyncio
 import base64
 import json
 import smtplib
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import timezone
 from email.message import EmailMessage
 from email.utils import formatdate
@@ -292,42 +292,59 @@ async def _graph_create_draft(client: httpx.AsyncClient, headers: dict[str, str]
 
 
 async def _graph_body(client: httpx.AsyncClient, headers: dict[str, str], draft_id: str, draft_body: Any,
-                      owner: str, quoted: quotes.Quote) -> tuple[dict[str, str], set[str]]:
+                      quoted: quotes.Quote) -> quotes.Sanitized | None:
     if quoted.format != "plain":
         try:
             if not draft_body or not draft_body.get("content"):
-                response = await client.get(f"/me/messages/{draft_id}", params={"$select": "body"}, headers=headers)
-                response.raise_for_status()
+                with quotes.provider_read():
+                    response = await client.get(f"/me/messages/{draft_id}", params={"$select": "body"}, headers=headers)
+                    response.raise_for_status()
                 draft_body = response.json()["body"]
             if not isinstance(draft_body["content"], str) or not draft_body["content"].strip():
                 raise quotes.QuoteUnavailable()
             kind = draft_body["contentType"].lower()
             if kind == "html":
-                html, cids = quotes.sanitize(draft_body["content"])
-                return {"contentType": "HTML", "content": quotes.owner_html(owner) + html}, cids
+                return quotes.sanitize(draft_body["content"])
             if kind != "text" or quoted.format == "html":
                 raise quotes.QuoteUnavailable()
+        except quotes.QuoteReadError:
+            raise
         except Exception:
             raise quotes.QuoteUnavailable() from None
-    return {"contentType": "Text", "content": quoted.plain(owner)}, set()
+    return None
 
 
 async def _graph_fill_draft(client: httpx.AsyncClient, headers: dict[str, str], draft_id: str, draft_body: Any,
                             payload: dict[str, Any], attachments: Sequence[ResolvedAttachment], quoted: quotes.Quote) -> None:
     """Write the confirmed content and exactly the confirmed attachments onto a provider draft."""
-    payload["body"], cids = await _graph_body(client, headers, draft_id, draft_body, payload["body"]["content"], quoted)
-    response = await client.patch(f"/me/messages/{draft_id}", json=payload, headers=headers)
-    response.raise_for_status()
+    owner = payload["body"]["content"]
+    rich = await _graph_body(client, headers, draft_id, draft_body, quoted)
+
     # A forward draft already carries the original's files, even when every one of them was
     # deselected: reconcile every page of the draft's attachments against the confirmed set,
     # matched by the provider's stable attachment ID (names can repeat), so exactly the
     # selected files remain on the draft.
-    existing = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
-    # A file the listing names without an ID can be neither matched nor removed: fail rather
-    # than leave a possibly deselected file on the draft.
-    if not all(item.get("id") for item in existing):
-        raise attachments_module.AttachmentUnavailableError()
-    inline = quotes.graph_images(existing, cids, quoted)
+    async def list_files() -> list[dict[str, Any]]:
+        with quotes.provider_read():
+            items = await attachments_module.graph_list_attachments(client, f"/me/messages/{draft_id}/attachments", headers)
+        # A file without an ID can be neither matched nor removed.
+        if not all(item.get("id") for item in items):
+            raise attachments_module.AttachmentUnavailableError()
+        return items
+
+    existing = None
+    inline = {}
+    if rich is not None:
+        # The PATCH must already omit any CID the provider draft cannot keep.
+        existing = await list_files()
+        inline = quotes.graph_images(existing, rich.cids, quoted)
+        payload["body"] = {"contentType": "HTML", "content": quotes.owner_html(owner) + rich.resolved_html(inline.keys())}
+    else:
+        payload["body"]["content"] = quoted.plain(owner)
+    response = await client.patch(f"/me/messages/{draft_id}", json=payload, headers=headers)
+    response.raise_for_status()
+    if existing is None:
+        existing = await list_files()
     wanted_ids = {attachment.attachment_id for attachment in attachments if attachment.attachment_id}
     wanted_ids.update(inline.values())
     kept: set[str] = set()
@@ -362,7 +379,7 @@ async def _send_graph(token: str, *, quoted: quotes.Quote, to: list[str], cc: Se
                 if draft_id:
                     with suppress(Exception):
                         await client.delete(f"/me/messages/{draft_id}", headers=headers)
-                if isinstance(error, (quotes.QuoteUnavailable, attachments_module.AttachmentUnavailableError)):
+                if isinstance(error, (quotes.QuoteReadError, quotes.QuoteUnavailable, attachments_module.AttachmentUnavailableError)):
                     raise
                 raise GraphDraftFailed() from None
             await _post_send(client, f"/me/messages/{draft_id}/send", headers=headers, accepted=accepted)
@@ -410,7 +427,8 @@ async def send_message(
             payload["attachments"] = [attachments_module.connector_attachment(attachment) for attachment in attachments]
         await connectors.call_write_tool(account, "send_email", payload)
         return {"status": "sent", "via": f"connector:{account.provider}"}
-    credentials = credentials if credentials is not None else await service.load_credentials(account)
+    with quotes.provider_read() if quoted.format != "plain" else nullcontext():
+        credentials = credentials if credentials is not None else await service.load_credentials(account)
     if account.provider in {providers.IMAP, providers.GOOGLE}:
         message = await _message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to,
                                  forward_of=forward_of, attachments=attachments, quoted=quoted)
@@ -422,7 +440,8 @@ async def send_message(
         token = await service.valid_access_token(account, credentials)
         return await _keeping_acceptance(lambda accepted: _send_gmail(token, message, reply_to, accepted))
     if account.provider == providers.MICROSOFT:
-        token = await service.valid_access_token(account, credentials)
+        with quotes.provider_read() if quoted.format != "plain" else nullcontext():
+            token = await service.valid_access_token(account, credentials)
         return await _keeping_acceptance(lambda accepted: _send_graph(
             token, quoted=quoted, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all,
             attachments=attachments, accepted=accepted))

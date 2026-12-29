@@ -56,6 +56,33 @@ def http(monkeypatch, handler):
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value=str(uuid4())))
 
 
+def mail_servers(monkeypatch):
+    smtp, imap = Mock(), Mock()
+    imap.login.return_value = imap.append.return_value = ("OK", [])
+    imap.list.return_value = ("OK", [b'(\\Drafts) "/" "Drafts"'])
+    monkeypatch.setattr(transport, "open_smtp", lambda *a, **kw: smtp)
+    monkeypatch.setattr(transport, "open_imap", lambda *a: imap)
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value=str(uuid4())))
+    return smtp, imap
+
+
+def delivered_mime(provider, save, requests, smtp, imap):
+    if provider == "google":
+        request, = requests
+        assert request.url.path == ("/drafts" if save else "/messages/send")
+        payload = json.loads(request.content)
+        encoded = (payload["message"] if save else payload)["raw"]
+        raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    elif save:
+        smtp.send_message.assert_not_called()
+        raw = imap.append.call_args.args[-1]
+    else:
+        imap.append.assert_not_called()
+        raw = smtp.send_message.call_args.args[0].as_bytes()
+    return BytesParser(policy=policy.default).parsebytes(raw)
+
+
 def check_html(html):
     assert html.startswith("<div>Me &lt;b&gt; &amp; you<br>Second line</div>")
     assert '<table cellpadding="4">' in html and 'style="color: red"' in html
@@ -78,31 +105,13 @@ async def test_mime_send_and_saved_draft(monkeypatch, provider, save, mode):
         return httpx.Response(200, json={"id": "result"})
 
     http(monkeypatch, handler)
-    smtp, imap = Mock(), Mock()
-    imap.login.return_value = imap.append.return_value = ("OK", [])
-    imap.list.return_value = ("OK", [b'(\\Drafts) "/" "Drafts"'])
-    monkeypatch.setattr(transport, "open_smtp", lambda *a, **kw: smtp)
-    monkeypatch.setattr(transport, "open_imap", lambda *a: imap)
-    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
-    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value=str(uuid4())))
+    smtp, imap = mail_servers(monkeypatch)
     files = [attachments.ResolvedAttachment("note.txt", "text/plain", b"upload")]
     if mode == "forward":
         files.append(attachments.ResolvedAttachment("logo.png", "image/png", PNG, original=True))
     await (drafts.save_draft if save else send.send_message)(account, **args(mode, mail), attachments=files)
     read.assert_awaited_once_with(account, mail, exact=True, max_bytes=attachments.MAX_FETCH_BYTES)
-    if provider == "google":
-        request, = requests
-        assert request.url.path == ("/drafts" if save else "/messages/send")
-        payload = json.loads(request.content)
-        encoded = (payload["message"] if save else payload)["raw"]
-        raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-    elif save:
-        smtp.send_message.assert_not_called()
-        raw = imap.append.call_args.args[-1]
-    else:
-        imap.append.assert_not_called()
-        raw = smtp.send_message.call_args.args[0].as_bytes()
-    mime = BytesParser(policy=policy.default).parsebytes(raw)
+    mime = delivered_mime(provider, save, requests, smtp, imap)
     assert [part.get_content_type() for part in mime.walk()] == [
         "multipart/mixed", "multipart/alternative", "text/plain", "multipart/related", "text/html", "image/png", "text/plain"]
     _, _, plain, _, rich, image, upload = mime.walk()
@@ -152,7 +161,7 @@ async def test_graph_keeps_sanitized_provider_body_and_only_referenced_inline_im
 
 
 @pytest.mark.parametrize("save", [True, False])
-@pytest.mark.parametrize("failure", ["missing", "text", "cid", "spoofed"])
+@pytest.mark.parametrize("failure", ["missing", "text"])
 async def test_graph_never_dispatches_a_broken_quote(monkeypatch, failure, save):
     requests = []
 
@@ -162,9 +171,7 @@ async def test_graph_never_dispatches_a_broken_quote(monkeypatch, failure, save)
             body = {"contentType": "text" if failure == "text" else "html", "content": HTML}
             return httpx.Response(201, json={"id": "draft", "body": None if failure == "missing" else body})
         if request.method == "GET":
-            fake = {"id": "file", "contentId": "picture", "isInline": True, "contentType": "image/png",
-                    "contentBytes": base64.b64encode(b"<svg></svg>").decode()}
-            return httpx.Response(200, json={"value": [fake] if failure == "spoofed" else []})
+            return httpx.Response(200, json={})
         return httpx.Response(204)
 
     http(monkeypatch, handler)
@@ -174,22 +181,19 @@ async def test_graph_never_dispatches_a_broken_quote(monkeypatch, failure, save)
     assert requests[-1].method == "DELETE" and requests[-1].url.path == "/me/messages/draft"
 
 
-@pytest.mark.parametrize("case", ["missing", "truncated", "non_image", "deselected", "other_account", "changed", "html_changed"])
+@pytest.mark.parametrize("case", ["truncated", "other_account", "changed", "html_changed"])
 async def test_send_and_save_card_fail_before_dispatch(monkeypatch, case, caplog):
     account = MailAccount(id="a", provider="google")
     mail = message()
     card = proposals.SendDraft(account_id="a", mode="forward", body=OWNER, quote=send.quote_original(mail),
                                quote_format="html", quote_revision=quotes.revision(mail), to=["reader@example.org"], cc=[], subject="Test", reply_to_message_id="m")
-    if case == "deselected":
-        card.attachments = [proposals.DraftAttachment(id="file", name="logo.png", source="original", selected=False)]
     if case == "other_account":
         mail.account_id = "other"
     if case == "html_changed":
         mail.body_html = "<p>Other</p>"
     if case == "changed":
         mail.body_text = "Changed"
-    picture = None if case == "missing" else b"<script>bad()</script>" if case == "non_image" else PNG
-    read = AsyncMock(return_value=(source(picture), case == "truncated"))
+    read = AsyncMock(return_value=(source(), case == "truncated"))
     monkeypatch.setattr(original, "fetch_raw", read)
     monkeypatch.setattr(proposals.account_access, "get_account", AsyncMock(return_value=account))
     monkeypatch.setattr(proposals.mail_access, "get_message", AsyncMock(return_value=mail))
@@ -254,9 +258,142 @@ async def test_inline_limits_apply_to_mime_and_graph(monkeypatch, limits):
     mail = message()
     account = MailAccount(id="a", provider="google")
     quoted = send.quotation(account, mail)
-    with pytest.raises(quotes.QuoteUnavailable):
-        await quotes.mime_quote(account, mail, quoted)
-    with pytest.raises(quotes.QuoteUnavailable):
-        _, cids = quotes.sanitize(HTML)
-        quotes.graph_images([{"id": "file", "contentId": "picture", "isInline": True,
-                              "contentType": "image/png", "size": len(PNG)}], cids, quoted)
+    result = await quotes.mime_quote(account, mail, quoted)
+    clean = quotes.sanitize(HTML)
+    images = quotes.graph_images([{"id": "file", "contentId": "picture", "isInline": True,
+                                   "contentType": "image/png", "size": len(PNG)}], clean.cids, quoted)
+    # Only the byte limits apply to these images. An upload count of zero is immaterial.
+    expected = limits[1] == 0
+    assert bool(images) == bool(result.images) == expected
+    assert result.omitted != expected
+    assert ("cid:picture" in result.html) == expected
+    assert result.html == clean.resolved_html(images.keys())
+
+
+async def test_inline_count_caps_distinct_references_but_keeps_repeated_images(monkeypatch):
+    monkeypatch.setattr(quotes, "MAX_INLINE_IMAGES", 1)
+    clean = quotes.sanitize('<img src="cid:a"><img src="cid:b" alt="B"><img src="cid:a">')
+    assert clean.omitted and clean.cids == {"a"}
+    assert clean.html.count("cid:a") == 2 and "cid:b" not in clean.html and 'alt="B"' in clean.html
+
+
+@pytest.mark.parametrize("save", [False, True])
+@pytest.mark.parametrize("provider", ["google", "imap", "microsoft"])
+async def test_partial_inline_images_keep_formatting_and_file_selection(monkeypatch, provider, save):
+    valid = [f"image{i}" for i in range(12)]
+    omitted = ["missing", "attached", "unsupported", "spoofed", "deselected", "wrong", "invalid value"]
+    html = HTML.replace('<img src="cid:picture"', ''.join(f'<img src="cid:{cid}">' for cid in valid + omitted) + '<img alt="end"')
+    mail = message()
+    mail.body_html = html
+    raw = EmailMessage()
+    raw.set_content(html, subtype="html")
+    items = []
+    for cid in valid + omitted[1:-1]:
+        subtype = {"unsupported": "svg+xml", "wrong": "jpg"}.get(cid, "png")
+        data = b"<svg></svg>" if cid in {"unsupported", "spoofed"} else PNG
+        inline = cid != "attached"
+        raw.add_related(data, maintype="image", subtype=subtype, cid=f"<{cid}>", filename=cid,
+                        disposition="inline" if inline else "attachment")
+        items.append({"id": cid, "name": cid, "contentId": cid, "isInline": inline, "contentType": f"image/{subtype}",
+                      "contentBytes": base64.b64encode(data).decode()})
+    monkeypatch.setattr(original, "fetch_raw", AsyncMock(return_value=(raw.as_bytes(), False)))
+    account = MailAccount(id="a", provider=provider, email_address="owner@example.org")
+    card = proposals.SendDraft(account_id="a", mode="forward", body=OWNER, quote=send.quote_original(mail),
+                               quote_format="html", quote_revision=quotes.revision(mail), to=["reader@example.org"],
+                               cc=[], subject="Test", reply_to_message_id="m", attachments=[
+                                   proposals.DraftAttachment(id="file", name="deselected", source="original", selected=False)])
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path.endswith("/createForward"):
+            return httpx.Response(201, json={"id": "draft", "body": {"contentType": "html", "content": html}})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": items})
+        return httpx.Response(200, json={"id": "result"})
+
+    http(monkeypatch, handler)
+    smtp, imap = mail_servers(monkeypatch)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value=args("forward", mail)["credentials"]))
+    monkeypatch.setattr(proposals.account_access, "get_account", AsyncMock(return_value=account))
+    monkeypatch.setattr(proposals.mail_access, "get_message", AsyncMock(return_value=mail))
+    if save:
+        await proposals._store_draft(card)
+    else:
+        result = proposals.ProposalResult()
+        await proposals._send(card, result)
+        assert result.done == 1 and not result.failed
+    if provider == "microsoft":
+        rich, = [json.loads(r.content)["body"]["content"] for r in requests if r.method == "PATCH"]
+        assert {r.url.path.split("/")[-1] for r in requests if r.method == "DELETE"} == set(omitted[1:-1])
+        assert sum(r.url.path.endswith("/send") for r in requests) == int(not save)
+    else:
+        mime = delivered_mime(provider, save, requests, smtp, imap)
+        rich = mime.get_body(preferencelist=("html",)).get_content()
+        assert [p["Content-ID"] for p in mime.walk() if p["Content-ID"]] == [f"<{cid}>" for cid in valid]
+    assert "<table" in rich and 'href="https://example.org/page"' in rich and "bad()" not in rich
+    assert all(f'src="cid:{cid}"' in rich for cid in valid)
+    assert all(f"cid:{cid}" not in rich for cid in omitted)
+
+
+@pytest.mark.parametrize("stage", ["body", "attachments"])
+@pytest.mark.parametrize("save,cleanup_failed", [(False, False), (True, False), (True, True)])
+async def test_graph_read_failure_before_patch_preserves_cause_unless_save_is_uncertain(monkeypatch, stage, save, cleanup_failed):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path.endswith("/createReply"):
+            body = {"contentType": "html", "content": HTML} if stage == "attachments" else None
+            return httpx.Response(201, json={"id": "draft", "body": body})
+        if request.method == "GET":
+            if stage == "body":
+                raise httpx.ReadTimeout("no response")
+            return httpx.Response(429)
+        return httpx.Response(503 if cleanup_failed else 204)
+
+    http(monkeypatch, handler)
+    with pytest.raises(drafts.DraftUnconfirmedError if cleanup_failed else quotes.QuoteReadError) as failure:
+        await (drafts.save_draft if save else send.send_message)(
+            MailAccount(id="a", provider="microsoft"), **args("reply", message()))
+    if not cleanup_failed:
+        assert failure.value.code == ("provider_timeout" if stage == "body" else "provider_rate_limited")
+    assert [r.method for r in requests] == ["POST", "GET", "DELETE"]
+    assert requests[-1].url.path == "/me/messages/draft"
+
+
+@pytest.mark.parametrize("save", [False, True])
+async def test_graph_refused_sign_in_precedes_draft_and_send(monkeypatch, save):
+    requests = []
+    http(monkeypatch, requests.append)
+    service.valid_access_token.side_effect = httpx.HTTPStatusError(
+        "refused", request=httpx.Request("GET", "https://example.org"), response=httpx.Response(401))
+    with pytest.raises(quotes.QuoteReadError) as error:
+        await (drafts.save_draft if save else send.send_message)(
+            MailAccount(id="a", provider="microsoft"), **args("reply", message()))
+    assert error.value.code == "credentials_invalid" and not requests
+
+
+async def test_imap_login_failure_reading_original_does_not_dispatch(monkeypatch, caplog):
+    import imaplib
+
+    smtp, imap = mail_servers(monkeypatch)
+    imap.login.side_effect = imaplib.IMAP4.error("private diagnostic")
+    account = MailAccount(id="a", provider="imap")
+    mail = message()
+    mail.imap_uidvalidity = "1"
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value=args("reply", mail)["credentials"]))
+    with pytest.raises(quotes.QuoteReadError) as error:
+        await send.send_message(account, **args("reply", mail))
+    assert error.value.code == "credentials_invalid" and "private diagnostic" not in caplog.text
+    imap.logout.assert_called_once()
+    imap.select.assert_not_called()
+    smtp.send_message.assert_not_called()
+
+
+async def test_graph_deselected_id_stays_excluded_even_if_draft_omits_filename():
+    from api.mail.sync_types import attachment_key
+
+    quoted = quotes.Quote("Text", "html", excluded_ids=frozenset({attachment_key("file")}))
+    item = {"id": "file", "contentId": "picture", "isInline": True, "contentType": "image/png", "size": len(PNG)}
+    assert not quotes.graph_images([item], {"picture"}, quoted)

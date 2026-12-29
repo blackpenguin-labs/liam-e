@@ -44,7 +44,7 @@ class ReplyRequest(BaseModel):
 
 
 class ReplyResult(BaseModel):
-    status: Literal["sent", "unconfirmed", "failed", "quote_unavailable", "attachment_unsupported", "credentials_invalid", "host_not_allowed"]
+    status: Literal["sent", "unconfirmed", "failed", "quote_unavailable", "attachment_unsupported", quotes.ReadFailure]
 
 
 def _digest(*values: object) -> str:
@@ -80,6 +80,8 @@ async def _dispatch(account: MailAccount, message: MailMessage, draft: ReplyPrev
             account, to=draft.to, cc=draft.cc if all_recipients else [], subject=draft.subject,
             body=request.body, reply_to=message, reply_all=all_recipients, attachments=files,
         )
+    except quotes.QuoteReadError as error:
+        return ReplyResult(status=error.code)
     except quotes.QuoteUnavailable:
         return ReplyResult(status="quote_unavailable")
     except attachments.AttachmentsUnsupportedError:

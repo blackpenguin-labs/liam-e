@@ -93,7 +93,8 @@ export function ReplyDialog({ editor, onClose, onSent }: { editor: ReplyEditor; 
       const code = errorCode(result.error)
       const http = result.response?.status
       if (status === 'failed') setError(texts.proposalErrors.send_failed)
-      else if (status === 'quote_unavailable') setError(texts.proposalErrors.quote_unavailable)
+      else if (status === 'provider_rate_limited') setError(texts.errors.provider_rate_limited)
+      else if (status === 'provider_timeout' || status === 'quote_read_failed' || status === 'quote_unavailable') setError(texts.proposalErrors[status])
       else if (status === 'attachment_unsupported') setError(texts.proposalErrors.attachment_unsupported)
       else if (status === 'credentials_invalid') setError(texts.proposalErrors.credentials_invalid)
       else if (status === 'host_not_allowed') setError(texts.errors.host_not_allowed)
@@ -134,7 +135,7 @@ export function ReplyDialog({ editor, onClose, onSent }: { editor: ReplyEditor; 
             <IconButton icon="x" label={texts.mail.removeFile(file.name)} disabled={locked} onClick={() => setFiles(files.filter((_, n) => n !== index))} />
           </li>)}
         </ul>}
-        <QuotePreview quote={preview.quote} format={preview.quote_format} />
+        <QuotePreview messageId={id} revision={preview.revision} quote={preview.quote} format={preview.quote_format} />
       </div>
       {unconfirmed && <Notice tone="info">{texts.proposalErrors.send_unconfirmed}</Notice>}
       {error && <Notice tone="danger">{error}</Notice>}

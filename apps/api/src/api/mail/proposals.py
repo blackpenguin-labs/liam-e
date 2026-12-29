@@ -560,9 +560,10 @@ async def _resolve_attachments(draft: SendDraft, account, original) -> list:
             if account.provider != providers.IMAP and attachment.id == f"original-{attachment.index}":
                 if sum(item.source == "original" and item.name == attachment.name for item in draft.attachments) != 1:
                     raise attachments_module.AttachmentUnavailableError()
-            file = await attachments_module.fetch_original(
-                account, original, index=attachment.index if attachment.index is not None else 0,
-                name=attachment.name, draft_id=attachment.id)
+            with quotes.provider_read():
+                file = await attachments_module.fetch_original(
+                    account, original, index=attachment.index if attachment.index is not None else 0,
+                    name=attachment.name, draft_id=attachment.id)
             resolved.append(replace(file, original=True))
     return resolved
 
@@ -573,8 +574,29 @@ def _confirmed_quote(draft: SendDraft, account, original) -> quotes.Quote:
                 or draft.quote_revision != quotes.revision(original)
                 or send.quotation(account, original) != quotes.Quote(draft.quote, draft.quote_format)):
             raise quotes.QuoteUnavailable()
-    excluded = frozenset(file.name for file in draft.attachments if file.source == "original" and not file.selected)
-    return quotes.Quote(draft.quote, draft.quote_format, excluded)
+    excluded = [file for file in draft.attachments if file.source == "original" and not file.selected]
+    return quotes.Quote(draft.quote, draft.quote_format, frozenset(file.name for file in excluded),
+                        frozenset(file.id for file in excluded))
+
+
+async def preview_quote(proposal_id: str, account, original) -> quotes.Quote | None:
+    """Only a live, pending card may initiate a provider read for its own original."""
+    row = await message_access.get_message(proposal_id)
+    if not row or row.proposal_status != "pending" or not row.context_id:
+        return None
+    proposal = proposal_view(row)
+    if not proposal or proposal.kind != "send" or not (draft := proposal.draft):
+        return None
+    if (draft.reply_to_message_id != original.id or draft.account_id != account.id
+            or draft.quote_format == "plain" or not await context_access.is_live(row.context_id)):
+        return None
+    context = await context_access.get_context(row.context_id)
+    if not context or context.revoked or context.conversation_id != row.conversation_id:
+        return None
+    scope = json.loads(context.account_scope_json)
+    if account.id not in scope.get("account_ids", []) or scope.get("selection") not in (None, account.id):
+        return None
+    return _confirmed_quote(draft, account, original)
 
 
 async def _send(draft: SendDraft, result: ProposalResult) -> None:
@@ -616,6 +638,8 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
         result.done = 1
     except (transport.MailHostNotAllowedError, netguard.BlockedAddressError):
         fail("host_not_allowed")
+    except quotes.QuoteReadError:
+        raise
     except service.CredentialError:
         fail("credentials_invalid")
     except attachments_module.AttachmentsUnsupportedError:
@@ -679,6 +703,8 @@ async def _store_draft(draft: SendDraft) -> None:
         raise DraftSaveError("host_not_allowed") from None
     except service.CredentialError:
         raise DraftSaveError("draft_credentials_invalid") from None
+    except quotes.QuoteReadError as error:
+        raise DraftSaveError("draft_credentials_invalid" if error.code == "credentials_invalid" else error.code) from None
     except attachments_module.AttachmentsUnsupportedError:
         raise DraftSaveError("attachment_unsupported") from None
     except attachments_module.AttachmentUnavailableError:
@@ -691,6 +717,19 @@ async def _store_draft(draft: SendDraft) -> None:
         logger.warning("%s", type(error).__name__)
         # A refused token or a rejected refresh fails again until the owner signs in anew.
         raise DraftSaveError("draft_credentials_invalid" if drafts.authentication_failed(error) else "draft_save_failed") from None
+
+
+async def _reopen_send_card(claimed: ChatMessage, stored_json: str) -> ChatMessage:
+    """Keep the original card and uploads on a certain failure, unless a newer card took its slot."""
+    slot_taken = await message_access.open_proposal(claimed.conversation_id) is not None
+    stored = await message_access.set_proposal(
+        claimed.id, proposal_json=stored_json, proposal_status="cancelled" if slot_taken else "pending",
+        expected_statuses=("running",))
+    if stored is None:
+        raise ProposalStateError
+    if slot_taken:
+        await draft_attachment_access.delete_for_proposal(claimed.id)
+    return stored
 
 
 async def save_draft(proposal_id: str, *, body: str | None = None, attachment_ids: Sequence[str] = ()) -> ChatMessage:
@@ -729,31 +768,17 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
     for attachment in proposal.draft.attachments:
         attachment.selected = attachment.id in selection
     failure: DraftSaveError | None = None
-    slot_taken = False
     # Until the provider answers, the outcome counts as unknown (also for an interrupted call).
     proposal.result = ProposalResult(failed=[ItemProblem(id="draft", code="draft_save_unconfirmed")])
     status = "failed"
 
     async def settle() -> ChatMessage | None:
-        nonlocal slot_taken
         if failure is None:
             stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
             # The card left the pending state: its browser uploads are released.
             await draft_attachment_access.delete_for_proposal(proposal_id)
             return stored
-        # Certainly nothing was stored: the card is open again, unchanged and with its uploads.
-        # If a newer card took the conversation's one open slot while this save ran, it ends as
-        # cancelled instead. Which of the two is decided before the write, so the card gets one
-        # final write. A card that takes the slot between the look and the write makes the
-        # database refuse the reopening: that is logged like every failed final write, and the
-        # card stays running for the hint.
-        slot_taken = await message_access.open_proposal(claimed.conversation_id) is not None
-        stored = await message_access.set_proposal(
-            proposal_id, proposal_json=stored_json, proposal_status="cancelled" if slot_taken else "pending",
-            expected_statuses=("running",))
-        if slot_taken and stored is not None:
-            await draft_attachment_access.delete_for_proposal(proposal_id)
-        return stored
+        return await _reopen_send_card(claimed, stored_json)
 
     async with _Ending(proposal_id, proposal.kind, settle) as ending:
         try:
@@ -770,7 +795,7 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
         except drafts.DraftUnconfirmedError:
             logger.warning("draft_save_unconfirmed")
     if failure is not None:
-        if slot_taken:
+        if ending.stored is None or ending.stored.proposal_status != "pending":
             raise ProposalStateError from None
         raise failure
     assert ending.stored is not None
@@ -1593,7 +1618,7 @@ async def recheck_calendar_card(proposal_id: str) -> ChatMessage:
     return await _store_calendar(message, proposal, outcome)
 
 
-async def _claim_mail_card(proposal_id: str, **targets) -> None:
+async def _claim_mail_card(proposal_id: str, **targets) -> ChatMessage:
     try:
         claimed = await _claimed(message_access.claim_proposal(proposal_id, **targets))
     except ProviderActionPermissionMissing:
@@ -1607,6 +1632,7 @@ async def _claim_mail_card(proposal_id: str, **targets) -> None:
         if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
             raise ProposalContextRevokedError
         raise ProposalStateError
+    return claimed
 
 
 async def _file_search_batch(proposal_id: str, proposal: Proposal, command: FilingCommand,
@@ -1886,9 +1912,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         required_accounts.update(id.partition('|')[0] for id in selected)
     else:
         mail_ids = selected
-    await _claim_mail_card(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
-                           label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None,
-                           **_claim_options(proposal.kind, standing))
+    claimed = await _claim_mail_card(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
+                                     label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None,
+                                     **_claim_options(proposal.kind, standing))
+    read_failure: quotes.QuoteReadError | None = None
     result = ProposalResult()
     proposal.result = result
     proposal.standing_approval = standing
@@ -1904,6 +1931,8 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         return "failed"
 
     async def settle() -> ChatMessage | None:
+        if read_failure is not None:
+            return await _reopen_send_card(claimed, claimed.proposal_json)
         stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
         # The card left the pending state: its browser uploads are released, sent or not.
         await draft_attachment_access.delete_for_proposal(proposal_id)
@@ -1931,7 +1960,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
                 proposal.draft.body = body
             for attachment in proposal.draft.attachments:
                 attachment.selected = attachment.id in attachment_selection
-            await _send(proposal.draft, result)
+            try:
+                await _send(proposal.draft, result)
+            except quotes.QuoteReadError as error:
+                read_failure = error
         else:
             mail_targets: set[str] = set()
             label_lists: dict[str, dict[str, str]] = {}
@@ -1948,6 +1980,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
                     await _uninterrupted(apply(item))
         status = outcome()
     assert ending.stored is not None
+    if read_failure is not None:
+        if ending.stored.proposal_status != "pending":
+            raise ProposalStateError
+        raise read_failure
     return ending.stored
 
 

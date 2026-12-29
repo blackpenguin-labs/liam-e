@@ -21,7 +21,7 @@ import base64
 import imaplib
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from email.message import EmailMessage
 from typing import Any, Iterator, Sequence
 
@@ -239,10 +239,12 @@ async def save_draft(
     if not provider_stores_drafts(account):
         raise DraftsUnsupportedError()
     subject = send.prefixed_subject(subject, reply_to=reply_to, forward_of=forward_of)
+    quoted = quoted or send.quotation(account, reply_to or forward_of)
     credentials = credentials if credentials is not None else await service.load_credentials(account)
     if account.provider == providers.MICROSOFT:
-        token = await service.valid_access_token(account, credentials)
-        return await _save_graph(token, quoted=quoted or send.quotation(account, reply_to or forward_of), to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all, attachments=attachments)
+        with quotes.provider_read() if quoted.format != "plain" else nullcontext():
+            token = await service.valid_access_token(account, credentials)
+        return await _save_graph(token, quoted=quoted, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to, forward_of=forward_of, reply_all=reply_all, attachments=attachments)
     message = await send._message(account, to=to, cc=cc, subject=subject, body=body, reply_to=reply_to,
                                   forward_of=forward_of, attachments=attachments, quoted=quoted)
     if account.provider == providers.GOOGLE:
