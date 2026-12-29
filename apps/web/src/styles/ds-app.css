@@ -240,6 +240,9 @@
 .le-filing-tags .le-tag { min-width: 0; max-width: 100%; white-space: nowrap; }
 .le-filing-tags .le-tag > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .le-filing-tags .le-tag svg { flex-shrink: 0; }
+.le-filing-chip { max-width: 100%; min-width: 0; }
+.le-filing-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.le-filing-chip svg { flex-shrink: 0; }
 .le-filing-swatch { display: inline-block; vertical-align: middle; margin-inline-end: var(--space-1); width: 16px; height: 12px; border: 1px solid var(--control-border); border-radius: var(--radius-sm); background: var(--surface); }
 .le-destination-moss { --filing-swatch-fill: var(--filing-moss-border); background: var(--filing-moss-background); border: 1px solid var(--filing-moss-border); color: var(--ink); }
 .le-destination-olive { --filing-swatch-fill: var(--filing-olive-border); background: var(--filing-olive-background); border: 1px solid var(--filing-olive-border); color: var(--ink); }

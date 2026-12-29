@@ -119,7 +119,8 @@ test('a quick action in a list row files without opening it', async () => {
   client.setQueryData(['mail-quick-actions'], [{ destination: { id: 'folder', name: 'Projects', kind: 'folder' }, use_count: 2, last_used_at: '2026-11-23T00:00:00Z', score: 2 }])
   fireEvent.click(await screen.findByRole('button', { name: 'Ordner: Projects' }))
   await waitFor(() => expect(assign.mock.calls[0]?.[0]?.body).toEqual({ message_ids: ['m1'], folder_id: 'folder' }))
-  expect(await screen.findByText('Zuordnung gespeichert.')).toBeTruthy()
+  expect(await screen.findByText('In Ordner „Projects“ gelegt.')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Rückgängig' })).toBeTruthy()
   expect(router.state.location.pathname).toBe('/mail')
 })
 

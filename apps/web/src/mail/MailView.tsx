@@ -20,7 +20,7 @@ import { Attachments } from './Attachments'
 import { MailHtml } from './MailHtml'
 import { useMailActionsContext } from './useMailActions'
 import { FilingMenu } from './FilingMenu'
-import { FilingTags } from './FilingTags'
+import { RemovableFilingTags } from './RemovableFilingTags'
 import { foldersQuery } from '../settings/mailQueries'
 import { shortcutHint } from './inboxShortcuts'
 import { QuickActions } from './QuickActions'
@@ -148,7 +148,7 @@ export function MailView({ id }: { id: string }) {
       {message.isPending && <><span className="le-sr" role="status">{texts.mail.loading}</span><div className="le-mail-placeholder" aria-hidden="true"><div className="le-mail-placeholder-head"><span /><div><span /><span /></div></div><span /><span /><span /><span /></div></>}
       {message.isError && <div className="le-mail-error">{message.error instanceof MessageNotFoundError ? <Notice tone="danger" action={{ label: texts.mail.toInbox, onClick: back }}>{texts.proposalErrors.item_gone}</Notice> : <><Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void message.refetch() } }}>{texts.mail.loadError}</Notice><Button variant="secondary" className="le-mail-to-inbox" onClick={back}>{texts.mail.toInbox}</Button></>}</div>}
       {data && <article className="le-mail-article"><h1 className="title">{texts.mail.subjectText(data.subject)}</h1><div className="le-mail-header"><Avatar name={data.sender_name || data.sender_address} address={data.sender_address} colorIndex={data.color_index} size="lg" /><div className="le-mail-sender"><div className="body-strong">{data.sender_name || data.sender_address}</div>{breakpoint === 'mobile' ? <div className="le-mail-meta">{meta}</div> : <div className="small le-muted le-mail-address">{data.to.length ? texts.mail.addressTo(data.sender_address, data.to.join(', ')) : data.sender_address}</div>}</div>{breakpoint !== 'mobile' && meta}</div>
-        <div className="le-mail-filing"><FilingTags folderId={data.app_folder_id} labelIds={data.app_label_ids} destinations={destinations.data ?? []} />{!data.local_reference_only && <QuickActions messages={[data]} showEmpty labelled onSuccess={() => notify(texts.mailFiling.done, 'success')} />}</div>
+        <div className="le-mail-filing"><RemovableFilingTags key={data.id} message={data} destinations={destinations.data ?? []} />{!data.local_reference_only && <QuickActions messages={[data]} showEmpty labelled />}</div>
         {outsideChat && !data.local_reference_only && <p className="le-hint" role="note">{outsideReason}</p>}
         {data.local_reference_only ? <Notice tone="info">{texts.mail.localReference}</Notice> : <InsightBox id={id} followups={followups} />}
         <MailHtml key={id} id={id} text={data.body_text} localOnly={data.local_reference_only ?? false} />
@@ -161,7 +161,7 @@ export function MailView({ id }: { id: string }) {
       notify(texts.mail.replySent, 'success')
     }} />}
     {original === id && data?.can_show_original && <OriginalDialog id={id} onClose={() => setOriginal(null)} />}
-    {createFiling?.messageId === id && <CreateFilingDialog messageId={id} kind={createFiling.kind} onClose={() => setCreateFiling(undefined)} onSuccess={() => notify(texts.mailFiling.done, 'success')} />}
+    {createFiling?.messageId === id && <CreateFilingDialog messageId={id} message={data} kind={createFiling.kind} onClose={() => setCreateFiling(undefined)} />}
     {!split && <ActionToast inline />}
     {!split && chatButtons && <div className="le-mail-bottom">{chatButtons}</div>}
     {replyButtons}
