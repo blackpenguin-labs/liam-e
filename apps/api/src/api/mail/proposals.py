@@ -456,8 +456,7 @@ async def create_proposal(conversation_id: str, proposal: Proposal, *, context_i
             if proposal.calendar is not None:
                 return await message_access.replace_with_calendar_proposal(
                     ChatMessage(**fields), proposal.calendar.source_id, proposal.calendar.connection_ref)
-            await message_access.cancel_open_proposals(conversation_id)
-            return await message_access.add_message(**fields)
+            return await message_access.replace_with_proposal(ChatMessage(**fields))
         except IntegrityError:
             if attempt:
                 raise

@@ -500,6 +500,24 @@ test.each(['error', 'stop'] as const)('a card a standing approval carried out ke
   await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['undo-ran'] }, throwOnError: true }))
 })
 
+test('shows skipped unsubscribe senders in history even without a proposal card', async () => {
+  setup('/chat/c')
+  history = [{
+    id: 'm', conversation_id: 'c', role: 'assistant', content: 'Fertig', created_at: '',
+    proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '',
+    extras: { skipped_unsubscribes: [
+      { address: 'news@example.test', reason: 'no_usable_route' },
+      { address: 'other@example.test', reason: 'item_limit' },
+      { reason: 'sender_not_found' },
+      { reason: 'no_usable_route', ...{ sender_id: 'a|unresolved model text' } },
+    ] },
+  }]
+  expect(await screen.findByText(/Kein nutzbarer Weg zum Abbestellen für news@example.test./)).toBeTruthy()
+  expect(screen.getByText('Ein Absender wurde nicht gefunden.')).toBeTruthy()
+  expect(screen.queryByText(/unresolved model text/)).toBeNull()
+  expect(screen.getByText('Die Karte ist voll. Für other@example.test brauchst du eine weitere Karte.')).toBeTruthy()
+})
+
 test('selection survives the live proposal being replaced by history', async () => {
   const proposal: ChatMessageOut = { id: 'p', conversation_id: 'c', role: 'proposal', content: '', created_at: '', extras: {}, proposal_status: 'pending', stopped: false, context: currentContext, tool_name: '', proposal: { kind: 'unsubscribe', reason: 'Nicht mehr gelesen.', items: [{ id: 'a', kind: 'sender', title: 'Alpha', subtitle: '', method: 'post' }, { id: 'b', kind: 'sender', title: 'Beta', subtitle: '', method: 'post' }] } }
   const answer: ChatMessageOut = { id: 'm', conversation_id: 'c', role: 'assistant', content: 'Fertig', created_at: '', extras: {}, proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '' }

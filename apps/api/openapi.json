@@ -1767,6 +1767,13 @@
               }
             ]
           },
+          "skipped_unsubscribes": {
+            "items": {
+              "$ref": "#/components/schemas/SkippedUnsubscribeOut"
+            },
+            "title": "Skipped Unsubscribes",
+            "type": "array"
+          },
           "suggestions": {
             "items": {
               "type": "string"
@@ -12466,6 +12473,37 @@
           "description"
         ],
         "title": "SkillWorkflowStep",
+        "type": "object"
+      },
+      "SkippedUnsubscribeOut": {
+        "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          },
+          "reason": {
+            "enum": [
+              "no_usable_route",
+              "item_limit",
+              "sender_not_found",
+              "proposal_not_pending"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "title": "SkippedUnsubscribeOut",
         "type": "object"
       },
       "SnapshotList": {

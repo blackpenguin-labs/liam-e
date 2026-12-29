@@ -497,6 +497,17 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     return <>{message.context && <PreferenceContext context={message.context} />}{usedSkillLabel && <div><Tag tone="on-surface" icon="sparkle">{usedSkillLabel}</Tag></div>}{message.id === firstRevokedId && <Notice tone="info" action={followUps ? restartAction : undefined}>{revokedText}</Notice>}<ChatMessage role="assistant" model={modelLabel(message.extras.model)} stopped={message.stopped}><SafeMarkdown text={message.content} /></ChatMessage>
       {speechEnabled && !message.stopped && !message.context?.revoked && message.content.trim() &&
         <SpeechControls messageId={message.id} player={speech} disabled={audioDraftLocked} />}
+      {!oldGrant && grantVersion != null && message.context && !message.context.revoked &&
+        (['no_usable_route', 'item_limit', 'sender_not_found', 'proposal_not_pending'] as const).map(reason => {
+          const entries = message.extras.skipped_unsubscribes?.filter(entry => entry.reason === reason)
+          if (!entries?.length) return null
+          const notice = texts.chat.skippedUnsubscribes[reason]
+          const addresses = entries.flatMap(entry => entry.address ? [entry.address] : [])
+          return <Notice key={reason} tone="info">{addresses.length > 0 && notice.named(addresses.join(', '))}
+            {addresses.length > 0 && addresses.length < entries.length && ' '}
+            {addresses.length < entries.length && notice.unnamed(entries.length - addresses.length)}
+          </Notice>
+        })}
       {!oldGrant && grantVersion != null && message.context && !message.context.revoked && message.extras.newsletters?.length ? (
         <NewsletterList rows={message.extras.newsletters} accounts={accounts}
           onRequest={message === lastAssistant && !message.extras.skill && !live && !draft.disabled

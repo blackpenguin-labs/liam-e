@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from typing import Literal
 
 from db.models.chat_message import ChatMessage
 from pydantic import BaseModel, Field, ValidationError
@@ -16,6 +17,11 @@ class CalendarRefOut(BaseModel):
     occurrence_id: str
 
 
+class SkippedUnsubscribeOut(BaseModel):
+    reason: Literal['no_usable_route', 'item_limit', 'sender_not_found', 'proposal_not_pending']
+    address: str | None = Field(default=None, max_length=320)
+
+
 class ChatExtrasOut(BaseModel):
     newsletters: list[NewsletterView] = Field(default_factory=list)
     mails: list[str] = Field(default_factory=list)
@@ -23,6 +29,7 @@ class ChatExtrasOut(BaseModel):
     model: str = ""
     calendars: list[CalendarRefOut] = Field(default_factory=list)
     skill: SkillExecutionRef | None = None
+    skipped_unsubscribes: list[SkippedUnsubscribeOut] = Field(default_factory=list)
 
 
 class ContextOut(BaseModel):

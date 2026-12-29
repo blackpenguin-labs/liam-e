@@ -123,10 +123,12 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
         chats[row.id] = row
         return row
 
-    async def cancel_open_proposals(conversation_id):
+    async def replace_card(card):
         for row in chats.values():
-            if row.conversation_id == conversation_id and row.proposal_status == "pending":
+            if row.conversation_id == card.conversation_id and row.proposal_status == "pending":
                 row.proposal_status = "cancelled"
+        chats[card.id] = card
+        return card
 
     order = []
     contexts = {}
@@ -149,7 +151,7 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
     monkeypatch.setattr(dev_seed.seed_access, "add_context", add_context)
     monkeypatch.setattr(dev_seed.seed_access, "grant_chat_accounts", grant_chat_accounts)
     monkeypatch.setattr(dev_seed.chat_access, "add_message", add_message)
-    monkeypatch.setattr(dev_seed.chat_access, "cancel_open_proposals", cancel_open_proposals)
+    monkeypatch.setattr(dev_seed.chat_access, "replace_with_proposal", replace_card)
 
     async def replace(accounts, states, messages, rows, jobs):
         for account in accounts:

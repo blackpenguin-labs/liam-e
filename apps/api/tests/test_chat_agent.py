@@ -35,15 +35,26 @@ async def store(fake_store, monkeypatch):
         m = ChatMessage(**kw); rows.append(m); return m
     async def get_message(id): return next((r for r in rows if r.id == id), None)
     async def list_messages(id): return [r for r in rows if r.conversation_id == id]
-    async def cancel(id):
+    async def replace_card(card):
         for r in rows:
-            if r.conversation_id == id and r.proposal_status == 'pending': r.proposal_status = 'cancelled'
-    async def replace_card(card, source_id, connection_ref):
-        await cancel(card.conversation_id)
+            if r.conversation_id == card.conversation_id and r.proposal_status == 'pending':
+                r.proposal_status = 'cancelled'
+                r.extras_json = json.dumps({**json.loads(r.extras_json or '{}'),
+                                            'replacement': {'context_id': card.context_id}})
         rows.append(card)
         return card
-    monkeypatch.setattr(chat_message, 'replace_with_calendar_proposal', replace_card)
-    for obj, name, fn in [(chat_conversation, 'create_conversation', create), (chat_conversation, 'get_conversation', get), (chat_conversation, 'touch_conversation', touch), (chat_message, 'add_message', add), (chat_message, 'get_message', get_message), (chat_message, 'list_messages', list_messages), (chat_message, 'cancel_open_proposals', cancel)]: monkeypatch.setattr(obj, name, fn)
+    async def set_proposal(id, *, proposal_json, proposal_status, expected_statuses):
+        card = await get_message(id)
+        if card is None or card.proposal_status not in expected_statuses:
+            return None
+        card.proposal_json = proposal_json
+        card.proposal_status = proposal_status
+        return card
+    async def replace_calendar_card(card, source_id, connection_ref):
+        return await replace_card(card)
+    monkeypatch.setattr(chat_message, 'replace_with_calendar_proposal', replace_calendar_card)
+    monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
+    for obj, name, fn in [(chat_conversation, 'create_conversation', create), (chat_conversation, 'get_conversation', get), (chat_conversation, 'touch_conversation', touch), (chat_message, 'add_message', add), (chat_message, 'get_message', get_message), (chat_message, 'list_messages', list_messages), (chat_message, 'replace_with_proposal', replace_card)]: monkeypatch.setattr(obj, name, fn)
     monkeypatch.setattr(mail_message, 'list_page', AsyncMock(return_value=[]))
     monkeypatch.setattr(mail_insight, 'get_for_messages', AsyncMock(return_value={}))
     account = await fake_store.create_account(provider='imap', auth_type='imap_password', email_address='mira@example.org')
@@ -640,7 +651,7 @@ async def test_a_settled_card_without_a_standing_approval_is_not_reported_as_run
 
     assert events[-1].event == 'done'
     told = json.loads(next(m for m in fake.requests[-1]['messages'] if m['role'] == 'tool')['content'])
-    assert told['status'] == 'pending' and 'standing_approval' not in told
+    assert told['status'] == 'done' and 'standing_approval' not in told
     assert 'ran without a confirmation' not in told['note']
 
 
@@ -1860,8 +1871,219 @@ async def test_unsubscribe_card_skips_senders_without_a_usable_route(store, monk
     monkeypatch.setattr(newsletters, 'find_newsletters', AsyncMock(return_value=[NS(sender_id=f'{store.account.id}|n@example.test')]))
     ctx = TurnContext('c', None, date(2026, 2, 1), [store.account.id])
     tools_for_context(ctx)
-    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|n@example.test'], 'reason': 'x'}, ctx)
-    assert json.loads(outcome.content) == {'error': 'no_valid_items'}
+    sender_id = f'{store.account.id}|n@example.test'
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [sender_id], 'reason': 'x'}, ctx)
+    assert json.loads(outcome.content) == {
+        'error': 'no_valid_items',
+        'skipped_senders': [{'sender_id': sender_id, 'address': sender.address, 'reason': 'no_usable_route'}],
+    }
+    assert outcome.proposal_message is None
+
+
+@pytest.mark.parametrize('same_round', [True, False])
+async def test_unsubscribe_calls_merge_within_a_turn_and_report_every_omission(store, monkeypatch, same_round):
+    from api.mail.proposals import proposal_view
+
+    senders = [f'{store.account.id}|list{i}@example.test' for i in range(51)]
+    no_route = f'{store.account.id}|unavailable@example.test'
+
+    async def lookup(sender_id, *, chat_only):
+        assert chat_only
+        address = sender_id.split('|', 1)[1]
+        return NS(address=address, display_name=address, total=1, unread=0, last_read_at=None,
+                  method='none' if sender_id == no_route else 'link', link='https://example.test/unsubscribe')
+
+    resolve = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(newsletters, 'sender_by_id', resolve)
+    first = chunk('propose_action', {'kind': 'unsubscribe', 'sender_ids': senders[:49], 'reason': 'Alt'})
+    second = chunk('propose_action', {'kind': 'unsubscribe',
+        'sender_ids': [senders[0], no_route, *senders[-2:], senders[-2]], 'reason': 'Alt'}, 'call2', 1)
+    rounds = [[first, second]] if same_round else [[first], [second]]
+    events, fake = await run(store, monkeypatch, [*rounds, ['Fertig']])
+
+    card, = [row for row in store.rows if row.role == 'proposal']
+    assert card.proposal_status == 'pending'
+    assert [item.id for item in proposal_view(card).items] == senders[:50]
+    emitted = next(event.message for event in events if event.event == 'proposal')
+    assert emitted.id == card.id and len(emitted.proposal.items) == 50
+    assert resolve.await_count == 52  # Duplicates are skipped before looking up the sender.
+    results = [json.loads(m['content']) for m in fake.requests[-1]['messages'] if m['role'] == 'tool']
+    assert [(entry['proposal_id'], entry['status']) for entry in results] == [(card.id, 'pending')] * 2
+    skipped = [{'address': 'unavailable@example.test', 'reason': 'no_usable_route'},
+               {'address': 'list50@example.test', 'reason': 'item_limit'}]
+    assert results[-1]['sender_ids'] == senders[:50]
+    assert results[-1]['skipped_senders'] == [
+        {'sender_id': sender_id, **entry} for sender_id, entry in zip([no_route, senders[-1]], skipped, strict=True)
+    ]
+    answer = await chat_message.get_message(events[-1].message_id)
+    assert json.loads(answer.extras_json)['skipped_unsubscribes'] == skipped
+
+
+async def test_unsubscribe_merges_across_an_intervening_action_but_starts_fresh_next_turn(store, monkeypatch):
+    from api.mail.proposals import proposal_view
+
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    sender = NS(address='news@example.test', display_name='News', total=1, unread=0, last_read_at=None,
+                method='link', link='https://example.test/unsubscribe')
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
+    ids = [f'{store.account.id}|list{i}@example.test' for i in range(3)]
+    conversation = await store.create()
+
+    def call(sender_id, id, index=0):
+        return chunk('propose_action', {'kind': 'unsubscribe', 'sender_ids': [sender_id], 'reason': 'Alt'}, id, index)
+
+    archive = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'reason': 'Alt'}, 'call2', 1)
+    events, fake = await run(store, monkeypatch, [[call(ids[0], 'call1'), archive, call(ids[1], 'call3', 2)], ['Fertig']],
+                             resolved_context=(conversation, store.snapshot('first-turn'), None))
+    assert events[-1].event == 'done'
+    first, intervening, merged = [row for row in store.rows if row.role == 'proposal']
+    assert first.proposal_status == intervening.proposal_status == 'cancelled'
+    assert merged.proposal_status == 'pending'
+    assert [item.id for item in proposal_view(merged).items] == ids[:2]
+    results = [json.loads(message['content']) for message in fake.requests[-1]['messages'] if message['role'] == 'tool']
+    assert [entry['status'] for entry in results] == ['replaced', 'replaced', 'pending']
+
+    events, _ = await run(store, monkeypatch, [[call(ids[2], 'call4')], ['Fertig']],
+                          resolved_context=(conversation, store.snapshot('second-turn'), None))
+    assert events[-1].event == 'done'
+    assert merged.proposal_status == 'cancelled'
+    new_card, = [row for row in store.rows if row.proposal_status == 'pending']
+    assert [item.id for item in proposal_view(new_card).items] == ids[2:]
+
+
+async def test_unsubscribe_rejects_an_out_of_scope_sender_before_resolving_any_routes(store, monkeypatch):
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    lookup = AsyncMock()
+    monkeypatch.setattr(newsletters, 'sender_by_id', lookup)
+    ctx = TurnContext('chat', None, date.today(), account_ids=[store.account.id])
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe',
+        'sender_ids': [f'{store.account.id}|news@example.test', 'outside|news@example.test']}, ctx)
+    assert json.loads(outcome.content) == {'error': 'sender_not_found'}
+    lookup.assert_not_awaited()
+    assert not store.rows and not ctx.skipped_unsubscribes
+
+
+async def test_unsubscribe_merge_does_not_change_a_card_claimed_during_route_lookup(store, monkeypatch):
+    from api.mail.agent_tools import TurnContext, execute_tool
+    from api.mail.proposals import proposal_view
+
+    sender = NS(address='news@example.test', display_name='News', total=1, unread=0, last_read_at=None,
+                method='link', link='https://example.test/unsubscribe')
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
+    ctx = TurnContext('chat', None, date.today(), account_ids=[store.account.id])
+    first = f'{store.account.id}|news@example.test'
+    opened = await execute_tool('propose_action', {'kind': 'unsubscribe', 'sender_ids': [first]}, ctx)
+    card = opened.proposal_message
+
+    async def lookup(sender_id, *, chat_only):
+        card.proposal_status = 'running'
+        return sender
+
+    monkeypatch.setattr(newsletters, 'sender_by_id', lookup)
+    outcome = await execute_tool('propose_action', {'kind': 'unsubscribe',
+        'sender_ids': [f'{store.account.id}|other@example.test']}, ctx)
+    assert json.loads(outcome.content) == {
+        'error': 'proposal_not_pending',
+        'skipped_senders': [{'sender_id': f'{store.account.id}|other@example.test',
+                             'address': sender.address, 'reason': 'proposal_not_pending'}],
+    }
+    assert store.rows == [card] and card.proposal_status == 'running'
+    assert [item.id for item in proposal_view(card).items] == [first]
+
+
+@pytest.mark.parametrize('stop', [False, True])
+async def test_unknown_unsubscribe_sender_is_reported_without_echoing_it_in_chat(store, monkeypatch, stop):
+    from contextlib import aclosing
+
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=None))
+    sender_id = f'{store.account.id}|unresolved model text'
+    call = chunk('propose_action', {'kind': 'unsubscribe', 'sender_ids': [sender_id], 'reason': 'Alt'})
+    fake = FakeMistral(streams=[[call], ['Fertig']])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    async with aclosing(agent.run_turn_events(conversation_id=None, text='Hallo')) as events:
+        async for event in events:
+            if stop and event.event == 'status' and any(row.role == 'tool' for row in store.rows):
+                break
+
+    tool, = [row for row in store.rows if row.role == 'tool']
+    omission = {'address': None, 'reason': 'sender_not_found'}
+    assert json.loads(tool.content) == {
+        'error': 'sender_not_found', 'skipped_senders': [{'sender_id': sender_id, **omission}],
+    }
+    if not stop:
+        replay, = [message for message in fake.requests[-1]['messages'] if message['role'] == 'tool']
+        assert json.loads(replay['content']) == json.loads(tool.content)
+    answer, = [row for row in store.rows if row.role == 'assistant' and not row.tool_payload_json]
+    assert answer.stopped is stop
+    assert json.loads(answer.extras_json)['skipped_unsubscribes'] == [omission]
+    assert not any(row.role == 'proposal' for row in store.rows)
+
+
+async def test_owner_cancelled_unsubscribe_is_not_replaced_or_reused(store, monkeypatch):
+    sender = NS(address='news@example.test', display_name='News', total=1, unread=0, last_read_at=None,
+                method='link', link='https://example.test/unsubscribe')
+    monkeypatch.setattr(newsletters, 'sender_by_id', AsyncMock(return_value=sender))
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+
+    def unsubscribe(id, index=0):
+        return chunk('propose_action', {'kind': 'unsubscribe', 'sender_ids': [f'{store.account.id}|{id}@example.test'],
+                                        'reason': 'Alt'}, id, index)
+
+    archive = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'reason': 'Alt'}, 'call2')
+    fake = FakeMistral(streams=[[unsubscribe('call1')], [archive, unsubscribe('call3', 1)], ['Fertig']])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    async for event in agent.run_turn_events(conversation_id=None, text='Hallo'):
+        if event.event == 'status' and len([row for row in store.rows if row.role == 'tool']) == 1:
+            card, = [row for row in store.rows if row.role == 'proposal']
+            card.proposal_status = 'cancelled'
+
+    first, second = [row for row in store.rows if row.role == 'proposal']
+    assert first.proposal_status == 'cancelled' and second.proposal_status == 'pending'
+    results = [json.loads(message['content']) for message in fake.requests[-1]['messages'] if message['role'] == 'tool']
+    assert results[0]['status'] == 'cancelled'
+    assert results[1]['status'] == 'pending'
+    assert results[2]['error'] == 'proposal_not_pending'
+    assert results[2]['skipped_senders'][0]['reason'] == 'proposal_not_pending'
+
+
+async def test_replaced_action_results_refresh_across_rounds_and_on_history_replay(store, monkeypatch):
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Termin', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    conversation = await store.create()
+    first_context = store.snapshot('first-turn')
+    second_context = store.snapshot('second-turn')
+
+    def call(kind, id, index=0):
+        return chunk('propose_action', {'kind': kind, 'message_ids': [mail.id], 'reason': 'Aufräumen'}, id, index)
+
+    events, fake = await run(store, monkeypatch,
+        [[call('archive', 'call1'), call('mark_read', 'call2', 1)], [call('trash', 'call3')], ['Fertig']],
+        resolved_context=(conversation, first_context, None))
+    assert events[-1].event == 'done'
+    first, second, third = [row for row in store.rows if row.role == 'proposal']
+
+    def statuses(request):
+        return {entry['proposal_id']: entry['status']
+                for message in request['messages'] if message['role'] == 'tool'
+                for entry in [json.loads(message['content'])]}
+
+    assert statuses(fake.requests[1]) == {first.id: 'replaced', second.id: 'pending'}
+    assert statuses(fake.requests[2]) == {first.id: 'replaced', second.id: 'replaced', third.id: 'pending'}
+    assert all(json.loads(row.content)['status'] == 'proposed' for row in store.rows if row.role == 'tool')
+    legacy = next(row for row in store.rows if row.role == 'tool')
+    legacy.content = json.dumps({**json.loads(legacy.content), 'status': 'pending'})
+
+    events, fake = await run(store, monkeypatch, [[call('archive', 'call4')], ['Fertig']],
+        resolved_context=(conversation, second_context, None))
+    assert events[-1].event == 'done'
+    fourth = next(row for row in reversed(store.rows) if row.role == 'proposal')
+    assert third.proposal_status == 'cancelled'
+    assert fourth.proposal_status == 'pending' and fourth.context_id == second_context.id
+    assert statuses(fake.requests[-1]) == {first.id: 'replaced', second.id: 'replaced',
+                                           third.id: 'replaced', fourth.id: 'pending'}
 
 
 async def test_sender_authorization_uses_the_same_verified_result_as_the_cards(store, monkeypatch):

@@ -1121,6 +1121,24 @@ export const en = {
     loadingSummary: 'Loading accounts …', summaryError: 'Accounts couldn’t be loaded. Try again in a moment.',
     noAccounts: 'Connect an account so I can read your email.', removeReference: 'Remove reference', toEnd: 'Go to the end',
     loadingReference: 'Loading email …', referenceError: 'The email couldn’t be loaded. Try again in a moment.', referenceUnavailable: 'This email isn’t available in this conversation.',
+    skippedUnsubscribes: {
+      no_usable_route: {
+        named: (senders: string) => `No usable unsubscribe method for ${senders}.`,
+        unnamed: (count: number) => count === 1 ? 'One sender has no usable unsubscribe method.' : `${count} senders have no usable unsubscribe method.`,
+      },
+      item_limit: {
+        named: (senders: string) => `The card is full. You’ll need another card for ${senders}.`,
+        unnamed: (count: number) => count === 1 ? 'The card is full. One sender was left out.' : `The card is full. ${count} senders were left out.`,
+      },
+      sender_not_found: {
+        named: (senders: string) => `No sender details found for ${senders}.`,
+        unnamed: (count: number) => count === 1 ? 'One sender couldn’t be found.' : `${count} senders couldn’t be found.`,
+      },
+      proposal_not_pending: {
+        named: (senders: string) => `The card closed before it could include ${senders}.`,
+        unnamed: (count: number) => count === 1 ? 'The card closed before it could include one sender.' : `The card closed before it could include ${count} senders.`,
+      },
+    },
     modelTip: 'Choose a model for this conversation',
     modelChoice: 'Choose a model',
     modelRecommended: (name: string) => `${name} · recommended`,

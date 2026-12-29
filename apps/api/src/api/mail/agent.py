@@ -144,6 +144,38 @@ def _result_of(row, call_id, context_id) -> bool:
         return False
 
 
+def _proposal_tool_payload(content: str) -> dict | None:
+    try:
+        payload = json.loads(content)
+    except ValueError:
+        return None
+    if (isinstance(payload, dict) and payload.get('status') in ('proposed', 'pending')
+            and isinstance(payload.get('proposal_id'), str)):
+        return payload
+    return None
+
+
+def _with_proposal_status(message: dict, statuses: dict[str, str]) -> dict:
+    if message['role'] != 'tool' or not (payload := _proposal_tool_payload(message['content'])):
+        return message
+    proposal_id = payload['proposal_id']
+    status = statuses.get(proposal_id, 'unavailable')
+    payload['status'] = status
+    if status != 'pending':
+        payload['requires_confirmation'] = False
+        payload['note'] = ('A later card replaced this proposal. Do not ask the owner to confirm it.'
+                           if status == 'replaced' else 'This card is no longer waiting for confirmation.')
+    return {**message, 'content': json.dumps(payload, ensure_ascii=False)}
+
+
+def _proposal_status(row) -> str:
+    if row is None:
+        return 'unavailable'
+    if message_access.proposal_replacement(row) is not None:
+        return 'replaced'
+    return row.proposal_status
+
+
 def visible_messages(rows):
     return [r for r in rows if r.role != 'tool' and not (r.role == 'assistant' and r.tool_payload_json)]
 
@@ -306,7 +338,6 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     user = await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
     all_text = ''
     mails, suggestions, calendars = [], [], []
-    proposal_id = None
     saved = False
     ctx = None
 
@@ -320,6 +351,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             model=model,
             calendars=calendars,
             skill=active_skill.execution_ref() if active_skill else None,
+            skipped_unsubscribes=list(ctx.skipped_unsubscribes.values()) if ctx else [],
         ).model_dump()
         if ctx and not stopped:
             choice = await choice_for_clarification(ctx, all_text)
@@ -333,7 +365,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     async def finish():
         """Save the answer and report what belongs to it, ending with ``done``."""
         if not await chat_context.is_live(snapshot.id):
-            if all_text: await save(True)
+            if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
             yield ErrorEvent(code='context_revoked')
             return
         answer = await save(False)
@@ -351,8 +383,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if refs: yield MailsEvent(mails=refs)
         if calendars:
             yield CalendarsEvent(calendars=calendars)
-        if proposal_id:
-            proposal = await message_access.get_message(proposal_id)
+        if ctx.latest_proposal_id:
+            proposal = await message_access.get_message(ctx.latest_proposal_id)
             if proposal:
                 card = to_message_out(proposal)
                 card.context = ContextOut.model_validate(snapshot, from_attributes=True)
@@ -411,6 +443,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         if voice_response:
             history = [row for row in history if not (row.role == 'assistant' and row.stopped)]
         messages = _to_model_messages(history, prompt=system_prompt(today=ctx.today, account_scope=account.email_address if account else None, locale=effective_locale), current_user_id=user.id, locale=effective_locale)
+        proposal_statuses = {row.id: _proposal_status(row) for row in history if row.role in ('proposal', 'draft')}
         if voice_response:
             messages[0]['content'] += VOICE_INSTRUCTIONS_EN if effective_locale == 'en' else VOICE_INSTRUCTIONS
         if preference_ids:
@@ -446,7 +479,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await chat_context.is_live(snapshot.id):
-                if all_text: await save(True)
+                if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
             if round_index == 0 and not unattended:
@@ -462,7 +495,13 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if provider is None:
                 provider = chat_provider(mistral_client)
             capabilities = provider.capabilities
-            kwargs = {'model': model, 'messages': list(messages)}
+            # Pending cards can be replaced by a later tool call (even in a different round)
+            # or resolved by the owner. Replay tool results against the current card state.
+            for id, status in proposal_statuses.items():
+                if status in ('pending', 'running'):
+                    row = await message_access.get_message(id)
+                    proposal_statuses[id] = _proposal_status(row)
+            kwargs = {'model': model, 'messages': [_with_proposal_status(m, proposal_statuses) for m in messages]}
             if voice_response and reasoning_effort is not None and capabilities.reasoning_effort:
                 kwargs['reasoning_effort'] = reasoning_effort
             last = round_index == max(1, mail_env.mail_chat_max_tool_rounds) - 1
@@ -475,7 +514,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             # sit between the last check and the request. A configuration error fails as `internal`.
             await provider.prepare()
             if not await chat_context.is_live(snapshot.id):
-                if all_text: await save(True)
+                if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
             if voice_metrics is not None:
@@ -488,7 +527,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     async for delta in deltas:
                         delta_count += 1
                         if delta_count % REVOCATION_DELTA_INTERVAL == 0 and not await chat_context.is_live(snapshot.id):
-                            if all_text: await save(True)
+                            if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
                         content = getattr(delta, 'content', None)
@@ -521,7 +560,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 # Class and status only: the error text may quote the provider's answer.
                 status = status_code(error)
                 logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
-                if all_text: await save(True)
+                if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 saved = True
                 access = 'model_access' if provider_name() == 'mistral' else 'model_server_access'
                 yield ErrorEvent(code=access if status in ACCESS_ERROR_STATUSES else 'model_unavailable')
@@ -574,7 +613,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             messages.append(sent_round)
             for call in payload:
                 if not await chat_context.is_live(snapshot.id):
-                    if all_text: await save(True)
+                    if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                     yield ErrorEvent(code='context_revoked')
                     return
                 name = call['function']['name']
@@ -594,7 +633,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         status = await tool_status(name, args, ctx)
                         if status: yield status
                         if not await chat_context.is_live(snapshot.id):
-                            if all_text: await save(True)
+                            if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
                         tool_started = time.monotonic()
@@ -611,12 +650,18 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         for ref in outcome.calendars:
                             if ref not in calendars and len(calendars) < 10: calendars.append(ref)
                         if name == 'suggest_followups': suggestions = outcome.suggestions
-                        if outcome.proposal_message: proposal_id = outcome.proposal_message.id
+                        if outcome.proposal_message:
+                            ctx.latest_proposal_id = outcome.proposal_message.id
+                            proposal_statuses[ctx.latest_proposal_id] = _proposal_status(outcome.proposal_message)
+                            # The persisted result records creation. Current status comes from the card.
+                            if proposal_payload := _proposal_tool_payload(content):
+                                proposal_payload['status'] = 'proposed'
+                                content = json.dumps(proposal_payload, ensure_ascii=False)
                     except (asyncio.CancelledError, GeneratorExit): raise
                     except ModelAccessRefused:
                         # Only a routine turn raises this: the lane pauses on the access code.
                         logger.warning('Tool model call failed: access refused tool=%s', name)
-                        if all_text: await save(True)
+                        if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                         saved = True
                         yield ErrorEvent(code='model_access' if provider_name() == 'mistral' else 'model_server_access')
                         return
@@ -640,7 +685,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         raise
     except Exception as error:
         logger.warning('%s', type(error).__name__)
-        if all_text: await save(True)
+        if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
         saved = True
         yield ErrorEvent(code='internal')
 
