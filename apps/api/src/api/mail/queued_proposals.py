@@ -203,6 +203,10 @@ async def eligible(session, context, payload: dict, card_id: str) -> queue.Comma
     if card.kind == "unsubscribe":
         if any(item.id.partition("|")[0] not in accounts for item in card.items):
             return False
+        if card.unsubscribe_page:
+            # The bulk snapshot already resolved each route. Confirmation rechecks each selected
+            # sender, so a change to one route cannot discard the rest of the page.
+            return True
         return partial(_check_unsubscribe, card)
     targets = await queue.mail_targets(session, [item.id for item in card.items])
     for item in card.items:

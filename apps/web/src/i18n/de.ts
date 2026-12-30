@@ -1437,6 +1437,10 @@ export const de = {
     irreversibleSend: 'Gesendete Mails lassen sich nicht zurückholen.',
     irreversibleDelete: 'Endgültiges Löschen lässt sich nicht rückgängig machen.',
     manualConfirm: 'Auswahl bestätigen',
+    unsubscribePage: (offset: number, count: number, total: number) => offset
+      ? `Absender ${numberFormat.format(offset + 1)}–${numberFormat.format(offset + count)} von ${numberFormat.format(total)}.`
+      : `${numberFormat.format(count)} von ${numberFormat.format(total)} Absendern.`,
+    unsubscribeUnchecked: (count: number) => plural(count, { one: 'Bei # Absender ist die Prüfung noch offen.', other: 'Bei # Absendern ist die Prüfung noch offen.' }),
     manualHint: 'Bei einem Link archiviere ich die Mails erst, wenn du die Abmeldung auf der verlinkten Seite erledigt und hier bestätigt hast.',
     manualPending: 'Bestelle den Newsletter über den Link ab. Bestätige danach hier, dass du fertig bist. Dann archiviere ich die Mails dieses Absenders.',
     manualDone: 'Bestätigen und archivieren',

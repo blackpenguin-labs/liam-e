@@ -575,6 +575,38 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
     return result, len(rest) - maybe, maybe
 
 
+async def unsubscribe_candidates(account_ids: list[str]) -> tuple[list[NewsletterSender], int]:
+    """Resolve the scoped inbox snapshot for bulk cards, returning usable routes and the
+    number of senders whose verification could not be completed."""
+    if not account_ids:
+        return [], 0
+    rows, accounts = await _sender_rows(chat_only=True, account_ids=account_ids)
+    scope = set(account_ids)
+    candidates = [row for row in rows if row.account_id in scope and _may_have_route(row)]
+    fetches = _Fetches(CHAT_FETCH_LIMIT)
+
+    async def resolve(row) -> tuple[NewsletterSender | None, bool]:
+        account = accounts.get(row.account_id)
+        check = functools.partial(_listing_one_click, budgets=(fetches, _Fetches(FETCH_PER_SENDER)))
+        try:
+            method, link, error, message_id = await _resolve_route(account, row, chat_only=True, check=check)
+        except _NotChecked:
+            return None, True
+        if not route_usable(method, link):
+            return None, error == 'unsubscribe_unverified'
+        return _sender(row, account, method, link, message_id=message_id), False
+
+    senders: list[NewsletterSender] = []
+    unchecked = 0
+    for offset in range(0, len(candidates), VERIFY_PARALLEL):
+        batch = candidates[offset:offset + VERIFY_PARALLEL]
+        for sender, incomplete in await asyncio.gather(*(resolve(row) for row in batch)):
+            unchecked += incomplete
+            if sender is not None:
+                senders.append(sender)
+    return senders, unchecked
+
+
 async def sender_by_id(sender_id: str, *, chat_only: bool = False, keep_unverified: bool = False) -> NewsletterSender | None:
     parts = sender_id.split('|', 1)
     if len(parts) != 2 or not all(parts):

@@ -267,11 +267,18 @@ class ProposalResult(BaseModel):
     search_progress: SearchProgress | None = None
 
 
+class UnsubscribePage(BaseModel):
+    offset: int = Field(ge=0)
+    total: int = Field(gt=0)
+    unchecked: int = Field(ge=0)
+
+
 class Proposal(BaseModel):
     kind: ProposalKind
     reason: str
     items: list[ProposalItem]
     search: ProposalSearch | None = None
+    unsubscribe_page: UnsubscribePage | None = None
     draft: SendDraft | None = None
     google_task: google_chat.GoogleTaskProposal | None = None
     task: task_proposals.TaskProposal | None = None
@@ -294,6 +301,11 @@ class Proposal(BaseModel):
 
     @model_validator(mode="after")
     def validate_kind(self):
+        if self.unsubscribe_page and (
+            self.kind != "unsubscribe" or not self.items
+            or self.unsubscribe_page.offset + len(self.items) > self.unsubscribe_page.total
+        ):
+            raise ValueError("invalid unsubscribe page")
         if self.search is not None and (
             self.kind not in SEARCH_PROPOSAL_KINDS or not self.search.match_count or len(self.items) > SEARCH_SAMPLE_SIZE
             or any(is_seed_account(account_id) for account_id in self.search.accounts)
@@ -455,7 +467,8 @@ def proposal_view(message: ChatMessage) -> Proposal | None:
     return None
 
 
-async def create_proposal(conversation_id: str, proposal: Proposal, *, context_id: str | None = None, extras_json: str = "") -> ChatMessage:
+async def create_proposal(conversation_id: str, proposal: Proposal, *, context_id: str | None = None,
+                          extras_json: str = "", followups: tuple[Proposal, ...] = ()) -> ChatMessage:
     fields = dict(conversation_id=conversation_id, role="proposal", content=proposal.reason,
         proposal_json=proposal.model_dump_json(context={"storage": True}), proposal_status="pending",
         context_id=context_id, extras_json=extras_json)
@@ -464,6 +477,11 @@ async def create_proposal(conversation_id: str, proposal: Proposal, *, context_i
             if proposal.calendar is not None:
                 return await message_access.replace_with_calendar_proposal(
                     ChatMessage(**fields), proposal.calendar.source_id, proposal.calendar.connection_ref)
+            if followups:
+                return await message_access.replace_with_proposal(ChatMessage(**fields), followups=tuple(
+                    ChatMessage(conversation_id=conversation_id, role="proposal", content=page.reason,
+                                context_id=context_id, proposal_json=page.model_dump_json(context={"storage": True}))
+                    for page in followups))
             return await message_access.replace_with_proposal(ChatMessage(**fields))
         except IntegrityError:
             if attempt:
