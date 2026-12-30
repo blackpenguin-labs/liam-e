@@ -65,6 +65,7 @@ async def store(fake_store, monkeypatch):
         return await replace_card(card)
     monkeypatch.setattr(chat_message, 'replace_with_calendar_proposal', replace_calendar_card)
     monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
+    monkeypatch.setattr(chat_message, 'checkpoint_items', AsyncMock(return_value=True))
     for obj, name, fn in [(chat_conversation, 'create_conversation', create), (chat_conversation, 'get_conversation', get), (chat_conversation, 'touch_conversation', touch), (chat_message, 'add_message', add), (chat_message, 'get_message', get_message), (chat_message, 'list_messages', list_messages), (chat_message, 'replace_with_proposal', replace_card)]: monkeypatch.setattr(obj, name, fn)
     monkeypatch.setattr(mail_message, 'list_page', AsyncMock(return_value=[]))
     monkeypatch.setattr(mail_insight, 'get_for_messages', AsyncMock(return_value={}))
@@ -880,7 +881,7 @@ async def test_confirmed_flag_proposal_changes_provider_and_index(store, monkeyp
         row.proposal_status = 'running'
         return row
 
-    async def set_proposal(id, **fields):
+    async def set_proposal(id, *, expected_statuses=None, expected_claimed_at=None, **fields):
         row = next(r for r in store.rows if r.id == id)
         for key, value in fields.items():
             setattr(row, key, value)
@@ -924,7 +925,7 @@ async def test_turn_with_a_standing_approval_executes_the_card_and_tells_the_mod
         row.proposal_status = 'running'
         return row
 
-    async def set_proposal(id, **fields):
+    async def set_proposal(id, *, expected_statuses=None, expected_claimed_at=None, **fields):
         row = next(r for r in store.rows if r.id == id)
         for key, value in fields.items():
             setattr(row, key, value)
@@ -988,7 +989,7 @@ async def test_confirmed_named_folder_flag_undo_restores_live_state(store, monke
         row.proposal_status = 'running'
         return row
 
-    async def set_proposal(id, **fields):
+    async def set_proposal(id, *, expected_statuses=None, expected_claimed_at=None, **fields):
         row = next(r for r in store.rows if r.id == id)
         for key, value in fields.items():
             setattr(row, key, value)

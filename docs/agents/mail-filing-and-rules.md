@@ -138,7 +138,10 @@ are tracked in `mail_sync_state.rules_initial_import` and commit with the sync p
 Chat proposals require
 confirmation, recheck the saved account grant and commit the card with the local mutation.
 A filing proposal can specify a folder or label by name. Confirmation reuses a case-insensitive
-match of the same kind or creates the destination, then files the selected mail in the same transaction. Rename and delete
+match of the same kind or creates the destination with the first successful assignment. For
+multiple listed IDs the claim first checks the entire selection against the saved scope. Batches
+of up to ten then recheck the mail and commit each assignment group with the card's progress.
+A single listed assignment still commits with the claim and result. Rename and delete
 proposals (`destination_rename`, `destination_delete`) name one app destination by ID; confirming a
 delete commits the unassigned-mail count and the disabled rules with the card.
 

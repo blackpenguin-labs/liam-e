@@ -9,7 +9,7 @@ import logging
 import unicodedata
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Callable, Literal
+from typing import Awaitable, Callable, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpcore
@@ -653,7 +653,7 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
     return outcome
 
 
-async def archive_sender(account_id: str, address: str, archived: Callable[[str], None] | None = None) -> list[str]:
+async def archive_sender(account_id: str, address: str, archived: Callable[[str], Awaitable[None]] | None = None) -> list[str]:
     """Archive the sender's inbox mail one by one and return the undo IDs.
 
     ``archived`` receives each undo ID as soon as its archive has succeeded. The returned list
@@ -670,9 +670,11 @@ async def archive_sender(account_id: str, address: str, archived: Callable[[str]
     for message_id in messages:
         try:
             action = await actions.apply_action(message_id, 'archive')
-            ids.append(action.id)
-            if archived is not None:
-                archived(action.id)
         except Exception as error:
             logger.warning('%s', type(error).__name__)
+            continue
+        ids.append(action.id)
+        if archived is not None:
+            # A failed checkpoint must stop the run before the next provider action.
+            await archived(action.id)
     return ids

@@ -324,3 +324,47 @@ def test_rule_and_named_destination_commit_or_roll_back_together(pg_db, kind):
         assert len(await mail_rule.list_rules()) == 2
 
     asyncio.run(run())
+
+
+def test_list_filing_commits_progress_with_each_batch_and_rolls_back_a_lost_claim(pg_db, monkeypatch):
+    async def run():
+        from api.mail import proposals
+        from db.accessors import chat_context, chat_message, chat_settings, mail_filing
+        from db.engine import get_session_maker
+        from db.models.mail_account import MailAccount
+        from db.models.mail_message import MailMessage
+
+        account = MailAccount(provider="google", auth_type="oauth2", email_address="test@example.org")
+        ids = ["first", "second", "third"]
+        async with get_session_maker().begin() as session:
+            session.add(account)
+            session.add_all([MailMessage(id=id, provider_uid=id, account_id=account.id) for id in ids])
+        await chat_settings.update(1, [account.id])
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None,
+            revision_id=None, account_id=account.id, app_prompt_version="test")
+        folder = await mail_filing.create_destination("Filed", "folder")
+        card = await proposals.create_proposal(conversation.id, proposals.Proposal(kind="filing", reason="Test",
+            filing=proposals.FilingCommand(folder_id=folder.id),
+            items=[proposals.ProposalItem(id=id, kind="mail", title="", subtitle="") for id in ids]),
+            context_id=context.id)
+        monkeypatch.setattr(proposals, "FILING_BATCH_SIZE", 1)
+        batch = proposals._file_batch
+
+        async def change_owner(claimed, *args):
+            if args[-1] == ("second",):
+                row = await chat_message.get_message(card.id)
+                result = proposals.proposal_view(row).result
+                assert (result.done, result.item_progress.processed, result.item_progress.total) == (1, 1, 3)
+                assert (await mail_filing.for_message("first")).folder_id == folder.id
+                await chat_message.set_proposal(row.id, proposal_status="partial", proposal_json=row.proposal_json)
+            return await batch(claimed, *args)
+
+        monkeypatch.setattr(proposals, "_file_batch", change_owner)
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(card.id, selected_ids=ids)
+        stored = await chat_message.get_message(card.id)
+        assert stored.proposal_status == "partial" and proposals.proposal_view(stored).result.done == 1
+        assert (await mail_filing.for_message("second")).folder_id is None
+        assert (await mail_filing.for_message("third")).folder_id is None
+
+    asyncio.run(run())

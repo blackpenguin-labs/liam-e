@@ -57,7 +57,7 @@ async def test_dispatch_returns_ids_not_values_and_never_confirms(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_typed_confirmation_cannot_be_used_on_other_kinds(monkeypatch):
-    message = SimpleNamespace(role='proposal', proposal_json=proposals.Proposal(kind='archive', reason='', items=[]).model_dump_json())
+    message = SimpleNamespace(role='proposal', proposal_status='pending', proposal_json=proposals.Proposal(kind='archive', reason='', items=[]).model_dump_json())
     monkeypatch.setattr(proposals, '_get_proposal', AsyncMock(return_value=message))
     with pytest.raises(proposals.ProposalSelectionError):
         await proposals.confirm('card', selected_ids=[], preference_decision=candidates.PreferenceDecision(choice='replace', expected_version=0, expected_revision_id=None))
