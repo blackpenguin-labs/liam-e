@@ -1254,6 +1254,8 @@ export const de = {
     model_server_access: 'Der Modellserver lehnt die Anfrage ab, weil der Zugang fehlt. Ein neuer Versuch hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.',
     model_unknown: 'Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes oder starte eine neue Unterhaltung.',
     model_catalog_unavailable: 'Die Modellliste konnte nicht geladen werden. Versuch es noch einmal.',
+    turn_running: 'Deine Nachricht wurde nicht gesendet, weil noch eine Antwort lief. Sende sie danach noch einmal.',
+    turn_stop_failed: 'Ich konnte nicht prüfen, ob die Antwort angehalten wurde. Versuch es noch mal.',
     aborted: 'Die Antwort ist abgebrochen.',
     internal: 'Die Antwort konnte nicht erstellt werden. Versuch es gleich noch mal.',
     conversation_not_found: 'Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.',

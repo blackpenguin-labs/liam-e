@@ -35,7 +35,7 @@ const NEEDS_NEW_CONVERSATION = new Set(['conversation_not_found', 'conversation_
 export function ChatComposer({ conversationId, contextMail, contextOccurrenceId, model, promptRevisionId, onPromptRevisionChange, onSend, autoFocus, onRecordingStart, onVoiceActiveChange }: { conversationId?: string; contextMail?: ComposerMail; contextOccurrenceId?: string; model?: string; promptRevisionId?: string | null; onPromptRevisionChange?: (id: string | null) => void; onSend?: () => void; autoFocus?: boolean; onRecordingStart?: () => void; onVoiceActiveChange?: (active: boolean) => void }) {
   const { texts, locale } = useI18n()
   const navigate = useNavigate()
-  const { state, send, stop, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked } = useChatSession()
+  const { state, send, stop, stopRunning, stopFailed, composerTexts, setComposerText, selectedSkills, setSelectedSkill, setSkillPersistence, audioDraftLocked, setAudioDraftLocked } = useChatSession()
   const contextMessageId = contextMail?.id
   const { scope, ready, saved } = useConversationScope(conversationId, contextMail)
   const tasks = useTaskScope(conversationId, scope)
@@ -73,7 +73,10 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   // A turn-scoped skill is consumed when the stream starts; that must not stop the answer.
   const liveVoiceContext = JSON.stringify([draftKey, contextOccurrenceId, scope, conversationId ? saved?.model : model, templateSelection.selected,
     tasks.scope.source, tasks.scope.account_id, tasks.scope.google, format])
-  const busy = state.phase === 'working' || state.phase === 'streaming'
+  const running = saved?.running_user_message_id
+  const answering = state.phase === 'working' || state.phase === 'streaming'
+  const local = answering && state.conversationId === conversationId
+  const busy = !!running || answering
 
   const safeCursor = Math.min(cursorPos, value.length)
   const slashMatch = detectSlashQuery(value, safeCursor)
@@ -215,9 +218,11 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
   ) : undefined
 
   return <>
+    {stopFailed && (stopFailed === running || (state.conversationId === conversationId && state.userMessageId === stopFailed && busy)) &&
+      <Notice tone="danger">{texts.errors.turn_stop_failed}</Notice>}
     <Composer
       value={value}
-      locked={audioDraftLocked}
+      locked={audioDraftLocked || (answering && !local)}
       onChange={nextValue => {
         setValue(nextValue)
         setActiveIndex(0)
@@ -240,8 +245,8 @@ export function ChatComposer({ conversationId, contextMail, contextOccurrenceId,
           ...(activeSkillEntry ? { skill_id: activeSkillEntry.skill.id, skill_revision_id: activeSkillEntry.skill.revision_id } : {}),
         })
       }}
-      onStop={stop}
-      busy={busy}
+      onStop={!local && running && conversationId ? () => stopRunning(conversationId, running) : stop}
+      busy={local || !!running}
       placeholder={activeSkillEntry ? isSkillCreator(activeSkillEntry.skill) ? texts.skills.creatorPlaceholder : texts.skills.placeholderWithSkill(skillName(activeSkillEntry.skill, texts)) : contextMessageId ? texts.inbox.mailQuestionPlaceholder : texts.chat.placeholder}
       compactPlaceholder={activeSkillEntry ? isSkillCreator(activeSkillEntry.skill) ? texts.skills.creatorCompactPlaceholder : texts.skills.compactPlaceholder : undefined}
       autoFocus={autoFocus}
@@ -354,7 +359,7 @@ function accountScopeLimited(snapshot: string | undefined) {
 
 export function Conversation({ conversationId }: { conversationId: string }) {
   const { texts, locale } = useI18n()
-  const history = useQuery(historyQuery(conversationId))
+  const history = useQuery({ ...historyQuery(conversationId), refetchOnMount: 'always', refetchOnWindowFocus: 'always' })
   const mailSummary = useQuery(summaryQuery(true))
   const summary = mailSummary.isSuccess ? mailSummary.data : undefined
   const { data: models = [] } = useQuery(modelsQuery())
@@ -364,7 +369,19 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const skills = useQuery(skillsQuery())
   const { state, ownTurns, send, retry, retryWithoutPreferences, audioDraftLocked, selectedSkills } = useChatSession()
   const tts = useAudioCapabilities()?.tts
-  const { scope, ready } = useConversationScope(conversationId)
+  const local = state.conversationId === conversationId && (state.phase === 'working' || state.phase === 'streaming')
+  const { scope, ready, saved } = useConversationScope(conversationId, undefined, { watchTurn: !local })
+  const running = saved?.running_user_message_id
+  const { refetch, isPending } = history
+  const watchedConversation = useRef<string | null>(null)
+  useEffect(() => {
+    // Refetching during the initial read would reuse its possibly incomplete snapshot.
+    if (!local && watchedConversation.current === conversationId && !running) {
+      if (isPending) return
+      void refetch()
+    }
+    watchedConversation.current = !local && running ? conversationId : null
+  }, [conversationId, running, local, refetch, isPending])
   const sources = useQuery(chatCalendarSourcesQuery())
   const restart = useRestartConversation(conversationId)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -445,13 +462,14 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   // Follow-ups come after the last answer and the cards of its turn.
   let suggestionsAfter = lastAssistant ? ordered.indexOf(lastAssistant) : -1
   while (suggestionsAfter >= 0 && (ordered[suggestionsAfter + 1]?.role === 'proposal' || ordered[suggestionsAfter + 1]?.role === 'draft')) suggestionsAfter += 1
-  const live = state.conversationId === conversationId && !(state.messageId && messages.some(message => message.id === state.messageId))
+  const live = ownTurn && state.phase !== 'idle' && !(state.errorCode === 'aborted' && running)
+    && !(state.phase === 'done' && state.messageId && messages.some(message => message.id === state.messageId))
   const userIndex = state.userMessageId ? messages.findIndex(message => message.id === state.userMessageId) : -1
   const savedPartial = (state.phase === 'stopped' || state.phase === 'error') && userIndex >= 0 && messages.slice(userIndex + 1).some(message => message.role === 'assistant')
-  const busy = state.phase === 'working' || state.phase === 'streaming'
+  const busy = !!running || state.phase === 'working' || state.phase === 'streaming'
   // A chip belongs to the turn that offered it, so it runs with that turn's skill (or none).
   const sendFollowUp = (text: string, contextMessageId?: string, turnSkill?: { id: string; revision_id: string } | null) => {
-    if (audioDraftLocked || !ready || !followUps) return
+    if (busy || audioDraftLocked || !ready || !followUps) return
     const skill = turnSkill === undefined ? selectedSkills[conversationId]?.skill : turnSkill
     void send({
       text, account_id: scope, conversation_id: conversationId, context_message_id: contextMessageId,
@@ -541,9 +559,10 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const skillFailure = Boolean(state.errorCode && SKILL_REFUSALS.has(state.errorCode))
   return <div className="le-chat-view"><ChatHeader conversationId={conversationId} modelMenu={<ModelMenu disabled={audioDraftLocked} key={`${conversationId}:model`} conversationId={conversationId} />} /><div className="le-chat-messages le-chat-thread" ref={scrollRef}>
     {history.isPending && <p className="le-hint">{texts.chat.loadingHistory}</p>}
-    {history.isError && <Notice tone="danger" action={historyGone ? newConversation : { label: texts.chat.retry, onClick: () => { void history.refetch() } }}>{historyGone ? texts.errors.conversation_not_found : texts.chat.historyError}</Notice>}
-    {ordered.map((message, index) => <div className="le-chat-entry" id={`message-${message.id}`} key={message.id}>{renderMessage(message)}{index === suggestionsAfter && !live && followUps && savedChipSkill !== 'unavailable' && <Suggestions items={lastAssistant?.extras.suggestions ?? []} onSend={text => sendFollowUp(text, undefined, savedChipSkill)} />}</div>)}
-    {live && <div className="le-chat-entry">{!savedPartial && <>{!messages.some(message => message.id === state.userMessageId) && <ChatMessage role="user">{state.request?.continue_proposal_id ? texts.proposal.continueTask : state.request?.text}</ChatMessage>}{status && <div className="le-working" role="status">{status}</div>}{liveSkillMeta && <div><Tag tone="on-surface" icon="sparkle">{texts.skills.usedTag(skillName(liveSkillMeta, texts), liveSkillMeta.version)}</Tag></div>}<div aria-hidden={busy || undefined}><ChatMessage role="assistant" model={modelLabel(state.model)} streaming={busy} stopped={state.phase === 'stopped'} live={false}><SafeMarkdown text={state.text} /></ChatMessage></div></>}
+    {history.isError && (!running || historyGone) && <Notice tone="danger" action={historyGone ? newConversation : { label: texts.chat.retry, onClick: () => { void history.refetch() } }}>{historyGone ? texts.errors.conversation_not_found : texts.chat.historyError}</Notice>}
+    {ordered.map((message, index) => <div className="le-chat-entry" id={`message-${message.id}`} key={message.id}>{renderMessage(message)}{index === suggestionsAfter && !live && !busy && followUps && savedChipSkill !== 'unavailable' && <Suggestions items={lastAssistant?.extras.suggestions ?? []} onSend={text => sendFollowUp(text, undefined, savedChipSkill)} />}</div>)}
+    {running && !local && <div className="le-working" role="status">{texts.status.thinking}</div>}
+    {live && <div className="le-chat-entry">{!savedPartial && state.errorCode !== 'turn_running' && <>{!messages.some(message => message.id === state.userMessageId) && <ChatMessage role="user">{state.request?.continue_proposal_id ? texts.proposal.continueTask : state.request?.text}</ChatMessage>}{status && <div className="le-working" role="status">{status}</div>}{liveSkillMeta && <div><Tag tone="on-surface" icon="sparkle">{texts.skills.usedTag(skillName(liveSkillMeta, texts), liveSkillMeta.version)}</Tag></div>}<div aria-hidden={busy || undefined}><ChatMessage role="assistant" model={modelLabel(state.model)} streaming={busy} stopped={state.phase === 'stopped'} live={false}><SafeMarkdown text={state.text} /></ChatMessage></div></>}
       {state.phase === 'stopped' && !consumed && <div className="le-chat-retry"><Button variant="ghost" onClick={() => { void retry() }}>{texts.chat.askAgain}</Button></div>}
       {state.phase === 'error' && <Notice tone="danger" action={state.errorCode === 'preferences_unavailable' ? { label: texts.preferences.continueWithout, onClick: () => { void retryWithoutPreferences() } } : consumed || skillFailure || !retryHelps(state.errorCode) ? undefined : state.errorCode && (NEEDS_NEW_CONVERSATION.has(state.errorCode) || (state.errorCode === 'model_unknown' && !canPickModel)) ? newConversation : { label: texts.chat.retry, onClick: () => { void retry() } }}>{state.errorCode === 'conversation_scope_change_requires_new' ? texts.taskChat.scopeConflict : texts.errors[state.errorCode ?? 'internal']}</Notice>}
       {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{followUps && liveChipSkill !== 'unavailable' && <Suggestions items={state.suggestions} onSend={text => sendFollowUp(text, undefined, liveChipSkill)} />}</>}

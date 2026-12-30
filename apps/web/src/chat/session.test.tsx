@@ -45,7 +45,17 @@ test('voice turn leaves an identical unsent composer draft intact', async () => 
   await act(async () => { frame({ event: 'start', conversation_id: 'c' }) })
   expect(screen.getByTestId('draft').textContent).toBe('Hallo')
 })
-test('stop aborts and displays notice', async () => { setup(); await act(async () => { frame({ event: 'delta', text: 'Hallo' }) }); fireEvent.click(screen.getByText('stop')); expect(signal.aborted).toBe(true); expect(screen.getByText(de.chat.stopped)).toBeTruthy(); expect(screen.getByTestId('phase').textContent).toBe('stopped') })
+test('stop before start waits for the accepted message and stops only that turn', async () => {
+  const stop = spyOn(sdk, 'chatTurnStop').mockResolvedValue({ data: true } as never)
+  setup()
+  fireEvent.click(screen.getByText('stop'))
+  expect(signal.aborted).toBe(false)
+  expect(stop).not.toHaveBeenCalled()
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }) })
+  expect(stop).toHaveBeenCalledWith({ path: { conversation_id: 'c' }, body: { user_message_id: 'u' }, throwOnError: true })
+  expect(signal.aborted).toBe(true)
+  expect(screen.getByText(de.chat.stopped)).toBeTruthy()
+})
 test('network break reports aborted', async () => { setup(); await act(async () => { frame({ event: 'delta', text: 'Hallo' }) }); await act(async () => { controller.error(new TypeError('network')) }); await waitFor(() => expect(screen.getByText(de.errors.aborted)).toBeTruthy()); expect(screen.getByTestId('phase').textContent).toBe('error') })
 
 test('preference failure never silently retries; explicit continuation sets only this request flag', async () => {

@@ -34,6 +34,35 @@ and logs only the class. The live voice turn forwards the same codes and sends n
 Inbox undo requests are aborted after 15 seconds; if the result is unclear, the action remains
 available for another attempt for ten more seconds. A conversation with messages can continue only with its original grant revision, effective accounts and focus.
 
+## Typed turns and disconnects (#771)
+
+The API process runs each accepted text turn in its own task (`api/mail/chat_turns.py`).
+`POST /api/v1/chat/stream` subscribes to its events. A disconnect, tab close or reload
+drops the subscription. The agent continues with the same grant, revocation checks and card
+rules, including standing approvals. A stalled stream closes after 512 unread events, so the
+reader cannot block the turn. There is no replay. The JSON endpoint `POST /api/v1/chat` shares
+the same task lifetime and conversation slot. A competing text request receives HTTP 409
+`turn_running` before it writes a message. Voice and routine turns keep their own lifetimes.
+
+From `start` until the task ends, the browser's conversation list includes
+`running_user_message_id` for that conversation. Agent callers always get `null`.
+When the page opens, the browser returns from the background or an accepted stream breaks,
+the conversation shows the working state while that ID is present. It checks the list every
+two seconds while visible and loads stored history again when the turn ends. It never resends
+the request on reconnect.
+
+The owner's Stop button calls the browser-only
+`POST /api/v1/chat/conversations/{conversation_id}/stop` with that `user_message_id`.
+A delayed or repeated stop cannot cancel a later turn. The response is true only for a saved
+stopped answer. An answer already being committed can finish. At 15 minutes or on graceful
+API shutdown, the server requests the same cancellation and waits for cleanup, including
+the partial answer and any mail already under way, before releasing the slot. Shutdown
+drains the tasks before database disposal.
+
+The registry assumes the app's single API process. Running status, exclusion and Stop are
+local to that process. A hard process exit loses unfinished work. Stored history and cards
+remain subject to the usual recovery rules.
+
 ## Chat context window
 
 `MAIL_CHAT_CONTEXT_TOKENS` sets the total window for text, voice and routine turns on either
@@ -366,7 +395,7 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   `standing_kind`) reads the approval again under a row lock in its own transaction, so an approval
   withdrawn between the first look and the claim leaves the card pending. The claim's own update
   records `standing_approval: true` on the card, so a calendar or Google Tasks card recovered by
-  its check after a cancelled stream keeps it. Only a card offered directly during the turn runs this way. A card
+  its check after a stopped turn keeps it. Only a card offered directly during the turn runs this way. A card
   published later from the queue waits for its click.
 - **What the model hears.** The tool result carries `standing_approval: true`, names the card's
   status instead of `pending` and says that the action ran. Only that flag, taken from the card's
@@ -383,9 +412,10 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   version and conflict checks (`expected_version`, the calendar write record and its card check).
   A failed or partial automatic run is shown like a failed or partial confirmed one and is never
   retried by itself.
-- **Stopped while it runs.** A stopped or dropped answer cancels the turn, also in the middle of a
-  card with several mails. `proposals.confirm` then ends between two mails, never inside one: the
-  mail under way is finished and recorded with its undo ID, the mails not yet started are stored
+- **Stopped while it runs.** A browser disconnect leaves the whole card running. An explicit stop,
+  the time limit or shutdown can interrupt a typed turn during a card with several mails.
+  `proposals.confirm` then ends between two mails. It finishes the mail under way and
+  records its undo ID. The mails still waiting are stored
   as failed with the code `interrupted`, and the card is `partial` (or `done` when the last mail
   was under way) with its `undo_action_ids`. The result is stored even when the cancellation
   arrives again meanwhile, so a card never stays `running` or reads `failed` with changed mails.

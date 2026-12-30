@@ -14,6 +14,7 @@ from mistralai_capabilities.fastapi.sse import event_stream_response, format_sse
 from api.errors import quiet_validation_route, refuse
 from api.locales import Locale
 from api.routers.api.v1.google_tasks import require_google_tasks_owner
+from api.mail import chat_turns
 from api.mail.agent import run_turn_events
 from api.mail.context_resolver import resolve_context
 from api.mail.chat_events import ChatEvent as ChatEventUnion, ErrorEvent
@@ -106,6 +107,8 @@ async def chat_stream(body: ChatStreamRequest, request: Request) -> StreamingRes
         raise refuse(404, 'conversation_not_found', 'Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.')
     if body.conversation_id is None and body.model is not None:
         require_available_model(body.model, await list_chat_models())
-    resolved = await resolve_context(**body.model_dump(exclude={'locale', 'voice_response', 'voice_stt_elapsed_ms'}))
-    events = run_turn_events(**body.model_dump(exclude={'voice_stt_elapsed_ms'}), resolved_context=resolved)
+    with chat_turns.reserve(body.conversation_id) as turn:
+        resolved = await resolve_context(**body.model_dump(exclude={'locale', 'voice_response', 'voice_stt_elapsed_ms'}))
+        events = turn.start(run_turn_events(typed_turn=turn, resolved_context=resolved,
+                                            **body.model_dump(exclude={'voice_stt_elapsed_ms'})))
     return event_stream_response(sse_frames(events, request.is_disconnected))

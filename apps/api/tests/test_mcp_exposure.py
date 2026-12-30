@@ -58,6 +58,7 @@ MUTATING_OPERATIONS: frozenset[str] = frozenset(
         "chat_proposal_check",
         "chat_stream",
         "chat_turn",
+        "chat_turn_stop",
         "mail_account_connect_connector",
         "mail_account_connect_imap",
         "mail_account_delete",

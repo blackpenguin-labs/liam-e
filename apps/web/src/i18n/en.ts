@@ -1260,6 +1260,8 @@ export const en = {
     model_server_access: 'The model server is refusing requests because access is missing. Trying again won’t help until LLM_API_KEY or access on the server is sorted out.',
     model_unknown: 'This model is no longer available. Choose another in the model menu or start a new conversation.',
     model_catalog_unavailable: 'The model list couldn’t be loaded. Try again in a moment.',
+    turn_running: 'Your message wasn’t sent because an answer was still in progress. Send it again once the answer is ready.',
+    turn_stop_failed: 'I couldn’t check whether the answer stopped. Try again.',
     aborted: 'The answer was interrupted.',
     internal: 'An answer couldn’t be generated. Try again in a moment.',
     conversation_not_found: 'This conversation is gone. Start a new one.',

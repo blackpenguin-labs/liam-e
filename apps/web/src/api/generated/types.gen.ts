@@ -1601,6 +1601,10 @@ export type ConversationOut = {
      */
     routine_id?: string | null;
     /**
+     * Running User Message Id
+     */
+    running_user_message_id?: string | null;
+    /**
      * Title
      */
     title: string;
@@ -7089,6 +7093,16 @@ export type StatusEvent = {
 };
 
 /**
+ * StopTurn
+ */
+export type StopTurn = {
+    /**
+     * User Message Id
+     */
+    user_message_id: string;
+};
+
+/**
  * SubscribeIn
  */
 export type SubscribeIn = {
@@ -9296,6 +9310,38 @@ export type ChatConversationUpdateResponses = {
 };
 
 export type ChatConversationUpdateResponse = ChatConversationUpdateResponses[keyof ChatConversationUpdateResponses];
+
+export type ChatTurnStopData = {
+    body: StopTurn;
+    path: {
+        /**
+         * Conversation Id
+         */
+        conversation_id: string;
+    };
+    query?: never;
+    url: '/api/v1/chat/conversations/{conversation_id}/stop';
+};
+
+export type ChatTurnStopErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatTurnStopError = ChatTurnStopErrors[keyof ChatTurnStopErrors];
+
+export type ChatTurnStopResponses = {
+    /**
+     * Response Chat Turn Stop
+     *
+     * Successful Response
+     */
+    200: boolean;
+};
+
+export type ChatTurnStopResponse = ChatTurnStopResponses[keyof ChatTurnStopResponses];
 
 export type ChatHistoryData = {
     body?: never;

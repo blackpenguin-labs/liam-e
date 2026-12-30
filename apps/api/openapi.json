@@ -2986,6 +2986,17 @@
             ],
             "title": "Routine Id"
           },
+          "running_user_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running User Message Id"
+          },
           "title": {
             "title": "Title",
             "type": "string"
@@ -13125,6 +13136,19 @@
         "title": "StatusEvent",
         "type": "object"
       },
+      "StopTurn": {
+        "properties": {
+          "user_message_id": {
+            "title": "User Message Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_message_id"
+        ],
+        "title": "StopTurn",
+        "type": "object"
+      },
       "SubscribeIn": {
         "additionalProperties": false,
         "properties": {
@@ -16965,6 +16989,57 @@
           }
         },
         "summary": "Update a chat conversation"
+      }
+    },
+    "/api/v1/chat/conversations/{conversation_id}/stop": {
+      "post": {
+        "description": "Return true only when this turn was stopped and its partial answer saved.",
+        "operationId": "chat_turn_stop",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopTurn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Chat Turn Stop",
+                  "type": "boolean"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop a specific typed chat turn"
       }
     },
     "/api/v1/chat/history": {
