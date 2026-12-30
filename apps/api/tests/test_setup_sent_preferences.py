@@ -289,9 +289,13 @@ def test_attribution_directly_after_signature_keeps_authored_paragraph(attributi
 @pytest.mark.parametrize("attribution", [
     "Sam Beispiel <sam@example.test> schrieb:",
     "<sam@example.test> schrieb:",
+    "Sam Beispiel schrieb:",
+    "Sam Beispiel <sam@example.test>\nschrieb:",
+    "Sam Beispiel schrieb\n<sam@example.test>:",
 ])
-def test_one_line_attribution_keeps_the_preceding_signature_paragraph(signature, attribution):
-    authored = f"Danke.\n\n{signature}"
+@pytest.mark.parametrize("contact", ["", "\nalex@example.test"])
+def test_complete_attribution_keeps_the_preceding_signature_paragraph(signature, attribution, contact):
+    authored = f"Danke.\n\n{signature}{contact}"
     text = f"{authored}\n{attribution}\n> Quoted text"
     sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
     assert sample.pieces == [authored]

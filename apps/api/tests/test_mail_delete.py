@@ -1225,6 +1225,7 @@ async def test_imap_recovers_lost_rollback_after_refused_expunge(
     assert type(error.value) is (ActionFailedError if restored else ActionDeleteUnconfirmedError)
     assert "m" in fake_store.messages
     assert server.present and server.deleted_flag is (not restored)
+    assert server.rests().count('SELECT "Bin"') == 2
     rollback = r"UID STORE 12 -FLAGS (\Deleted)"
     assert server.destructive() == [
         r"UID STORE 12 +FLAGS (\Deleted)", "UID EXPUNGE 12", *([rollback] * (1 + retry)),

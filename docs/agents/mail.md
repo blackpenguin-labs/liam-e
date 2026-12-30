@@ -305,8 +305,11 @@ UIDVALIDITY and the message identity before clearing the flag this attempt may h
 If the message is verified present and unflagged, the action is reported as failed. Otherwise
 its outcome stays unconfirmed. This recovery never issues an expunge. If UID EXPUNGE is refused,
 IMAP removes a deletion flag added by this attempt and verifies the previous flag state.
-When an expunge result cannot be verified in the session, a new read-only session checks the
-same mailbox and UIDVALIDITY. A positive absence check settles the deletion when expunge did not return a
+When an expunge result cannot be verified in the session, a fresh session checks the same mailbox
+and UIDVALIDITY. After a definitive refusal, recovery selects the mailbox writable if this
+attempt added the deletion flag. It rechecks the trash role before selecting, then verifies
+UIDVALIDITY and Message-ID before retrying the flag removal. Other expunge recovery checks select
+the mailbox read-only. A positive absence check settles the deletion when expunge did not return a
 definitive refusal. If the result still cannot be established, the card reports it as unconfirmed
 and keeps the index row. It does not retry the expunge. If a later confirmed card proves that the
 exact UID is absent in the current trash mailbox with the stored UIDVALIDITY, it reports the mail
