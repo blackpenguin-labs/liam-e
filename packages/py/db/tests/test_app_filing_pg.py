@@ -409,7 +409,7 @@ def test_imap_same_generation_rebuild_still_schedules_new_delivery(pg_db):
     asyncio.run(run())
 
 
-def test_inbox_unread_count_excludes_only_foldered_mail(pg_db):
+def test_inbox_unread_count_includes_filed_mail(pg_db):
     async def run():
         from db.accessors import mail_filing, mail_message
         folder = await mail_filing.create_destination('Projects', 'folder')
@@ -418,7 +418,8 @@ def test_inbox_unread_count_excludes_only_foldered_mail(pg_db):
         second = await mail_message.upsert_message(account_id='account-a', folder='INBOX', provider_uid='b', is_read=False)
         await mail_filing.assign([first.id], folder_id=folder.id)
         await mail_filing.assign([second.id], add_labels=[label.id])
-        assert await mail_message.count_unread() == {'account-a': 1}
+        assert await mail_message.count_unread() == {'account-a': 2}
+        assert await mail_message.count_unread(chat_only=True) == {'account-a': 2}
 
     asyncio.run(run())
 
