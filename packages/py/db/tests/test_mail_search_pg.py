@@ -79,6 +79,110 @@ def _run(scenario):
     asyncio.run(run())
 
 
+def test_chat_search_pages_all_matches_after_sender_date_and_grant_filters(pg_db):
+    async def scenario():
+        from api.mail.agent_tools import TurnContext, execute_tool
+        from db.accessors import mail_account, mail_message
+        from db.engine import get_session_maker
+
+        primary = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="owner@example.org")
+        excluded = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="excluded@example.org")
+        now = datetime.now(UTC)
+        end = (now - timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=999999)
+        matching = []
+        async with get_session_maker().begin() as session:
+            async def add(uid, **fields):
+                settings = dict(account_id=primary.id, folder="INBOX", sender_address="billing@example.org",
+                                subject="Monthly invoice", internal_date=end, session=session)
+                return await mail_message.upsert_message(provider_uid=uid, **{**settings, **fields})
+
+            for index in range(55):
+                row = await add(str(index), internal_date=end - timedelta(hours=index // 30))
+                matching.append((row.internal_date, row.id))
+            undated = [(await add(f"undated-{index}", internal_date=None, subject="Undated invoice")).id
+                       for index in range(3)]
+            for index in range(55):
+                await add(f"new-{index}", internal_date=end + timedelta(microseconds=1))
+            await add("old", internal_date=now - timedelta(days=40))
+            await add("other-sender", sender_address="other-billing@example.org")
+            await add("other-subject", subject="Monthly report")
+            await add("other-grant", account_id=excluded.id)
+            await add("unverified", unverified_connector=True)
+            await add("archived", folder="ARCHIVE")
+
+        ctx = TurnContext("chat", None, now.date(), account_ids=[primary.id])
+        filters = {"query": "invoice", "sender_address": "BILLING@example.org", "since_days": 30,
+                   "until_date": end.date().isoformat(), "limit": 50}
+
+        async def page(arguments):
+            return json.loads((await execute_tool("search_messages", arguments, ctx)).content)
+
+        first = await page(filters)
+        assert first["has_more"] and len(first["untrusted_mails"]) == 50
+        follow = {**filters, "cursor": first["next_cursor"]}
+        second = await page(follow)
+        assert await page(follow) == second
+        assert not second["has_more"] and second["next_cursor"] is None
+        assert [mail["id"] for mail in first["untrusted_mails"] + second["untrusted_mails"]] == [
+            row_id for _, row_id in sorted(matching, reverse=True)
+        ]
+
+        # A null date still has a stable keyset position when no date filters are used.
+        undated_filter = {"query": "undated", "limit": 1}
+        current = await page(undated_filter)
+        seen = []
+        for _ in range(3):
+            seen.extend(mail["id"] for mail in current["untrusted_mails"])
+            if not current["has_more"]:
+                break
+            current = await page({**undated_filter, "cursor": current["next_cursor"]})
+        assert seen == sorted(undated, reverse=True)
+        assert current["next_cursor"] is None
+
+    _run(scenario)
+
+
+def test_chat_thread_reads_only_verified_members_of_the_anchors_account(pg_db):
+    async def scenario():
+        from api.mail import connector_mailbox
+        from api.mail.agent_tools import CHAT_THREAD_LIMIT, TurnContext, execute_tool
+        from db.accessors import mail_account, mail_message, mail_sync_state
+
+        primary = await mail_account.create_account(provider="gmail", auth_type="mistral_connector", email_address="owner@example.org")
+        other = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="other@example.org")
+
+        async def add(uid, **fields):
+            defaults = dict(account_id=primary.id, folder="INBOX", thread_id="one-thread", body_text="x" * 2500)
+            return await mail_message.upsert_message(provider_uid=uid, **{**defaults, **fields})
+
+        cursor = connector_mailbox.encode(("named", "anchor", "proof"), "15")
+        proof = await mail_sync_state.save_state(account_id=primary.id, cursor="15", connector_cursor=cursor, connector_verified=True)
+        async with mail_sync_state.sync_transaction(primary.id, proof, verified=True) as (session, _):
+            visible = [await add(str(index), internal_date=NOW + timedelta(hours=index), session=session,
+                                 folder="SENT" if index == 1 else "INBOX") for index in range(CHAT_THREAD_LIMIT + 1)]
+            threadless = await add("no-thread", thread_id="", session=session)
+        hidden = await add("unverified", internal_date=NOW - timedelta(days=1))
+        outside = await add("other-account", account_id=other.id, internal_date=NOW - timedelta(days=1))
+        ctx = TurnContext("chat", None, NOW.date(), account_ids=[primary.id])
+
+        async def call(tool, row, **args):
+            return json.loads((await execute_tool(tool, {"message_id": row.id, **args}, ctx)).content)
+
+        page = await call("get_thread", visible[-1])
+        assert page.get("has_more") is True, page
+        assert [mail["id"] for mail in page["untrusted_mails"]] == [row.id for row in visible[:CHAT_THREAD_LIMIT]]
+        assert all(mail["body_truncated"] and len(mail["body_text"]) == 2000 for mail in page["untrusted_mails"])
+        for row in (hidden, outside, threadless):
+            assert await call("get_thread", row) == {"error": "thread_not_found"}
+        for row in (hidden, outside):
+            assert await call("get_message", row) == {"error": "message_not_found"}
+            assert await call("read_attachment", row, index=0) == {"error": "attachment_not_found"}
+        ctx.account_ids.append(other.id)
+        assert [mail["id"] for mail in (await call("get_thread", outside))["untrusted_mails"]] == [outside.id]
+
+    _run(scenario)
+
+
 def test_search_finds_address_parts_word_beginnings_parts_of_words_recipients_and_attachments(pg_db):
     async def scenario():
         from db.accessors import mail_message as m

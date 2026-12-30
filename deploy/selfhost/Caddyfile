@@ -1,5 +1,5 @@
 # Caddy in front of the self-hosted stack (compose.selfhost.yaml). Every request except the
-# sign-in and public MCP protocol routes is first checked by oauth2-proxy; the API trusts the signed-in subject only
+# sign-in routes, the public MCP protocol routes and the app icons is first checked by oauth2-proxy; the API trusts the signed-in subject only
 # together with the shared proxy secret, which Caddy alone adds. Guide: docs/self-hosting.md.
 
 {
@@ -37,6 +37,19 @@
 	@publicMcp path /api/mcp /.well-known/oauth-protected-resource/api/mcp /.well-known/oauth-authorization-server /api/oauth/token /api/oauth/register
 	handle @publicMcp {
 		reverse_proxy api:3000 {
+			header_up -Cookie
+		}
+	}
+
+	# The app icons are public. iOS loads the home screen icon without the session cookie and draws
+	# a letter instead when it is redirected to sign-in. Matched on the URI as sent: only these three
+	# static files, nothing that looks alike.
+	@appIcon {
+		method GET HEAD
+		vars_regexp {http.request.orig_uri} ^/app-(180|192|512)\.png(\?|\z)
+	}
+	handle @appIcon {
+		reverse_proxy web:3001 {
 			header_up -Cookie
 		}
 	}

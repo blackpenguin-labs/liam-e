@@ -669,6 +669,8 @@ export const en = {
       get_calendar_occurrence: 'Read appointment',
       get_insights: 'Read summaries',
       get_message: 'Read email',
+      get_thread: 'Read email thread',
+      read_attachment: 'Read attachment text',
       get_task: 'Read task',
       list_accounts: 'List accounts',
       list_rules: 'List email rules',

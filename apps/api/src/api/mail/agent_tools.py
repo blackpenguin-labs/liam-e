@@ -3,7 +3,7 @@ import json
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from typing import Annotated, Literal, get_args
 
 from db.accessors import chat_context, chat_message, mail_account, mail_insight, mail_job, mail_message, mail_sync_state
@@ -14,11 +14,12 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_backends, action_capabilities, actions, provider_destinations, provider_folders, providers
-from api.mail import attachments, headers, insights, newsletters, proposals, quotes, send, state
+from api.mail import attachments, chat_attachments, chat_search, headers, insights, newsletters, proposals, quotes, send, state
 from api.mail import drafts
 from api.mail.chat_events import StatusEvent
 from api.mail.chat_schemas import SkippedUnsubscribeOut
 from api.mail.seed_ids import is_seed_account
+from api.mail.sync_types import unstorable
 from api.skills.registry import TOOL_REGISTRY
 from api.skills.runtime import check_tool_allowed
 from api.skills.types import ToolOutcome
@@ -211,7 +212,8 @@ _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_routine', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
 _MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination',
-                              'propose_provider_destination_rename', 'propose_provider_destination_delete', 'search_messages', 'get_message', 'get_insights',
+                              'propose_provider_destination_rename', 'propose_provider_destination_delete', 'search_messages',
+                              'get_message', 'get_thread', 'read_attachment', 'get_insights',
                               'find_newsletters', 'propose_action', 'propose_empty_trash', 'create_draft', 'propose_filing', 'list_folders',
                               'propose_destination_rename', 'propose_destination_delete', 'list_rules'})
 
@@ -380,6 +382,19 @@ def _summary(m, insight=None):
         'needs_reply': insight.needs_reply if insight else None,
         'has_insight': insight is not None,
     }
+
+
+def _mail_detail(m, body_limit: int) -> dict:
+    return {
+        'id': m.id, 'account_id': m.account_id, 'folder': m.folder, 'subject': m.subject, 'sender': m.sender,
+        'to': json.loads(m.recipients_json), 'cc': json.loads(m.cc_json), 'reply_to': json.loads(m.reply_to_json),
+        'date': m.internal_date, 'body_text': m.body_text[:body_limit], 'body_truncated': len(m.body_text) > body_limit,
+        'has_attachments': m.has_attachments, 'is_read': m.is_read,
+    }
+
+
+CHAT_THREAD_LIMIT = 10
+CHAT_THREAD_BODY_CHARS = 2000
 
 
 async def _account_statuses(account_ids: list[str]) -> list[dict]:
@@ -930,6 +945,26 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
     scope = ctx.account_ids
     if any(id is not None and id not in scope for id in (ctx.account_id, arguments.get('account_id'))):
         return result({'error': 'account_out_of_scope'})
+    if name == 'get_thread':
+        anchor = arguments.get('message_id')
+        if not scope or not anchor or unstorable(anchor):
+            return result({'error': 'thread_not_found'})
+        rows = await mail_message.list_chat_thread(anchor, scope, limit=CHAT_THREAD_LIMIT + 1)
+        if not rows:
+            return result({'error': 'thread_not_found'})
+        return result({
+            'untrusted_mails': [_mail_detail(m, CHAT_THREAD_BODY_CHARS) for m in rows[:CHAT_THREAD_LIMIT]],
+            'has_more': len(rows) > CHAT_THREAD_LIMIT,
+        })
+    if name == 'read_attachment':
+        message_id, index = arguments.get('message_id'), arguments.get('index')
+        if not message_id or unstorable(message_id) or type(index) is not int or index < 0:
+            return result({'error': 'attachment_not_found'})
+        message = await mail_message.get_message(message_id) if scope else None
+        if message is None or message.account_id not in scope or message.unverified_connector:
+            return result({'error': 'attachment_not_found'})
+        payload = await chat_attachments.read(message, index, ctx.context_id)
+        return result(payload, transient='untrusted_attachment' in payload)
     ids = arguments.get('message_ids', []) + [arguments.get('message_id'), arguments.get('reply_to_message_id')]
     verified_messages = {}
     for id in ids:
@@ -1145,8 +1180,16 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             if selected is None:
                 return result({'error': 'provider_folder_not_found'})
             folder = selected.key
+        sender = arguments.get('sender_address')
+        if sender is not None and (unstorable(sender) or not 1 <= len(sender.strip()) <= 320):
+            return result({'error': 'invalid_arguments'})
+        try:
+            before, date_from, date_to = chat_search.page_bounds(arguments)
+        except (ValueError, TypeError, OverflowError):
+            return result({'error': 'invalid_arguments'})
         if scope == []:
-            return result({'untrusted_mails': [], 'account_ids': [], 'account_statuses': [], 'has_more': False, 'mail_scope_empty': True})
+            return result({'untrusted_mails': [], 'account_ids': [], 'account_statuses': [], 'has_more': False,
+                           'next_cursor': None, 'mail_scope_empty': True})
         target_ids = [account_id] if account_id else scope
         requested = max(1, min(int(arguments.get('limit', 10)), 50))
         rows = await mail_message.list_page(
@@ -1156,14 +1199,14 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             unread_only=bool(arguments.get('unread_only', False)),
             important_only=bool(arguments.get('important_only', False)),
             query=arguments.get('query', ''),
+            before=before,
+            sender_address=sender.strip() if sender is not None else None,
+            date_from=date_from,
+            date_to=date_to,
             limit=requested + 1,
         )
         has_more = len(rows) > requested
         rows = rows[:requested]
-        since = arguments.get('since_days')
-        if since is not None:
-            cutoff = datetime.now(timezone.utc) - timedelta(days=int(since))
-            rows = [m for m in rows if m.internal_date and (m.internal_date.replace(tzinfo=timezone.utc) if m.internal_date.tzinfo is None else m.internal_date) >= cutoff]
         insight_map = await mail_insight.get_for_messages([m.id for m in rows]) if rows else {}
         statuses = await _account_statuses(target_ids)
         payload = {
@@ -1171,9 +1214,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             'account_ids': target_ids,
             'account_statuses': statuses,
             'has_more': has_more,
+            'next_cursor': chat_search.next_cursor(rows[-1], date_from) if has_more else None,
             'missing_insight_count': sum(1 for m in rows if m.id not in insight_map),
         }
-        if folder == 'INBOX' and arguments.get('important_only') and not rows:
+        if folder == 'INBOX' and arguments.get('important_only') and not rows and before is None:
             other = await mail_message.list_page(chat_only=True, folder='INBOX', account_ids=target_ids, limit=1)
             payload['inbox_has_other_mails'] = bool(other)
             if other:
@@ -1182,7 +1226,7 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
     if name == 'get_message':
         m = verified_messages.get(arguments.get('message_id'))
         if not m: return result({'error':'message_not_found'})
-        return result({'untrusted_mail': {'id':m.id, 'account_id':m.account_id, 'folder':m.folder, 'subject':m.subject, 'sender':m.sender, 'to':json.loads(m.recipients_json), 'cc':json.loads(m.cc_json), 'reply_to':json.loads(m.reply_to_json), 'date':m.internal_date, 'body_text':m.body_text[:8000], 'has_attachments':m.has_attachments, 'is_read':m.is_read}})
+        return result({'untrusted_mail': {**_mail_detail(m, 8000), 'attachments': chat_attachments.metadata(m)}})
     if name == 'get_insights':
         items = []
         for id in arguments.get('message_ids', [])[:20]:

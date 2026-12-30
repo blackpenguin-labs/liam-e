@@ -264,6 +264,23 @@ summary (or the settings API) with every chat request. History shows the restart
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
 
+## Reading the index and attachments
+
+`search_messages` accepts an exact sender address (case-insensitive), a rolling lower date
+bound (`since_days`), and an inclusive UTC end date (`until_date`). The index applies all
+filters before the page limit. Pass `next_cursor` back as `cursor` with the same filters. It
+keeps the original lower date bound and the last row's date and ID for ties and undated mail.
+`get_thread` takes the local ID of a verified message and reads up to ten verified messages
+with its indexed thread ID in the same granted account, oldest first. It returns up to 2,000
+body characters per message and reports whether the thread has more messages.
+
+`get_message` includes the indexed attachment names, MIME types, byte sizes and positions.
+`read_attachment` uses that message ID and position to read UTF-8 plain text, CSV or Markdown
+up to 8,192 bytes from supported Gmail and Outlook OAuth or IMAP accounts. It uses the read-only
+provider download path. It checks the grant around the fetch and treats text as untrusted
+literal data. Only the live tool exchange carries attachment text. Stored tool history gets
+a fixed marker, and the model is instructed to summarize without copying attachment text.
+
 ## Actions on search matches
 
 `propose_action` and `propose_filing` accept a `search` target in place of IDs. The card stores

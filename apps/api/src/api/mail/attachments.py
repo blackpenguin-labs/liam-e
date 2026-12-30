@@ -69,6 +69,10 @@ class AttachmentUnavailableError(RuntimeError):
     """An original attachment can no longer be fetched; nothing may be dispatched."""
 
 
+class AttachmentTooLarge(AttachmentUnavailableError):
+    """A read with a caller-specific size limit exceeded that limit."""
+
+
 class AttachmentsUnsupportedError(RuntimeError):
     """The account's transport cannot send attachments at all."""
 
@@ -251,18 +255,21 @@ async def account_supports_attachments(account: MailAccount) -> bool:
 
 # --- original attachments of a forwarded mail ------------------------------
 
-def _attachment_entries(message: MailMessage) -> list[dict[str, Any]]:
+def indexed_attachments(message: MailMessage) -> dict[int, dict[str, Any]]:
+    """Return stored metadata with its original positions, including for legacy rows."""
     try:
         entries = json.loads(message.attachments_json or "[]")
     except ValueError:
-        return []
-    return [entry for entry in entries if isinstance(entry, dict)]
+        return {}
+    if not isinstance(entries, list):
+        return {}
+    return {index: entry for index, entry in enumerate(entries) if isinstance(entry, dict)}
 
 
 def draft_attachments_of_original(message: MailMessage) -> list[dict[str, Any]]:
     """The index metadata of a forwarded mail as draft attachment entries (id, index, name, ...)."""
     found = []
-    for index, entry in enumerate(_attachment_entries(message)):
+    for index, entry in indexed_attachments(message).items():
         name = sanitize_name(str(entry.get("name") or ""))
         try:
             size = int(entry.get("size") or 0)
@@ -280,7 +287,9 @@ def _decode(data: str) -> bytes:
         raise AttachmentUnavailableError() from None
 
 
-def _check_fetch_size(size: Any, *, download: bool) -> None:
+def _check_fetch_size(size: Any, *, download: bool, max_bytes: int | None = None) -> None:
+    if max_bytes is not None and isinstance(size, int) and size > max_bytes:
+        raise AttachmentTooLarge()
     if isinstance(size, int) and size > MAX_FETCH_BYTES:
         if download:
             raise AttachmentUnavailableError()
@@ -308,13 +317,18 @@ def graph_next_link_allowed(url: str) -> bool:
             and "@" not in urlsplit(url).netloc)
 
 
-async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> list[dict[str, Any]]:
+async def graph_list_attachments(client: httpx.AsyncClient, url: str, headers: dict[str, str],
+                                 *, metadata_only: bool = False) -> list[dict[str, Any]]:
     """Read every page of a Graph attachment listing; a partial or unsafe listing raises."""
     items: list[dict[str, Any]] = []
-    for _ in range(MAX_GRAPH_PAGES):
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-        page = response.json()
+    for index in range(MAX_GRAPH_PAGES):
+        if metadata_only:
+            params = {"$select": "id,name,size,contentType"} if index == 0 else None
+            page = json.loads(await _bounded_get(client, url, headers, max_bytes=1024 * 1024, params=params))
+        else:
+            response = await client.get(url, headers=headers)
+            response.raise_for_status()
+            page = response.json()
         value = page.get("value") or []
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             raise AttachmentUnavailableError()
@@ -360,30 +374,60 @@ def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, g
 # The mail view's download (``download=True``) also serves what a forward cannot carry: empty files
 # and attached mails or calendar items.
 
-async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: str, download: bool = False) -> ResolvedAttachment:
+async def _bounded_get(client: httpx.AsyncClient, path: str, headers: dict[str, str], *,
+                       max_bytes: int, params: dict[str, str] | None = None) -> bytes:
+    headers = {**headers, "Accept-Encoding": "identity"}
+    async with client.stream("GET", path, headers=headers, params=params) as response:
+        response.raise_for_status()
+        if response.status_code != httpx.codes.OK or response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise AttachmentUnavailableError()
+        data = bytearray()
+        async for chunk in response.aiter_bytes(chunk_size=8192):
+            if len(data) + len(chunk) > max_bytes:
+                raise AttachmentTooLarge()
+            data.extend(chunk)
+    return bytes(data)
+
+
+async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: str,
+                       download: bool = False, *, max_bytes: int | None = None) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
         headers = {"Authorization": f"Bearer {token}"}
-        response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
-        response.raise_for_status()
-        parts = _gmail_parts(response.json().get("payload") or {})
+        path = f"/messages/{uid}"
+        params = {"format": "full"}
+        if max_bytes is None:
+            response = await client.get(path, params=params, headers=headers)
+            response.raise_for_status()
+            message_data = response.json()
+        else:
+            message_data = json.loads(await _bounded_get(client, path, headers, max_bytes=MAX_FETCH_BYTES, params=params))
+        parts = _gmail_parts(message_data.get("payload") or {})
         part = _original_item(parts, key=key, name=name, gmail=True)
         body = part.get("body") or {}
         attachment_id = body.get("attachmentId")
         size = body.get("size")
-        _check_fetch_size(size, download=download)
+        _check_fetch_size(size, download=download, max_bytes=max_bytes)
         if attachment_id:
-            response = await client.get(f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}", headers=headers)
-            response.raise_for_status()
-            encoded = response.json().get("data")
+            path = f"/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}"
+            if max_bytes is None:
+                response = await client.get(path, headers=headers)
+                response.raise_for_status()
+                encoded = response.json().get("data")
+            else:
+                encoded = json.loads(await _bounded_get(
+                    client, path, headers, max_bytes=4 * ((max_bytes + 2) // 3) + 1024,
+                )).get("data")
         else:
             encoded = body.get("data")
         # An empty file is confirmed by its declared size; a missing payload alone is not.
         empty = download and size == 0 and not encoded
         if not empty and (not isinstance(encoded, str) or not encoded):
             raise AttachmentUnavailableError()
+        if max_bytes is not None and isinstance(encoded, str) and len(encoded) > 4 * ((max_bytes + 2) // 3):
+            raise AttachmentTooLarge()
         data = b"" if empty else _decode(encoded)
-        _check_fetch_size(len(data), download=download)
+        _check_fetch_size(len(data), download=download, max_bytes=max_bytes)
         if not data and not empty:
             raise AttachmentUnavailableError()
         if isinstance(size, int) and len(data) != size:
@@ -391,11 +435,12 @@ async def _fetch_gmail(message: MailMessage, key: str | None, name: str, token: 
         return ResolvedAttachment(name=name, content_type=str(part.get("mimeType") or DEFAULT_CONTENT_TYPE), data=data, attachment_id=attachment_id)
 
 
-async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: str, download: bool = False) -> ResolvedAttachment:
+async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: str,
+                       download: bool = False, *, max_bytes: int | None = None) -> ResolvedAttachment:
     uid = quote(message.provider_uid, safe="")
     headers = {"Authorization": f"Bearer {token}"}
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
-        items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments", headers)
+        items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments", headers, metadata_only=max_bytes is not None)
         item = _original_item(items, key=key, name=name, gmail=False)
         _check_fetch_size(item.get("size"), download=download)
         attachment_id = item.get("id")
@@ -403,7 +448,7 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
             raise AttachmentUnavailableError()
         url = f"/me/messages/{uid}/attachments/{quote(str(attachment_id), safe='')}"
         if download:
-            return await _download_graph(client, url, headers, item, name)
+            return await _download_graph(client, url, headers, item, name, max_bytes=max_bytes)
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         # A missing or undecodable payload must fail the send, never become an empty file.
@@ -427,7 +472,8 @@ async def _fetch_graph(message: MailMessage, key: str | None, name: str, token: 
                                   data=data, attachment_id=str(attachment_id), inline_cid=cid)
 
 
-async def _download_graph(client: httpx.AsyncClient, url: str, headers: dict[str, str], item: dict[str, Any], name: str) -> ResolvedAttachment:
+async def _download_graph(client: httpx.AsyncClient, url: str, headers: dict[str, str], item: dict[str, Any],
+                          name: str, *, max_bytes: int | None = None) -> ResolvedAttachment:
     """The raw bytes of one Outlook attachment for the mail view.
 
     Graph counts its own overhead into the listed ``size``, which therefore proves nothing about
@@ -436,11 +482,14 @@ async def _download_graph(client: httpx.AsyncClient, url: str, headers: dict[str
     kind = item.get("@odata.type")
     if kind == "#microsoft.graph.referenceAttachment":
         raise AttachmentUnavailableError()  # A link to a cloud file, not a file.
-    response = await client.get(url + "/$value", headers=headers)
-    response.raise_for_status()
-    if response.status_code != httpx.codes.OK:  # Partial content is not the file.
-        raise AttachmentUnavailableError()
-    data = response.content
+    if max_bytes is None:
+        response = await client.get(url + "/$value", headers=headers)
+        response.raise_for_status()
+        if response.status_code != httpx.codes.OK:  # Partial content is not the file.
+            raise AttachmentUnavailableError()
+        data = response.content
+    else:
+        data = await _bounded_get(client, url + "/$value", headers, max_bytes=max_bytes)
     if len(data) > MAX_FETCH_BYTES:
         raise AttachmentUnavailableError()
     content_type = str(item.get("contentType") or DEFAULT_CONTENT_TYPE)
@@ -489,7 +538,7 @@ def _rfc822_size(data: Any) -> int | None:
 
 
 def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: int, name: str, host: str, port: int, password: str,
-                           expected: str | None = None, download: bool = False) -> ResolvedAttachment:
+                           expected: str | None = None, download: bool = False, *, max_bytes: int | None = None) -> ResolvedAttachment:
     """Blocking IMAP read of one attachment part; runs in a worker thread."""
     from api.mail.action_backends import _folder, _message_uid, _ok, _quoted, imap_locatable
 
@@ -539,34 +588,35 @@ def _imap_fetch_attachment(account: MailAccount, message: MailMessage, index: in
             raise AttachmentUnavailableError()
     if not isinstance(payload, bytes) or (not payload and not download):
         raise AttachmentUnavailableError()
-    _check_fetch_size(len(payload), download=download)
+    _check_fetch_size(len(payload), download=download, max_bytes=max_bytes)
     return ResolvedAttachment(name=name, content_type=parts[index].get_content_type() or DEFAULT_CONTENT_TYPE, data=payload)
 
 
 async def fetch_original(account: MailAccount, message: MailMessage, *, index: int, name: str, draft_id: str | None = None,
-                         download: bool = False) -> ResolvedAttachment:
+                         download: bool = False, max_bytes: int | None = None) -> ResolvedAttachment:
     """Fetch one original attachment of ``message`` from its provider, bounded in size.
 
     Raises :class:`AttachmentUnavailableError` when the provider no longer serves it, so the
-    caller can fail the send before dispatch. Never stores the content.
+    caller can fail the send before dispatch. A download can pass a smaller ``max_bytes`` limit.
+    The fetched content stays in memory.
     """
     if account.auth_type == connectors.CONNECTOR:
         raise AttachmentsUnsupportedError()
     key = draft_id
     if account.provider in {providers.GOOGLE, providers.MICROSOFT} and draft_id in (None, f"original-{index}"):
-        entries = _attachment_entries(message)
-        if not 0 <= index < len(entries) or not _same_name(entries[index].get("name"), name):
+        entries = indexed_attachments(message)
+        if index not in entries or not _same_name(entries[index].get("name"), name):
             raise AttachmentUnavailableError()
         key = entries[index].get("id") if draft_id is None else None
-        if key is None and sum(_same_name(entry.get("name"), name) for entry in entries) != 1:
+        if key is None and sum(_same_name(entry.get("name"), name) for entry in entries.values()) != 1:
             raise AttachmentUnavailableError()
     credentials = await service.load_credentials(account)
     if account.provider == providers.GOOGLE:
         token = await service.valid_access_token(account, credentials)
-        return await _fetch_gmail(message, key, name, token, download)
+        return await _fetch_gmail(message, key, name, token, download, max_bytes=max_bytes)
     if account.provider == providers.MICROSOFT:
         token = await service.valid_access_token(account, credentials)
-        return await _fetch_graph(message, key, name, token, download)
+        return await _fetch_graph(message, key, name, token, download, max_bytes=max_bytes)
     if account.provider == providers.IMAP:
         expected = None
         if message.folder == "INBOX":
@@ -578,5 +628,6 @@ async def fetch_original(account: MailAccount, message: MailMessage, *, index: i
         host = credentials["imap_host"]
         await transport.check_mail_host(host)
         password = await service.imap_password(credentials)
-        return await asyncio.to_thread(_imap_fetch_attachment, account, message, index, name, host, int(credentials.get("imap_port", 993)), password, expected, download)
+        return await asyncio.to_thread(_imap_fetch_attachment, account, message, index, name, host,
+                                       int(credentials.get("imap_port", 993)), password, expected, download, max_bytes=max_bytes)
     raise AttachmentsUnsupportedError()

@@ -663,6 +663,8 @@ export const de = {
       get_calendar_occurrence: 'Termin lesen',
       get_insights: 'Zusammenfassungen lesen',
       get_message: 'Mail lesen',
+      get_thread: 'Mailverlauf lesen',
+      read_attachment: 'Anhangstext lesen',
       get_task: 'Aufgabe lesen',
       list_accounts: 'Konten auflisten',
       list_rules: 'Mailregeln auflisten',
