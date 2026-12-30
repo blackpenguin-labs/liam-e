@@ -1212,7 +1212,11 @@ async def store(fake_store, monkeypatch):
         rows[card.id] = card
         return card
 
-    async def update(id, **kwargs):
+    async def update(id, *, expected_statuses=None, expected_claimed_at=None, **kwargs):
+        if expected_claimed_at is not None and rows[id].claimed_at != expected_claimed_at:
+            return None
+        if expected_statuses is not None and rows[id].proposal_status not in expected_statuses:
+            return None
         for key, value in kwargs.items():
             setattr(rows[id], key, value)
         return rows[id]

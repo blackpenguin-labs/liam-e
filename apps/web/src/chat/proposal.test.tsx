@@ -423,7 +423,7 @@ test('edited draft survives a card remount and confirmation', async () => {
   await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Neuer Text', attachment_ids: [] }, throwOnError: true }))
 })
 
-test('running proposal refreshes history at most twenty times and clears its timer', () => {
+test('running proposal keeps refreshing after a minute and clears its timer on unmount', () => {
   let next = 0
   const timers = new Map<number, () => void>()
   const clock = { now: () => 0, setTimeout: (fn: () => void, ms: number) => { expect(ms).toBe(3000); const id = ++next; timers.set(id, fn); return id as unknown as ReturnType<typeof setTimeout> }, clearTimeout: (id: ReturnType<typeof setTimeout>) => { timers.delete(id as unknown as number) } }
@@ -432,16 +432,17 @@ test('running proposal refreshes history at most twenty times and clears its tim
   const card = (row: ChatMessageOut) => <QueryClientProvider client={client}><TestRouter><ProposalCard message={row} clock={clock} /></TestRouter></QueryClientProvider>
   const view = render(card(message('running')))
   expect(screen.getByText('Wird ausgeführt …').className).toBe('le-hint')
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 21; i++) {
     expect(timers.size).toBe(1)
     const [id, callback] = [...timers.entries()][0]!
     timers.delete(id)
     act(callback)
   }
-  expect(invalidate).toHaveBeenCalledTimes(20)
+  expect(invalidate).toHaveBeenCalledTimes(21)
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history', 'c'] }, { cancelRefetch: false })
-  expect(timers.size).toBe(0)
+  expect(timers.size).toBe(1)
   view.unmount()
+  expect(timers.size).toBe(0)
   const second = render(card(message('running')))
   expect(timers.size).toBe(1)
   second.unmount()
@@ -1285,10 +1286,9 @@ test('an open page shows the unknown outcome once its card has been running for 
   await clock.advance(1_000)
   expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
   expect(screen.queryByText('Wird ausgeführt …')).toBeNull()
-  // The page had stopped asking: the timer read the card once more, and the stored status is as it was.
-  expect(loadHistory.mock.calls.length).toBe(reads + 1)
+  expect(loadHistory.mock.calls.length).toBeGreaterThan(reads)
   expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
-  expect(clock.delays()).toEqual([])
+  expect(clock.delays()).toEqual([3_000])
 })
 
 test('a timer that fires a little early still shows the unknown outcome', async () => {
@@ -1302,17 +1302,16 @@ test('a timer that fires a little early still shows the unknown outcome', async 
   expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
 })
 
-test('a card that settled while the page no longer asked shows its result, not the unknown outcome', async () => {
+test('a running card still reaches its result on the next poll after two minutes', async () => {
   let stored = runningCard()
   const clock = steppedClock(CLAIMED)
   setup(stored, clock, async () => [stored])
   expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
   await clock.advance(2 * MINUTE)
-  // The polls ended after the first minute, so the page does not know yet.
   stored = message('done', { done: 2 })
-  expect(clock.delays()).toEqual([13 * MINUTE])
+  expect(clock.delays()).toEqual([3_000, 13 * MINUTE])
   expect(screen.getByText('Wird ausgeführt …')).toBeTruthy()
-  await clock.advance(13 * MINUTE)
+  await clock.advance(3_000)
   expect(await screen.findByText('2 Abmeldungen angefragt.')).toBeTruthy()
   expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
 })
@@ -1392,7 +1391,7 @@ test('the unknown outcome shows when the 15 minutes are over, before the history
   const loadHistory = mock(() => unanswered ?? Promise.resolve([running]))
   setup(running, clock, loadHistory)
   expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
-  // The polls of the first minute are over. From here on the history does not answer.
+  // An outstanding poll must not suppress the hint or start parallel reads.
   await clock.advance(2 * MINUTE)
   const reads = loadHistory.mock.calls.length
   unanswered = new Promise(() => {})
@@ -2327,4 +2326,44 @@ test('the continuation limit explains how to resume and offers no further click'
   render(<QueryClientProvider client={testClient()}><TestRouter><ProposalCard message={card} onContinue={() => {}} /></TestRouter></QueryClientProvider>)
   expect(screen.getByText(de.errors.continuation_limit)).toBeTruthy()
   expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
+})
+
+test.each([true, false])('listed mail progress survives a long run and offers recovered undo (reload %s)', async reload => {
+  const clock = steppedClock(CLAIMED)
+  const initial = message()
+  const at = (processed: number) => runningCard({ proposal: {
+    ...initial.proposal!, result: { done: processed, item_progress: { processed, total: 2 } },
+  } })
+  let stored = at(0)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation(unanswered as never)
+  const undo = spyOn(sdk, 'mailActionsUndo').mockResolvedValue({ data: { expired: [], failed: [], skipped: [] } } as never)
+  setup(reload ? stored : initial, clock, async () => [stored])
+  if (!reload) {
+    fireEvent.click(await screen.findByRole('button', { name: '2 abbestellen und archivieren' }))
+    await clock.advance(3_000)
+  }
+  expect(await screen.findByText(de.proposal.search.progress(0, 2))).toBeTruthy()
+  await clock.advance(63_000)
+  stored = at(1)
+  await clock.advance(3_000)
+  expect(await screen.findByText(de.proposal.search.progress(1, 2))).toBeTruthy()
+  stored = { ...stored, proposal_status: 'partial', proposal: { ...stored.proposal!, result: {
+    ...stored.proposal!.result, failed: [{ id: 'b', code: 'interrupted', outcome: 'unconfirmed' }], undo_action_ids: ['first'],
+  } } }
+  await clock.advance(3_000)
+  expect(await screen.findByText(/Beim Abbruch waren 1 von 2 bearbeitet/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.proposal.undo }))
+  await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['first'] }, throwOnError: true }))
+  expect(confirm).toHaveBeenCalledTimes(reload ? 0 : 1)
+  expect(clock.delays()).not.toContain(3_000)
+})
+
+test('opening a recovered archive directly offers undo and distinguishes an unknown mail from deletion', async () => {
+  const row = message('partial', { done: 120, item_progress: { processed: 120, total: 200 },
+    failed: [{ id: 'next', code: 'interrupted', outcome: 'unconfirmed' }], undo_action_ids: ['saved'] })
+  row.proposal!.kind = 'archive'
+  setup(row)
+  expect(await screen.findByRole('button', { name: de.proposal.undo })).toBeTruthy()
+  expect(screen.getByText(/120 von 200 bearbeitet/).textContent).toContain(de.proposal.unknownMail)
+  expect(screen.queryByText(/Löschung/)).toBeNull()
 })

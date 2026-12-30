@@ -3,7 +3,7 @@
 import asyncio
 import json
 import smtplib
-from datetime import date
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -41,6 +41,7 @@ async def store(fake_store, monkeypatch):
         row = rows.get(id)
         if row and row.proposal_status == "pending":
             row.proposal_status = "running"
+            row.claimed_at = datetime.now(UTC)
             return row
         return None
 
@@ -58,7 +59,20 @@ async def store(fake_store, monkeypatch):
         rows[card.id] = card
         return card
 
-    async def update(id, *, expected_statuses=None, **kwargs):
+    async def checkpoint(id, claimed_at, result, *, initial=None):
+        row = rows[id]
+        if row.proposal_status != "running" or row.claimed_at != claimed_at:
+            return False
+        if initial:
+            row.proposal_json = initial
+        row.extras_json = json.dumps({**json.loads(row.extras_json or "{}"), "item_checkpoint": result})
+        return True
+
+    monkeypatch.setattr(proposals.message_access, "checkpoint_items", checkpoint)
+
+    async def update(id, *, expected_statuses=None, expected_claimed_at=None, **kwargs):
+        if expected_claimed_at and rows[id].claimed_at != expected_claimed_at:
+            return None
         if expected_statuses and rows[id].proposal_status not in expected_statuses:
             return None
         for key, value in kwargs.items():
@@ -174,7 +188,9 @@ async def test_search_proposal_applies_confirmation_matches_in_batches(store, fa
     payload = confirmed.json()
     assert payload["proposal_status"] == ("partial" if fails else "done")
     assert payload["proposal"]["search"]["match_count"] == 267
-    assert checkpoints == [0, 50, 100, 150, 200, 250, 266]
+    assert checkpoints == sorted(checkpoints)
+    assert {0, 50, 100, 150, 200, 250, 266}.issubset(checkpoints)
+    assert len(checkpoints) > len(applied)
     assert batches == [50, 50, 50, 50, 50, 16]
     result = payload["proposal"]["result"]
     assert result["search_progress"] == {"total": 266, "processed": 266, "skipped": 1}
@@ -719,7 +735,7 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
     ])
 
     async def archive_sender(account_id, address, archived):
-        archived("undo-1")
+        await archived("undo-1")
 
     monkeypatch.setattr(proposals.newsletters, "unsubscribe", AsyncMock(side_effect=outcomes))
     monkeypatch.setattr(proposals.newsletters, "archive_sender", archive_sender)
@@ -1151,10 +1167,11 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
         archive.assert_not_awaited()
         assert attempt.outcome == "manual" and result.done == 0 and not result.undo_action_ids
         assert result.manual == [proposals.ManualStep(id=sender_id, link=target, attempt_id=attempt.id)]
-        async def claim_link(message, attempt_id, account_id, sender_address):
+        async def claim_link(message, attempt_id, account_id, sender_address, completed_json):
             message.proposal_status = "running"
             fake_store.attempts[attempt_id].outcome = "done"
-            return True
+            message.proposal_json = completed_json
+            return message
 
         claim = AsyncMock(side_effect=claim_link)
         monkeypatch.setattr(proposals.message_access, "claim_manual_unsubscribe", claim)
@@ -1163,7 +1180,7 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
         claim.assert_not_awaited()
         archive.assert_not_awaited()
         await proposals.confirm(card.id, selected_ids=[], manual_attempt_id=attempt.id)
-        claim.assert_awaited_once_with(card, attempt.id, store.id, address)
+        assert claim.await_args.args[:4] == (card, attempt.id, store.id, address)
         with pytest.raises(proposals.ProposalStateError):
             await proposals.confirm(card.id, selected_ids=[], manual_attempt_id=attempt.id)
         result = proposals.proposal_view(card).result

@@ -79,6 +79,7 @@ PROPOSE_ACTION_KINDS = frozenset(MAIL_ACTION_FOLDERS) | {"delete"}
 SEARCH_PROPOSAL_KINDS = frozenset(MAIL_ACTION_FOLDERS) | {"filing"}
 SEARCH_SAMPLE_SIZE = 5
 SEARCH_BATCH_SIZE = 50
+FILING_BATCH_SIZE = 10
 
 ApprovableKind = Literal["archive", "trash", "mark_read", "mark_unread", "restore", "move", "label", "spam", "flag", "unflag",
                          "filing", "task", "google_task", "calendar"]
@@ -239,9 +240,15 @@ class ProposalSearch(BaseModel):
         )
 
 
-class SearchProgress(BaseModel):
+class ItemProgress(BaseModel):
+    """For listed items, processed counts the selection in card order."""
+
     total: int
     processed: int = 0
+    current_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class SearchProgress(ItemProgress):
     skipped: int = 0
 
 
@@ -265,6 +272,13 @@ class ProposalResult(BaseModel):
     unassigned: int = 0
     disabled_rules: list[str] = Field(default_factory=list)
     search_progress: SearchProgress | None = None
+    item_progress: ItemProgress | None = None
+
+    @property
+    def progress(self) -> ItemProgress:
+        progress = self.item_progress or self.search_progress
+        assert progress is not None
+        return progress
 
 
 class Proposal(BaseModel):
@@ -440,7 +454,7 @@ def _claim_options(kind: str, standing: bool) -> dict[str, str]:
 
 def proposal_view(message: ChatMessage) -> Proposal | None:
     if message.role == "proposal":
-        stored = json.loads(message.proposal_json)
+        stored = message_access.proposal_payload(message)
         rule = stored.get("rule")
         if isinstance(rule, dict) and "label_id" in rule and "label_ids" not in rule:
             label_id = rule.pop("label_id")
@@ -826,7 +840,29 @@ def same_unsubscribe_route(item: ProposalItem, sender: newsletters.NewsletterSen
             and newsletters.route_usable(sender.method, sender.link))
 
 
-async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set[str]) -> None:
+class _CheckpointError(Exception):
+    """Stop before another dispatch if the claim or the database is unavailable."""
+
+
+async def _checkpoint(claimed: ChatMessage, result: ProposalResult, *, initial: str | None = None) -> None:
+    try:
+        stored = await message_access.checkpoint_items(claimed.id, claimed.claimed_at, result.model_dump(mode="json", exclude_none=True), initial=initial)
+    except Exception as error:
+        logger.error("proposal_checkpoint_failed error=%s", type(error).__name__)
+        raise _CheckpointError from None
+    if not stored:
+        raise _CheckpointError
+
+
+async def _archive_sender(account_id: str, address: str, claimed: ChatMessage, result: ProposalResult) -> None:
+    async def archived(action_id: str) -> None:
+        result.undo_action_ids.append(action_id)
+        await _checkpoint(claimed, result)
+
+    await newsletters.archive_sender(account_id, address, archived)
+
+
+async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: ChatMessage) -> None:
     account_id, _, address = item.id.partition("|")
     attempt_id = await attempts.begin(account_id, address, item.method or "none")
     outcome = newsletters.UnsubscribeOutcome(item.id, "failed", error_code="item_gone")
@@ -854,7 +890,10 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set
     if outcome.status == "done":
         # A receipt write failure cannot change the confirmed delivery.
         result.done += 1
-        recorded.add(item.id)
+        assert result.item_progress is not None
+        result.item_progress.processed += 1
+        result.item_progress.current_id = None
+        await _checkpoint(claimed, result)
     try:
         await attempts.finish(attempt_id, outcome.status)
     except Exception as error:
@@ -876,7 +915,9 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, recorded: set
     assert sender is not None
     # Keep each undo ID as the archive progresses, even if a later archive fails.
     try:
-        await newsletters.archive_sender(sender.account_id, sender.address, result.undo_action_ids.append)
+        await _archive_sender(sender.account_id, sender.address, claimed, result)
+    except _CheckpointError:
+        raise
     except Exception as error:
         logger.warning("unsubscribe_archive_failed %s", type(error).__name__)
 
@@ -889,27 +930,28 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
     if not step or not newsletters.route_usable("link", step.link):
         raise ProposalStateError
     account_id, _, address = step.id.partition("|")
+    result.manual.remove(step)
+    result.done += 1
     try:
-        claimed = await _claimed(message_access.claim_manual_unsubscribe(message, attempt_id, account_id, address))
+        claimed = await _claimed(message_access.claim_manual_unsubscribe(
+            message, attempt_id, account_id, address, proposal.model_dump_json()))
     except chat_settings.AccountNotGranted:
         raise ProposalContextRevokedError from None
     if not claimed:
         if not message.context_id or not await context_access.is_live(message.context_id):
             raise ProposalContextRevokedError
         raise ProposalStateError
-    result.manual.remove(step)
-    result.done += 1
 
     async def settle() -> ChatMessage | None:
         return await message_access.set_proposal(message.id, proposal_json=proposal.model_dump_json(),
-            proposal_status="partial" if result.failed else "done", expected_statuses=("running",))
+            proposal_status="partial" if result.failed else "done", expected_statuses=("running",), expected_claimed_at=claimed.claimed_at)
 
     # The claim has taken the step: the card ends with it done, whatever becomes of the archiving.
     # Each archived mail's undo ID goes to the card at once, so an archiving that breaks off at a
     # later mail keeps the IDs of the mails it had moved. A stop of this step waits for the
     # archiving: no mail is left moved without its undo ID.
     async with _Ending(message.id, proposal.kind, settle) as ending:
-        await _uninterrupted(newsletters.archive_sender(account_id, address, result.undo_action_ids.append))
+        await _uninterrupted(_archive_sender(account_id, address, claimed, result))
     if ending.stored is None:
         raise ProposalStateError
     return ending.stored
@@ -917,14 +959,14 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
 
 async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult, mail_targets: set[str],
                  label_lists: dict[str, dict[str, str]], folder_lists: dict[str, list[ProviderFolder]],
-                 *, recorded: set[str]) -> None:
+                 *, claimed: ChatMessage) -> None:
     kind = proposal.kind
     def fail(code: str):
         result.failed.append(ItemProblem(id=item.id, code=code))
 
     try:
         if kind == "unsubscribe":
-            await _unsubscribe(item, result, recorded)
+            await _unsubscribe(item, result, claimed)
             return
         mail = await mail_access.get_message(item.id)
         if mail is None:
@@ -986,6 +1028,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
             action = await actions.apply_action(item.id, kind)
         result.undo_action_ids.append(action.id)
         result.done += 1
+    except _CheckpointError:
+        raise
     except actions.ActionUnsupportedError:
         fail("action_unsupported")
     except write_result.PermissionMissing as error:
@@ -1053,9 +1097,27 @@ async def _confirm_task(message: ChatMessage, edit: task_proposals.TaskCreateCom
         return await message_access.commit_and_publish(session, updated)
 
 
+def _select_items(proposal: Proposal, selected: set[str]) -> list[ProposalItem]:
+    """Freeze the checked entries in card order, once per ID even on an older card."""
+    remaining = selected.copy()
+    items = []
+    for item in proposal.items:
+        item.selected = item.id in remaining
+        if item.selected:
+            items.append(item)
+            remaining.remove(item.id)
+    return items
+
+
 async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, standing: bool = False) -> ChatMessage:
+    from db.accessors import mail_filing
+
+    selected = set(selected_ids)
+    options = _claim_options("filing", standing)
+    if len(selected) > 1:
+        options["operation"] = "confirm"
     async with get_session_maker()() as session:
-        claimed = await message_access.claim_proposal_in_session(session, message.id, **_claim_options("filing", standing))
+        claimed = await message_access.claim_proposal_in_session(session, message.id, **options)
         if claimed is None:
             current = await message_access.get_message(message.id)
             if current and current.proposal_status == "pending" and (not current.context_id or not await context_access.is_live(current.context_id)):
@@ -1064,22 +1126,30 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, stan
         proposal = proposal_view(claimed)
         assert proposal is not None and proposal.filing is not None
         proposal.standing_approval = standing
-        selected = set(selected_ids)
         if not selected or not selected.issubset({item.id for item in proposal.items}):
             raise ProposalSelectionError("selection_invalid")
         context = await context_access.get_context_in_session(session, claimed.context_id) if claimed.context_id else None
         if context is None or context.revoked or context.conversation_id != claimed.conversation_id:
             raise ProposalContextRevokedError
         permitted = json.loads(context.account_scope_json)["account_ids"]
+        ids = [item.id for item in _select_items(proposal, selected)]
         try:
-            await _assign_filing(proposal.filing, list(selected), session=session, permitted=permitted)
+            if len(selected) > 1:
+                await mail_filing.resolve_selection(session, ids, permitted)
+                proposal.result = ProposalResult(item_progress=ItemProgress(total=len(ids)))
+                claimed.proposal_json = proposal.model_dump_json()
+                await session.commit()
+            else:
+                await _assign_filing(proposal.filing, ids, session=session, permitted=permitted)
         except LookupError:
             raise ProposalContextRevokedError from None
         except ValueError:
             raise refuse(409, "folder_not_found", "Der Ordner oder das Label ist nicht mehr verfügbar.") from None
-        proposal.result = ProposalResult(done=len(selected))
-        updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        return await message_access.commit_and_publish(session, updated)
+        if len(selected) == 1:
+            proposal.result = ProposalResult(done=1)
+            updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
+            return await message_access.commit_and_publish(session, updated)
+    return await _run_batches(claimed, proposal, permitted, ids=ids)
 
 
 async def _assign_filing(command: FilingCommand, ids: list[str], *, session, permitted: list[str]) -> MailFolder | None:
@@ -1652,24 +1722,27 @@ async def _claim_mail_card(proposal_id: str, **targets) -> ChatMessage:
     return claimed
 
 
-async def _file_search_batch(proposal_id: str, proposal: Proposal, command: FilingCommand,
-                             filters: mail_access.ProposalSearchFilters, batch: tuple[str, ...]) -> FilingCommand:
+async def _file_batch(claimed: ChatMessage, proposal: Proposal, command: FilingCommand,
+                      filters: mail_access.ProposalSearchFilters | None, permitted: list[str], batch: tuple[str, ...]) -> FilingCommand:
     from db.accessors import user_preference
 
     result = proposal.result
-    assert result is not None and result.search_progress is not None
-    progress = result.search_progress
+    assert result is not None
     async with get_session_maker()() as session:
         await user_preference.lock(session)
-        matches = await mail_access.proposal_search_ids(filters, ids=batch, session=session)
-        destination = await _assign_filing(command, matches, session=session, permitted=filters.account_ids) if matches else None
-        updated = result.model_copy(update={"done": result.done + len(matches), "search_progress": progress.model_copy(update={
-            "processed": progress.processed + len(batch), "skipped": progress.skipped + len(batch) - len(matches),
-        })})
-        await message_access.set_proposal_in_session(
-            session, proposal_id, proposal_json=proposal.model_copy(update={"result": updated}).model_dump_json(),
-            proposal_status="running", expected_statuses=("running",),
+        matches = await mail_access.proposal_search_ids(filters, ids=batch, session=session) if filters else list(batch)
+        destination = await _assign_filing(command, matches, session=session, permitted=permitted) if matches else None
+        updated = result.model_copy(deep=True)
+        updated.done += len(matches)
+        updated.progress.processed += len(batch)
+        if updated.search_progress:
+            updated.search_progress.skipped += len(batch) - len(matches)
+        stored = await message_access.set_proposal_in_session(
+            session, claimed.id, proposal_json=proposal.model_copy(update={"result": updated}).model_dump_json(),
+            proposal_status="running", expected_statuses=("running",), expected_claimed_at=claimed.claimed_at,
         )
+        if stored is None:
+            raise ProposalStateError
         await session.commit()
     proposal.result = updated
     if destination is not None:
@@ -1679,27 +1752,29 @@ async def _file_search_batch(proposal_id: str, proposal: Proposal, command: Fili
     return command
 
 
-async def _keep_stored_progress(proposal_id: str, proposal: Proposal) -> bool | None:
+async def _keep_stored_progress(proposal_id: str, proposal: Proposal, claimed_at: datetime | None = None) -> bool | None:
     """Take over the search progress the card has stored when it is ahead of ``proposal``.
 
     A filing batch commits its mails and the card's count in one transaction
-    (:func:`_file_search_batch`), so the stored card says whether a batch went through whose
+    (:func:`_file_batch`), so the stored card says whether a batch went through whose
     commit was not heard. Returns whether it did: ``True`` when the card was ahead and its
     result was taken over, ``False`` when the card was read and holds no more than ``proposal``.
     A card that cannot be read changes nothing and returns ``None``: whether the batch went
     through is then unknown.
     """
     result = proposal.result
-    assert result is not None and result.search_progress is not None
+    assert result is not None
     try:
         row = await message_access.get_message(proposal_id)
+        if claimed_at is not None and (not row or row.claimed_at != claimed_at or row.proposal_status != "running"):
+            raise ProposalStateError
         view = proposal_view(row) if row is not None and row.proposal_status == "running" else None
     except Exception as error:
         # The error or stop that led here goes on as it is, whatever becomes of this read.
         logger.warning("proposal_search_progress_unread %s", type(error).__name__)
         return None
     stored = view.result if view is not None else None
-    if stored is not None and stored.search_progress is not None and stored.search_progress.processed > result.search_progress.processed:
+    if stored is not None and stored.progress.processed > result.progress.processed:
         proposal.result = stored
         return True
     return False
@@ -1709,29 +1784,55 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
     search = proposal.search
     assert search is not None
     filters = search.filters(proposal.kind)
-    await _claim_mail_card(proposal_id, required_accounts=filters.account_ids)
+    claimed = await _claim_mail_card(proposal_id, required_accounts=filters.account_ids)
+    proposal.result = ProposalResult(search_progress=SearchProgress(total=0))
+    return await _run_batches(claimed, proposal, filters.account_ids, filters=filters)
+
+
+async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list[str], *,
+                       filters: mail_access.ProposalSearchFilters | None = None, ids: list[str] | None = None) -> ChatMessage:
+    proposal_id = claimed.id
+    search = proposal.search
+    result = proposal.result
+    assert result is not None
     # Freeze membership at confirmation, then recheck it in each batch. Moving a message
     # out of the source cannot shift the next page, and arrivals during execution are left alone.
-    progress = SearchProgress(total=0)
-    result = proposal.result = ProposalResult(search_progress=progress)
+    progress = result.progress
     # A card previewed with another matcher would act on today's matches, which are not the ones it
     # counted and sampled. It ends as failed without a search; asking again previews the search as
     # it works now.
-    current = search.matcher == mail_access.SEARCH_MATCHER
+    current = search is None or search.matcher == mail_access.SEARCH_MATCHER
     if not current:
         result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
-    ids: list[str] = []
+    ids = ids or []
     # Whether the lookup of the matches has answered: with matches, or with an error the result holds.
-    looked_up = not current
-    # Mails of the batch under way whose outcome the result already holds, or that no longer match.
-    settled: set[str] = set()
+    looked_up = not current or filters is None
     checkpoint_unreadable = False
 
     async def recover_checkpoint() -> bool | None:
         nonlocal checkpoint_unreadable
-        committed = await _keep_stored_progress(proposal_id, proposal)
+        committed = await _keep_stored_progress(proposal_id, proposal, claimed.claimed_at)
         checkpoint_unreadable = committed is None
         return committed
+
+    async def checkpoint() -> bool:
+        try:
+            stored = await message_access.set_proposal(
+                proposal_id, proposal_json=proposal.model_dump_json(), proposal_status="running",
+                expected_statuses=("running",), expected_claimed_at=claimed.claimed_at,
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            # The next provider call has not started. Only previously returned results
+            # belong in the final write, even if the checkpoint committed without an answer.
+            progress.current_id = None
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            logger.warning("proposal_search_checkpoint_failed %s", type(error).__name__)
+            lost()
+            return False
+        if stored is None:
+            raise ProposalStateError
+        return True
 
     async def settle() -> ChatMessage | None:
         if checkpoint_unreadable:
@@ -1740,29 +1841,31 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
         assert result is not None
         status = "done" if not result.failed else "partial" if result.done or any(item.outcome for item in result.failed) else "failed"
         return await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
-                                                 proposal_status=status, expected_statuses=("running",))
+                                                 proposal_status=status, expected_statuses=("running",), expected_claimed_at=claimed.claimed_at)
 
     def lost() -> None:
         if checkpoint_unreadable:
             return
         # The run broke off outside a batch's own handling: what it did not finish counts as not done.
         result = proposal.result
-        assert result is not None and result.search_progress is not None
+        assert result is not None
         if not looked_up:
             # Stopped before any match was known: no mail can stand for the break, and without
             # this entry the card would read as a finished search that found nothing.
             result.failed.append(ItemProblem(id=proposal_id, code="interrupted"))
-        result.failed.extend(ItemProblem(id=id, code="interrupted")
-                             for id in ids[result.search_progress.processed:] if id not in settled)
+        current_id = result.progress.current_id
+        result.progress.current_id = None
+        result.failed.extend(ItemProblem(id=id, code="interrupted", outcome="unconfirmed" if id == current_id else None)
+                             for id in ids[result.progress.processed:])
 
     async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, gmail_requests.bulk():
         try:
-            ids = await mail_access.proposal_search_ids(filters) if current else []
-            looked_up = True
-            progress.total = len(ids)
-            if ids:
-                await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
-                                                  proposal_status="running", expected_statuses=("running",))
+            if filters is not None and current:
+                ids = await mail_access.proposal_search_ids(filters)
+                looked_up = True
+                progress.total = len(ids)
+                if ids and not await checkpoint():
+                    ids = []
         except Exception as error:
             logger.warning("proposal_search_failed %s", type(error).__name__)
             result.failed.append(ItemProblem(id=proposal_id, code="search_failed"))
@@ -1773,18 +1876,22 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
         folder_lists: dict[str, list[ProviderFolder]] = {}
 
         async def apply(id: str, result: ProposalResult, mail_targets: set[str]) -> None:
+            assert search is not None
             item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
-            await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, recorded=settled)
-            settled.add(id)
+            await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
+            result.progress.processed += 1
+            result.progress.current_id = None
 
-        for batch in batched(ids, SEARCH_BATCH_SIZE):
+        for batch in batched(ids, SEARCH_BATCH_SIZE if filters else FILING_BATCH_SIZE):
             result = proposal.result
-            assert result is not None and result.search_progress is not None
-            progress = result.search_progress
+            assert result is not None
+            progress = result.progress
             if command is not None:
                 try:
-                    command = await _file_search_batch(proposal_id, proposal, command, filters, batch)
+                    command = await _file_batch(claimed, proposal, command, filters, permitted, batch)
                     continue
+                except ProposalStateError:
+                    raise
                 except (Exception, asyncio.CancelledError) as error:
                     # The batch commits its mails together with the card's count. However it broke
                     # off (an error or a stop, at that commit or right after it), it may be stored
@@ -1805,26 +1912,31 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
                     code = "folder_not_found" if isinstance(error, ValueError) else "action_failed"
                     result.failed.extend(ItemProblem(id=id, code=code) for id in batch)
             else:
+                assert filters is not None and isinstance(progress, SearchProgress)
                 try:
-                    matches = await mail_access.proposal_search_ids(filters, ids=batch)
+                    matches = set(await mail_access.proposal_search_ids(filters, ids=batch))
                 except Exception as error:
                     logger.warning("proposal_search_batch_failed %s", type(error).__name__)
                     result.failed.extend(ItemProblem(id=id, code="search_failed") for id in batch)
                 else:
-                    progress.skipped += len(batch) - len(matches)
-                    settled.update(set(batch).difference(matches))
                     mail_targets: set[str] = set()
-                    for id in matches:
+                    for id in batch:
+                        if id not in matches:
+                            progress.skipped += 1
+                            progress.processed += 1
+                            continue
                         # As with a card's own mails, a stop ends the run between two mails, never
                         # inside one: a mail the provider has changed is recorded with its undo ID.
+                        progress.current_id = id
+                        if not await checkpoint():
+                            break
                         await _uninterrupted(apply(id, result, mail_targets))
+                    else:
+                        if await checkpoint():
+                            continue
+                    break
             progress.processed += len(batch)
-            try:
-                await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(),
-                                                  proposal_status="running", expected_statuses=("running",))
-            except Exception as error:
-                logger.warning("proposal_search_checkpoint_failed %s", type(error).__name__)
-                result.failed.extend(ItemProblem(id=id, code="interrupted") for id in ids[progress.processed:])
+            if not await checkpoint():
                 break
     return ending.stored or await _get_proposal(proposal_id)
 
@@ -1887,7 +1999,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     if proposal.kind == 'filing':
         if body is not None or task_edit is not None:
             raise ProposalSelectionError('selection_invalid')
-        return await _confirm_filing(message, selected_ids, standing=standing)
+        return await _uninterrupted(_confirm_filing(message, selected_ids, standing=standing))
     if proposal.kind == 'rule':
         if selected_ids or body is not None or task_edit is not None or attachment_ids:
             raise ProposalSelectionError('selection_invalid')
@@ -1910,6 +2022,16 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
         return await _confirm_destination_delete(message, standing=standing)
     if task_edit is not None:
         raise ProposalSelectionError('selection_invalid')
+    work = _confirm_items(proposal_id, proposal, selected_ids, body, attachment_ids, standing)
+    # A click authorizes the whole selection. Stopping a streamed standing approval still
+    # stops between items, and a send retains its separate uncertain-delivery handling.
+    if standing or proposal.kind == "send":
+        return await work
+    return await _uninterrupted(work)
+
+
+async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: list[str], body: str | None,
+                         attachment_ids: Sequence[str], standing: bool) -> ChatMessage:
     selected = set(selected_ids)
     if not selected.issubset({item.id for item in proposal.items}):
         raise ProposalSelectionError("selection_invalid")
@@ -1937,8 +2059,6 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     proposal.result = result
     proposal.standing_approval = standing
     status = "failed"
-    # The items whose outcome the result holds: done with its undo ID, or failed with its code.
-    recorded: set[str] = set()
 
     def outcome() -> str:
         if not result.failed:
@@ -1950,7 +2070,10 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     async def settle() -> ChatMessage | None:
         if read_failure is not None:
             return await _reopen_send_card(claimed, claimed.proposal_json)
-        stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status)
+        stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status,
+                                                   expected_statuses=("running",), expected_claimed_at=claimed.claimed_at)
+        if stored is None:
+            raise ProposalStateError
         # The card left the pending state: its browser uploads are released, sent or not.
         await draft_attachment_access.delete_for_proposal(proposal_id)
         return stored
@@ -1958,10 +2081,14 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
     def lost() -> None:
         nonlocal status
         if proposal.kind != "send":
-            # Stopped part-way: what ran keeps its result and undo IDs, the rest counts as not done.
-            # That includes an item that broke off with an error nothing recorded.
-            result.failed.extend(ItemProblem(id=item.id, code="interrupted")
-                                 for item in proposal.items if item.selected and item.id not in recorded)
+            # Only the item under way has an uncertain outcome. Preserve the existing
+            # interrupted entries for the unstarted tail of a stopped standing approval.
+            progress = result.item_progress
+            if progress is not None:
+                result.failed.extend(ItemProblem(id=item.id, code="interrupted",
+                    outcome="unconfirmed" if item.id == progress.current_id else None)
+                    for item in items[progress.processed:])
+                progress.current_id = None
             status = outcome()
         elif not result.done and not result.failed:
             # The provider may already hold the mail: the card ends with an outcome that is unknown.
@@ -1969,8 +2096,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
 
     # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
     async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, gmail_requests.bulk():
-        for item in proposal.items:
-            item.selected = item.id in selected
+        items = _select_items(proposal, selected)
         if proposal.kind == "send":
             assert proposal.draft is not None
             if body is not None:
@@ -1986,15 +2112,26 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             label_lists: dict[str, dict[str, str]] = {}
             folder_lists: dict[str, list[ProviderFolder]] = {}
 
-            async def apply(item: ProposalItem) -> None:
-                await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, recorded=recorded)
-                recorded.add(item.id)
+            progress = result.item_progress = ItemProgress(total=len(items))
+            # Each checkpoint stores the preceding outcome and identifies the only item
+            # that could be in flight if the process exits before the next checkpoint.
+            async def apply(item: ProposalItem, *, first: bool) -> None:
+                progress.current_id = item.id
+                await _checkpoint(claimed, result, initial=proposal.model_dump_json() if first else None)
+                await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
+                # A delivered unsubscribe has already advanced before its archive work.
+                if progress.current_id is not None:
+                    progress.processed += 1
+                    progress.current_id = None
 
-            for item in proposal.items:
-                if item.selected:
-                    # A stopped answer ends the run between two items, never inside one: an item
-                    # the provider has changed is always recorded with its undo ID.
-                    await _uninterrupted(apply(item))
+            try:
+                for index, item in enumerate(items):
+                    await _uninterrupted(apply(item, first=index == 0))
+                await _checkpoint(claimed, result)
+            except _CheckpointError:
+                # A checkpoint failure never starts another provider action.
+                progress.current_id = None
+                result.failed.append(ItemProblem(id=proposal_id, code="interrupted"))
         status = outcome()
     assert ending.stored is not None
     if read_failure is not None:
