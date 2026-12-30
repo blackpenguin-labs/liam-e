@@ -2,7 +2,8 @@
 
 import imaplib
 import json
-from datetime import date, datetime
+import ssl
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -179,6 +180,9 @@ def graph_rw_http(monkeypatch):
             folder_id = path.rsplit("/", 1)[-1]
             folder = next((entry for entry in folders if entry["id"] == folder_id), None)
             if "totalItemCount" in request.url.params.get("$select", ""):
+                if folder is not None and getattr(calls, "gone_during_count", False):
+                    folders.remove(folder)
+                    return httpx.Response(404)
                 if folder is None:
                     return httpx.Response(404)
                 if getattr(calls, "incomplete_counts", False):
@@ -222,6 +226,8 @@ def graph_rw_http(monkeypatch):
                 removed = pending.pop()
                 pending.extend(children(removed["id"]))
                 folders.remove(removed)
+            if getattr(calls, "already_gone", False):
+                return httpx.Response(404)
             if getattr(calls, "reply_lost", False):
                 raise httpx.ReadTimeout("Delete unconfirmed", request=request)
             return httpx.Response(204)
@@ -361,7 +367,7 @@ async def test_graph_empty_folder_delete_via_confirmed_card(store, fake_store, g
     assert {folder.key for folder in await list_provider_folders(row.id)} == {"PROVIDER:f2"}
 
 
-@pytest.mark.parametrize("failure", [None, "lost_reply", "lookup_unavailable", "local_cleanup"])
+@pytest.mark.parametrize("failure", [None, "already_gone", "lost_reply", "lookup_unavailable", "local_cleanup"])
 async def test_graph_parent_delete_retires_only_its_subtree(store, fake_store, graph_rw_http, monkeypatch, failure):
     row, ctx = await setup(fake_store, "microsoft", "oauth2")
     graph_rw_http.folders[1]["childFolderCount"] = 1
@@ -382,6 +388,7 @@ async def test_graph_parent_delete_retires_only_its_subtree(store, fake_store, g
     outcome = await execute_tool("propose_provider_destination_delete", {
         "account_id": row.id, "name": "Bestehend", "deletes_mail": True,
     }, ctx)
+    graph_rw_http.already_gone = failure == "already_gone"
     graph_rw_http.reply_lost = failure in ("lost_reply", "lookup_unavailable")
     graph_rw_http.lookups_unavailable = failure == "lookup_unavailable"
     with monkeypatch.context() as patch:
@@ -430,7 +437,8 @@ async def test_graph_delete_keeps_a_child_moved_out_of_the_subtree(store, fake_s
     assert {folder.key for folder in await list_provider_folders(row.id)} == {"PROVIDER:f2", "PROVIDER:child"}
 
 
-async def test_graph_lost_reply_keeps_the_index_if_the_folder_still_exists(store, fake_store, graph_rw_http):
+@pytest.mark.parametrize("later_absent", [True, False])
+async def test_graph_lost_reply_retries_when_the_folder_still_exists(store, fake_store, graph_rw_http, later_absent):
     row, ctx = await setup(fake_store, "microsoft", "oauth2")
     fake_store.messages["stale"] = MailMessage(id="stale", account_id=row.id, folder="PROVIDER:f1", provider_uid="1")
     outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
@@ -442,8 +450,19 @@ async def test_graph_lost_reply_keeps_the_index_if_the_folder_still_exists(store
     graph_rw_http.folders[1]["displayName"] = "April"
     job, = fake_store.jobs.values()
     assert await jobs.run_once(job.run_after)
-    assert job.status == "failed" and job.last_error == "folder_delete_unconfirmed"
+    assert job.status == "queued" and job.last_error == "folder_delete_unconfirmed"
     assert "stale" in fake_store.messages
+    if later_absent:
+        del graph_rw_http.folders[1]
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "done" and "stale" not in fake_store.messages
+    else:
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "queued" and "stale" in fake_store.messages
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "failed" and job.last_error == "folder_delete_unconfirmed"
+        assert "stale" in fake_store.messages
+        assert not await jobs.run_once(job.run_after + timedelta(days=1))
     assert sum(method == "DELETE" for method, *_ in graph_rw_http) == 1
 
 
@@ -465,6 +484,18 @@ async def test_graph_delete_response_controls_cleanup(store, fake_store, graph_r
         assert not await jobs.run_once(job.run_after)
     assert "kept" in fake_store.messages
     assert sum(method == "DELETE" for method, *_ in graph_rw_http) == 1
+
+
+async def test_graph_folder_gone_during_emptiness_check_completes_cleanup(store, fake_store, graph_rw_http):
+    row, ctx = await setup(fake_store, "microsoft", "oauth2")
+    fake_store.messages["stale"] = MailMessage(id="stale", account_id=row.id, folder="PROVIDER:f1", provider_uid="1")
+    outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
+    graph_rw_http.gone_during_count = True
+
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    assert "stale" not in fake_store.messages
+    assert all(method != "DELETE" for method, *_ in graph_rw_http)
 
 
 async def test_graph_does_not_dispatch_without_a_cleanup_record(store, fake_store, graph_rw_http, monkeypatch):
@@ -610,11 +641,11 @@ class FilingImapServer(ImapServer):
         return "OK", []
 
 
-@pytest.mark.parametrize("reply", ["NO", "BAD"])
-async def test_imap_delete_refusal_cancels_cleanup_even_when_listing_fails(store, fake_store, monkeypatch, reply):
+@pytest.mark.parametrize("reply,listing_fails", [("NO", False), ("BAD", True), ("NOPERM", True), ("NO", True)])
+async def test_imap_delete_refusal_uses_listing_for_no(store, fake_store, monkeypatch, reply, listing_fails):
     class RefusingServer(FilingImapServer):
         def list(self, *args):
-            if self.deleted:
+            if self.deleted and listing_fails:
                 raise TimeoutError("Listing unavailable")
             return super().list(*args)
 
@@ -622,6 +653,8 @@ async def test_imap_delete_refusal_cancels_cleanup_even_when_listing_fails(store
             self.deleted.append(name.strip('"'))
             if reply == "BAD":
                 raise imaplib.IMAP4.error("DELETE command error: BAD")
+            if reply == "NOPERM":
+                return "NO", [b"[NOPERM] Access refused"]
             return reply, []
 
     server = RefusingServer()
@@ -631,32 +664,133 @@ async def test_imap_delete_refusal_cancels_cleanup_even_when_listing_fails(store
     outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
 
     confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
-    assert proposals.proposal_view(confirmed).result.failed[0].code == "provider_failed"
     job, = fake_store.jobs.values()
-    assert job.status == "cancelled"
-    assert not await jobs.run_once(job.run_after)
+    code = proposals.proposal_view(confirmed).result.failed[0].code
+    if reply == "NO" and listing_fails:
+        assert code == "interrupted" and job.status == "queued"
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "queued" and job.last_error == "folder_delete_cleanup_failed"
+    else:
+        assert code == "provider_failed" and job.status == "cancelled"
+        assert not await jobs.run_once(job.run_after)
     assert "kept" in fake_store.messages and server.deleted == ["Bestehend"]
 
 
-@pytest.mark.parametrize("ambiguous_listing", [False, True])
-async def test_imap_lost_delete_reply_recovers_only_with_a_reliable_listing(
-    store, fake_store, monkeypatch, ambiguous_listing,
-):
-    class LostReplyServer(FilingImapServer):
-        broken_listing = False
+@pytest.mark.parametrize("vanishes_at", ["listing", "count", "delete"])
+async def test_imap_vanished_mailbox_completes_cleanup(store, fake_store, monkeypatch, vanishes_at):
+    class VanishingServer(FilingImapServer):
+        def select(self, name, readonly=False):
+            if vanishes_at == "count" and dispatch_started:
+                self.boxes.remove(name.strip('"'))
+                return "NO", [b"Mailbox does not exist"]
+            return super().select(name, readonly=readonly)
+
+        def delete(self, name):
+            self.boxes.remove(name.strip('"'))
+            return super().delete(name)
+
+    enqueue = mail_job.enqueue
+
+    async def enqueue_cleanup(*args, **kwargs):
+        nonlocal dispatch_started
+        job = await enqueue(*args, **kwargs)
+        dispatch_started = True
+        if vanishes_at == "listing":
+            server.boxes.remove("Bestehend")
+        return job
+
+    dispatch_started = False
+    server = VanishingServer()
+    mock_imap(monkeypatch, server)
+    row, ctx = await setup(fake_store, "imap", "imap_password")
+    fake_store.messages["stale"] = MailMessage(id="stale", account_id=row.id, folder="PROVIDER:Bestehend", provider_uid="1")
+    outcome = await execute_tool("propose_provider_destination_delete", {"account_id": row.id, "name": "Bestehend"}, ctx)
+    monkeypatch.setattr(mail_job, "enqueue", enqueue_cleanup)
+
+    confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
+    assert proposals.proposal_view(confirmed).result.done == 1
+    assert "stale" not in fake_store.messages
+    assert server.deleted == (["Bestehend"] if vanishes_at == "delete" else [])
+
+
+@pytest.mark.parametrize("failure", ["list_unavailable", "list_inuse", "login_unavailable", "tls_eof", "bad_login", "bad_cert"])
+async def test_imap_cleanup_retries_temporary_provider_failures(store, fake_store, monkeypatch, failure):
+    class ReadBackServer(FilingImapServer):
+        failing = True
 
         def list(self, *args):
-            if self.broken_listing:
-                return "OK", [b"incomplete LIST row"]
+            if self.failing and failure.startswith("list_"):
+                reply = b"[UNAVAILABLE]" if failure == "list_unavailable" else b"[INUSE]"
+                return "NO", [reply]
+            return super().list(*args)
+
+        def login(self, *args):
+            if self.failing and failure == "login_unavailable":
+                raise imaplib.IMAP4.error("[UNAVAILABLE] Login temporarily unavailable")
+            if self.failing and failure == "bad_login":
+                raise imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Login refused")
+            return super().login(*args)
+
+    server = ReadBackServer()
+    server.boxes.remove("Bestehend")
+    mock_imap(monkeypatch, server)
+    if failure in {"tls_eof", "bad_cert"}:
+        def open_imap(*_):
+            if server.failing and failure == "tls_eof":
+                raise ssl.SSLEOFError("Connection closed during handshake")
+            if server.failing:
+                raise ssl.SSLCertVerificationError("Certificate failed verification")
+            return server
+
+        monkeypatch.setattr(action_backends.transport, "open_imap", open_imap)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    fake_store.messages["stale"] = MailMessage(id="stale", account_id=row.id, folder="PROVIDER:Bestehend", provider_uid="1")
+    kind = provider_destinations.FOLDER_DELETE_CLEANUP
+    job = await fake_store.enqueue(kind, {"account_id": row.id, "folder_ids": ["Bestehend"]}, dedupe_key=kind)
+
+    assert await jobs.run_once(job.run_after)
+    assert job.last_error == "folder_delete_cleanup_failed" and "stale" in fake_store.messages
+    server.failing = False
+    if failure in {"bad_login", "bad_cert"}:
+        assert job.status == "failed"
+        assert not await jobs.run_once(job.run_after + timedelta(days=1))
+        assert "stale" in fake_store.messages
+    else:
+        assert job.status == "queued"
+        assert await jobs.run_once(job.run_after)
+        assert job.status == "done" and "stale" not in fake_store.messages
+    assert not server.deleted
+
+
+@pytest.mark.parametrize("reply_lost", [False, True])
+@pytest.mark.parametrize("readback,retryable", [
+    pytest.param(None, False, id="complete"),
+    pytest.param([b"incomplete LIST row"], False, id="malformed"),
+    pytest.param([None], True, id="empty"),
+    pytest.param([b'() "/" "Bestehend/April"'], True, id="no-inbox"),
+])
+async def test_imap_delete_recovers_only_with_a_reliable_listing(
+    store, fake_store, monkeypatch, reply_lost, readback, retryable,
+):
+    class ReadBackServer(FilingImapServer):
+        incomplete = False
+
+        def list(self, *args):
+            if self.incomplete:
+                return "OK", readback
             return super().list(*args)
 
         def delete(self, name):
-            super().delete(name)
-            self.broken_listing = ambiguous_listing
-            raise TimeoutError("Delete reply lost")
+            result = super().delete(name)
+            self.incomplete = readback is not None
+            if reply_lost:
+                raise TimeoutError("Delete reply lost")
+            return result
 
-    server = LostReplyServer()
+    server = ReadBackServer()
     server.boxes.add("Bestehend/April")
+    server.boxes.remove("INBOX")
+    server.boxes.add("Inbox")
     mock_imap(monkeypatch, server)
     row, ctx = await setup(fake_store, "imap", "imap_password")
     for wire in ("Bestehend", "Bestehend/April"):
@@ -667,11 +801,16 @@ async def test_imap_lost_delete_reply_recovers_only_with_a_reliable_listing(
 
     confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
     result = proposals.proposal_view(confirmed).result
-    if ambiguous_listing:
+    if readback is not None:
+        assert not result.done
         assert result.failed[0].code == "interrupted"
         assert "Bestehend" in fake_store.messages
         job, = fake_store.jobs.values()
-        server.broken_listing = False
+        if retryable:
+            assert await jobs.run_once(job.run_after)
+            assert job.status == "queued" and job.last_error == "folder_delete_unconfirmed"
+            assert "Bestehend" in fake_store.messages
+        server.incomplete = False
         assert await jobs.run_once(job.run_after)
         assert job.status == "done"
     else:
@@ -832,15 +971,20 @@ async def test_imap_rename_updates_the_indexed_provider_folder_keys(store, fake_
 
 
 @pytest.mark.parametrize("action,deferred", [("rename", False), ("delete", False), ("delete", True)])
-@pytest.mark.parametrize("archive_alias", [True, False])
-async def test_imap_owner_archive_updates_both_index_keys(store, fake_store, monkeypatch, action, deferred, archive_alias):
+@pytest.mark.parametrize("alias,wire,role", [
+    ("ARCHIVE", "Archive", r"\Archive"), ("TRASH", "Trash", r"\Trash"),
+    ("SENT", "Sent", r"\Sent"), ("SPAM", "Junk", r"\Junk"),
+])
+@pytest.mark.parametrize("maps_alias", [True, False])
+async def test_imap_owner_folder_updates_both_index_keys(store, fake_store, monkeypatch, action, deferred,
+                                                      alias, wire, role, maps_alias):
     server = FilingImapServer()
     server.capabilities += (b"SPECIAL-USE",)
-    server.boxes.update({"Archive", "Other"})
-    server.role_flags["Other"] = r"\Sent"
-    if not archive_alias:
-        server.flags["Other"] = r"\Archive"
-        server.role_flags["Other"] = ""
+    server.boxes.update({wire, "Other"})
+    if maps_alias:
+        server.role_flags["Other"] = r"\Drafts"
+    else:
+        server.flags["Other"] = role
     if deferred:
         original_delete_folder = mail_message.delete_folder
         monkeypatch.setattr(mail_message, "delete_folder", AsyncMock(side_effect=RuntimeError("Index unavailable")))
@@ -848,48 +992,82 @@ async def test_imap_owner_archive_updates_both_index_keys(store, fake_store, mon
     mock_imap(monkeypatch, server)
     row, ctx = await setup(fake_store, "imap", "imap_password")
     for mid, folder, uid, account_id in (
-        ("named", "PROVIDER:Archive", "12:1", row.id),
-        ("archive", "ARCHIVE", "12:2", row.id),
+        ("named", f"PROVIDER:{wire}", "12:1", row.id),
+        ("alias", alias, "12:2", row.id),
         ("local", "ARCHIVE", "inbox:13:3", row.id),
-        ("unrelated", "ARCHIVE", "12:4", "other-account"),
+        ("unrelated", alias, "12:4", "other-account"),
     ):
         fake_store.messages[mid] = MailMessage(id=mid, account_id=account_id, folder=folder, provider_uid=uid)
     args = {"new_name": "Neu"} if action == "rename" else {"deletes_mail": True}
     outcome = await execute_tool(f"propose_provider_destination_{action}", {
-        "account_id": row.id, "name": "Archive", **args,
+        "account_id": row.id, "name": wire, **args,
     }, ctx)
     assert outcome.proposal_message is not None, outcome.content
     confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
     result = proposals.proposal_view(confirmed).result
     assert result.done == 1
-    assert "Archive" not in server.boxes
+    assert wire not in server.boxes
 
     if deferred:
         assert result.failed[0].code == "folder_cleanup_pending"
         job, = fake_store.jobs.values()
         monkeypatch.setattr(mail_message, "delete_folder", original_delete_folder)
-        if archive_alias:
-            # Recovery must also find rows when only the archive alias has any stale mail.
+        payload = json.loads(job.payload_json)
+        if maps_alias:
+            assert payload["imap_aliases"] == [alias]
+            # Recovery must also find rows when only the alias has stale mail.
             del fake_store.messages["named"]
-        fake_store.messages["new"] = MailMessage(id="new", account_id=row.id, folder="ARCHIVE", provider_uid="14:1")
+        else:
+            assert "imap_aliases" not in payload
+        fake_store.messages["new"] = MailMessage(id="new", account_id=row.id, folder=alias, provider_uid="14:1")
         assert await jobs.run_once(job.run_after)
         assert job.status == "done"
-        assert fake_store.messages["new"].folder == "ARCHIVE"
-        if archive_alias:
-            server.boxes.add("Archive")
+        assert fake_store.messages["new"].folder == alias
+        if maps_alias:
+            server.boxes.add(wire)
             assert await provider_destinations.reconcile_folder_delete(
-                row.id, ["Archive"], archive_indexed_before=datetime.fromisoformat(json.loads(job.payload_json)["archive_indexed_before"]),
+                row.id, [wire], imap_aliases=[alias],
+                alias_indexed_before=datetime.fromisoformat(payload["alias_indexed_before"]),
             )
 
     if action == "rename":
-        assert server.renamed == [("Archive", "Neu")]
+        assert server.renamed == [(wire, "Neu")]
         assert fake_store.messages["named"].folder == "PROVIDER:Neu"
-        assert fake_store.messages["archive"].folder == ("PROVIDER:Neu" if archive_alias else "ARCHIVE")
+        assert fake_store.messages["alias"].folder == ("PROVIDER:Neu" if maps_alias else alias)
     else:
-        assert server.deleted == ["Archive"]
+        assert server.deleted == [wire]
         assert "named" not in fake_store.messages
-        assert ("archive" not in fake_store.messages) == archive_alias
-    assert fake_store.messages["local"].folder == fake_store.messages["unrelated"].folder == "ARCHIVE"
+        assert ("alias" not in fake_store.messages) == maps_alias
+    assert fake_store.messages["local"].folder == "ARCHIVE"
+    assert fake_store.messages["unrelated"].folder == alias
+
+
+@pytest.mark.parametrize("aliases,remaining", [
+    (None, {"newer", "sent"}),
+    ([], {"archive", "newer", "sent"}),
+    (["SENT"], {"archive", "newer"}),
+])
+async def test_imap_cleanup_uses_legacy_archive_only_without_explicit_aliases(
+    store, fake_store, monkeypatch, aliases, remaining,
+):
+    server = FilingImapServer()
+    mock_imap(monkeypatch, server)
+    row, _ = await setup(fake_store, "imap", "imap_password")
+    archive = MailMessage(id="archive", account_id=row.id, folder="ARCHIVE", provider_uid="12:1")
+    sent = MailMessage(id="sent", account_id=row.id, folder="SENT", provider_uid="12:2", created_at=archive.created_at)
+    newer = MailMessage(id="newer", account_id=row.id, folder="SENT", provider_uid="12:3",
+                        created_at=sent.created_at + timedelta(seconds=1))
+    fake_store.messages.update({message.id: message for message in (archive, sent, newer)})
+    kind = provider_destinations.FOLDER_DELETE_CLEANUP
+    payload = {"account_id": row.id, "folder_ids": ["Archive"], "archive_indexed_before": newer.created_at.isoformat()}
+    if aliases is not None:
+        payload.update(imap_aliases=aliases, alias_indexed_before=sent.created_at.isoformat())
+    job = await fake_store.enqueue(kind, payload, dedupe_key=kind)
+
+    assert await jobs.run_once(job.run_after)
+    assert job.status == "done"
+    assert set(fake_store.messages) == remaining
+    assert not server.deleted
 
 
 async def test_imap_nested_existing_name_renames_but_new_names_stay_one_level(store, fake_store, monkeypatch):

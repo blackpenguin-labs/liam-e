@@ -411,13 +411,15 @@ class FakeStore:
 
         monkeypatch.setattr(mail_message, "delete_message", delete_message)
 
-        async def delete_folder(account_id, folder, *, provider_deleted, indexed_before=None, archive_indexed_before=None):
+        async def delete_folder(account_id, folder, *, provider_deleted, indexed_before=None,
+                                imap_aliases=(), alias_indexed_before=None):
             assert provider_deleted
             keys = {folder} if isinstance(folder, str) else set(folder)
             ids = [
                 row.id for row in self.messages.values() if row.account_id == account_id and (
                     (row.folder in keys and (indexed_before is None or row.created_at <= indexed_before))
-                    or (archive_indexed_before is not None and row.created_at <= archive_indexed_before and self.is_imap_archive_mail(row))
+                    or (alias_indexed_before is not None and row.created_at <= alias_indexed_before
+                        and self.is_imap_alias_mail(row, imap_aliases))
                 )
             ]
             for message_id in ids:
@@ -426,10 +428,10 @@ class FakeStore:
 
         monkeypatch.setattr(mail_message, "delete_folder", delete_folder)
 
-        async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None, include_imap_archive=False):
+        async def rename_provider_folder_key(account_id, old_key, new_key, *, session=None, imap_aliases=()):
             changed = 0
             for row in self.messages.values():
-                if row.account_id == account_id and (row.folder == old_key or (include_imap_archive and self.is_imap_archive_mail(row))):
+                if row.account_id == account_id and (row.folder == old_key or self.is_imap_alias_mail(row, imap_aliases)):
                     row.folder = new_key
                     changed += 1
             return changed
@@ -613,13 +615,16 @@ class FakeStore:
         return sum(row.account_id == account_id for row in self.messages.values())
 
     @staticmethod
-    def is_imap_archive_mail(row):
-        return row.folder == "ARCHIVE" and not row.provider_uid.startswith(("inbox:", "retired:"))
+    def is_imap_alias_mail(row, aliases):
+        return row.folder in aliases and (
+            row.folder != "ARCHIVE" or not row.provider_uid.startswith(("inbox:", "retired:"))
+        )
 
-    async def stored_provider_folders(self, account_id, *, archive_indexed_before=None):
+    async def stored_provider_folders(self, account_id, *, imap_aliases=(), alias_indexed_before=None):
         return sorted({row.folder for row in self.messages.values() if row.account_id == account_id and (
             row.folder.startswith(PROVIDER_FOLDER)
-            or (archive_indexed_before is not None and row.created_at <= archive_indexed_before and self.is_imap_archive_mail(row))
+            or (alias_indexed_before is not None and row.created_at <= alias_indexed_before
+                and self.is_imap_alias_mail(row, imap_aliases))
         )})
 
     async def count_unread(self, *, folder="INBOX", account_ids=None, chat_only=False):

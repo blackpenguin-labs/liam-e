@@ -5,6 +5,7 @@ import errno
 import imaplib
 import json
 import logging
+import ssl
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
@@ -14,7 +15,7 @@ from env.mail import env as mail_env
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabaseTimeout
 
 from api.locales import resolve_locale
-from api.mail import insights, netguard, newsletters, provider_destinations, sync
+from api.mail import action_backends, insights, netguard, newsletters, provider_destinations, sync
 from api.notifications import push, triggers
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -214,27 +215,30 @@ def _temporary_folder_cleanup_error(error: Exception) -> bool:
         return (error.connection_invalidated or state.startswith("08")
                 or state in {"40001", "40P01", "55P03", "53300", "57P01", "57P02", "57P03"})
     if isinstance(error, OSError):
-        return (isinstance(error, (ConnectionError, TimeoutError))
+        return (isinstance(error, (ConnectionError, TimeoutError, ssl.SSLEOFError, ssl.SSLZeroReturnError))
                 or error.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH})
     return isinstance(error, (
-        imaplib.IMAP4.abort, httpx.NetworkError, httpx.TimeoutException,
+        action_backends.ImapTemporarilyUnavailable, imaplib.IMAP4.abort, httpx.NetworkError, httpx.TimeoutException,
         httpx.RemoteProtocolError, netguard.ResolutionFailedError, DatabaseTimeout,
     ))
 
 
 async def _folder_delete_cleanup(payload: dict[str, Any]) -> None:
     try:
-        archive_cutoff = payload.get("archive_indexed_before")
+        aliases = payload.get("imap_aliases", [])
+        cutoff = payload.get("alias_indexed_before")
+        if "imap_aliases" not in payload and (legacy_cutoff := payload.get("archive_indexed_before")):
+            aliases, cutoff = ["ARCHIVE"], legacy_cutoff
         cleaned = await provider_destinations.reconcile_folder_delete(
-            payload["account_id"], payload["folder_ids"],
-            archive_indexed_before=datetime.fromisoformat(archive_cutoff) if archive_cutoff else None,
+            payload["account_id"], payload["folder_ids"], imap_aliases=aliases,
+            alias_indexed_before=datetime.fromisoformat(cutoff) if cutoff else None,
         )
     except Exception as error:
         _logger.warning("Folder delete cleanup failed (%s)", type(error).__name__)
         raise JobFailed("folder_delete_cleanup_failed", retry=_temporary_folder_cleanup_error(error)) from error
     if not cleaned:
         _logger.warning("Folder delete remains unconfirmed")
-        raise JobFailed("folder_delete_unconfirmed", retry=False)
+        raise JobFailed("folder_delete_unconfirmed", retry=True)
 
 
 register_claim_handler("sync", _sync_with_lease)
