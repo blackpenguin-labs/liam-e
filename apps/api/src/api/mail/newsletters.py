@@ -406,7 +406,8 @@ def _sender(row, account: MailAccount | None, method: UnsubscribeMethod, link: s
 
 
 async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
-                           sender_address: str | None = None, verify_one_click: bool = False) -> list[NewsletterSender]:
+                           sender_address: str | None = None, verify_one_click: bool = False,
+                           keep_unverified: bool = False) -> list[NewsletterSender]:
     rows, accounts = await _sender_rows(chat_only=chat_only, account_ids=account_ids, sender_address=sender_address)
     result = []
     for row in rows:
@@ -418,7 +419,10 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
             # List the header-derived route when verification was not requested.
             method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
             error_code = message_id = None
-        sender = _sender(row, accounts.get(row.account_id), method, link, error_code, message_id)
+        # Queue publication needs to distinguish an unavailable verification from a gone sender,
+        # including when only an older message carried the one-click headers.
+        tracked = {(row.account_id, row.sender_address)} if keep_unverified and error_code == 'unsubscribe_unverified' else None
+        sender = _sender(row, accounts.get(row.account_id), method, link, error_code, message_id, tracked=tracked)
         if sender is not None:
             result.append(sender)
     return result
@@ -571,13 +575,14 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
     return result, len(rest) - maybe, maybe
 
 
-async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> NewsletterSender | None:
+async def sender_by_id(sender_id: str, *, chat_only: bool = False, keep_unverified: bool = False) -> NewsletterSender | None:
     parts = sender_id.split('|', 1)
     if len(parts) != 2 or not all(parts):
         return None
-    # Cards and confirmation both resolve through here, so both apply the same DKIM rule:
-    # a card is never offered for a one-click route that confirmation would refuse.
-    return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1], verify_one_click=True) if s.address == parts[1]), None)
+    # Resolve one-click routes with the same DKIM rule when preparing a card and at confirmation.
+    senders = await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1],
+                                     verify_one_click=True, keep_unverified=keep_unverified)
+    return next((s for s in senders if s.address == parts[1]), None)
 
 
 async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> UnsubscribeOutcome:

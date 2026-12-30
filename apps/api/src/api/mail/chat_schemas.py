@@ -72,6 +72,7 @@ class ChatMessageOut(BaseModel):
     queue_position: int | None = None
     queue_total: int | None = None
     skipped_proposals: int = 0
+    discarded_proposals: int = 0
     stopped: bool
     extras: ChatExtrasOut
     context: ContextOut | None = None
@@ -98,5 +99,6 @@ def to_message_out(message: ChatMessage) -> ChatMessageOut:
         claimed_at=message.claimed_at,
         proposal=proposal, proposal_status=status, stopped=message.stopped,
         queue_position=position, queue_total=total, skipped_proposals=skipped,
+        discarded_proposals=chat_message.discarded_proposals(message),
         extras=extras,
     )

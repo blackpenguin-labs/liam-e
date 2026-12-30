@@ -157,10 +157,9 @@ async def open_card(session, row, *, refresh=False, from_turn=False):
             if card.proposal_status not in ('pending', 'queued'):
                 await erase(session, row, 'rejected')
             return card
-    existing = (await session.execute(select(ChatMessage).where(
-        ChatMessage.conversation_id == row.conversation_id,
-        ChatMessage.proposal_status.in_(['pending', 'running', 'unknown'])
-    ))).scalars().first()
+    from db.accessors import calendar_proposal_queue
+
+    existing = await calendar_proposal_queue.open_head(session, row.conversation_id)
     message = await source(session, row.conversation_id, row.source_message_id, scope=row.scope)
     card = ChatMessage(conversation_id=row.conversation_id, context_id=message.context_id,
         role='proposal', proposal_status='pending', proposal_json=json.dumps({

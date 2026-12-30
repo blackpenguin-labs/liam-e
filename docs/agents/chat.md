@@ -261,7 +261,7 @@ with usable routes. The tool reports missing senders, unusable routes, overflow 
 refused because the card closed. Chat history displays these omissions, including on stopped
 answers, and only names addresses resolved by the server.
 
-## Confirmation queue (#722)
+## Confirmation queue (#719)
 
 One conversation has at most one pending card. The first proposal of a turn takes that slot.
 Later proposals from the same turn wait in tool order, each with its own ID, payload and context.
@@ -272,9 +272,10 @@ together.
 
 **A new user message alone leaves the pending card and its queue intact.** A new independent
 proposal that takes the slot in a later turn replaces that card and discards its unpublished
-successors. It cannot interrupt a claimed write or bring its old queue back when the write ends.
-A calendar clarification can continue the original sequence. Preference candidates keep their
-separate review path when a different turn holds the slot. The browser labels a recorded
+successors. The new card shows how many waiting proposals it discarded. A claimed write still
+settles independently, and its discarded queue stays closed. A calendar clarification can continue
+the original sequence. Preference candidates keep their separate review path when a different turn
+holds the slot. The browser labels a recorded
 replacement separately from an owner's cancellation. Older cancellations without a recorded
 cause still read as cancelled.
 
@@ -285,20 +286,22 @@ published cards, with position and total while the sequence is open. The browser
 after a decision. Confirmation, draft saving, cancellation, uploads and receipt checks cannot
 act on a waiting card.
 
-Cancellation or a settled result (`done`, `partial` or `failed`) advances the queue once in
-the same transaction, including recovery of interrupted claims. An uncertain calendar or Google
-Tasks write waits for its receipt check. A refusal that leaves the current card pending keeps
-the queue with it. Publication checks the original context, grants, routine restrictions and
-the command's targets and versions again. Each unavailable or unverifiable proposal is skipped
-and counted on the preceding card. Provider reads for a queued command have a five-second
-timeout. The checks at confirmation still apply. A queued card always waits for its own click.
+Cancellation or a settled result (`done`, `partial` or `failed`) advances the queue, including
+recovery of interrupted claims. An uncertain calendar or Google Tasks write waits for its
+receipt check. A refusal that leaves the current card pending keeps the queue with it.
+Publication checks the original context, grants, routine restrictions and local targets. It
+counts unavailable proposals on the preceding card. A provider read runs with a five-second
+timeout after the settlement transaction commits. The publication transaction rechecks the
+current queue and local state and applies the read result to the same command only. If a
+provider check is inconclusive, the card is offered and confirmation checks the target again.
+A queued card always waits for its own click.
 
-The queue uses the existing settlement paths. Local changes call
-`finish_proposal_in_session`. Provider results, saved drafts and receipt checks use
-`set_proposal`. Owner cancellation uses `cancel_proposal` or `preference_candidate.erase`.
-Browser history can settle abandoned claims through `end_interrupted_proposal`. All of them
-call `calendar_proposal_queue.release` under the same transaction lock. Replacement closes
-the sequence without releasing a successor.
+Local changes call `finish_proposal_in_session`. Provider results, saved drafts and receipt
+checks use `set_proposal`. Owner cancellation uses `cancel_proposal` or `preference_candidate.erase`.
+Browser history can settle abandoned claims through `end_interrupted_proposal`. The settlement
+transaction calls `calendar_proposal_queue.release` for local checks. Browser history can resume
+the provider check if the settlement request ended before publication. Replacement closes the
+sequence, including while a provider read is in flight.
 
 `test_proposal_queue_pg.py` and `test_calendar_chat_pg.py` cover publication and recovery,
 including legacy appointments. `test_chat_history_agent_view.py` checks history access and the

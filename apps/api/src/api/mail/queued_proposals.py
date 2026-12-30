@@ -1,7 +1,9 @@
 """Recheck a prepared command against the original turn and the current local state."""
 
-import asyncio
 import json
+from functools import partial
+
+from fastapi import HTTPException
 
 from db.accessors import calendar_proposal_queue as queue
 from db.accessors import calendar_source, google_tasks_connection, mail_account, mail_message, mail_rule, preference_candidate
@@ -14,9 +16,9 @@ from api.tasks import chat as task_chat
 from api.tasks import google_connection
 
 
-async def _provider_targets(session, card):
+async def _provider_targets(card):
     if target := card.provider_destination:
-        account = await mail_account.get_account(target.account_id, session)
+        account = await mail_account.get_account(target.account_id)
         if not account or provider_destinations.kind_for(account) != target.kind:
             return False
         await action_capabilities.require_action(account, f"{target.action}_destination")
@@ -29,38 +31,76 @@ async def _provider_targets(session, card):
             return not provider_destinations.name_taken(await provider_destinations.rename_names(account, target), target.new_name)
         await provider_destinations.check_delete_allowed(account, target)
     if card.rule and card.rule.action in ("create", "update") and (card.rule.provider_folder or card.rule.provider_label_id):
-        account = await mail_account.get_account(card.rule.account_id, session)
+        account = await mail_account.get_account(card.rule.account_id)
         if not account:
             return False
         names = await actions.resolve_rule_destination_names(card.rule, account)
         if any(getattr(card.rule, key) != value for key, value in names.items()):
             return False
     for account_id, change in card.provider_changes.items():
-        account = await mail_account.get_account(account_id, session)
+        account = await mail_account.get_account(account_id)
+        if not account:
+            return False
         live = await action_backends.LabelBackend(account).list_user_labels()
         if any(live.get(key) != name for key, name in (change.add | change.remove).items()):
             return False
     for account_id, folder in card.provider_folders.items():
-        account = await mail_account.get_account(account_id, session)
+        account = await mail_account.get_account(account_id)
+        if not account:
+            return False
         live = await action_backends.folder_backend(account).list_folders()
         if provider_folders.resolve(live, folder.name) != folder:
             return False
     return True
 
 
-async def _mail_actions_available(session, kind, account_ids):
-    if kind == "filing":
-        return True
-    async with asyncio.timeout(5):
+async def _check_mail(card, account_ids=()):
+    try:
+        if not await _provider_targets(card):
+            return False
         for account_id in account_ids:
-            account = await mail_account.get_account(account_id, session)
+            account = await mail_account.get_account(account_id)
             if not account:
                 return False
-            await action_capabilities.require_action(account, "delete" if kind == "empty_trash" else kind)
+            await action_capabilities.require_action(account, "delete" if card.kind == "empty_trash" else card.kind)
+    except HTTPException as error:
+        if isinstance(error.detail, dict) and error.detail.get("code") in {
+            action_capabilities.ERROR_CODE, action_capabilities.PERMISSION_MISSING,
+        }:
+            return False
+        raise
+    except provider_destinations.FolderCountUnavailable:
+        raise
+    except (actions.ActionUnsupportedError, actions.FolderNotEmptyError, provider_folders.FolderProtectedError):
+        return False
     return True
 
 
-async def eligible(session, context, payload: dict, card_id: str) -> bool:
+async def _check_event(command):
+    try:
+        live = await writes.live(command.occurrence_id)
+    except writes.WriteError as error:
+        if error.code == "calendar_event_gone":
+            return False
+        raise
+    return live.editable and live.source_id == command.source_id and live.revision == command.expected_revision
+
+
+async def _check_unsubscribe(card):
+    from api.mail import proposals
+
+    for item in card.items:
+        sender = await newsletters.sender_by_id(item.id, chat_only=True, keep_unverified=True)
+        if sender and sender.error_code == "unsubscribe_unverified":
+            # One-click verification could not read the original. Confirmation retries it.
+            continue
+        if not sender or not proposals.same_unsubscribe_route(item, sender):
+            return False
+    return True
+
+
+async def eligible(session, context, payload: dict, card_id: str) -> queue.CommandCheck:
+    """Check local state and return any provider work to run after the transaction."""
     from api.mail import proposals
 
     card = proposals.Proposal.model_validate(payload)
@@ -73,22 +113,21 @@ async def eligible(session, context, payload: dict, card_id: str) -> bool:
             return True
         if not await queue.current_targets(session, occurrence=command):
             return False
-        async with asyncio.timeout(5):
-            live = await writes.live(command.occurrence_id)
-        return live.editable and live.source_id == command.source_id and live.revision == command.expected_revision
+        return partial(_check_event, command)
     if card.provider_destination and card.provider_destination.account_id not in accounts:
         return False
     if not (card.provider_changes.keys() | card.provider_folders.keys()).issubset(accounts):
         return False
     if card.rule and card.rule.account_id and card.rule.account_id not in accounts:
         return False
-    async with asyncio.timeout(5):
-        if not await _provider_targets(session, card):
-            return False
     if rule := card.rule:
-        return (await mail_rule.scope_allows_rule(session, rule.account_id, accounts)
-                and (not rule.previous or await mail_rule.scope_allows_rule(session, rule.previous.account_id, accounts))
-                and await queue.current_targets(session, previous_rule=rule.previous, folder_id=rule.folder_id, labels=rule.label_ids))
+        if (not await mail_rule.scope_allows_rule(session, rule.account_id, accounts)
+                or (rule.previous and not await mail_rule.scope_allows_rule(session, rule.previous.account_id, accounts))
+                or not await queue.current_targets(session, previous_rule=rule.previous, folder_id=rule.folder_id, labels=rule.label_ids)):
+            return False
+        if rule.action in ("create", "update") and (rule.provider_folder or rule.provider_label_id):
+            return partial(_check_mail, card)
+        return True
     if routine := card.routine:
         if routine.skill_id and (not routine.previous or routine.previous.skill_id != routine.skill_id):
             skill = await skill_definition.get_skill(routine.skill_id)
@@ -151,24 +190,20 @@ async def eligible(session, context, payload: dict, card_id: str) -> bool:
     if destination := card.destination_rename or card.destination_delete:
         return await queue.current_targets(session, destination=destination)
     if card.provider_destination:
-        return True
+        return partial(_check_mail, card)
     if filing := card.filing:
         if not await queue.current_targets(session, folder_id=filing.folder_id, labels=filing.add_labels + filing.remove_labels):
             return False
     if card.search:
-        return (card.search.matcher == mail_message.SEARCH_MATCHER and set(card.search.accounts).issubset(accounts)
-                and await _mail_actions_available(session, card.kind, card.search.accounts))
+        if card.search.matcher != mail_message.SEARCH_MATCHER or not set(card.search.accounts).issubset(accounts):
+            return False
+        return True if filing else partial(_check_mail, card, card.search.accounts)
     if not card.items:
         return False
     if card.kind == "unsubscribe":
         if any(item.id.partition("|")[0] not in accounts for item in card.items):
             return False
-        async with asyncio.timeout(5):
-            for item in card.items:
-                sender = await newsletters.sender_by_id(item.id, chat_only=True)
-                if not sender or not proposals.same_unsubscribe_route(item, sender):
-                    return False
-        return True
+        return partial(_check_unsubscribe, card)
     targets = await queue.mail_targets(session, [item.id for item in card.items])
     for item in card.items:
         account, folder = targets.get(item.id, (None, None))
@@ -179,4 +214,4 @@ async def eligible(session, context, payload: dict, card_id: str) -> bool:
                 return False
         elif not filing and not proposals.acts_in_folder(card.kind, folder):
             return False
-    return await _mail_actions_available(session, card.kind, {targets[item.id][0] for item in card.items})
+    return True if filing else partial(_check_mail, card, {targets[item.id][0] for item in card.items})

@@ -58,7 +58,7 @@ The shared preference lock serializes candidate creation, quotas, confirmation a
 There are at most 50 open candidates. Source/field/scope is unique, including after rejection;
 repetition writes no new text into a rejected candidate. Cards contain only a candidate ID. Stored
 tool arguments also contain no copy of the value. A preference proposed behind a card of the
-same turn joins the [confirmation queue](chat.md#confirmation-queue-722). When another turn holds
+same turn joins the [confirmation queue](chat.md#confirmation-queue-719). When another turn holds
 the slot, the candidate remains reviewable without a card under Einstellungen → Präferenzen →
 Vorschläge (UI text). A displaced preference card is not rejection: its candidate stays open, loses only its
 card reference and can be reopened through “Vorschlag prüfen” once no other card is open. Cancel

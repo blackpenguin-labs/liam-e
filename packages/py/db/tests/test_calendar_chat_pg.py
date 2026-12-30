@@ -334,6 +334,55 @@ def test_unfinished_appointment_survives_discarded_queue(appointment_stream, con
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("legacy_overlap", [False, True])
+def test_old_calendar_followup_cannot_take_slot_from_unknown_card_with_queue(appointment_stream, legacy_overlap):
+    from api.mail import proposals
+    from api.routers.api.v1.chat import history
+    from db.accessors import calendar_proposal_queue as queue, chat_message
+
+    streams, dispatched = appointment_stream
+
+    async def run():
+        await _seed_appointment_calendars()
+        conversation, (old,) = await _appointment_turn(streams, None,
+            'Schedule breakfast in Personal. Schedule lunch in Work.', 'Ready.',
+            _create_args('Breakfast', '08:00', '09:00'), _create_args('Lunch', '12:00', '13:00', calendar_name='Work'))
+        assert old.queue_total == 2
+        await proposals.cancel(old.id)
+        await proposals.cancel((await chat_message.open_proposal(conversation)).id)
+
+        _, (head,) = await _appointment_turn(streams, conversation,
+            'Schedule a review in Personal. Schedule dinner in Work.', 'Ready.',
+            _create_args('Review', '14:00', '15:00'), _create_args('Dinner', '18:00', '19:00', calendar_name='Work'))
+        assert head.queue_total == 2
+        claimed = await chat_message.claim_proposal(head.id)
+        await chat_message.set_proposal(head.id, proposal_json=claimed.proposal_json, proposal_status='unknown')
+
+        args = dict(conversation_id=conversation, context_id=head.context.id, payload=json.loads(claimed.proposal_json))
+        with pytest.raises(queue.SequenceReplaced):
+            await queue.append(old.id, **args)
+        added = await queue.append(head.id, **args)
+        assert added.proposal_status == 'queued'
+        assert not await chat_message.open_proposal(conversation)
+
+        if legacy_overlap:
+            # Older versions could create a second head here via the closed sequence.
+            existing = await chat_message.add_message(conversation_id=conversation, context_id=head.context.id,
+                role='proposal', proposal_json=claimed.proposal_json, proposal_status='pending')
+        await chat_message.set_proposal(head.id, proposal_json=claimed.proposal_json, proposal_status='done')
+        if legacy_overlap:
+            assert (await chat_message.open_proposal(conversation)).id == existing.id
+            await proposals.cancel(existing.id)
+            await history.history(conversation)
+        dinner = await chat_message.open_proposal(conversation)
+        assert proposals.proposal_view(dinner).calendar.after.title == 'Dinner'
+        await proposals.cancel(dinner.id)
+        assert (await chat_message.open_proposal(conversation)).id == added.id
+        assert not dispatched
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('revoke_first', [False, True])
 @pytest.mark.parametrize('resource', ['context', 'source'])
 def test_queue_publication_serializes_with_context_revocation(appointment_stream, monkeypatch, revoke_first, resource):

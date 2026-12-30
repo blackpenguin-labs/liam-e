@@ -601,6 +601,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   return <>
     {current.queue_position != null && current.queue_total != null && <p className="le-hint" role="status">{texts.proposal.queuePosition(current.queue_position, current.queue_total)}</p>}
     {renderCard()}
+    {Boolean(current.discarded_proposals) && <Notice tone="info">{texts.proposal.discardedProposals(current.discarded_proposals!)}</Notice>}
     {Boolean(current.skipped_proposals) && <Notice tone="info">{texts.proposal.skippedProposals(current.skipped_proposals!)}</Notice>}
     {/* This tab's own request has not answered: the card still reads as before the click, and the hint stands below it. */}
     {current.proposal_status !== 'running' && unknownOutcome}

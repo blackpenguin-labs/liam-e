@@ -3,6 +3,7 @@
 import json
 from typing import Annotated
 
+from db.accessors import calendar_proposal_queue
 from db.accessors import chat_conversation as conversation_access
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
@@ -112,6 +113,10 @@ async def history(
                 messages[index] = await message_access.end_interrupted_proposal(row)
                 if messages[index].proposal_status in ("failed", "partial", "done") and message_access.queue_progress(row)[1]:
                     advanced = True
+            elif row.role == "proposal" and calendar_proposal_queue.waiting(row):
+                # The request that settled this card may have ended before publication.
+                await calendar_proposal_queue.publish_after_commit(row)
+                advanced = True
         if advanced:
             # Recovery may have published another card from a calendar clarification.
             messages, contexts = await authorized_messages(await message_access.list_messages(conversation_id))

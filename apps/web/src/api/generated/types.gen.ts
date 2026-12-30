@@ -991,6 +991,10 @@ export type ChatMessageOut = {
      * Created At
      */
     created_at: string;
+    /**
+     * Discarded Proposals
+     */
+    discarded_proposals?: number;
     extras: ChatExtrasOut;
     /**
      * Id

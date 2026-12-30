@@ -1476,6 +1476,7 @@ export const de = {
     partialChanged: (n: number) => ` ${plural(n, { one: '# Absender hat seinen Abmeldeweg geändert.', other: '# Absender haben ihren Abmeldeweg geändert.' })}`,
     queuePosition: (position: number, total: number) => `Vorschlag ${numberFormat.format(position)} von ${numberFormat.format(total)}`,
     replaced: 'Ein neuer Vorschlag hat diesen ersetzt.',
+    discardedProposals: (n: number) => plural(n, { one: '# wartender Vorschlag verworfen.', other: '# wartende Vorschläge verworfen.' }),
     skippedProposals: (n: number) => plural(n, { one: '# Vorschlag war nicht mehr verfügbar und wurde übersprungen.', other: '# Vorschläge waren nicht mehr verfügbar und wurden übersprungen.' }),
     undo: 'Rückgängig', undone: 'Rückgängig gemacht.', cancelled: 'Abgebrochen, es wurde nichts geändert.', running: 'Wird ausgeführt …',
     runningLong: 'Das Ergebnis ist unbekannt. Die Aktion läuft seit über 15 Minuten. Prüf bei deinem Anbieter, ob sie angekommen ist, bevor du sie erneut anstößt.',
