@@ -2,16 +2,16 @@ import { googleTasksQuery } from '../tasks/googleTasksApi'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { ChatMessageOut, ChatStreamRequest, ChatTaskSettingsOut, ConversationOut, MailRefOut, StatusEvent, CalendarRefOut } from '../api/generated/types.gen'
+import type { ChatMessageOut, ChatStreamRequest, ChatTaskSettingsOut, ConversationOut, ErrorEvent, MailRefOut, StatusEvent, CalendarRefOut } from '../api/generated/types.gen'
 import { ChatStreamError, SKILL_REFUSALS, streamChatTurn, streamVoiceChatTurn, type ChatRefusal, type VoiceAudio } from './transport'
 import { useI18n } from '../i18n/I18n'
 import { createTypewriter } from './typewriter'
 import { chatSettingsQuery, chatTaskSettingsQuery, conversationsQuery, historyQuery, skillsQuery, summaryQuery } from '../api/queries'
 import { isTurnOnlySkill, type ActiveSkillSelection } from './skill-selection'
 
-type ErrorCode = 'model_unavailable' | 'model_access' | 'model_server_access' | 'aborted' | 'internal' | 'context_revoked' | ChatRefusal
+type ErrorCode = ErrorEvent['code'] | ChatRefusal
 /** Whether sending the same turn again could succeed. Refused model access lasts until it is fixed in the Mistral account. */
-export const retryHelps = (code: ErrorCode | undefined) => code !== 'model_access' && code !== 'model_server_access' && code !== 'google_tasks_owner_required'
+export const retryHelps = (code: ErrorCode | undefined) => code !== 'context_too_large' && code !== 'model_access' && code !== 'model_server_access' && code !== 'google_tasks_owner_required'
 type State = { phase: 'idle' | 'working' | 'streaming' | 'done' | 'stopped' | 'error'; status?: StatusEvent; text: string; mails: MailRefOut[]; calendars?: CalendarRefOut[]; proposal: ChatMessageOut | null; suggestions: string[]; errorCode?: ErrorCode; conversationId?: string; messageId?: string; userMessageId?: string; model?: string; request?: ChatStreamRequest }
 export type TaskScope = { google?: boolean; source: 'none' | 'all' | 'unlinked' | 'account' | 'account_and_unlinked'; account_id?: string }
 export type SkillPersistence = 'turn' | 'until_stopped'

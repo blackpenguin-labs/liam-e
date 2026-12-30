@@ -25,7 +25,7 @@ from api.mail.agent_tools import TOOL_REGISTRY, ModelAccessRefused, TurnContext,
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
-from api.mail import action_capabilities, headers, state
+from api.mail import action_capabilities, chat_budget, headers, state
 from api.mail import models_catalog
 from api.audio.metrics import VoiceMetrics
 from api.skills import (
@@ -90,7 +90,7 @@ async def _model_deltas(provider, kwargs: dict):
         raise _ModelCallFailed from error
 
 
-def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=None):
+def _to_model_messages(history, *, prefix=None, current_user_id=None, locale=None, earlier_turns=None):
     """Repair incomplete tool exchanges before sending history to the model.
 
     Each assistant tool call is sent as one group with its results, in call order: a result is the
@@ -99,9 +99,10 @@ def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=Non
     an overlapping turn) follows the group, because strict servers refuse anything between a tool
     call and its results. Calls without a result and results without a call are dropped. Empty
     arguments are sent as ``{}``, the way the call ran (Ollama refuses an empty string)."""
-    result = [{'role': 'system', 'content': prompt or system_prompt(today=datetime.now(BERLIN).date(), account_scope=None)}]
+    result = list(prefix) if prefix else [{'role': 'system', 'content': system_prompt(today=datetime.now(BERLIN).date(), account_scope=None)}]
     claimed = set()
     for i, row in enumerate(history):
+        start = len(result)
         if row.role == 'tool':
             continue  # sent with its call
         if row.role == 'assistant' and row.tool_payload_json:
@@ -132,6 +133,10 @@ def _to_model_messages(history, *, prompt=None, current_user_id=None, locale=Non
             if row.role == 'user' and row.id == current_user_id and locale is not None:
                 content += '\n\n[App language instruction]\n' + reply_language_instruction(locale)
             result.append({'role':'user' if row.role == 'user' else 'assistant', 'content':content})
+        # A context identifies a turn even when two tabs interleave their rows. Index the
+        # repaired group as a unit, never the transient prefix or the current user message.
+        if earlier_turns is not None and row.id != current_user_id and start < len(result):
+            earlier_turns.setdefault(row.context_id, []).extend(range(start, len(result)))
     return result
 
 
@@ -451,7 +456,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         ctx.calendar_choice = previous_choice(history, user.id, contexts)
         if voice_response:
             history = [row for row in history if not (row.role == 'assistant' and row.stopped)]
-        messages = _to_model_messages(history, prompt=system_prompt(today=ctx.today, account_scope=account.email_address if account else None, locale=effective_locale), current_user_id=user.id, locale=effective_locale)
+        messages = [{'role': 'system', 'content': system_prompt(today=ctx.today, account_scope=account.email_address if account else None, locale=effective_locale)}]
         proposal_statuses = {row.id: _proposal_status(row) for row in history if row.role in ('proposal', 'draft')}
         if voice_response:
             messages[0]['content'] += VOICE_INSTRUCTIONS_EN if effective_locale == 'en' else VOICE_INSTRUCTIONS
@@ -485,16 +490,15 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             messages[0]['content'] += UNATTENDED_NOTE
         else:
             messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
+        earlier_turns: dict[str, list[int]] = {}
+        messages = _to_model_messages(history, prefix=messages, current_user_id=user.id,
+                                      locale=effective_locale, earlier_turns=earlier_turns)
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await chat_context.is_live(snapshot.id):
                 if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
-            if round_index == 0 and not unattended:
-                # A routine prompt is stored text, never the owner's own new message.
-                from api.preferences.extraction import schedule
-                schedule(conversation.id, user.id, model)
             calls = []
             calls_by_index = {}
             round_text = ''
@@ -519,6 +523,16 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if turn_tools and (not last or capabilities.tool_choice):
                 kwargs['tools'] = turn_tools
             if last and turn_tools and capabilities.tool_choice: kwargs['tool_choice'] = 'none'
+            if not chat_budget.fit_request(kwargs, earlier_turns):
+                if all_text or ctx.skipped_unsubscribes:
+                    await save(True)
+                saved = True
+                yield ErrorEvent(code='context_too_large')
+                return
+            if round_index == 0 and not unattended:
+                # Neither a routine prompt nor a refused request goes to the extractor.
+                from api.preferences.extraction import schedule
+                schedule(conversation.id, user.id, model)
             # Credentials first (a secrets lookup can take seconds), then the grant: nothing slow may
             # sit between the last check and the request. A configuration error fails as `internal`.
             await provider.prepare()

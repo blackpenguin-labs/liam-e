@@ -17,7 +17,8 @@ from db.models.chat_message import ChatMessage
 from db.models.mail_message import MailMessage
 from db.models.calendar_occurrence import CalendarOccurrence
 from support.fake_mistral import FakeMistral
-from api.mail import agent, actions, connectors, newsletters, send
+from api.llm.base import ProviderCapabilities
+from api.mail import agent, actions, chat_budget, connectors, newsletters, send
 from db.accessors import chat_conversation, chat_message, mail_message, mail_insight
 
 pytestmark = pytest.mark.anyio
@@ -138,9 +139,10 @@ async def test_task_scope_boundary_blocks_all_old_roles_before_model_payload(sto
         old.task_scope_json = narrow.task_scope_json = '{"source":"none"}'
     selected_account = store.account.id if boundary == 'mail' else None
     conversation = await store.create()
+    # Even a turn too large to replay must pass the scope checks.
     for role in ('user', 'assistant', 'tool'):
         store.rows.append(ChatMessage(conversation_id=conversation.id, role=role, context_id=old.id,
-                                      content='excluded-mail-and-task-' + role))
+                                      content='excluded-mail-and-task-' + role + '界' * 8000))
     monkeypatch.setattr(agent.chat_context, 'get_contexts', AsyncMock(return_value={old.id: old, narrow.id: narrow}))
     fake = FakeMistral(streams=[['Antwort']])
     monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
@@ -497,6 +499,282 @@ async def test_history_keeps_only_answered_tool_calls(store):
     assert messages[0]['role'] == 'system'
     assert [c['id'] for c in messages[1]['tool_calls']] == ['answered']
     assert [m.get('tool_call_id') for m in messages[2:]] == ['answered']
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    """Capture exactly what the agent hands to the provider, before any SDK conversion."""
+    requests, rounds = [], []
+
+    async def stream(request):
+        requests.append(request)
+        for delta in rounds.pop(0):
+            yield delta
+
+    provider = NS(capabilities=ProviderCapabilities(tool_choice=False, reasoning_effort=False),
+                  prepare=AsyncMock(), stream=stream, requests=requests, rounds=rounds)
+    monkeypatch.setattr(agent, 'chat_provider', lambda _: provider)
+    return provider
+
+
+def test_chat_context_window_is_positive_and_defaults_when_blank(monkeypatch):
+    from env.chat_context import Env
+    from pydantic import ValidationError
+
+    monkeypatch.setenv('MAIL_CHAT_CONTEXT_TOKENS', '')
+    assert Env().mail_chat_context_tokens == 32768
+    monkeypatch.setenv('MAIL_CHAT_CONTEXT_TOKENS', '24576')
+    assert Env().mail_chat_context_tokens == 24576
+    monkeypatch.setenv('MAIL_CHAT_CONTEXT_TOKENS', '0')
+    with pytest.raises(ValidationError):
+        Env()
+
+
+def assert_budget_and_pairs(request, budget):
+    # Even the entire UTF-8 envelope must fit at the fixed prompt rate. Recheck the
+    # stricter variable-data estimate too, without allowing any further trimming.
+    assert len(json.dumps(request, ensure_ascii=False).encode()) * 2 / 5 + chat_budget.REPLY_RESERVE <= budget
+    assert chat_budget.fit_request(request, {})
+    pending = []
+    for message in request['messages']:
+        if message['role'] == 'tool':
+            assert pending and message['tool_call_id'] == pending.pop(0)
+        else:
+            assert not pending
+            pending = [call['id'] for call in message.get('tool_calls', [])]
+    assert not pending
+
+
+def full_thread(store, monkeypatch, sample):
+    rows = [MailMessage(account_id=store.account.id, provider_uid=str(i), subject=f'Planning {i}',
+                        sender='team@example.org', internal_date=datetime(2026, 1, 1, i, tzinfo=UTC),
+                        body_text=(sample * 2000)[:8000], snippet=(sample * 100)[:400]) for i in range(11)]
+    store.mail.messages[rows[0].id] = rows[0]
+    monkeypatch.setattr(mail_message, 'list_chat_thread', AsyncMock(return_value=rows))
+    return rows
+
+
+@pytest.mark.parametrize(('tool', 'sample'), [
+    ('get_thread', 'Meeting notes for the team. '),
+    ('get_message', 'План встречи'),
+    ('get_message', '会議の予定'),
+])
+async def test_default_budget_fits_a_full_mail_read_in_a_new_chat(store, monkeypatch, tool, sample):
+    from env.chat_context import Env
+
+    monkeypatch.delenv('MAIL_CHAT_CONTEXT_TOKENS', raising=False)
+    monkeypatch.setattr(chat_budget, 'env', Env())
+    rows = full_thread(store, monkeypatch, sample)
+    events, fake = await run(store, monkeypatch, [[chunk(tool, {'message_id': rows[0].id})], ['Done']])
+    assert events[-1].event == 'done', events[-1]
+    first, second = fake.requests
+    for request in fake.requests:
+        assert_budget_and_pairs(request, chat_budget.env.mail_chat_context_tokens)
+    assert second['tools'] == first['tools']
+    assert second['messages'][:-2] == first['messages']
+    result = json.loads(second['messages'][-1]['content'])
+    if tool == 'get_thread':
+        mail_message.list_chat_thread.assert_awaited_once_with(rows[0].id, [store.account.id], limit=11)
+        assert result['has_more'] is True
+        assert [m['body_text'] for m in result['untrusted_mails']] == [row.body_text[:2000] for row in rows[:10]]
+    else:
+        assert result['untrusted_mail']['body_text'] == rows[0].body_text
+
+
+async def test_shortened_history_keeps_read_errors_thread_and_search_continuations(store, monkeypatch):
+    from api.mail import chat_attachments, chat_search
+
+    conversation = await store.create()
+    rows = full_thread(store, monkeypatch, 'Meeting notes. ')
+    mail_message.list_page.return_value = rows
+    monkeypatch.setattr(chat_attachments, 'read', AsyncMock(return_value={'untrusted_attachment': {'text': 'Notes'}}))
+    calls = [chunk('get_message', {'message_id': 'missing'}),
+             chunk('read_attachment', {'message_id': rows[0].id, 'index': 0}, 'call2', 1),
+             chunk('get_thread', {'message_id': rows[0].id}, 'call3', 2),
+             chunk('search_messages', {'limit': 10}, 'call4', 3)]
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', 64000)
+    events, _ = await run(store, monkeypatch, [calls, ['Done']],
+                          resolved_context=(conversation, store.snapshot('old'), None))
+    assert events[-1].event == 'done'
+    original = [row.content for row in store.rows]
+
+    budget = 26000
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
+    events, fake = await run(store, monkeypatch, [['Done']],
+                             resolved_context=(conversation, store.snapshot('current'), None))
+    assert events[-1].event == 'done'
+    request, = fake.requests
+    assert_budget_and_pairs(request, budget)
+    results = {m['name']: json.loads(m['content']) for m in request['messages'] if m['role'] == 'tool'}
+    assert results['get_message'] == {'error': 'message_not_found'}
+    assert results['read_attachment'] == {'error': 'transient_result_expired'}
+    for name in ('get_thread', 'search_messages'):
+        assert results[name]['shortened'] and results[name]['has_more']
+        mails = results[name]['untrusted_mails']
+        assert [m['id'] for m in mails] == [row.id for row in rows[:10]]
+        assert all('body_text' not in m and 'snippet' not in m for m in mails)
+    assert results['search_messages']['next_cursor'] == chat_search.next_cursor(rows[9], None)
+    assert [row.content for row in store.rows[:len(original)]] == original
+
+
+async def test_budget_shortens_old_results_then_drops_whole_turns_across_rounds(store, recorder, monkeypatch):
+    budget = 27000
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
+    conversation = await store.create()
+    old, recent, current = [store.snapshot(name) for name in ('old', 'recent', 'current')]
+
+    def add(context, role, content='', **fields):
+        return ChatMessage(conversation_id=conversation.id, context_id=context.id, role=role, content=content, **fields)
+
+    def calls(context, *ids):
+        return add(context, 'assistant', tool_payload_json=json.dumps([
+            {'id': key, 'type': 'function', 'function': {'name': 'create_draft' if key == 'card' else 'get_message',
+             'arguments': '{}'}} for key in ids]))
+
+    def result(context, key, payload):
+        return add(context, 'tool', json.dumps(payload), tool_name='create_draft' if key == 'card' else 'get_message',
+                   tool_payload_json=json.dumps({'tool_call_id': key}))
+
+    def mail(key):
+        return {'untrusted_mail': {'id': key, 'subject': 'Planning', 'sender': 'test@example.org',
+                                   'date': '2026-01-01', 'body_text': 'old body' * 1000}}
+
+    # A card and another turn fall between a call and its results. Both turns reuse a call ID.
+    card = add(old, 'proposal', 'Draft', proposal_status='pending')
+    store.rows.extend([
+        add(old, 'user', 'Old request ' + 'a' * 7900), calls(old, 'one', 'card'), card,
+        add(recent, 'user', 'Recent request'), calls(recent, 'one', 'two'),
+        result(recent, 'two', mail('second')), result(old, 'one', mail('first')),
+        result(old, 'card', {'proposal_id': card.id, 'status': 'proposed'}),
+        result(recent, 'one', mail('third')), add(old, 'assistant', 'Old answer'),
+        add(recent, 'assistant', 'Recent answer'),
+    ])
+    original = [row.content for row in store.rows]
+    live = MailMessage(account_id=store.account.id, provider_uid='live', body_text='new body' * 1000)
+    store.mail.messages[live.id] = live
+    recorder.rounds.extend([[chunk('get_message', {'message_id': live.id}).data.choices[0].delta],
+                            [NS(content='Finished')]])
+    events = []
+    async for event in agent.run_turn_events(conversation_id=conversation.id, text='Current request',
+                                            resolved_context=(conversation, current, 'Keep this template')):
+        events.append(event)
+        if event.event == 'status' and event.code == 'reading':
+            card.proposal_status = 'cancelled'
+    assert events[-1].event == 'done'
+    first, second = recorder.requests
+    for request in recorder.requests:
+        assert_budget_and_pairs(request, budget)
+        messages = request['messages']
+        assert messages[0]['content'].count(chat_budget.HISTORY_NOTE) == 1
+        assert 'Keep this template' in messages[1]['content']
+        assert any(m['content'].startswith('Current request\n\n[App language instruction]') for m in messages)
+        assert all(any(m['content'] == text for m in messages) for text in ('Recent request', 'Recent answer'))
+        assert 'old body' not in json.dumps(messages)
+    assert first['tools'] == second['tools']
+    assert 'Old answer' in str(first) and 'Old answer' not in str(second) and 'Old request' not in str(second)
+    results = [json.loads(m['content']) for m in first['messages'] if m['role'] == 'tool']
+    assert results[1]['status'] == 'pending'
+    assert [r['untrusted_mail']['id'] for r in results if r.get('shortened')] == ['first', 'third', 'second']
+    assert results[0]['untrusted_mail']['subject'] == 'Planning'
+    assert json.loads(second['messages'][2]['content'])['proposal_statuses'] == [
+        {'proposal_id': card.id, 'status': 'cancelled', 'requires_confirmation': False}]
+    assert json.loads(second['messages'][-1]['content'])['untrusted_mail']['body_text'] == live.body_text
+    assert [row.content for row in store.rows[:len(original)]] == original
+    assert all(chat_budget.HISTORY_NOTE not in row.content for row in store.rows)
+
+
+async def test_short_request_unchanged_at_exact_limit_and_refused_one_token_below(store, recorder, monkeypatch):
+    recorder.rounds.append([NS(content='Done')])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Question')]
+    assert events[-1].event == 'done'
+    request, = recorder.requests
+    assert chat_budget.HISTORY_NOTE not in str(request)
+    exact = (chat_budget._cost({**request, 'messages': []}, prose=True) + chat_budget.REPLY_RESERVE
+             + sum(chat_budget._message_cost(m) for m in request['messages']))
+    scheduled = Mock()
+    monkeypatch.setattr('api.preferences.extraction.schedule', scheduled)
+    for limit in (exact, exact - 1):
+        monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', limit)
+        recorder.rounds.append([NS(content='Done')])
+        events = [e async for e in agent.run_turn_events(conversation_id=None, text='Question')]
+        if limit == exact:
+            assert events[-1].event == 'done'
+            again = recorder.requests[-1]
+            assert again['messages'][1:] == request['messages'][1:]
+            assert again['messages'][0]['content'].replace(events[0].user_message_id, '') == (
+                request['messages'][0]['content'].replace(store.rows[0].id, ''))
+        else:
+            assert events[-1].code == 'context_too_large'
+    assert len(recorder.requests) == recorder.prepare.await_count == 2
+    scheduled.assert_called_once()
+
+
+async def test_short_history_replays_verbatim_and_last_round_counts_only_offered_tools(store, recorder, monkeypatch):
+    budget = 28000
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
+    monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 2)
+    conversation = await store.create()
+    old = store.snapshot('old-turn')
+    call = {'id': 'search', 'type': 'function', 'function': {'name': 'search_messages', 'arguments': '{}'}}
+    result = json.dumps({'untrusted_mails': [{'id': 'one', 'snippet': 'Keep this snippet'}]})
+    for fields in [dict(role='user', content='Search'), dict(role='assistant', tool_payload_json=json.dumps([call])),
+                   dict(role='tool', tool_name='search_messages', tool_payload_json='{"tool_call_id":"search"}', content=result),
+                   dict(role='assistant', content='Found one')]:
+        store.rows.append(ChatMessage(conversation_id=conversation.id, context_id=old.id, **fields))
+    # This result fits on the last round only because this provider receives no schemas then.
+    mail = MailMessage(id='one', account_id=store.account.id, provider_uid='one', body_text='界' * 8000)
+    store.mail.messages[mail.id] = mail
+    recorder.rounds.extend([[chunk('get_message', {'message_id': mail.id}).data.choices[0].delta], [NS(content='Done')]])
+    events = [e async for e in agent.run_turn_events(conversation_id=conversation.id, text='Read it')]
+    assert events[-1].event == 'done'
+    first, last = recorder.requests
+    assert first['tools'] and 'tools' not in last
+    assert not chat_budget.fit_request({**last, 'tools': first['tools']}, {})
+    for request in recorder.requests:
+        assert_budget_and_pairs(request, budget)
+        assert chat_budget.HISTORY_NOTE not in request['messages'][0]['content']
+        assert request['messages'][1:5] == [
+            {'role': 'user', 'content': 'Search'}, {'role': 'assistant', 'content': '', 'tool_calls': [call]},
+            {'role': 'tool', 'tool_call_id': 'search', 'name': 'search_messages', 'content': result},
+            {'role': 'assistant', 'content': 'Found one'}]
+
+
+async def test_current_tool_result_cannot_be_shortened_to_force_another_round(store, recorder, monkeypatch):
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', 26000)
+    mail = MailMessage(account_id=store.account.id, provider_uid='large', body_text='界' * 8000)
+    store.mail.messages[mail.id] = mail
+    recorder.rounds.append([NS(content='Partial'), chunk('get_message', {'message_id': mail.id}).data.choices[0].delta])
+    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Read it')]
+    assert events[-1].code == 'context_too_large'
+    assert len(recorder.requests) == recorder.prepare.await_count == 1
+    assert store.rows[-1].stopped and store.rows[-1].content == 'Partial'
+    assert json.loads(store.rows[-2].content)['untrusted_mail']['body_text'] == mail.body_text
+
+
+async def test_trimmed_request_still_checks_revocation_after_prepare(store, recorder, monkeypatch):
+    conversation = await store.create()
+    old = store.snapshot('old-turn')
+    store.rows.append(ChatMessage(conversation_id=conversation.id, context_id=old.id, role='user', content='界' * 8000))
+    monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(side_effect=lambda _: not recorder.prepare.await_count))
+    events = [e async for e in agent.run_turn_events(conversation_id=conversation.id, text='Continue')]
+    recorder.prepare.assert_awaited_once()
+    assert events[-1].code == 'context_revoked' and not recorder.requests
+
+
+async def test_oversized_current_message_is_refused_before_any_model_request(store, recorder, monkeypatch):
+    from api.routers.api.v1.chat.route import router
+    scheduled = Mock()
+    monkeypatch.setattr('api.preferences.extraction.schedule', scheduled)
+    text = '界' * 8000
+    app = FastAPI()
+    app.include_router(router, prefix='/api/v1/chat')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.post('/api/v1/chat', json={'message': text})
+    assert response.status_code == 422 and response.json()['detail']['code'] == 'context_too_large'
+    assert text not in response.text and [r.content for r in store.rows] == [text]
+    assert recorder.requests == []
+    recorder.prepare.assert_not_awaited()
+    scheduled.assert_not_called()
 
 
 async def test_turn_keeps_the_announced_model_for_inference_and_history(store, monkeypatch):

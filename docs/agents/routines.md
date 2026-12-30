@@ -202,8 +202,8 @@ unique index), `RUN_TIME_LIMIT` (10 minutes) per run (`time_limit`).
 
 A run ends `done` or `failed` with a fixed `error_code`, never text: the code of the refusal a chat
 request would get (`chat_account_not_granted`, `skill_disabled`, …), the turn's error code
-(`context_revoked`, `model_unavailable`, `model_unknown`, `internal`), `time_limit`, `interrupted`
-or `routine_missing`. Pausing a routine settles its queued scheduled runs as `skipped`
+(`context_revoked`, `context_too_large`, `model_unavailable`, `model_unknown`, `internal`), `time_limit`,
+`interrupted` or `routine_missing`. Pausing a routine settles its queued scheduled runs as `skipped`
 (`routine_paused`) in the pause's own transaction (`routine.pause_in_session`), so resuming before
 a claim executes nothing planned before the pause. A queued manual run stays queued and runs, and a
 scheduled run claimed just before the pause still ends `skipped` (`routine_paused`) in the lane.

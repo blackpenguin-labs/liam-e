@@ -143,6 +143,18 @@ async def test_stream_names_a_model_access_error_in_its_error_event(store, monke
 
 
 @pytest.mark.anyio
+async def test_oversized_chat_ends_the_stream_without_a_model_call_or_empty_answer(store, monkeypatch):
+    from api.routers.api.v1.chat.stream import sse_frames
+    fake = FakeMistral(streams=[])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    monkeypatch.setattr(agent.chat_budget.env, 'mail_chat_context_tokens', 4096)
+    turn = agent.run_turn_events(conversation_id=None, text='Hallo')
+    frames = [frame async for frame in sse_frames(turn, AsyncMock(return_value=False))]
+    assert json.loads(frames[-1].split('data:', 1)[1]) == {'event': 'error', 'code': 'context_too_large'}
+    assert not fake.requests and [r.role for r in store.rows] == ['user']
+
+
+@pytest.mark.anyio
 async def test_close_after_start_saves_stopped_reply_before_turn_context_exists(store):
     events = agent.run_turn_events(conversation_id=None, text='Synthetic message')
     assert (await anext(events)).event == 'start'

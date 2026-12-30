@@ -247,6 +247,7 @@ export const en = {
     runErrors: {
       chat_account_not_granted: 'None of the chosen accounts is allowed in the chat any more.', context_revoked: 'The permissions changed during the run.',
       model_unavailable: 'The model couldn’t be reached.', model_unknown: 'The chosen model no longer exists.', time_limit: 'The run took too long.',
+      context_too_large: 'The model couldn’t process that much text at once. Break the task into smaller steps.',
       interrupted: 'The run was interrupted.', routine_missing: 'The routine no longer existed.', routine_paused: 'The routine was paused before.',
       previous_run_active: 'The previous run hadn’t finished.', skill_not_found: 'The skill no longer exists.', skill_disabled: 'The skill is turned off.',
     },
@@ -1034,6 +1035,7 @@ export const en = {
   audio: {
     liveStart: 'Start voice mode', liveStop: 'End voice mode', liveStarting: 'Starting microphone',
     liveTitle: 'Voice mode', liveListening: 'Listening', liveAnswering: 'Thinking', liveSpeaking: 'Speaking', liveResuming: 'Resuming listening',
+    liveContextTooLarge: 'Too much text for this model.',
     liveHint: 'Wait until liam-e is listening before speaking.', liveInterrupt: 'Interrupt reply', liveError: 'Voice mode unavailable', liveModelAccess: 'Mistral access or credit is missing.', liveModelServerAccess: 'The model server is refusing access.',
     speech: 'Read reply aloud', speechStop: 'Stop reading', speechPlay: 'Start playback',
     speechLoading: 'Generating audio …', speechPlaying: 'Reading the reply aloud.',
@@ -1251,6 +1253,7 @@ export const en = {
     notification_settings_invalid: 'The summary needs your time zone, and this browser didn’t give one that liam-e knows.',
     notification_settings_unavailable: 'The settings aren’t reachable right now. Try again in a moment.',
     model_unavailable: 'The model isn’t responding. Try again in a moment.',
+    context_too_large: 'The model can’t process that much text at once. Shorten your message or break the task into smaller steps.',
     model_access: 'Mistral isn’t accepting requests right now because access or credit is missing. Trying again won’t help until that’s sorted out in the Mistral account.',
     model_server_access: 'The model server is refusing requests because access is missing. Trying again won’t help until LLM_API_KEY or access on the server is sorted out.',
     model_unknown: 'This model is no longer available. Choose another in the model menu or start a new conversation.',

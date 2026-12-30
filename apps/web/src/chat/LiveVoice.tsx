@@ -179,9 +179,8 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
   const [showsWords, setShowsWords] = useState(false)
   const [words, setWords] = useState('')
   const [state, setState] = useState<'idle' | 'starting' | 'listening' | 'answering' | 'speaking' | 'resuming' | 'error'>('idle')
-  // Refused model access ends voice mode with a short form of the chat's reason (the chat notice
-  // says it in full); every other failure keeps the generic status.
-  const [modelAccess, setModelAccess] = useState<'mistral' | 'server' | false>(false)
+  // The chat notice gives the full reason for a failed turn.
+  const [turnError, setTurnError] = useState<string>()
   const active = useRef<{ stop: () => void; interrupt: () => void } | null>(null)
   const control = useRef<HTMLDivElement>(null)
   const endButton = useRef<HTMLButtonElement>(null)
@@ -193,7 +192,7 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     session?.stop()
     // The voice session is over; other apps' audio may play again.
     setAudioSessionType('ambient')
-    setModelAccess(false)
+    setTurnError(undefined)
     setWords('')
     setState('idle')
     current.current.onActiveChange?.(false)
@@ -256,7 +255,14 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
       startLiveAudio: signal => liveAudio(context!, signal, () => { if (!signal.aborted) setState('speaking') }),
       speak: (reply, signal) => playReply(context!, reply, signal, browserLocale), stopChat: () => current.current.stopChat(),
       onWords: setWords,
-      onState: (next, cause) => { if (next === 'resuming') setWords(''); if (next === 'error') { stop(); setModelAccess(!(cause instanceof ChatTurnFailed) ? false : cause.code === 'model_access' ? 'mistral' : cause.code === 'model_server_access' ? 'server' : false); setState('error') } else setState(next) } })
+      onState: (next, cause) => {
+        if (next === 'resuming') setWords('')
+        if (next === 'error') {
+          stop()
+          if (cause instanceof ChatTurnFailed) setTurnError(cause.code)
+        }
+        setState(next)
+      } })
     active.current = session
     try {
       // One context and one microphone track serve the whole session; between turns only the
@@ -286,7 +292,10 @@ export function LiveVoice({ conversationId, disabled, contextKey, send, stopChat
     } catch { if (active.current === session) { stop(); setState('error') } }
   }
   if (!available) return null
-  const status = state === 'starting' ? texts.audio.liveStarting : state === 'resuming' ? texts.audio.liveResuming : state === 'listening' ? texts.audio.liveListening : state === 'answering' ? texts.audio.liveAnswering : state === 'speaking' ? texts.audio.liveSpeaking : state === 'error' ? (modelAccess === 'mistral' ? texts.audio.liveModelAccess : modelAccess === 'server' ? texts.audio.liveModelServerAccess : texts.audio.liveError) : ''
+  const failure = turnError === 'model_access' ? texts.audio.liveModelAccess
+    : turnError === 'model_server_access' ? texts.audio.liveModelServerAccess
+    : turnError === 'context_too_large' ? texts.audio.liveContextTooLarge : texts.audio.liveError
+  const status = state === 'starting' ? texts.audio.liveStarting : state === 'resuming' ? texts.audio.liveResuming : state === 'listening' ? texts.audio.liveListening : state === 'answering' ? texts.audio.liveAnswering : state === 'speaking' ? texts.audio.liveSpeaking : state === 'error' ? failure : ''
   const finish = () => { stop() }
   return <div className="le-audio-controls" ref={control}>{!shown && <><span className="le-audio-status le-voice-status" role="status">{status}</span><IconButton size="lg" icon="audio-lines" label={texts.audio.liveStart} disabled={disabled} onClick={() => void start()} /></>}
     {shown && createPortal(<div className="le-voice-overlay"><div ref={trap} tabIndex={-1} className="le-voice-panel" role="dialog" aria-modal="true" aria-label={texts.audio.liveTitle}>

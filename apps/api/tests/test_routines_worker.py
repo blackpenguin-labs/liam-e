@@ -765,6 +765,21 @@ async def test_another_model_failure_fails_the_run_without_a_pause(lane):
     assert run.conversation_id is not None and not worker.access_paused(lane.now)
 
 
+async def test_oversized_turn_fails_without_pausing_the_next_routine(lane, monkeypatch):
+    row = daily(lane)
+    fake = lane.model([["Fertig."]])
+    await lane.routines.run_now(row.id, now=lane.now)
+    with monkeypatch.context() as patch:
+        patch.setattr(agent.chat_budget.env, "mail_chat_context_tokens", 4096)
+        await lane.tick()
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("failed", "context_too_large")
+    assert not fake.requests and not worker.access_paused(lane.now)
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+    assert [r.status for r in lane.routines.runs.values()] == ["failed", "done"]
+
+
 async def test_a_run_past_its_time_limit_fails_as_time_limit(lane, monkeypatch):
     class Hanging:
         chat = None

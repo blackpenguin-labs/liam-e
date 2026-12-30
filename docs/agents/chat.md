@@ -34,6 +34,27 @@ and logs only the class. The live voice turn forwards the same codes and sends n
 Inbox undo requests are aborted after 15 seconds; if the result is unclear, the action remains
 available for another attempt for ten more seconds. A conversation with messages can continue only with its original grant revision, effective accounts and focus.
 
+## Chat context window
+
+`MAIL_CHAT_CONTEXT_TOKENS` sets the total window for text, voice and routine turns on either
+provider (positive integer, default 32,768). Choose the smallest window the model server
+actually allocates to any configured chat model. Before each call `api/mail/chat_budget.py`
+reserves 2,048 tokens for the reply and estimates the assembled request, including that round's
+tool schemas and refreshed card states. It estimates one token per 2.5 UTF-8 bytes for the app
+prompt, request options and results from `get_message` or `get_thread`. For other conversation data
+it counts two ASCII letters or spaces per token and other bytes individually. Each message also
+includes a framing allowance. The server's tokenizer and chat template can differ.
+
+The agent checks the entire history for scope changes before fitting it. Only the outgoing
+copy changes. It shortens older tool results first, keeping mail references under their
+untrusted keys and preserving `has_more` and `next_cursor` when present. Failed and expired reads
+keep their error codes. If needed, the agent then removes earlier turns by context, oldest first.
+A removed turn's card states stay as data without detached tool results. The model gets a notice about missing
+history and can reread mail when the turn offers `get_message`. The current request, its app
+instructions and all its tool exchanges stay intact. If they cannot fit, the stream ends with
+`context_too_large` (HTTP 422 on the non-streaming endpoint) before that round calls the model.
+Partial text stays stopped. A routine records a failed run and leaves the worker available.
+
 ## Chat provider
 
 Chat turns, mail insights and preference extraction reach the model only through
