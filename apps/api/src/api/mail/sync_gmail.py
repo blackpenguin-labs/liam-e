@@ -12,12 +12,13 @@ from db.accessors import mail_message
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import providers, service
+from api.mail import gmail_requests, providers, service
 from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
 
 logger = logging.getLogger(__name__)
 
 
+@gmail_requests.private_transport()
 async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str], limit: int, max_body_chars: int) -> SyncChanges:
     credentials = await service.load_credentials(account)
     token = await service.valid_access_token(account, credentials)
@@ -25,9 +26,10 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
     changes = SyncChanges(cursor=cursor)
     # One flag for the whole poll: it outlives the history pages a rebuild starts over from.
     poll = PollFlag()
-    async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:
+    async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
         ids: set[str] = set()
         deleted: set[str] = set()
+        added: set[str] = set()
         rebuild = not cursor
         if cursor:
             page_token = ""
@@ -35,11 +37,11 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 params: dict[str, Any] = {"startHistoryId": cursor, "maxResults": max(1, min(limit, 500)), "historyTypes": ["messageAdded", "labelAdded", "labelRemoved", "messageDeleted"]}
                 if page_token:
                     params["pageToken"] = page_token
-                response = await client.get("/history", params=params, headers=headers)
+                response = await client.get("/history", params=params)
                 if response.status_code == 404:
                     rebuild = True
                     break
-                response.raise_for_status()
+                gmail_requests.raise_for_status(response)
                 page = response.json()
                 changes.cursor = page.get("historyId", changes.cursor)
                 for event in page.get("history") or []:
@@ -54,6 +56,8 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                                 ids.add(uid)
                                 if kind == "messagesDeleted":
                                     deleted.add(uid)
+                                elif kind == "messagesAdded":
+                                    added.add(uid)
                 page_token = page.get("nextPageToken", "")
                 if not page_token:
                     break
@@ -67,16 +71,16 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
             # An entry a history page left out keeps the rebuild incomplete (`poll.mark` below):
             # its listing proves no stored mail gone, and the cursor stays.
             changes = SyncChanges(full_rebuild=True)
-            profile = await client.get("/profile", headers=headers)
-            profile.raise_for_status()
+            profile = await client.get("/profile")
+            gmail_requests.raise_for_status(profile)
             changes.cursor = profile.json().get("historyId", "")
             page_token = ""
             while len(ids) < limit:
                 params = {"q": "in:inbox", "maxResults": min(500, limit - len(ids))}
                 if page_token:
                     params["pageToken"] = page_token
-                response = await client.get("/messages", params=params, headers=headers)
-                response.raise_for_status()
+                response = await client.get("/messages", params=params)
+                gmail_requests.raise_for_status(response)
                 page = response.json()
                 ids.update(uid for ref in page.get("messages") or [] if _usable(uid := _field(ref, "id"), poll))
                 page_token = page.get("nextPageToken", "")
@@ -85,12 +89,30 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
         # A deletion is final: asking for those mails would only spend the per-minute quota.
         changes.moved_out.extend(deleted)
         changes.deleted = deleted
+        label_only = ids - deleted - added if not rebuild else set()
+        stored = await mail_message.held_uids(account.id, label_only, include_archive_refs=False) if label_only else set()
         for uid in ids - deleted:
-            response = await client.get(f"/messages/{uid}", params={"format": "full"}, headers=headers)
+            if uid in stored:
+                try:
+                    labels = await _labels(client, uid)
+                except ValueError:
+                    poll.left_out()
+                    logger.warning("Gmail poll: entry skipped, invalid message labels")
+                    continue
+                if labels is None:
+                    changes.moved_out.append(uid)
+                    continue
+                changes.label_updates[uid] = labels
+                if inbox_labels(labels):
+                    changes.confirmed_inbox.add(uid)
+                else:
+                    changes.moved_from_inbox(uid, labels)
+                continue
+            response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "full"})
             if response.status_code == 404:
                 changes.moved_out.append(uid)
                 continue
-            response.raise_for_status()
+            gmail_requests.raise_for_status(response)
             message = response.json()
             if not _usable(_field(message, "id"), poll):
                 # The answer names its mail by an ID no request or row can carry: nothing is asked
@@ -150,16 +172,18 @@ async def current_labels(account: MailAccount, candidates: set[str]) -> dict[str
     return labels
 
 
+@gmail_requests.private_transport()
 async def _labels(client: httpx.AsyncClient, uid: str) -> list[str] | None:
     """The labels of one mail, from a ``format=minimal`` read; None when Gmail no longer has it."""
     response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "minimal"})
     if response.status_code == 404:
         return None
-    response.raise_for_status()
+    gmail_requests.raise_for_status(response)
     item = response.json()
-    if item.get("id") != uid or not isinstance(item.get("labelIds"), list):
+    labels = item.get("labelIds", []) if isinstance(item, dict) else None
+    if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels) or item.get("id") != uid:
         raise ValueError("Missing Gmail message labels")
-    return item["labelIds"]
+    return labels
 
 
 async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:

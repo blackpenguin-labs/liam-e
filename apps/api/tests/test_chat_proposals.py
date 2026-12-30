@@ -335,6 +335,78 @@ def mail_proposal():
     return proposals.Proposal(kind="archive", reason="Aufräumen", items=[proposals.ProposalItem(id=str(i), kind="mail", title="Mail", subtitle="", count=None, unread=None, last_read_at=None, method=None) for i in range(3)], draft=None, irreversible=False, result=None)
 
 
+@pytest.mark.parametrize("mode", ["transient", "persistent", "permission", "retry-after"])
+async def test_gmail_bulk_archive_settles_quota_refusals(store, fake_store, search_index, monkeypatch, caplog, mode):
+    from api.mail import action_backends, gmail_requests
+
+    account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
+    ids = [f"paper-{index:03}" for index in range(3 if mode == "permission" else 200)]
+    for uid in ids:
+        fake_store.messages[uid] = MailMessage(id=uid, provider_uid=uid, account_id=account.id,
+                                               subject="Monthly statement", labels_json='["INBOX"]')
+    elapsed = 10.0
+    requests = []
+
+    async def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def handle(request):
+        assert request.method == "POST" and request.url.path.endswith("/modify")
+        uid = request.url.path.split("/")[-2]
+        requests.append((uid, elapsed))
+        assert json.loads(request.content)["removeLabelIds"] == ["INBOX"]
+        if mode == "permission":
+            return httpx.Response(403, json={"error": {"errors": [{"reason": "insufficientPermissions", "message": "Synthetic private detail"}]}})
+        if mode == "retry-after":
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        if (mode == "transient" and elapsed < 16) or (mode == "persistent" and len(requests) > 1):
+            return httpx.Response(403, json={"error": {"errors": [{"reason": "userRateLimitExceeded"}]}})
+        return httpx.Response(200, json={"id": uid, "labelIds": []})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    monkeypatch.setattr(gmail_requests, "sleep", sleep)
+    monkeypatch.setattr(gmail_requests, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(gmail_requests, "_cooldowns", {})
+    monkeypatch.setattr(gmail_requests, "_next_request", {})
+    turn = TurnContext("chat", None, date.today(), account_ids=[account.id], context_id="live")
+    outcome = await execute_tool("propose_action", {
+        "kind": "archive", "search": {"query": "statement", "folder": "INBOX"}, "reason": "Archive statements",
+    }, turn)
+    row = outcome.proposal_message
+    assert row is not None and not requests
+    with caplog.at_level("INFO", logger="httpx"):
+        confirmed = await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+    result = proposals.proposal_view(confirmed).result
+    assert result.search_progress.processed == len(ids)
+    assert "Synthetic private detail" not in caplog.text and ids[0] not in caplog.text
+    if mode == "transient":
+        assert confirmed.proposal_status == "done" and result.done == 200 and not result.failed
+        assert [uid for uid, _ in requests] == [ids[0]] * 3 + ids
+        assert [when for _, when in requests[:4]] == [10, 11, 13, 17]
+        assert all(after - before >= 0.083 for (_, before), (_, after) in zip(requests, requests[1:]))
+    elif mode == "persistent":
+        assert confirmed.proposal_status == "partial" and result.done == 1
+        assert [uid for uid, _ in requests] == ids[:1] + [ids[1]] * 7
+        assert requests[-1][1] - requests[1][1] == pytest.approx(63)
+        assert [(item.id, item.code, item.outcome) for item in result.failed] == [(uid, "provider_rate_limited", None) for uid in ids[1:]]
+    elif mode == "retry-after":
+        assert confirmed.proposal_status == "failed" and result.done == 0
+        assert requests == [(ids[0], 10.0)]
+        assert [(item.id, item.code) for item in result.failed] == [(uid, "provider_rate_limited") for uid in ids]
+    else:
+        assert confirmed.proposal_status == "failed" and result.done == 0
+        assert [uid for uid, _ in requests] == ids
+        assert [item.code for item in result.failed] == ["action_failed"] * len(ids)
+        assert "reason=insufficientPermissions" in caplog.text
+    if mode in {"transient", "persistent"}:
+        assert "reason=userRateLimitExceeded" in caplog.text
+    assert len(result.undo_action_ids) == result.done == len(fake_store.actions)
+    assert [uid for uid in ids if fake_store.messages[uid].folder == "ARCHIVE"] == ids[:result.done]
+
+
 async def test_new_proposal_cancels_previous_open_one(store):
     first = await proposals.create_proposal("chat", draft(store))
     second = await proposals.create_proposal("chat", draft(store))

@@ -18,7 +18,7 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, f
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
-from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors, providers
+from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors, gmail_requests, providers
 from api.mail.provider_folders import ProviderFolder
 
 ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
@@ -124,7 +124,7 @@ async def _write_provider_state(message: MailMessage, updates: dict, *, folder: 
         raise
 
 
-async def _reconcile_connector_labels(message: MailMessage, labels: list[str] | None) -> str | None:
+async def _reconcile_provider_labels(message: MailMessage, labels: list[str] | None) -> str | None:
     if labels is None:
         return None
     folder_labels = ("TRASH", "SPAM", "INBOX")
@@ -416,6 +416,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
     if kind in FOLDER_ACTION_SOURCES and message.folder not in FOLDER_ACTION_SOURCES[kind] and not retry_partial_trash:
         raise ActionUnsupportedError()
     backend = action_backends.backend_for(account)
+    native_gmail = isinstance(backend, action_backends.LabelBackend) and not backend.connector
     previous = {key: getattr(message, key) for key in ("folder", "is_read", "provider_uid", "labels_json")}
     changes = {"folder": FOLDER_ACTION_DESTINATIONS[kind]} if kind in FOLDER_ACTION_SOURCES else {"is_read": kind == "mark_read"}
     if kind in FLAG_ACTIONS:
@@ -429,18 +430,19 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         except (ActionUnsupportedError, HTTPException):
             raise
         except connector_throttle.RateLimited as error:
-            _log_action_failure(account, kind, connector_throttle.CODE)
-            folder = await _reconcile_connector_labels(message, error.labels)
+            if not native_gmail:
+                _log_action_failure(account, kind, connector_throttle.CODE)
+            folder = await _reconcile_provider_labels(message, error.labels)
             if folder is not None:
                 raise ActionPartialError(folder, connector_throttle.CODE, retryable=error.retryable) from None
             raise
         except write_result.PermissionMissing as error:
-            folder = await _reconcile_connector_labels(message, error.labels)
+            folder = await _reconcile_provider_labels(message, error.labels)
             if folder is not None:
                 raise ActionPartialError(folder, error.code, reconciled=error.provider_unchanged) from None
             raise
         except connectors.LabelChangeUnconfirmed as error:
-            folder = await _reconcile_connector_labels(message, error.labels)
+            folder = await _reconcile_provider_labels(message, error.labels)
             if folder is not None:
                 raise ActionPartialError(folder, reconciled=error.provider_unchanged) from None
             _log_action_failure(account, kind, type(error).__name__)
@@ -462,22 +464,24 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
                 previous.update(is_flagged=status == "flagged", flag_status=status)
             else:
                 previous["is_flagged"] = await backend.is_flagged(message)
-        except ActionUnsupportedError:
+        except (ActionUnsupportedError, gmail_requests.RateLimited):
             raise
         except Exception as error:
             _log_action_failure(account, kind, type(error).__name__)
             raise ActionFailedError() from None
     optimistic_written = False
     try:
-        await message_access.set_state(message_id, **changes)
-        optimistic_written = True
+        # Gmail retries can outlive a poll. Publish the change only after Gmail accepts it.
+        if not native_gmail:
+            await message_access.set_state(message_id, **changes)
+            optimistic_written = True
         updates = await backend.apply(message, kind)
     except Exception as error:
         if optimistic_written:
             # A concurrent move may have changed folder and provider ID; a flag change only owns the flag.
             await message_access.set_state(message_id, **(
                 {"is_flagged": previous["is_flagged"]} if kind in FLAG_ACTIONS else previous))
-        if isinstance(error, (ActionUnsupportedError, write_result.PermissionMissing)):
+        if isinstance(error, (ActionUnsupportedError, write_result.PermissionMissing, gmail_requests.RateLimited)):
             raise
         _log_action_failure(account, kind, type(error).__name__)
         raise ActionFailedError() from None
@@ -486,6 +490,8 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         # A poll may have committed the old flag while the provider was being changed.
         await message_access.publish_flag(message, changes | updates)
     else:
+        if native_gmail:
+            updates = changes | updates
         await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
     action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
     return await _commit_action(action, action_access.save(action))
@@ -495,6 +501,7 @@ def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
+@gmail_requests.bulk()
 async def undo_actions(action_ids: list[str], *, now: datetime) -> UndoResult:
     result = UndoResult()
     rows = await action_access.get_many(action_ids)
@@ -594,7 +601,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
             assert account is not None
             _log_action_failure(account, action.kind, connector_throttle.CODE)
         try:
-            await _reconcile_connector_labels(message, error.labels)
+            await _reconcile_provider_labels(message, error.labels)
         finally:
             await action_access.release(action.id)
         result.failed.append(action.id)

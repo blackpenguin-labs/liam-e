@@ -1435,6 +1435,7 @@ export const de = {
       disabledRules: (names: string) => `Deaktivierte Regeln: ${names}.`,
     },
     partialMailAction: (n: number) => ` ${plural(n, { one: '# Mail ließ sich nicht ändern.', other: '# Mails ließen sich nicht ändern.' })}`,
+    rateLimited: (n: number) => `Der Mailanbieter begrenzt gerade die Anfragen. ${plural(n, { one: '# Mail blieb unverändert.', other: '# Mails blieben unverändert.' })}`,
     irreversibleUnsubscribe: 'Abbestellen lässt sich nicht rückgängig machen.',
     irreversibleSend: 'Gesendete Mails lassen sich nicht zurückholen.',
     irreversibleDelete: 'Endgültiges Löschen lässt sich nicht rückgängig machen.',

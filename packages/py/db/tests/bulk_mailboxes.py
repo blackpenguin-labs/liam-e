@@ -107,7 +107,10 @@ class Mailboxes:
         if path == "/profile":
             data = {"historyId": "1"}
         elif path == "/history":
-            data = {"historyId": "2", "history": [{"id": "2", "labelsAdded": [{"message": {"id": uid}} for uid in UIDS]}]}
+            # Replay a delivery page with stale full reads. The point reads used to confirm
+            # conflicts still see the current labels, as do ordinary label-only history pages.
+            event = "messagesAdded" if self.replay else "labelsAdded"
+            data = {"historyId": "2", "history": [{"id": "2", event: [{"message": {"id": uid}} for uid in UIDS]}]}
         elif path == "/messages":
             data = {"messages": [{"id": uid} for uid in UIDS]}
         else:
@@ -127,9 +130,11 @@ class Mailboxes:
                     args = json.loads(request.content)
                     labels.update(args["addLabelIds"])
                     labels.difference_update(args["removeLabelIds"])
-            data = {"id": uid, "threadId": "mixed-thread", "internalDate": str(int(self.date.timestamp() * 1000)),
-                    "labelIds": self.observed("OAuth", uid, replica=request.url.params.get("format") == "full"),
-                    "payload": {"headers": [{"name": "Subject", "value": f"OAuth {uid}"}]}}
+            full = request.url.params.get("format") == "full"
+            data = {"id": uid, "labelIds": self.observed("OAuth", uid, replica=full)}
+            if full:
+                data.update(threadId="mixed-thread", internalDate=str(int(self.date.timestamp() * 1000)),
+                            payload={"headers": [{"name": "Subject", "value": f"OAuth {uid}"}]})
         return httpx.Response(200, json=data)
 
 
