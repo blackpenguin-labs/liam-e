@@ -110,12 +110,14 @@ export const pushDeviceQuery = () => queryOptions({
 /**
  * Asks for permission, subscribes the browser and stores the subscription. Call it straight from
  * the click: iOS shows the permission question only as the direct result of a user action, so
- * nothing is awaited before `requestPermission`.
+ * nothing is awaited before `requestPermission`. `onGranted` runs as soon as the permission is there,
+ * before the subscription, which can fail or hang.
  */
-export async function turnOnPush(publicKey: string): Promise<PushDevice> {
+export async function turnOnPush(publicKey: string, onGranted?: () => void): Promise<PushDevice> {
   if (!supported()) throw new PushRefused('unsupported')
   const permission = await window.Notification.requestPermission()
   if (permission !== 'granted') throw new PushRefused(permission === 'denied' ? 'blocked' : 'notAllowed')
+  onGranted?.()
   const registration = await worker()
   if (!registration) throw new PushRefused('unsupported')
   const key = keyBytes(publicKey)

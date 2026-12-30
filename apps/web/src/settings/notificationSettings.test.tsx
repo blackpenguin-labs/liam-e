@@ -410,3 +410,12 @@ test('a granted permission writes the badge even when storing the device fails',
   await turnOn()
   await waitFor(() => expect(badges()).toEqual(['badge:5']))
 })
+
+test('the badge does not wait for the device to be subscribed and stored', async () => {
+  setup({ unread: 5 })
+  globalThis.fetch = (async (input: RequestInfo | URL) => new URL(input instanceof Request ? input.url : input).pathname.endsWith('/subscribe')
+    ? new Promise<Response>(() => {})
+    : Response.json({ available: true, public_key: PUBLIC_KEY })) as unknown as typeof fetch
+  await turnOn()
+  await waitFor(() => expect(badges()).toEqual(['badge:5']))
+})

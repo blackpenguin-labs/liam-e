@@ -55,7 +55,7 @@ export function NotificationSettings() {
   // was refused: write it once the permission is there.
   const showBadge = () => {
     const count = client.getQueryData(summaryQuery().queryKey)?.unread_total
-    if (count !== undefined && window.Notification?.permission === 'granted') writeAppBadge(count)
+    if (count !== undefined) writeAppBadge(count)
   }
 
   const body = () => {
@@ -69,7 +69,7 @@ export function NotificationSettings() {
       <div className="le-access-actions">
         {/* No await before the permission question: `turnOnPush` asks first. */}
         <Button variant="primary" disabled={busy} onClick={() => { void run(async () => {
-          try { show(await turnOnPush(device.publicKey)) } finally { showBadge() }
+          show(await turnOnPush(device.publicKey, showBadge))
           return { tone: 'success', text: t.turnedOn }
         }) }}>{t.turnOn}</Button>
       </div>
