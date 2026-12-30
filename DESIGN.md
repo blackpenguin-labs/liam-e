@@ -189,7 +189,8 @@ The first two columns contain German UI terms and alternatives.
 - **Confirmations:** question with count and object („5 Newsletter abbestellen?“), one sentence
   of justification, explicitly state irreversible consequences.
 - **Greeting:** brief and without time of day („Hallo, was kann ich für dich tun?“), followed by
-  one status line („47 ungelesene Mails in 4 Konten“). The line and the mail quick actions count only
+  one status line („47 ungelesene Mails in 4 Konten“). An unread count is every unread inbox mail,
+  including mail filed into an app folder. The line and the mail quick actions count only
   the chat's accounts; if other accounts could be added, it ends with a link to Settings → Chat
   („2 Konten nicht freigegeben“).
 - **Placeholders:** an invitation or example („Frag etwas zu deinen Mails …“), not instructions.
@@ -511,7 +512,8 @@ Quoted German labels in this section are UI text.
   with sync state is omitted.
   „Unterhaltungen“ opens a drawer over the content. The unread mail count sits as a badge on the
   inbox's upper-right corner (from 1,000 „999+“); the accessible name states it
-  („Posteingang, 47 ungelesen“).
+  („Posteingang, 47 ungelesen“). The installed app's icon badge shows the same total, set whenever
+  the open app loads it.
 - „Stand“ (time of the last fetch) appears at most once per screen: in the sidebar footer on
   `desktop` and `wide`; where there is no such footer, the inbox shows it in its own header or
   status row. Chat start, accounts and calendar name a source only when something is wrong with it

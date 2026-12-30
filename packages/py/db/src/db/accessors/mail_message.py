@@ -1212,13 +1212,11 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
 
 
 async def count_unread(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None) -> dict[str, int]:
+    """Unread mail per account. Mail filed into an app folder is still inbox mail and counts."""
     if folder == "SENT":
         return {}
     async with get_session_maker()() as session:
         query = select(MailMessage.account_id, func.count()).where(_listed_folder(folder), MailMessage.is_read.is_(False))
-        if folder == "INBOX" and not chat_only:
-            query = query.where(~exists(select(MailFiling.message_id).where(
-                MailFiling.message_id == MailMessage.id, MailFiling.folder_id.is_not(None))))
         if account_ids is not None:
             query = query.where(MailMessage.account_id.in_(account_ids))
         if chat_only:
