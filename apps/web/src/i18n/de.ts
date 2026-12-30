@@ -1015,6 +1015,7 @@ export const de = {
     chat: 'Chat', inbox: 'Posteingang', accounts: 'Konten', conversations: 'Unterhaltungen', routineRuns: 'Routinen',
     newConversation: 'Neue Unterhaltung', newConversationTip: 'Startet eine neue Unterhaltung.', menu: 'Menü', openMenu: 'Menü öffnen', closeMenu: 'Menü schließen', close: 'Schließen',
     conversationsTip: 'Öffnet die Liste deiner Unterhaltungen',
+    showFolders: 'Ordner anzeigen', hideFolders: 'Ordner ausblenden', noFolders: 'Keine Ordner',
     chatTip: 'Mit deinen Mails chatten und Aufgaben erledigen', inboxTip: 'Mails aus allen Konten in einer Liste', accountsTip: 'Konten verbinden und verwalten',
     accountCount: (n: number) => plural(n, { zero: 'kein Konto', one: '# Konto', other: '# Konten' }),
     unread: (n: number) => plural(n, { zero: 'nichts ungelesen', one: '# ungelesen', other: '# ungelesen' }),

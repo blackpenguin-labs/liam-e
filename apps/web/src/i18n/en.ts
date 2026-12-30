@@ -1021,6 +1021,7 @@ export const en = {
     chat: 'Chat', inbox: 'Inbox', accounts: 'Accounts', conversations: 'Conversations', routineRuns: 'Routines',
     newConversation: 'New conversation', newConversationTip: 'Starts a new conversation.', menu: 'Menu', openMenu: 'Open menu', closeMenu: 'Close menu', close: 'Close',
     conversationsTip: 'Opens the list of your conversations',
+    showFolders: 'Show folders', hideFolders: 'Hide folders', noFolders: 'No folders',
     chatTip: 'Chat about your emails and get things done', inboxTip: 'See email from all accounts in one list', accountsTip: 'Connect and manage accounts',
     accountCount: n => n === 0 ? 'no accounts' : accounts(n),
     unread: n => plural(n, { zero: 'nothing unread', one: '# unread', other: '# unread' }),

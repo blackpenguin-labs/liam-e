@@ -1,0 +1,66 @@
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import * as sdk from '../api/generated/sdk.gen'
+import { inboxSearchSchema } from '../mail/filters'
+import { Sidebar } from './Sidebar'
+
+const summary = { accounts: [
+  { id: 'a', display_name: 'Büro', email_address: 'me@example.org', state: 'ok' },
+  { id: 'b', display_name: 'Privat', email_address: 'x@example.org', state: 'ok', action_capabilities: { move: false } },
+], unread_total: 3, last_sync_at: null }
+
+function setup({ path = '/', collapsed = false, folders = [{ id: 'f', name: 'Projekte', kind: 'folder' }, { id: 'l', name: 'Später', kind: 'label' }] as unknown[], onNavigate = () => {} } = {}) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(['summary'], summary)
+  client.setQueryData(['conversations'], [])
+  const app = spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: folders } as never)
+  const provider = spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({ data: [{ key: 'PROVIDER:1', name: 'Rechnungen' }], response: { ok: true } } as never)
+  spyOn(sdk, 'mailSummary').mockResolvedValue({ data: summary } as never)
+  const root = createRootRoute({ component: () => <Sidebar collapsed={collapsed} onNavigate={onNavigate} /> })
+  const index = createRoute({ getParentRoute: () => root, path: '/', component: () => null })
+  const mail = createRoute({ getParentRoute: () => root, path: '/mail', validateSearch: inboxSearchSchema, component: () => null })
+  const router = createRouter({ routeTree: root.addChildren([index, mail]), history: createMemoryHistory({ initialEntries: [path] }) })
+  render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
+  return { app, provider, router }
+}
+afterEach(() => { cleanup(); mock.restore() })
+
+test('the folder list is closed outside the mail view and asks nothing', async () => {
+  const { app, provider } = setup()
+  const toggle = await screen.findByRole('button', { name: 'Ordner anzeigen' })
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  expect(app).not.toHaveBeenCalled()
+  expect(provider).not.toHaveBeenCalled()
+  fireEvent.click(toggle)
+  expect(await screen.findByRole('link', { name: 'Projekte' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Ordner ausblenden' }).getAttribute('aria-expanded')).toBe('true')
+})
+test('lists app folders and provider folders, without labels or accounts without folder support', async () => {
+  let navigated = 0
+  const { provider, router } = setup({ path: '/mail', onNavigate: () => { navigated++ } })
+  const folder = await screen.findByRole('link', { name: 'Projekte' })
+  const named = await screen.findByRole('link', { name: 'Rechnungen' })
+  expect(screen.queryByRole('link', { name: 'Später' })).toBeNull()
+  expect(screen.getByRole('group', { name: 'Büro' }).contains(named)).toBe(true)
+  expect(screen.queryByText('Privat')).toBeNull()
+  expect(provider).toHaveBeenCalledTimes(1)
+  fireEvent.click(folder)
+  await waitFor(() => expect(router.state.location.search).toEqual({ app_folder: 'f' }))
+  await waitFor(() => expect(folder.getAttribute('aria-current')).toBe('page'))
+  expect(named.getAttribute('aria-current')).toBeNull()
+  fireEvent.click(named)
+  await waitFor(() => expect(router.state.location.search).toEqual({ account: ['a'], provider_folder: 'PROVIDER:1' }))
+  expect(navigated).toBe(2)
+})
+test('says so when there is no folder', async () => {
+  setup({ path: '/mail', folders: [] })
+  spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({ data: [], response: { ok: true } } as never)
+  expect(await screen.findByText('Keine Ordner')).toBeTruthy()
+})
+test('the tablet toolbar has neither toggle nor list', async () => {
+  setup({ path: '/mail', collapsed: true })
+  await screen.findByRole('link', { name: /Posteingang/ })
+  expect(screen.queryByRole('button', { name: /Ordner/ })).toBeNull()
+})

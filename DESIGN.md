@@ -505,6 +505,11 @@ Quoted German labels in this section are UI text.
 ### 7.3 Shell by breakpoint
 
 - `desktop`: sidebar (`sidebar-width`) and main surface float side by side.
+- Inbox folders (`desktop`, `wide` and the drawer): a toggle (`chevron-right`/`chevron-down`,
+  „Ordner anzeigen“) beside „Posteingang“ unfolds the folders below it, first liam-e's app folders,
+  then each account's provider folders under the account name; labels are not listed. The list is
+  open in the mail view and closed elsewhere, where it asks nothing. The current folder carries
+  `accent-soft`. In the sidebar a long list scrolls by itself. The tablet toolbar has no list.
 - `tablet`: sidebar as a narrow toolbar with tooltips to its right, as wide as a navigation item
   with icon and `space-3` per side. It shows the mark without name, chat, inbox, calendar, tasks,
   „Benachrichtigungen“, accounts and „Unterhaltungen“, with „Darstellung“ below; the status line
