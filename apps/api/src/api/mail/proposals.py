@@ -39,7 +39,7 @@ from api.mail.seed_ids import is_seed_account
 from api.mail import attachments as attachments_module
 from api.mail import drafts
 from api.mail.rule_schemas import NewFilingDestination, RuleCommand, RuleIn
-from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, quotes, send, service, transport
+from api.mail import action_backends, actions, connector_write_results as write_result, gmail_requests, netguard, newsletters, providers, quotes, send, service, transport
 from api.errors import refuse
 from api.tasks import google_chat, google_connection, google_provider, google_write
 from api.tasks import patch as task_patch
@@ -970,7 +970,7 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
                 return
             await action_capabilities.require_action(account, kind)
             if account.id not in label_lists:
-                label_lists[account.id] = await action_backends.LabelBackend(account).list_user_labels()
+                label_lists[account.id] = await action_backends.LabelBackend(account).list_user_labels(paced=True)
             live = label_lists[account.id]
             if any(live.get(id) != name for id, name in (change.add | change.remove).items()):
                 fail("provider_label_changed")
@@ -994,6 +994,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         result.failed.append(ItemProblem(id=item.id, code="delete_unconfirmed", outcome="unconfirmed"))
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
+    except gmail_requests.RateLimited as error:
+        result.failed.append(ItemProblem(id=item.id, code=gmail_requests.CODE, outcome=None if error.retryable else "unconfirmed"))
     except actions.ActionUndoUnconfirmedError:
         fail("interrupted")
     except HTTPException as error:
@@ -1753,7 +1755,7 @@ async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
         result.failed.extend(ItemProblem(id=id, code="interrupted")
                              for id in ids[result.search_progress.processed:] if id not in settled)
 
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending:
+    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, gmail_requests.bulk():
         try:
             ids = await mail_access.proposal_search_ids(filters) if current else []
             looked_up = True
@@ -1966,7 +1968,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
             result.failed.append(ItemProblem(id="draft", code="send_unconfirmed"))
 
     # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending:
+    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, gmail_requests.bulk():
         for item in proposal.items:
             item.selected = item.id in selected
         if proposal.kind == "send":

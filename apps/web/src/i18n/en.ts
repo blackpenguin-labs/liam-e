@@ -1439,6 +1439,7 @@ export const en = {
       disabledRules: names => `Disabled rules: ${names}.`,
     },
     partialMailAction: n => ` Couldn’t change ${emails(n)}.`,
+    rateLimited: n => `The mail provider is limiting requests. ${emails(n)} ${n === 1 ? 'was' : 'were'} left unchanged.`,
     irreversibleUnsubscribe: 'Unsubscribing can’t be undone.',
     irreversibleSend: 'You can’t recall a sent email.',
     irreversibleDelete: 'Permanent deletion can’t be undone.',

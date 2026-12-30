@@ -661,6 +661,16 @@ test('partial unsubscribe separates gone, changed and other failures', async () 
   expect(await screen.findByText('1 Abmeldung angefragt. 1 Absender ist nicht mehr da. 1 Absender hat seinen Abmeldeweg geändert. 1 ließ sich nicht abbestellen.')).toBeTruthy()
 })
 
+test.each([0, 1])('an archive with %i completed mail shows how many throttled mails stayed unchanged', async (done) => {
+  const card = message(done ? 'partial' : 'failed', { done, failed: [
+    { id: 'a', code: 'provider_rate_limited' }, { id: 'b', code: 'provider_rate_limited' },
+  ] })
+  card.proposal = { ...card.proposal!, kind: 'archive' }
+  setup(card)
+  const text = 'Der Mailanbieter begrenzt gerade die Anfragen. 2 Mails blieben unverändert.'
+  expect(await screen.findByText(done ? `${de.proposal.results.archive(done)} ${text}` : text)).toBeTruthy()
+})
+
 test('a send draft is editable and the edited body is confirmed', async () => {
   const initial = message()
   initial.proposal = { kind: 'send', reason: 'Antwort.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Erster Text', cc: [], mode: 'new', quote: '', reply_to_message_id: null, subject: 'Hallo', to: ['anna@example.org'] } }

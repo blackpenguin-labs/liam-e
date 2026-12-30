@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, proposals, providers, quotes, replies
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, gmail_requests, insights, newsletters, original, proposals, providers, quotes, replies
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.mail.uploads import read_uploads
@@ -140,6 +140,7 @@ router.add_api_route(
 
 
 @router.post("/actions", operation_id="mail_messages_bulk_action", summary="Apply an undoable action to messages")
+@gmail_requests.bulk()
 async def bulk_message_action(body: BulkMessageActionIn) -> BulkMessageActionOut:
     """Apply actions independently, with bounded provider concurrency."""
     semaphore = asyncio.Semaphore(4)

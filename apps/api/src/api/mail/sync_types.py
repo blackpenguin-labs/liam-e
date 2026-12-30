@@ -25,6 +25,7 @@ class SyncChanges:
     upserts: list[dict[str, Any]] = field(default_factory=list)
     read_updates: dict[str, bool] = field(default_factory=dict)
     flag_updates: dict[str, bool] = field(default_factory=dict)
+    label_updates: dict[str, list[str]] = field(default_factory=dict)
     moved_out: list[str] = field(default_factory=list)
     # The part of moved_out the provider reports as gone for good.
     deleted: set[str] = field(default_factory=set)

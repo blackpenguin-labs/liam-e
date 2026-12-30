@@ -113,6 +113,34 @@ async def test_gmail_trash_has_no_followup_modify(http):
 
 
 @pytest.mark.anyio
+async def test_gmail_restore_does_not_replay_an_untrash_that_succeeded(monkeypatch, fake_store):
+    from api.mail import actions, gmail_requests
+
+    owner = account("google", "oauth2")
+    row = message(folder="TRASH", labels_json='["TRASH", "UNREAD"]')
+    fake_store.accounts[owner.id] = owner
+    fake_store.messages[row.id] = row
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.path.rsplit("/", 1)[-1])
+        if calls[-1] == "untrash":
+            return httpx.Response(200, json={"id": row.provider_uid, "labelIds": ["UNREAD"]})
+        return httpx.Response(429, headers={"Retry-After": "120"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(backends, "_headers", AsyncMock(return_value={}))
+    monkeypatch.setattr(gmail_requests, "_cooldowns", {})
+    with pytest.raises(actions.ActionPartialError) as failure:
+        await actions.apply_action(row.id, "restore")
+    assert calls == ["untrash", "modify"]
+    assert failure.value.error_code == "provider_rate_limited" and not failure.value.retryable
+    assert row.folder == "ARCHIVE" and not row.is_read
+    assert not fake_store.actions
+
+
+@pytest.mark.anyio
 async def test_imap_backend_prefers_special_use_folder(imap):
     result = await backends.backend_for(account()).apply(message(), "archive")
     imap.list.assert_called_once_with('""', '"*"')

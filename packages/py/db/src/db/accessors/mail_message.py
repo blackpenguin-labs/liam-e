@@ -2505,17 +2505,37 @@ def _checked(folder: str):
                             MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True)))
 
 
-async def held_uids(account_id: str, uids: Collection[str]) -> set[str]:
+async def held_uids(account_id: str, uids: Collection[str], *, include_archive_refs: bool = True) -> set[str]:
     """Which of these provider IDs the index holds, in any folder: as a row's own ID or as the
     copy an archive row remembers (`SEEN_IN_ARCHIVE`). For a provider whose IDs are unique
     across its folders."""
     if not uids:
         return set()
+    candidates = [*uids, *(SEEN_IN_ARCHIVE + uid for uid in uids)] if include_archive_refs else uids
     stmt = select(MailMessage.provider_uid).where(
         MailMessage.account_id == account_id,
-        MailMessage.provider_uid.in_([*uids, *(SEEN_IN_ARCHIVE + uid for uid in uids)]))
+        MailMessage.provider_uid.in_(candidates))
     async with get_session_maker()() as session:
-        return {uid.removeprefix(SEEN_IN_ARCHIVE) for uid in (await session.scalars(stmt)).all()}
+        return {uid.removeprefix(SEEN_IN_ARCHIVE) if include_archive_refs else uid for uid in (await session.scalars(stmt)).all()}
+
+
+async def apply_gmail_labels(session: AsyncSession, account_id: str, observed: dict[str, list[str]], *, inbox_only: bool) -> None:
+    """Refresh labels and flags on existing rows after inbox/trash reconciliation."""
+    stmt = select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.provider_uid.in_(observed)).options(
+        load_only(MailMessage.provider_uid, MailMessage.folder, MailMessage.labels_json, MailMessage.is_read, MailMessage.is_flagged))
+    if inbox_only:
+        stmt = stmt.where(MailMessage.folder == "INBOX")
+    for row in (await session.scalars(stmt)).all():
+        labels = observed[row.provider_uid]
+        # A partial page may update Inbox flags, but cannot move the message out. A local trash
+        # entry only leaves trash when the normal folder reconciliation settles its return.
+        trashed = "TRASH" in labels
+        in_inbox = "INBOX" in labels and not trashed
+        if (row.folder == "TRASH") != trashed or (row.folder == "INBOX") != in_inbox:
+            continue
+        row.labels_json = json.dumps(labels)
+        row.is_read = "UNREAD" not in labels
+        row.is_flagged = "STARRED" in labels
 
 
 async def loaded_rows(account_id: str, folder: str, *, after: str, limit: int) -> list[tuple[str, str, str]]:

@@ -1776,7 +1776,7 @@ def gmail_message(uid, *, labels=("INBOX",), **fields):
 
 def held_anywhere(fake_store):
     """The accessor's answer: which of these provider IDs the index holds, in any folder."""
-    async def held_uids(account_id, uids):
+    async def held_uids(account_id, uids, **kwargs):
         return {row.provider_uid for row in fake_store.messages.values() if row.account_id == account_id and row.provider_uid in uids}
     return held_uids
 
@@ -1800,6 +1800,58 @@ def gmail_store(monkeypatch, fake_store):
     for name, call in vars(calls).items():
         monkeypatch.setattr(sync.message_access, name, call)
     return calls
+
+
+@pytest.mark.anyio
+async def test_gmail_label_history_uses_minimal_reads_for_stored_mail(monkeypatch, fake_store):
+    await token_setup(monkeypatch, sync_gmail)
+    calls = gmail_store(monkeypatch, fake_store)
+    kept = fake_store.messages["kept"]
+    kept.body_text = "Stored content"
+    reads = {}
+
+    def gmail(request):
+        if request.url.path.endswith("/history"):
+            def entries(*uids):
+                return [{"message": {"id": uid}} for uid in uids]
+            return as_sent({"historyId": "9", "history": [{
+                "messagesAdded": entries("new"), "labelsAdded": entries("new", "back", "unindexed"),
+                "labelsRemoved": entries("unlisted", "deleted"), "messagesDeleted": entries("deleted"),
+            }]})
+        uid = request.url.path.rsplit("/", 1)[1]
+        assert uid not in reads
+        reads[uid] = request.url.params["format"]
+        if uid == "unlisted":
+            return as_sent({"id": uid})  # An archive with zero labels can omit the array.
+        if uid == "back":
+            return as_sent({"id": uid, "labelIds": ["INBOX", "UNREAD", "STARRED", "Label_1"]})
+        return as_sent(gmail_message(uid))
+
+    # Stub folder reconciliation, then run the production label-writing accessor on those rows.
+    async def reconcile(session, account_id, inbox, moved, *, verified, restored, trashed):
+        assert account_id == "a" and restored == {"back"} and moved == {"unlisted", "deleted"}
+        kept.folder = "ARCHIVE"
+        fake_store.messages["archived"].folder = "INBOX"
+        return set(), {"back": "archived"}
+
+    calls.reconcile_label_folders.side_effect = reconcile
+    write = sync.message_access.apply_gmail_labels
+
+    async def apply_labels(session, account_id, observed, *, inbox_only):
+        records = [row for row in fake_store.messages.values() if row.account_id == account_id and row.provider_uid in observed]
+        await write(SimpleNamespace(scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: records))),
+                    account_id, observed, inbox_only=inbox_only)
+
+    monkeypatch.setattr(sync.message_access, "apply_gmail_labels", apply_labels)
+    mock_client(monkeypatch, sync_gmail, gmail)
+    result = await sync.sync_account("a")
+    assert result.status == "ok" and result.cursor == "9"
+    assert reads == {"new": "full", "unindexed": "full", "back": "minimal", "unlisted": "minimal"}
+    assert result.synced == 2
+    assert kept.folder == "ARCHIVE" and kept.body_text == "Stored content" and json.loads(kept.labels_json) == []
+    restored = fake_store.messages["archived"]
+    assert restored.folder == "INBOX" and restored.is_flagged and not restored.is_read
+    assert json.loads(restored.labels_json) == ["INBOX", "UNREAD", "STARRED", "Label_1"]
 
 
 # How the full message Gmail returns for the usable listed entry "odd" names itself.
