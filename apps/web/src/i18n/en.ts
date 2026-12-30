@@ -870,6 +870,8 @@ export const en = {
     description: 'liam-e notifies you on this device when something new happens, even while the app is closed. The list of notifications in the app works either way.',
     loading: 'Loading notifications …',
     loadError: 'The current state can’t be loaded right now.',
+    badgeHint: 'Without permission for notifications the app icon shows no count, for example after reinstalling.',
+    badgeHintAction: 'Set up notifications',
     notSetUp: 'Notifications on devices aren’t set up for this app yet. The setup guide explains how.',
     unsupported: 'This browser can’t receive notifications.',
     homeScreen: 'On iPhone and iPad this only works in the app on your Home Screen. In Safari, tap “Share”, then “Add to Home Screen”, open liam-e from there and turn notifications on here.',

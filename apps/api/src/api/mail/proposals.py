@@ -8,6 +8,7 @@ stored. There is no other way to execute a proposal.
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from itertools import batched
@@ -900,6 +901,16 @@ async def _archive_sender(account_id: str, address: str, claimed: ChatMessage, r
         await newsletters.archive_sender(account_id, address, archived)
 
 
+@asynccontextmanager
+async def _reuse_imap_action_connections():
+    connections = action_backends.ImapActionConnections()
+    with connections.activate():
+        try:
+            yield connections
+        finally:
+            await _uninterrupted(connections.close())
+
+
 async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: ChatMessage, page: UnsubscribePage | None) -> None:
     account_id, _, address = item.id.partition("|")
     if page and page.unread_only and not await mail_access.proposal_search_ids(_cleanup_filters(account_id, address, claimed)):
@@ -991,7 +1002,7 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
     # Each archived mail's undo ID goes to the card at once, so an archiving that breaks off at a
     # later mail keeps the IDs of the mails it had moved. A stop of this step waits for the
     # archiving: no mail is left moved without its undo ID.
-    async with _Ending(message.id, proposal.kind, settle) as ending:
+    async with _Ending(message.id, proposal.kind, settle) as ending, _reuse_imap_action_connections():
         await _uninterrupted(_archive_sender(account_id, address, claimed, result, proposal.unsubscribe_page))
     if ending.stored is None:
         raise ProposalStateError
@@ -1077,6 +1088,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail(error.code)
     except actions.ActionDeleteUnconfirmedError:
         result.failed.append(ItemProblem(id=item.id, code="delete_unconfirmed", outcome="unconfirmed"))
+    except actions.ActionUpdateUnconfirmedError:
+        result.failed.append(ItemProblem(id=item.id, code="interrupted", outcome="unconfirmed"))
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
     except gmail_requests.RateLimited as error:
@@ -1910,7 +1923,11 @@ async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list
         result.failed.extend(ItemProblem(id=id, code="interrupted", outcome="unconfirmed" if id == current_id else None)
                              for id in ids[result.progress.processed:])
 
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, gmail_requests.bulk():
+    async with (
+        _Ending(proposal_id, proposal.kind, settle, lost) as ending,
+        gmail_requests.bulk(),
+        _reuse_imap_action_connections() as connections,
+    ):
         try:
             if filters is not None and current:
                 ids = await mail_access.proposal_search_ids(filters)
@@ -1942,6 +1959,7 @@ async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list
                     matched = False
             if matched:
                 item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
+                connections.begin_mail()
                 await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
             result.progress.processed += 1
             result.progress.current_id = None
@@ -2161,7 +2179,11 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
             result.failed.append(ItemProblem(id="draft", code="send_unconfirmed"))
 
     # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, gmail_requests.bulk():
+    async with (
+        _Ending(proposal_id, proposal.kind, settle, lost) as ending,
+        gmail_requests.bulk(),
+        _reuse_imap_action_connections() as connections,
+    ):
         items = _select_items(proposal, selected)
         if proposal.kind == "send":
             assert proposal.draft is not None
@@ -2184,6 +2206,7 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
             async def apply(item: ProposalItem, *, first: bool) -> None:
                 progress.current_id = item.id
                 await _checkpoint(claimed, result, initial=proposal.model_dump_json() if first else None)
+                connections.begin_mail()
                 await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
                 # A delivered unsubscribe has already advanced before its archive work.
                 if progress.current_id is not None:
