@@ -160,6 +160,20 @@
 @media (max-width: 639px) { .le-original-headers > div { grid-template-columns: minmax(0, 1fr); gap: 0; } }
 
 .le-shell-sidebar { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.le-nav-row { display: flex; align-items: center; gap: var(--space-1); }
+.le-nav-row > .le-tooltip-anchor:first-child { flex: 1; min-width: 0; }
+.le-nav-folders { display: flex; flex-direction: column; padding-left: var(--space-5); }
+/* The narrow sidebar keeps room for the unread count beside the toggle. */
+.le-side .le-nav-row { gap: 0; margin-right: calc(-1 * var(--space-2)); }
+.le-side .le-nav-row .le-nav-item { gap: var(--space-2); padding-right: var(--space-1); }
+@media (pointer: coarse) { .le-side .le-nav-row { margin-right: calc(-1 * var(--space-3)); } .le-side .le-nav-row .le-nav-item { padding-left: var(--space-3); } }
+/* In the sidebar a long list scrolls by itself; the drawer scrolls as a whole. */
+.le-side .le-nav-folders { flex: 0 1 auto; min-height: var(--control-height-lg); max-height: 40dvh; overflow-y: auto; }
+.le-nav-folders > * { flex-shrink: 0; }
+.le-nav-sub[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
+.le-nav-sub .le-ico { flex: none; }
+.le-nav-sub-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.le-nav-empty { margin: 0; padding: var(--space-2) var(--space-4); }
 .le-shell-status { display: flex; align-items: center; gap: var(--space-2); flex-shrink: 0; margin-top: auto; padding: var(--space-1) 0 0 var(--space-3); }
 .le-shell-stand { display: flex; align-items: center; gap: var(--space-2); flex: 1; min-width: 0; }
 .le-shell-status .le-menu-anchor { margin-left: auto; }

@@ -4,6 +4,7 @@ import { conversationsQuery, notificationsQuery, summaryQuery } from '../api/que
 import { BrandMark, Icon, NavButton, NavItem } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { formatListDate, formatStand } from '../i18n/format'
+import { InboxFolders } from './InboxFolders'
 import { ThemeMenu } from './ThemeMenu'
 
 // Runs of routines (#305) are listed apart from the owner's own conversations and only the latest
@@ -31,7 +32,9 @@ export function Sidebar({ collapsed = false, hideBrand = false, showMailStatus =
   return <div className="le-shell-sidebar" onClick={event => { if ((event.target as HTMLElement).closest('a')) onNavigate?.() }}>
     {!hideBrand && <div className="le-brand"><BrandMark />{!collapsed && texts.assistant.name}</div>}
     <NavItem to="/" icon="message-circle" label={texts.shell.chat} tip={texts.shell.chatTip} collapsed={collapsed} current={path === '/' || path.startsWith('/chat/')} />
-    <NavItem to="/mail" icon="inbox" label={texts.shell.inbox} tip={texts.shell.inboxTip} badge={data?.unread_total || undefined} badgeLabel={data?.unread_total ? texts.shell.unread(data.unread_total) : undefined} collapsed={collapsed} />
+    {collapsed
+      ? <NavItem to="/mail" icon="inbox" label={texts.shell.inbox} tip={texts.shell.inboxTip} badge={data?.unread_total || undefined} badgeLabel={data?.unread_total ? texts.shell.unread(data.unread_total) : undefined} collapsed={collapsed} />
+      : <InboxFolders accounts={data?.accounts ?? []}><NavItem to="/mail" icon="inbox" label={texts.shell.inbox} tip={texts.shell.inboxTip} badge={data?.unread_total || undefined} badgeLabel={data?.unread_total ? texts.shell.unread(data.unread_total) : undefined} collapsed={collapsed} /></InboxFolders>}
     <NavItem to="/calendar" icon="calendar" label={texts.calendar.title} tip={texts.calendar.tip} collapsed={collapsed} current={path.startsWith('/calendar')} />
     <NavItem to="/tasks" icon="check" label={texts.tasks.title} tip={texts.tasks.tip} collapsed={collapsed} current={path === '/tasks' || path.startsWith('/tasks/')} />
     <NavItem to="/notifications" icon="bell" label={texts.notifications.title} tip={texts.notifications.tip} badge={unreadNotifications || undefined} badgeLabel={unreadNotifications ? texts.shell.unread(unreadNotifications) : undefined} collapsed={collapsed} />
