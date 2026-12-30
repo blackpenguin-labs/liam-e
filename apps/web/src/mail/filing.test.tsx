@@ -1,8 +1,9 @@
 // i18n-exempt: synthetic data.
-import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { QueryClient, QueryClientProvider, useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import * as sdk from '../api/generated/sdk.gen'
+import { QuickActions } from './QuickActions'
 import { FilingMenu } from './FilingMenu'
 import { FilingTags } from './FilingTags'
 import { ActionToast } from './ActionToast'
@@ -13,7 +14,7 @@ import { shortcutHint } from './inboxShortcuts'
 import type { MessageListItemOut } from '../api/generated/types.gen'
 import { I18nProvider } from '../i18n/I18n'
 
-afterEach(() => { cleanup() })
+afterEach(() => { cleanup(); mock.restore() })
 
 test('filing a selection sends both mail IDs without a provider capability check', async () => {
   const folders = spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'f', name: 'Projects', kind: 'folder' }] } as never)
@@ -239,24 +240,29 @@ test('a newer filing change of the same mail replaces the older undo', async () 
   assign.mockRestore()
 })
 
-test('a failed removal offers no undo', async () => {
-  const assign = spyOn(sdk, 'mailFilingAssign').mockRejectedValue(new Error('offline'))
+test('a failed removal offers no undo and can be retried', async () => {
+  const assign = spyOn(sdk, 'mailFilingAssign')
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValue({ data: { ok: true } } as never)
   tags({ id: 'a', app_label_ids: ['l'] })
-  fireEvent.click(screen.getByRole('button', { name: 'Label Work entfernen' }))
-  await waitFor(() => expect(assign).toHaveBeenCalled())
+  const remove = screen.getByRole('button', { name: 'Label Work entfernen' })
+  fireEvent.click(remove)
   expect(await screen.findByRole('alert')).toBeTruthy()
   expect(screen.queryByRole('button', { name: 'Rückgängig' })).toBeNull()
+  fireEvent.click(remove)
+  expect(await screen.findByText('Label „Work“ entfernt.')).toBeTruthy()
+  expect(assign).toHaveBeenCalledTimes(2)
   assign.mockRestore()
 })
 
-test('a second change before the reload restores the state after the first one', async () => {
+test('a second move through an alias restores the folder after the first move', async () => {
   const folders = spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'b', name: 'B', kind: 'folder' }, { id: 'c', name: 'C', kind: 'folder' }] } as never)
   const assign = spyOn(sdk, 'mailFilingAssign').mockResolvedValue({ data: { ok: true } } as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData(['message', 'a'], { id: 'a', app_folder_id: 'a', app_label_ids: [] })
+  client.setQueryData(['message', 'alias'], { id: 'a', app_folder_id: 'a', app_label_ids: [] })
   function Menu() {
-    const { data } = useQuery({ queryKey: ['message', 'a'], queryFn: () => new Promise<MessageListItemOut>(() => {}), staleTime: Infinity })
-    return <FilingMenu ids={['a']} messages={[data!]} />
+    const { data } = useQuery({ queryKey: ['message', 'alias'], queryFn: () => new Promise<MessageListItemOut>(() => {}), staleTime: Infinity })
+    return <FilingMenu ids={['alias']} messages={[data!]} />
   }
   render(<QueryClientProvider client={client}><MailActionsProvider><Menu /><ActionToast /></MailActionsProvider></QueryClientProvider>)
   const trigger = await screen.findByRole('button', { name: 'Zuordnen' }) as HTMLButtonElement
@@ -269,6 +275,76 @@ test('a second change before the reload restores the state after the first one',
   fireEvent.click(screen.getByRole('button', { name: 'Rückgängig' }))
   await waitFor(() => expect(assign.mock.calls[2]?.[0]?.body).toEqual({ message_ids: ['a'], folder_id: 'b' }))
   folders.mockRestore(); assign.mockRestore()
+})
+
+test('a quick action and a menu move of the same mail settle in order', async () => {
+  const folder = { id: 'b', name: 'Quick', kind: 'folder' }
+  spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [{ destination: folder, score: 1 }] } as never)
+  spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: [{ id: 'c', name: 'Menu', kind: 'folder' }] } as never)
+  const older = Promise.withResolvers<never>(), newer = Promise.withResolvers<never>()
+  const assign = spyOn(sdk, 'mailFilingAssign').mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const mail = { id: 'a', app_folder_id: 'a' } as MessageListItemOut
+  client.setQueryData(['message', 'alias'], mail)
+  render(<QueryClientProvider client={client}><QuickActions messages={[mail]} /><FilingMenu ids={['alias']} messages={[mail]} /></QueryClientProvider>)
+  fireEvent.click(await screen.findByRole('button', { name: 'Ordner: Quick' }))
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(1))
+  const trigger = screen.getByRole('button', { name: 'Zuordnen' }) as HTMLButtonElement
+  await waitFor(() => expect(trigger.disabled).toBe(false))
+  fireEvent.click(trigger)
+  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Ordner: Menu' }))
+  await act(async () => { newer.resolve({ data: { ok: true } } as never) })
+  expect(assign).toHaveBeenCalledTimes(1)
+  await act(async () => { older.resolve({ data: { ok: true } } as never) })
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(2))
+  expect(client.getQueryData(['message', 'alias'])).toMatchObject({ app_folder_id: 'c' })
+})
+
+test('filing drops rows from folder, label and inbox filters when reloads fail', async () => {
+  spyOn(sdk, 'mailFilingAssign').mockResolvedValue({ data: { ok: true } } as never)
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  const filed = { id: 'a', app_folder_id: 'f', app_label_ids: ['l'] }
+  const unfiled = { id: 'b', app_folder_id: null, app_label_ids: [] }
+  const filters = [
+    { folder: 'INBOX', app_folder_id: 'f' },
+    { folder: 'INBOX', app_label_id: 'l' },
+    { folder: 'INBOX' },
+    { folder: 'ARCHIVE' },
+  ]
+  const reload = async () => { throw new Error('offline') }
+  function List({ filter }: { filter: typeof filters[number] }) {
+    useInfiniteQuery({ queryKey: ['messages', filter], queryFn: reload, initialPageParam: undefined, getNextPageParam: () => undefined })
+    return null
+  }
+  const lists = filters.map((filter, index) => {
+    const key = ['messages', filter]
+    client.setQueryData(key, { pages: [{ items: index < 2 ? [filed] : index === 2 ? [unfiled] : [filed, unfiled], next_cursor: null }], pageParams: [undefined] })
+    return key
+  })
+  spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [{ destination: destinations[0], score: 1 }] } as never)
+  render(<QueryClientProvider client={client}>
+    {filters.map((filter, index) => <List key={index} filter={filter} />)}
+    <RemovableFilingTags message={filed} destinations={destinations} />
+    <QuickActions messages={[unfiled]} />
+  </QueryClientProvider>)
+  const quickActions = await screen.findByRole('group', { name: 'Schnell zuordnen' })
+  for (const [index, button] of [
+    screen.getByRole('button', { name: 'Aus Ordner Projects entfernen' }),
+    screen.getByRole('button', { name: 'Label Work entfernen' }),
+    within(quickActions).getByRole('button', { name: 'Ordner: Projects' }),
+  ].entries()) {
+    await act(async () => { fireEvent.click(button) })
+    await waitFor(() => {
+      for (const key of lists) {
+        expect(client.getQueryState(key)).toMatchObject({ status: 'error', fetchStatus: 'idle' })
+      }
+      expect(client.getQueryData(lists[index]!)).toMatchObject({ pages: [{ items: [] }] })
+    })
+  }
+  expect(lists.map(key => client.getQueryData(key))).toEqual([
+    ...filters.slice(0, 3).map(() => ({ pages: [{ items: [], next_cursor: null }], pageParams: [undefined] })),
+    { pages: [{ items: [{ ...filed, app_folder_id: null, app_label_ids: [] }, { ...unfiled, app_folder_id: 'f' }], next_cursor: null }], pageParams: [undefined] },
+  ])
 })
 
 test('a refused undo step does not keep the other mails filed', async () => {
