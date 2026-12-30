@@ -1688,3 +1688,95 @@ test('completion while the opening history read is pending still fetches the fin
   await act(async () => { finish() })
   expect(await screen.findByText('Antwort final')).toBeTruthy()
 })
+
+test.each(['/', '/chat/c'])('a lost start at %s finds the accepted request without another send', async path => {
+  const { router } = setup(path)
+  const recover = spyOn(sdk, 'chatTurnRecover').mockResolvedValue({ data: {
+    event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm1',
+  } } as never)
+  await send()
+  const requestId = requestBody.request_id
+  expect(typeof requestId).toBe('string')
+  runningUserId = 'u'
+  history = [historyRow('u', 'user')]
+  await act(async () => { stream.error(new TypeError('network')) })
+  expect(await screen.findByText(de.status.thinking)).toBeTruthy()
+  expect(router.state.location.pathname).toBe('/chat/c')
+  expect(recover.mock.calls[0]?.[0].body).toEqual({ request_id: String(requestId), stop: false })
+  expect(screen.queryByText(de.errors.aborted)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+  expect((screen.getByPlaceholderText(de.chat.placeholder) as HTMLTextAreaElement).value).toBe('')
+  expect(sdk.chatTurnStop).not.toHaveBeenCalled()
+})
+
+test('Stop can reach the submitted request even when start never arrives', async () => {
+  setup()
+  const recover = spyOn(sdk, 'chatTurnRecover').mockResolvedValue({ data: {
+    event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm1',
+  } } as never)
+  await send()
+  history = [historyRow('u', 'user'), { ...historyRow('a', 'assistant'), stopped: true }]
+  fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  await act(async () => { stream.close() })
+  expect(await screen.findByText(de.chat.stopped)).toBeTruthy()
+  expect(recover.mock.calls[0]?.[0].body).toEqual({ request_id: String(requestBody.request_id), stop: true })
+  expect(screen.queryByText(de.errors.aborted)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+})
+
+test('unknown delivery preserves the draft and offers no resend', async () => {
+  setup('/chat/c')
+  const recover = spyOn(sdk, 'chatTurnRecover').mockRejectedValue(new Error('offline'))
+  await send()
+  await act(async () => { stream.close() })
+  expect(await screen.findByText(de.errors.turn_unknown, {}, { timeout: 2500 })).toBeTruthy()
+  expect(recover).toHaveBeenCalledTimes(3)
+  expect(screen.queryByText(de.errors.aborted)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+  expect((screen.getByPlaceholderText(de.chat.placeholder) as HTMLTextAreaElement).value).toBe('Meine Frage')
+})
+
+test.each(['model_unavailable', 'context_revoked', 'context_too_large'] as const)('polling shows a detached %s error', async code => {
+  runningUserId = 'u'
+  const { client } = setup('/chat/c')
+  history = [historyRow('u', 'user')]
+  await screen.findByText(de.status.thinking)
+  history = [historyRow('u', code === 'context_too_large' ? 'continuation' : 'user', { turn_error: code })]
+  runningUserId = null
+  await act(async () => { await client.invalidateQueries({ queryKey: ['conversations'] }) })
+  expect(await screen.findByText(de.errors[code])).toBeTruthy()
+  expect(screen.queryByText(de.status.thinking)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+})
+
+test('Stop overtakes a pending status check and a late result cannot revive the turn', async () => {
+  setup('/chat/c')
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const start = { event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm1' }
+  const recover = spyOn(sdk, 'chatTurnRecover')
+    .mockImplementationOnce((async () => { await pending; return { data: 'unknown' } }) as never)
+    .mockResolvedValue({ data: start } as never)
+  await send()
+  await act(async () => { stream.close() })
+  expect(recover.mock.calls[0]?.[0].body.stop).toBe(false)
+  history = [historyRow('u', 'user'), { ...historyRow('a', 'assistant'), stopped: true }]
+  fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  expect(recover.mock.calls[1]?.[0].body.stop).toBe(true)
+  expect(await screen.findByText(de.chat.stopped)).toBeTruthy()
+  await act(async () => { release() })
+  expect(recover).toHaveBeenCalledTimes(2)
+  expect(screen.queryByText(de.errors.turn_unknown)).toBeNull()
+})
+
+test('the live error and the stored error for the same request appear only once', async () => {
+  setup('/chat/c')
+  await send()
+  history = [historyRow('u', 'user', { turn_error: 'model_unavailable' })]
+  await act(async () => {
+    frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' })
+    frame({ event: 'error', code: 'model_unavailable' })
+  })
+  await screen.findByText('Frage u')
+  expect(screen.getAllByText(de.errors.model_unavailable)).toHaveLength(1)
+})

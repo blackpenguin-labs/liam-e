@@ -130,20 +130,38 @@ test('priority sends its fixed prompt and central grant revision', async () => {
   expect(request.account_id).toBeUndefined()
 })
 
-test('a failed start shows a retry that sends the same text', async () => {
+test('a confirmed refusal before start lets the owner retry with a fresh request ID', async () => {
   setup()
   const requests: Record<string, unknown>[] = []
   globalThis.fetch = ((_url: unknown, init: RequestInit) => {
     requests.push(JSON.parse(String(init.body)) as Record<string, unknown>)
-    return Promise.resolve(new Response(null, { status: 503 }))
+    return Promise.resolve(Response.json({ detail: { code: 'settings_unavailable' } }, { status: 503 }))
   }) as typeof fetch
   const composer = await screen.findByPlaceholderText(de.chat.placeholder)
   fireEvent.change(composer, { target: { value: 'Was steht drin?' } })
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
-  expect((await screen.findByRole('alert')).textContent).toContain(de.errors.internal)
+  expect((await screen.findByRole('alert')).textContent).toContain(de.errors.settings_unavailable)
   fireEvent.click(screen.getByRole('button', { name: 'Noch mal versuchen' }))
   await waitFor(() => expect(requests).toHaveLength(2))
   expect(requests.map(item => item.text)).toEqual(['Was steht drin?', 'Was steht drin?'])
+  expect(requests[0]?.request_id).not.toBe(requests[1]?.request_id)
+})
+
+test('an upstream failure before start checks the original request without resending', async () => {
+  setup()
+  const recover = spyOn(sdk, 'chatTurnRecover').mockResolvedValue({ data: {
+    event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm',
+  } } as never)
+  const requests: Record<string, unknown>[] = []
+  globalThis.fetch = ((_url: unknown, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)))
+    return Promise.resolve(new Response(null, { status: 503 }))
+  }) as typeof fetch
+  fireEvent.click(await screen.findByRole('button', { name: /Priorisieren/ }))
+  expect(await screen.findByText('Conversation view')).toBeTruthy()
+  expect(requests).toHaveLength(1)
+  expect(recover.mock.calls[0]?.[0].body).toEqual({ request_id: String(requests[0]?.request_id), stop: false })
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
 })
 
 test('refused model access on the start page explains itself without a retry', async () => {

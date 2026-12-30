@@ -4,7 +4,7 @@ import type { ChatEvent, ChatStreamRequest } from '../api/generated/types.gen'
 import { parseSse } from './sse'
 
 // Refusals before the stream starts that the conversation view explains on their own.
-const KNOWN_REFUSALS = ['turn_running', 'settings_unavailable', 'google_tasks_owner_required', 'caller_identity_unavailable', 'chat_settings_changed', 'chat_account_not_granted', 'preferences_unavailable', 'conversation_not_found', 'model_unknown', 'model_catalog_unavailable', 'conversation_scope_change_requires_new', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'context_unavailable', 'context_invalid', 'version_conflict', 'skill_not_found', 'skill_revision_unavailable', 'skill_disabled', 'skill_tool_unavailable'] as const
+const KNOWN_REFUSALS = ['turn_unknown', 'turn_running', 'settings_unavailable', 'google_tasks_owner_required', 'caller_identity_unavailable', 'chat_settings_changed', 'chat_account_not_granted', 'preferences_unavailable', 'conversation_not_found', 'model_unknown', 'model_catalog_unavailable', 'conversation_scope_change_requires_new', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'context_unavailable', 'context_invalid', 'version_conflict', 'skill_not_found', 'skill_revision_unavailable', 'skill_disabled', 'skill_tool_unavailable'] as const
 export const SKILL_REFUSALS = new Set<string>(['skill_not_found', 'skill_revision_unavailable', 'skill_disabled', 'skill_tool_unavailable'])
 export type ChatRefusal = typeof KNOWN_REFUSALS[number]
 const isKnownRefusal = (code: string | undefined): code is ChatRefusal => (KNOWN_REFUSALS as readonly (string | undefined)[]).includes(code)
@@ -34,12 +34,14 @@ export async function* streamChatTurn(body: ChatStreamRequest, signal: AbortSign
         if (isAbort(error)) throw error
         /* No JSON detail. */
       }
+      // An upstream timeout can hide a successful submission.
+      if (response.status >= 500 && !isKnownRefusal(detailCode)) throw new ChatStreamError('aborted')
       throw new ChatStreamError(isKnownRefusal(detailCode) ? detailCode : 'internal', detailCode)
     }
     if (!response.body) throw new ChatStreamError('aborted')
     for await (const frame of parseSse(response.body)) {
       let event: ChatEvent
-      try { event = JSON.parse(frame.data) as ChatEvent } catch { throw new ChatStreamError('internal') }
+      try { event = JSON.parse(frame.data) as ChatEvent } catch { throw new ChatStreamError('aborted') }
       yield event
       if (event.event === 'done' || event.event === 'error') return
     }

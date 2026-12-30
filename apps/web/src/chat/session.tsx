@@ -1,10 +1,10 @@
-import { chatTurnStop } from '../api/generated/sdk.gen'
+import { chatTurnRecover, chatTurnStop } from '../api/generated/sdk.gen'
 import { unwrap } from '../api/unwrap'
 import { googleTasksQuery } from '../tasks/googleTasksApi'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate, useSearch } from '@tanstack/react-router'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { ChatMessageOut, ChatStreamRequest, ChatTaskSettingsOut, ConversationOut, ErrorEvent, MailRefOut, StatusEvent, CalendarRefOut } from '../api/generated/types.gen'
+import type { ChatMessageOut, ChatStreamRequest, ChatTaskSettingsOut, ConversationOut, ErrorEvent, MailRefOut, StartEvent, StatusEvent, CalendarRefOut } from '../api/generated/types.gen'
 import { ChatStreamError, SKILL_REFUSALS, streamChatTurn, streamVoiceChatTurn, type ChatRefusal, type VoiceAudio } from './transport'
 import { useI18n } from '../i18n/I18n'
 import { createTypewriter } from './typewriter'
@@ -13,7 +13,7 @@ import { isTurnOnlySkill, type ActiveSkillSelection } from './skill-selection'
 
 type ErrorCode = ErrorEvent['code'] | ChatRefusal
 /** Whether sending the same turn again could succeed. Refused model access lasts until it is fixed in the Mistral account. */
-export const retryHelps = (code: ErrorCode | undefined) => code !== 'turn_running' && code !== 'continuation_limit' && code !== 'continuation_unavailable' && code !== 'context_too_large' && code !== 'model_access' && code !== 'model_server_access' && code !== 'google_tasks_owner_required'
+export const retryHelps = (code: ErrorCode | undefined) => code !== 'turn_unknown' && code !== 'turn_running' && code !== 'continuation_limit' && code !== 'continuation_unavailable' && code !== 'context_too_large' && code !== 'model_access' && code !== 'model_server_access' && code !== 'google_tasks_owner_required'
 type State = { phase: 'idle' | 'working' | 'streaming' | 'done' | 'stopped' | 'error'; status?: StatusEvent; text: string; mails: MailRefOut[]; calendars?: CalendarRefOut[]; proposal: ChatMessageOut | null; suggestions: string[]; errorCode?: ErrorCode; conversationId?: string; messageId?: string; userMessageId?: string; model?: string; request?: ChatStreamRequest }
 export type TaskScope = { google?: boolean; source: 'none' | 'all' | 'unlinked' | 'account' | 'account_and_unlinked'; account_id?: string }
 export type SkillPersistence = 'turn' | 'until_stopped'
@@ -37,7 +37,24 @@ type ActiveTurn = {
   voice: boolean
   submitted: boolean
   stopRequested: boolean
+  recover?: () => void
   complete: boolean
+}
+
+// Only repeat the lookup. A request may still be in preflight or have finished
+// before the browser received even the response headers.
+async function recoverStart(requestId: string, stop: boolean, current: () => boolean) {
+  const deadline = Date.now() + 15 * 60_000
+  let misses = 0
+  while (current() && Date.now() < deadline) {
+    const first = await unwrap(chatTurnRecover({
+      body: { request_id: requestId, stop }, signal: AbortSignal.timeout(5000), throwOnError: true,
+    })).catch(() => 'unknown' as const)
+    if (first === 'pending') misses = 0
+    else if (first && typeof first !== 'string' && (first.event === 'start' || first.event === 'error')) return first
+    else if (++misses >= 3) return
+    await new Promise(resolve => setTimeout(resolve, 500))
+  }
 }
 
 export type ComposerMail = Pick<MailRefOut, 'id' | 'account_id'>
@@ -122,7 +139,10 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
       // The server may have accepted the message even if start has not reached us yet.
       if (turn.complete) { turn.writer.flushNow(); return }
       if (turn.conversationId && turn.userId) void stopRunning(turn.conversationId, turn.userId)
-      else turn.stopRequested = true
+      else {
+        turn.stopRequested = true
+        turn.recover?.()
+      }
       return
     }
     active.current = null
@@ -134,7 +154,10 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     // A suspended browser can retain a dead reader without receiving EOF.
     const resume = () => {
       const turn = active.current
-      if (!document.hidden && turn?.userId && !turn.voice && !turn.complete) detach(turn)
+      if (!document.hidden && turn?.submitted && !turn.voice && !turn.complete) {
+        if (turn.userId) detach(turn)
+        else turn.recover?.()
+      }
     }
     document.addEventListener('visibilitychange', resume)
     return () => document.removeEventListener('visibilitychange', resume)
@@ -154,6 +177,27 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     const writer = createTypewriter({ reducedMotion: typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches, onText: text => setState(s => ({ ...s, text, phase: 'streaming', status: undefined })) })
     const turn: ActiveTurn = { controller, writer, conversationId: conversation.current, voice: !!options?.voiceAudio, submitted: false, stopRequested: false, complete: false }
     active.current = turn
+    const accept = (event: StartEvent) => {
+      if (!options?.preserveDraft) setComposerTexts(previous => {
+        return previous[composerKey] === request.text ? { ...previous, [composerKey]: '' } : previous
+      })
+      if (request.skill_id && !request.continue_proposal_id) {
+        setSelectedSkills(previous => {
+          const current = previous[composerKey]
+          if (!current || current.skill.id !== request.skill_id) return previous
+          // Consumed, not ended: the key goes away, so null keeps meaning the owner cleared it.
+          const next: Record<string, SelectedSkillEntry | null> = { ...previous }
+          delete next[composerKey]
+          if (current.persistence === 'until_stopped') next[event.conversation_id] = current
+          return next
+        })
+      }
+      turn.conversationId = conversation.current = event.conversation_id
+      turn.userId = event.user_message_id
+      options?.onConversationCreated?.(event.conversation_id)
+      setState(s => ({ ...s, conversationId: event.conversation_id, userMessageId: event.user_message_id, model: event.model }))
+      setOwnTurns(previous => new Set(previous).add(event.user_message_id))
+    }
     let calendars: CalendarRefOut[] = []
     let mails: MailRefOut[] = [], proposal: ChatMessageOut | null = null, suggestions: string[] = []
     try {
@@ -173,31 +217,40 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
       if (active.current !== turn) return
       if (version == null) throw new ChatStreamError('settings_unavailable')
       request = { ...request, expected_mail_scope_version: version }
+      if (!turn.voice) {
+        const requestId = crypto.randomUUID()
+        request = { ...request, request_id: requestId }
+        // Keep listening while looking up a missing start. Either path can win.
+        let recovering: boolean | undefined
+        turn.recover = async () => {
+          const stop = turn.stopRequested
+          if (recovering === stop) return
+          // Stop takes precedence over an outstanding status check.
+          recovering = stop
+          const current = () => active.current === turn && !turn.userId && recovering === stop
+          const first = await recoverStart(requestId, stop, current)
+          if (!current()) return
+          if (first?.event === 'start') {
+            accept(first)
+            detach(turn)
+            return
+          }
+          const code = first?.code ?? 'turn_unknown'
+          active.current = null
+          controller.abort()
+          writer.cancel()
+          setState(s => ({ ...s, phase: 'error', status: undefined, errorCode: code }))
+          options?.onError?.(code)
+          invalidate(turn.conversationId)
+        }
+      }
       turn.submitted = true
       for await (const event of options?.voiceAudio ? streamVoiceChatTurn(request, controller.signal, options.voiceAudio) : streamChatTurn(request, controller.signal)) {
         if (active.current !== turn) return
         switch (event.event) {
           case 'start':
-            if (!options?.preserveDraft) setComposerTexts(previous => {
-              return previous[composerKey] === request.text ? { ...previous, [composerKey]: '' } : previous
-            })
-            if (request.skill_id && !request.continue_proposal_id) {
-              setSelectedSkills(previous => {
-                const current = previous[composerKey]
-                if (!current || current.skill.id !== request.skill_id) return previous
-                // Consumed, not ended: the key goes away, so null keeps meaning the owner cleared it.
-                const next: Record<string, SelectedSkillEntry | null> = { ...previous }
-                delete next[composerKey]
-                if (current.persistence === 'until_stopped') next[event.conversation_id] = current
-                return next
-              })
-            }
-            turn.conversationId = conversation.current = event.conversation_id
-            turn.userId = event.user_message_id
+            accept(event)
             if (turn.stopRequested) void stopRunning(event.conversation_id, event.user_message_id)
-            options?.onConversationCreated?.(event.conversation_id)
-            setState(s => ({ ...s, conversationId: event.conversation_id, userMessageId: event.user_message_id, model: event.model }))
-            setOwnTurns(previous => new Set(previous).add(event.user_message_id))
             void client.invalidateQueries({ queryKey: ['conversations'] }); break
           case 'status': setState(s => ({ ...s, status: event })); break
           case 'delta': writer.push(event.text); break
@@ -239,8 +292,9 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
       }
     } catch (error) {
       if (active.current !== turn) return
-      if (!turn.voice && turn.userId && (!(error instanceof ChatStreamError) || error.code === 'aborted')) {
-        detach(turn)
+      if (turn.recover && (!(error instanceof ChatStreamError) || error.code === 'aborted')) {
+        if (turn.userId) detach(turn)
+        else turn.recover()
         return
       }
       writer.flushNow(); writer.cancel(); active.current = null

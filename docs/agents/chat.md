@@ -41,15 +41,35 @@ The API process runs each accepted text turn in its own task (`api/mail/chat_tur
 drops the subscription. The agent continues with the same grant, revocation checks and card
 rules, including standing approvals. A stalled stream closes after 512 unread events, so the
 reader cannot block the turn. There is no replay. The JSON endpoint `POST /api/v1/chat` shares
-the same task lifetime and conversation slot. A competing text request receives HTTP 409
-`turn_running` before it writes a message. Voice and routine turns keep their own lifetimes.
+the same task lifetime and conversation slot. Live voice reserves that slot through playback
+and releases it when the voice turn ends, including disconnects. A competing text request
+receives HTTP 409 `turn_running` before it writes a message. A competing voice request gets
+the same code in a WebSocket refusal. The typed Stop operation cannot stop a voice turn.
+Routine runs keep their own lifetime.
+
+The browser sends a fresh `request_id` with each text submission, including a continuation.
+If the stream breaks before `start`, the browser calls the browser-only
+`POST /api/v1/chat/stream/recover` with that ID. A pending request stays busy. A recovered
+`start` identifies the exact conversation and user message, even for a new conversation or
+an answer already saved. An error before `start` returns its code. After three inconclusive
+checks the browser keeps the draft and asks the owner to check the conversation. It offers
+no retry for unknown delivery. The process remembers the first event for active requests
+and up to 256 recent IDs, rejecting duplicate submissions while remembered.
+
+Stop before `start` sends `stop: true` on the same lookup. It requests cancellation of that
+turn only. During preflight the stop takes effect at the first event, before any model or
+tool call. A stop that arrives before the original POST blocks that ID. The lookup never
+claims that cancellation succeeded. History shows the actual outcome.
 
 From `start` until the task ends, the browser's conversation list includes
 `running_user_message_id` for that conversation. Agent callers always get `null`.
 When the page opens, the browser returns from the background or an accepted stream breaks,
 the conversation shows the working state while that ID is present. It checks the list every
 two seconds while visible and loads stored history again when the turn ends. It never resends
-the request on reconnect.
+the request on reconnect. Before releasing the slot, a failed typed turn stores its fixed
+error code in `extras_json.turn_error` on the user or continuation row. Browser history shows
+the localized reason even when there was no answer text. Partial text stays stopped.
+Agent history omits the code. Older messages have no code.
 
 The owner's Stop button calls the browser-only
 `POST /api/v1/chat/conversations/{conversation_id}/stop` with that `user_message_id`.
@@ -57,7 +77,10 @@ A delayed or repeated stop cannot cancel a later turn. The response is true only
 stopped answer. An answer already being committed can finish. At 15 minutes or on graceful
 API shutdown, the server requests the same cancellation and waits for cleanup, including
 the partial answer and any mail already under way, before releasing the slot. Shutdown
-drains the tasks before database disposal.
+drains the tasks before waiting for workers and disposing of the database. Both deployment
+commands limit Uvicorn's initial wait for open requests to three seconds because lifespan
+shutdown starts only after that wait. Self-hosted Compose gives the API 180 seconds in all.
+The host's termination deadline still limits cleanup.
 
 The registry assumes the app's single API process. Running status, exclusion and Stop are
 local to that process. A hard process exit loses unfinished work. Stored history and cards

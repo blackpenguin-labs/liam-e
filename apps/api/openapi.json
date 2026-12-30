@@ -1780,6 +1780,32 @@
             },
             "title": "Suggestions",
             "type": "array"
+          },
+          "turn_error": {
+            "anyOf": [
+              {
+                "enum": [
+                  "model_unavailable",
+                  "model_access",
+                  "model_server_access",
+                  "model_unknown",
+                  "context_too_large",
+                  "aborted",
+                  "internal",
+                  "context_revoked",
+                  "conversation_recipient_change_requires_new",
+                  "calendar_reference_unavailable",
+                  "preferences_unavailable",
+                  "continuation_unavailable",
+                  "continuation_limit"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Error"
           }
         },
         "title": "ChatExtrasOut",
@@ -2286,6 +2312,19 @@
               }
             ],
             "title": "Prompt Revision Id"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Browser reference for recovering a lost start event.",
+            "title": "Request Id"
           },
           "skill_id": {
             "anyOf": [
@@ -8627,6 +8666,25 @@
           "complete"
         ],
         "title": "ReconcileOut",
+        "type": "object"
+      },
+      "RecoverTurn": {
+        "properties": {
+          "request_id": {
+            "format": "uuid",
+            "title": "Request Id",
+            "type": "string"
+          },
+          "stop": {
+            "default": false,
+            "title": "Stop",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "title": "RecoverTurn",
         "type": "object"
       },
       "RegisteredToolOut": {
@@ -17456,6 +17514,60 @@
           }
         },
         "summary": "Chat Stream"
+      }
+    },
+    "/api/v1/chat/stream/recover": {
+      "post": {
+        "description": "Return the first event if known. A start identifies the turn even if it already ended.",
+        "operationId": "chat_turn_recover",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverTurn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/StartEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorEvent"
+                    },
+                    {
+                      "enum": [
+                        "pending",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    }
+                  ],
+                  "title": "Response Chat Turn Recover"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Recover the start of a typed turn and optionally request Stop"
       }
     },
     "/api/v1/google-tasks": {

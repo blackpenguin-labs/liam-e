@@ -2,32 +2,64 @@
 
 import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import aclosing, contextmanager
+from typing import Literal
+from uuid import UUID
 
+from db.accessors import chat_message
 from fastapi import HTTPException
 
 from api.errors import refuse
-from api.mail.chat_events import ChatEvent, DoneEvent, ErrorEvent
+from api.mail.chat_events import ChatEvent, DoneEvent, ErrorEvent, StartEvent
 
 logger = logging.getLogger(__name__)
 TURN_SECONDS = 15 * 60
 MAX_BUFFERED_EVENTS = 512
 _running: dict[str, "Turn"] = {}
 _tasks: set[asyncio.Task] = set()
+_requests: dict[UUID, "Turn"] = {}
+# A short turn can finish before the browser notices a lost start. Retain only its
+# first event, never the task, request text, deltas or cards.
+_recent: OrderedDict[UUID, StartEvent | ErrorEvent | None] = OrderedDict()
+
+
+def _remember(request_id: UUID, first: StartEvent | ErrorEvent | None) -> None:
+    _recent[request_id] = first
+    if len(_recent) > 256:
+        _recent.popitem(last=False)
+
+
+def recover(request_id: UUID, *, stop_requested: bool) -> StartEvent | ErrorEvent | Literal["pending", "unknown"]:
+    turn = _requests.get(request_id)
+    if turn is None:
+        if stop_requested and request_id not in _recent:
+            # Stop can overtake the original POST. Refuse that late submission.
+            _remember(request_id, None)
+        return _recent.get(request_id) or "unknown"
+    if stop_requested:
+        turn.stop_requested = True
+        if turn.user_message_id and turn.task:
+            _cancel(turn.task)
+    return turn.first or "pending"
 
 
 @contextmanager
-def reserve(conversation_id: str | None, *, stream: bool = True) -> Iterator["Turn"]:
+def reserve(conversation_id: str | None, *, stream: bool = True, request_id: UUID | None = None) -> Iterator["Turn"]:
     """Exclude competing requests during preflight too. Hand the slot to the task on start."""
-    turn = Turn(stream=stream)
+    if request_id is not None and (request_id in _requests or request_id in _recent):
+        raise refuse(409, "turn_unknown", "Prüfe die Unterhaltung, bevor du die Anfrage erneut sendest.")
+    turn = Turn(stream=stream, request_id=request_id)
     if conversation_id is not None:
         turn.bind(conversation_id)
+    if request_id is not None:
+        _requests[request_id] = turn
     try:
         yield turn
     finally:
-        if turn.task is None and conversation_id is not None:
-            del _running[conversation_id]
+        if turn.task is None:
+            turn.release()
 
 
 def running_message(conversation_id: str) -> str | None:
@@ -36,8 +68,11 @@ def running_message(conversation_id: str) -> str | None:
 
 
 class Turn:
-    def __init__(self, *, stream: bool) -> None:
+    def __init__(self, *, stream: bool, request_id: UUID | None = None) -> None:
         self._stream = stream
+        self.request_id = request_id
+        self.first: StartEvent | ErrorEvent | None = None
+        self.stop_requested = False
         self.task: asyncio.Task | None = None
         self.conversation_id: str | None = None
         self.user_message_id: str | None = None
@@ -52,6 +87,13 @@ class Turn:
             _running[conversation_id] = self
             self.conversation_id = conversation_id
 
+    def release(self) -> None:
+        if self.conversation_id is not None:
+            del _running[self.conversation_id]
+        if self.request_id is not None:
+            del _requests[self.request_id]
+            _remember(self.request_id, self.first)
+
     def start(self, events: AsyncGenerator[ChatEvent]) -> AsyncGenerator[ChatEvent]:
         queue = self._queue
         assert queue is not None and self.task is None
@@ -62,8 +104,7 @@ class Turn:
         def release(task: asyncio.Task) -> None:
             deadline.cancel()
             _tasks.discard(task)
-            if self.conversation_id is not None:
-                del _running[self.conversation_id]
+            self.release()
             if self._queue is not None:
                 self._queue.put_nowait(None)
 
@@ -77,17 +118,44 @@ class Turn:
                     if event.event == "start":
                         self.bind(event.conversation_id)
                         self.user_message_id = event.user_message_id
-                    if self._stream or event.event in ("start", "done", "error"):
+                    if event.event == "error":
+                        await self._fail(event)
+                    elif self._stream or event.event in ("start", "done"):
                         self._publish(event)
+                    if event.event == "start" and self.stop_requested:
+                        # Closing at the first yield saves a stopped answer before any tools run.
+                        raise asyncio.CancelledError
         except asyncio.CancelledError:
-            self._publish(self.answer or ErrorEvent(code="aborted"))
+            if self.answer:
+                self._publish(self.answer)
+            else:
+                await self._fail(ErrorEvent(code="aborted"))
         except (HTTPException, LookupError) as error:
-            self._publish(error)
+            if self.user_message_id:
+                await self._fail(ErrorEvent(code="internal"))
+            else:
+                self._publish(error)
         except Exception as error:
             logger.warning("Chat turn failed: %s", type(error).__name__)
-            self._publish(ErrorEvent(code="internal"))
+            await self._fail(ErrorEvent(code="internal"))
+
+    async def _fail(self, event: ErrorEvent) -> None:
+        # Keep the slot until history can explain the failure, even if Stop races the write.
+        self.answer = None
+        if self.user_message_id:
+            write = asyncio.create_task(chat_message.record_turn_error(self.user_message_id, event.code))
+            try:
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    await write
+            except Exception as error:
+                logger.warning("Chat error storage failed: %s", type(error).__name__)
+        self._publish(event)
 
     def _publish(self, event: ChatEvent | Exception) -> None:
+        if self.first is None and isinstance(event, (StartEvent, ErrorEvent)):
+            self.first = event
         if self._queue is None:
             return
         # A stalled reader must neither block a tool nor retain an unbounded answer.

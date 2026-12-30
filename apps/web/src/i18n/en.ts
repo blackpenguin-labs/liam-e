@@ -1261,6 +1261,7 @@ export const en = {
     model_unknown: 'This model is no longer available. Choose another in the model menu or start a new conversation.',
     model_catalog_unavailable: 'The model list couldn’t be loaded. Try again in a moment.',
     turn_running: 'Your message wasn’t sent because an answer was still in progress. Send it again once the answer is ready.',
+    turn_unknown: 'I couldn’t check the status of your request. Check your conversations before sending it again.',
     turn_stop_failed: 'I couldn’t check whether the answer stopped. Try again.',
     aborted: 'The answer was interrupted.',
     internal: 'An answer couldn’t be generated. Try again in a moment.',

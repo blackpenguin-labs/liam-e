@@ -149,14 +149,17 @@ async def test_stream_disconnect_after_start_keeps_the_turn_and_its_revocation_c
             await asyncio.sleep(0)
     answer = store.rows[-1]
     assert answer.role == 'assistant' and answer.stopped is revoked
-    if not revoked:
+    if revoked:
+        assert agent.to_message_out(store.rows[0]).extras.turn_error == 'context_revoked'
+    else:
         assert answer.content == 'Teil weiter'
+        assert agent.to_message_out(store.rows[0]).extras.turn_error is None
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize('ending', ['stop', 'shutdown', 'timeout'])
 async def test_cancel_stores_partial_answer_and_releases_conversation(store, monkeypatch, ending):
-    from api.lifespan.shutdown import database
+    from api.lifespan.shutdown import database, mail_worker
 
     if ending == 'timeout':
         monkeypatch.setattr(chat_turns, 'TURN_SECONDS', 0.1)
@@ -167,6 +170,8 @@ async def test_cancel_stores_partial_answer_and_releases_conversation(store, mon
     if ending == 'shutdown':
         dispose = AsyncMock()
         monkeypatch.setattr(database, 'dispose_engine', dispose)
+        await mail_worker.shutdown(NS(state=NS()))
+        assert store.rows[-1].stopped
         await database.shutdown(None)
         dispose.assert_awaited_once()
     elif ending == 'stop':
@@ -448,3 +453,175 @@ async def test_json_request_cancellation_does_not_cancel_its_turn(store, monkeyp
         while chat_turns.running_message(user.conversation_id):
             await asyncio.sleep(0)
     assert store.rows[-1].content == 'Antwort' and not store.rows[-1].stopped
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('code', ['model_unavailable', 'context_too_large', 'context_revoked'])
+async def test_failure_after_disconnect_is_visible_in_browser_history_only(store, monkeypatch, code):
+    from db.accessors import agent_access
+    from api.routers.api.v1.chat import stream
+    from test_chat_agent import http_error
+
+    monkeypatch.setattr(agent, 'mistral_client', lambda: FakeMistral(streams=[http_error(502)]))
+    monkeypatch.setattr(agent.chat_budget, 'fit_request', lambda *_: code != 'context_too_large')
+    monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(return_value=code != 'context_revoked'))
+    monkeypatch.setattr(agent.chat_context, 'replaced_feed_contexts', AsyncMock(return_value=set()))
+    monkeypatch.setattr(agent_access, 'is_enabled', AsyncMock(return_value=True))
+    body = stream.ChatStreamRequest(text='Hallo', request_id=uuid4())
+    response = await stream.chat_stream(body, NS(is_disconnected=AsyncMock(return_value=True)))
+    assert [frame async for frame in response.body_iterator] == []
+    async with asyncio.timeout(2):
+        while not store.rows or chat_turns.running_message(store.rows[0].conversation_id):
+            await asyncio.sleep(0)
+    user, = store.rows
+    assert user.role == 'user'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=build_app()), base_url='http://app.test') as client:
+        path = '/api/v1/chat/history'
+        params = {'conversation_id': user.conversation_id}
+        assert (await client.get(path, params=params)).json()[0]['extras']['turn_error'] == code
+        external = await client.get(path, params=params, headers={'x-api-key': uuid4().hex})
+        assert external.json()[0]['extras']['turn_error'] is None
+
+
+@pytest.mark.anyio
+async def test_lost_start_can_be_recovered_and_stopped_without_resubmitting(store, monkeypatch):
+    from db.accessors import agent_access
+    from api.routers.api.v1.chat import stream
+
+    entered = asyncio.Event()
+    async def deltas(*args):
+        yield NS(content='Teil')
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent, '_model_deltas', deltas)
+    monkeypatch.setattr(agent_access, 'is_enabled', AsyncMock(return_value=True))
+    request_id = str(uuid4())
+    body = stream.ChatStreamRequest(text='Hallo', request_id=request_id)
+    response = await stream.chat_stream(body, NS(is_disconnected=AsyncMock(return_value=True)))
+    assert [frame async for frame in response.body_iterator] == []
+    async with asyncio.timeout(3):
+        await entered.wait()
+        user, = store.rows
+        path = '/api/v1/chat/stream/recover'
+        data = {'request_id': request_id, 'stop': True}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=build_app()), base_url='http://app.test') as client:
+            assert (await client.post(path, json=data, headers={'x-api-key': uuid4().hex})).status_code == 403
+            assert (await client.post(path, json={'request_id': str(uuid4())})).json() == 'unknown'
+            start = (await client.post(path, json={'request_id': request_id})).json()
+            assert start['conversation_id'] == user.conversation_id and start['user_message_id'] == user.id
+            assert chat_turns.running_message(user.conversation_id) == user.id
+            assert (await client.post(path, json=data)).json() == start
+            while chat_turns.running_message(user.conversation_id):
+                await asyncio.sleep(0)
+            assert len(store.rows) == 2 and store.rows[-1].content == 'Teil' and store.rows[-1].stopped
+            duplicate = await client.post('/api/v1/chat/stream', json={'text': 'Hallo', 'request_id': request_id})
+            assert duplicate.status_code == 409 and len(store.rows) == 2
+            frames, second, resume = await paused_stream(monkeypatch, user.conversation_id)
+            assert (await client.post(path, json=data)).json() == start
+            assert chat_turns.running_message(user.conversation_id) == second['user_message_id']
+            resume.set()
+            assert 'event: done' in [frame async for frame in frames][-1]
+            assert not store.rows[-1].stopped
+
+
+@pytest.mark.anyio
+async def test_stop_during_preflight_runs_no_model_and_saves_stopped_answer(store, monkeypatch):
+    from api.routers.api.v1.chat import stream
+    from fastapi import HTTPException
+
+    request_id = uuid4()
+    async def resolve(**kwargs):
+        assert chat_turns.recover(request_id, stop_requested=True) == 'pending'
+        return await agent.resolve_context(**kwargs)
+
+    monkeypatch.setattr(stream, 'resolve_context', resolve)
+    fake = FakeMistral(streams=[])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    body = stream.ChatStreamRequest(text='Hallo', request_id=request_id)
+    response = await stream.chat_stream(body, NS(is_disconnected=AsyncMock(return_value=True)))
+    # Before the new task gets its first timeslice, a voice turn cannot take its slot.
+    with pytest.raises(HTTPException) as busy:
+        with chat_turns.reserve(next(iter(store.conversations))):
+            pytest.fail('A second turn entered the new conversation')
+    assert busy.value.status_code == 409
+    assert [frame async for frame in response.body_iterator] == []
+    async with asyncio.timeout(2):
+        while not store.rows or chat_turns.running_message(store.rows[0].conversation_id):
+            await asyncio.sleep(0)
+    assert not fake.requests and len(store.rows) == 2 and store.rows[-1].stopped
+    assert chat_turns.recover(request_id, stop_requested=False).user_message_id == store.rows[0].id
+    late = uuid4()
+    assert chat_turns.recover(late, stop_requested=True) == 'unknown'
+    with pytest.raises(HTTPException) as refused:
+        await stream.chat_stream(stream.ChatStreamRequest(text='Hallo', request_id=late), None)
+    assert refused.value.status_code == 409 and len(store.rows) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('existing', [True, False])
+async def test_live_voice_and_text_share_the_slot_until_voice_exits(store, monkeypatch, existing):
+    from api.routers.api.v1.audio.live import turn
+    from api.routers.api.v1.chat import stream
+    from fastapi import HTTPException
+
+    conversation = await store.create()
+    monkeypatch.setattr(turn, 'live_voice_allowed', AsyncMock(return_value=True))
+    monkeypatch.setattr(turn, 'live_voice_covers', AsyncMock(return_value=True))
+    monkeypatch.setattr(turn, 'resolve_locale', AsyncMock(return_value='de'))
+    monkeypatch.setattr(turn.ui_settings, 'get_or_create', AsyncMock(return_value=NS(voice_model='test', speech_pace='normal', locale='de')))
+    resolve = AsyncMock(return_value=(conversation, NS(id='ctx'), None))
+    monkeypatch.setattr(turn, 'resolve_context', resolve)
+    body = {'voice_response': True, 'text': 'Hallo', 'conversation_id': conversation.id}
+    def socket(data):
+        return NS(accept=AsyncMock(), close=AsyncMock(), send_json=AsyncMock(), receive_text=AsyncMock(return_value=json.dumps(data)))
+
+    async def voice(*args, **kwargs):
+        assert chat_turns.running_message(conversation.id) is None
+        with pytest.raises(HTTPException) as refused:
+            await stream.chat_stream(stream.ChatStreamRequest(conversation_id=conversation.id, text='Hallo'), None)
+        assert refused.value.status_code == 409
+        other = socket(body)
+        await turn.voice_turn(other)
+        other.send_json.assert_awaited_once_with({'event': 'refusal', 'code': 'turn_running'})
+        raise turn.WebSocketDisconnect()
+
+    monkeypatch.setattr(turn, 'run_voice_turn', voice)
+    first = socket(body if existing else {**body, 'conversation_id': None})
+    await turn.voice_turn(first)
+    first.close.assert_awaited_once_with()
+    resolve.assert_awaited_once()
+    frames, _, resume = await paused_stream(monkeypatch, conversation.id)
+    other = socket(body)
+    await turn.voice_turn(other)
+    other.send_json.assert_awaited_once_with({'event': 'refusal', 'code': 'turn_running'})
+    resume.set()
+    assert 'event: done' in [frame async for frame in frames][-1]
+
+
+@pytest.mark.anyio
+async def test_error_storage_failure_preserves_the_error_and_releases_the_slot(store, monkeypatch, caplog):
+    from api.routers.api.v1.chat import stream
+
+    monkeypatch.setattr(agent.message_access, 'record_turn_error', AsyncMock(side_effect=RuntimeError('private detail')))
+    monkeypatch.setattr(agent.chat_budget, 'fit_request', lambda *_: False)
+    conversation = await store.create()
+    body = stream.ChatStreamRequest(text='Hallo', conversation_id=conversation.id)
+    response = await stream.chat_stream(body, NS(is_disconnected=AsyncMock(return_value=False)))
+    frames = [frame async for frame in response.body_iterator]
+    assert json.loads(frames[-1].split('data:', 1)[1])['code'] == 'context_too_large'
+    assert 'Chat error storage failed: RuntimeError' in caplog.text and 'private detail' not in caplog.text
+    with chat_turns.reserve(conversation.id):
+        pass
+
+
+@pytest.mark.anyio
+async def test_error_record_preserves_continuation_metadata_and_never_changes_a_card(store):
+    messages = agent.message_access
+    conversation = await store.create()
+    click = await messages.add_message(conversation_id=conversation.id, role='continuation', extras_json='{"other":1}')
+    card = await messages.add_message(conversation_id=conversation.id, role='proposal', proposal_status='pending')
+    await messages.record_turn_error(click.id, 'context_too_large')
+    await messages.record_turn_error(card.id, 'context_too_large')
+    assert json.loads(click.extras_json) == {'other': 1, 'turn_error': 'context_too_large'}
+    assert card.extras_json == '' and card.proposal_status == 'pending'

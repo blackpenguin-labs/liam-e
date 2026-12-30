@@ -129,6 +129,8 @@ async def history(
     result = []
     for message in messages:
         output = to_message_out(message)
+        if external:
+            output.extras.turn_error = None
         if external and output.proposal:
             output.proposal = _agent_proposal(output.proposal)
             # The stored message text of a mail action card is its reason; it follows the stripped card.

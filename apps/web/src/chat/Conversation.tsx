@@ -519,8 +519,15 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const firstRevokedId = revokedAnswers[0]?.id
   const restartAction = { label: texts.shell.newConversation, onClick: restart }
   const renderMessage = (message: ChatMessageOut) => {
-    if (message.role === 'continuation') return <ChatMessage role="user">{texts.proposal.continueTask}</ChatMessage>
-    if (message.role === 'user') return <ChatMessage role="user">{message.content}</ChatMessage>
+    if (message.role === 'user' || message.role === 'continuation') {
+      const code = message.extras.turn_error
+      const shownLive = live && state.phase === 'error' && state.userMessageId === message.id
+      const shownRevoked = code === 'context_revoked' && message.context?.revoked && firstRevokedId
+      return <>
+        <ChatMessage role="user">{message.role === 'continuation' ? texts.proposal.continueTask : message.content}</ChatMessage>
+        {code && !shownLive && !shownRevoked && <Notice tone="danger" action={followUps && NEEDS_NEW_CONVERSATION.has(code) ? restartAction : undefined}>{texts.errors[code]}</Notice>}
+      </>
+    }
     if (message.role === 'proposal' || message.role === 'draft') return renderProposal(message)
     if (message.role !== 'assistant') return null
     const usedSkillLabel = skillLabel(message.extras.skill)
@@ -562,7 +569,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     {history.isError && (!running || historyGone) && <Notice tone="danger" action={historyGone ? newConversation : { label: texts.chat.retry, onClick: () => { void history.refetch() } }}>{historyGone ? texts.errors.conversation_not_found : texts.chat.historyError}</Notice>}
     {ordered.map((message, index) => <div className="le-chat-entry" id={`message-${message.id}`} key={message.id}>{renderMessage(message)}{index === suggestionsAfter && !live && !busy && followUps && savedChipSkill !== 'unavailable' && <Suggestions items={lastAssistant?.extras.suggestions ?? []} onSend={text => sendFollowUp(text, undefined, savedChipSkill)} />}</div>)}
     {running && !local && <div className="le-working" role="status">{texts.status.thinking}</div>}
-    {live && <div className="le-chat-entry">{!savedPartial && state.errorCode !== 'turn_running' && <>{!messages.some(message => message.id === state.userMessageId) && <ChatMessage role="user">{state.request?.continue_proposal_id ? texts.proposal.continueTask : state.request?.text}</ChatMessage>}{status && <div className="le-working" role="status">{status}</div>}{liveSkillMeta && <div><Tag tone="on-surface" icon="sparkle">{texts.skills.usedTag(skillName(liveSkillMeta, texts), liveSkillMeta.version)}</Tag></div>}<div aria-hidden={busy || undefined}><ChatMessage role="assistant" model={modelLabel(state.model)} streaming={busy} stopped={state.phase === 'stopped'} live={false}><SafeMarkdown text={state.text} /></ChatMessage></div></>}
+    {live && <div className="le-chat-entry">{!savedPartial && state.errorCode !== 'turn_running' && state.errorCode !== 'turn_unknown' && <>{!messages.some(message => message.id === state.userMessageId) && <ChatMessage role="user">{state.request?.continue_proposal_id ? texts.proposal.continueTask : state.request?.text}</ChatMessage>}{status && <div className="le-working" role="status">{status}</div>}{liveSkillMeta && <div><Tag tone="on-surface" icon="sparkle">{texts.skills.usedTag(skillName(liveSkillMeta, texts), liveSkillMeta.version)}</Tag></div>}<div aria-hidden={busy || undefined}><ChatMessage role="assistant" model={modelLabel(state.model)} streaming={busy} stopped={state.phase === 'stopped'} live={false}><SafeMarkdown text={state.text} /></ChatMessage></div></>}
       {state.phase === 'stopped' && !consumed && <div className="le-chat-retry"><Button variant="ghost" onClick={() => { void retry() }}>{texts.chat.askAgain}</Button></div>}
       {state.phase === 'error' && <Notice tone="danger" action={state.errorCode === 'preferences_unavailable' ? { label: texts.preferences.continueWithout, onClick: () => { void retryWithoutPreferences() } } : consumed || skillFailure || !retryHelps(state.errorCode) ? undefined : state.errorCode && (NEEDS_NEW_CONVERSATION.has(state.errorCode) || (state.errorCode === 'model_unknown' && !canPickModel)) ? newConversation : { label: texts.chat.retry, onClick: () => { void retry() } }}>{state.errorCode === 'conversation_scope_change_requires_new' ? texts.taskChat.scopeConflict : texts.errors[state.errorCode ?? 'internal']}</Notice>}
       {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{followUps && liveChipSkill !== 'unavailable' && <Suggestions items={state.suggestions} onSend={text => sendFollowUp(text, undefined, liveChipSkill)} />}</>}
