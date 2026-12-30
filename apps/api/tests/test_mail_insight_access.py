@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
+from db.accessors import mail_job
 from db.models.mail_insight import MailInsight
 from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
@@ -204,7 +205,7 @@ async def test_a_transient_model_error_keeps_the_normal_retry_path(fake_store, m
     model.responses.append(error)
     assert await jobs.run_once(now)
     # Not a deferral: the verified job spends an attempt and retries after 30 seconds, and nothing pauses.
-    assert (verified.status, verified.attempts, verified.last_error) == ("queued", 1, "InsightError")
+    assert (verified.status, verified.attempts, verified.last_error) == (mail_job.READY_REFRESH, 1, "InsightError")
     assert verified.run_after == now + timedelta(seconds=30)
     assert not insights.access_paused()
 
