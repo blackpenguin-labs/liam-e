@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router'
@@ -11,19 +12,24 @@ const summary = { accounts: [
   { id: 'b', display_name: 'Privat', email_address: 'x@example.org', state: 'ok', action_capabilities: { move: false } },
 ], unread_total: 3, last_sync_at: null }
 
-function setup({ path = '/', collapsed = false, folders = [{ id: 'f', name: 'Projekte', kind: 'folder' }, { id: 'l', name: 'Später', kind: 'label' }] as unknown[], onNavigate = () => {} } = {}) {
+function setup({ path = '/', collapsed = false, remount = false, folders = [{ id: 'f', name: 'Projekte', kind: 'folder' }, { id: 'l', name: 'Später', kind: 'label' }] as unknown[], onNavigate = () => {} } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(['summary'], summary)
   client.setQueryData(['conversations'], [])
   const app = spyOn(sdk, 'mailFoldersList').mockResolvedValue({ data: folders } as never)
   const provider = spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({ data: [{ key: 'PROVIDER:1', name: 'Rechnungen' }], response: { ok: true } } as never)
   spyOn(sdk, 'mailSummary').mockResolvedValue({ data: summary } as never)
-  const root = createRootRoute({ component: () => <Sidebar collapsed={collapsed} onNavigate={onNavigate} /> })
+  const root = createRootRoute({ component: () => remount ? <Menu /> : <Sidebar collapsed={collapsed} onNavigate={onNavigate} /> })
   const index = createRoute({ getParentRoute: () => root, path: '/', component: () => null })
   const mail = createRoute({ getParentRoute: () => root, path: '/mail', validateSearch: inboxSearchSchema, component: () => null })
   const router = createRouter({ routeTree: root.addChildren([index, mail]), history: createMemoryHistory({ initialEntries: [path] }) })
   render(<QueryClientProvider client={client}><RouterProvider router={router} /></QueryClientProvider>)
   return { app, provider, router }
+}
+// Like the phone drawer: the sidebar unmounts when the menu closes.
+function Menu() {
+  const [open, setOpen] = useState(true)
+  return <><button type="button" onClick={() => setOpen(value => !value)}>Menu</button>{open && <Sidebar />}</>
 }
 afterEach(() => { cleanup(); mock.restore() })
 
@@ -64,6 +70,22 @@ test('a toggle ends when the owner enters or leaves the mail view', async () => 
   expect(await screen.findByRole('button', { name: 'Ordner ausblenden' })).toBeTruthy()
   await router.navigate({ to: '/' })
   expect(await screen.findByRole('button', { name: 'Ordner anzeigen' })).toBeTruthy()
+})
+test('a toggle survives closing and reopening the menu', async () => {
+  setup({ path: '/mail', remount: true })
+  fireEvent.click(await screen.findByRole('button', { name: 'Ordner ausblenden' }))
+  const menu = screen.getByRole('button', { name: 'Menu' })
+  fireEvent.click(menu)
+  fireEvent.click(menu)
+  expect(await screen.findByRole('button', { name: 'Ordner anzeigen' })).toBeTruthy()
+})
+test('a failed load is not reported as no folders', async () => {
+  const { app } = setup()
+  app.mockRejectedValue(new Error('down'))
+  spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({ data: [], response: { ok: true } } as never)
+  fireEvent.click(await screen.findByRole('button', { name: 'Ordner anzeigen' }))
+  expect(await screen.findByText('Nicht alle Ordner konnten geladen werden.')).toBeTruthy()
+  expect(screen.queryByText('Keine Ordner')).toBeNull()
 })
 test('says so when there is no folder', async () => {
   setup({ path: '/mail', folders: [] })
