@@ -909,12 +909,13 @@ def _proposal_store(monkeypatch):
         card.proposal_status = 'running'
         return card
 
-    async def set_proposal(proposal_id, **fields):
+    async def set_proposal(proposal_id, *, expected_statuses=None, expected_claimed_at=None, **fields):
         card = cards[proposal_id]
         for key, value in fields.items():
             setattr(card, key, value)
         return card
 
+    monkeypatch.setattr(proposals.message_access, "checkpoint_items", AsyncMock(return_value=True))
     monkeypatch.setattr(proposals.message_access, 'add_message', add_message)
     monkeypatch.setattr(proposals.message_access, 'get_message', get_message)
     async def replace_card(card):

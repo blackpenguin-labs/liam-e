@@ -308,12 +308,15 @@ function Reference({ mail, accounts, draft }: { mail: MailRefOut; accounts: Acco
   const navigate = useNavigate()
   return <MailReference mail={mail} accountLabel={accounts.filter(account => account.id === mail.account_id).map(providerLabel)[0]} onOpen={() => { void navigate({ to: '/mail/$messageId', params: { messageId: mail.id } }) }} onDraft={() => draft.onDraft(mail.id)} draftDisabled={draft.disabled || !accounts.some(account => account.id === mail.account_id)} />
 }
-function HistoryReference({ id, accounts, draft, version, contextId }: { id: string; accounts: Accounts; draft: Draft; version: number; contextId: string }) {
+// `shown` is the card the live answer already showed: it stays until the saved answer's own copy has
+// loaded, so the thread does not shrink and jump to its start in between.
+function HistoryReference({ id, accounts, draft, version, contextId, shown }: { id: string; accounts: Accounts; draft: Draft; version: number; contextId: string; shown?: MailRefOut }) {
   const { texts } = useI18n()
   const { data, isError, error } = useQuery(chatMailReferenceQuery(id, version, contextId))
   // A 404 stays a 404 for this conversation, so only transient failures invite another try.
   if (isError) return <p className="le-hint">{error instanceof MessageNotFoundError ? texts.chat.referenceUnavailable : texts.chat.referenceError}</p>
-  return data && accounts.some(account => account.id === data.account_id) ? <Reference mail={data} accounts={accounts} draft={draft} /> : null
+  const mail = data ?? shown
+  return mail && accounts.some(account => account.id === mail.account_id) ? <Reference mail={mail} accounts={accounts} draft={draft} /> : null
 }
 // DESIGN.md §9.1: at most three follow-up suggestions, whatever the model sent.
 // A chip is sent as the next user message, so a question is no step; the server drops them since
@@ -530,7 +533,7 @@ export function Conversation({ conversationId }: { conversationId: string }) {
         if (oldGrant || !message.context || message.context.revoked) return <p className="le-hint" key={id}>{texts.chat.referenceUnavailable}</p>
         // Without the grant revision the chat summary is still loading or failed; neither says the mail is gone.
         if (grantVersion == null) return <p className="le-hint" key={id}>{mailSummary.isError ? texts.chat.referenceError : texts.chat.loadingReference}</p>
-        return <HistoryReference key={id} id={id} accounts={accounts} draft={draft} version={grantVersion} contextId={message.context.id} />
+        return <HistoryReference key={id} id={id} accounts={accounts} draft={draft} version={grantVersion} contextId={message.context.id} shown={message.id === state.messageId ? state.mails.find(mail => mail.id === id) : undefined} />
       })}{!oldGrant && message.extras.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}</>
   }
   const status = state.status?.code === 'searching' ? texts.status.searching(state.status.count ?? 0) : state.status ? texts.status[state.status.code] : null

@@ -122,21 +122,23 @@ async def claim_proposal(message_id: str, *, required_accounts: Collection[str] 
         return message
 
 
-async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, account_id: str, address: str) -> bool:
+async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, account_id: str, address: str, completed_json: str) -> ChatMessage | None:
     """Claim the result and its exact waiting attempt together before any archive action."""
     from db.accessors import mail_unsubscribe_attempt
 
     async with get_session_maker()() as session:
         claimed = await claim_proposal_in_session(session, message.id, manual_result=message.proposal_json, operation="confirm")
         if claimed is None:
-            return False
+            return None
         context = await session.get(ChatContext, claimed.context_id)
         if account_id not in json.loads(context.account_scope_json)["account_ids"]:
             raise chat_settings.AccountNotGranted
         if not await mail_unsubscribe_attempt.complete_link(session, attempt_id, account_id, address):
-            return False
+            return None
+        # Recovery must never offer a link whose receipt was already consumed.
+        claimed.proposal_json = completed_json
         await session.commit()
-        return True
+        return claimed
 
 
 async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
@@ -144,9 +146,9 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
                                     manual_result: str | None = None, operation: str | None = None) -> ChatMessage | None:
     """Claim a local mutation without committing; UPDATE holds the row lock.
 
-    Local mutations keep claim, effect and finish in one transaction; a rollback restores pending.
-    A caller committing the claim before a provider action supplies its operation so the claim
-    records the process that owns it. Most provider actions use claim_proposal for this.
+    A local mutation that keeps claim, effect and finish in one transaction rolls back to pending.
+    Callers committing the claim before a provider action or filing batches supply the operation
+    so the claim records the owning process. Most provider actions use claim_proposal for this.
     The context predicate deliberately matches the existing claim boundary.
 
     ``standing_kind`` marks a claim made without the owner's click: it succeeds only while that
@@ -190,8 +192,10 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             ChatMessage.id == message_id, eligible).with_for_update())).scalar_one_or_none()
         if extras is None:
             return None
+        metadata = _json_object(extras)
+        metadata.pop("item_checkpoint", None)
         marker["extras_json"] = json.dumps({
-            **_json_object(extras),
+            **metadata,
             "confirmation_process": {
                 **_claim_process.current(), "operation": operation,
                 "session_lock": await proposal_claim_lock(), "claimed_at": claimed_at.isoformat(),
@@ -254,11 +258,14 @@ async def cancel_proposal(message_id: str) -> ChatMessage | None:
 
 async def set_proposal_in_session(
     session: AsyncSession, message_id: str, *, proposal_json: str, proposal_status: str, expected_statuses: tuple[str, ...] | None = None,
+    expected_claimed_at: datetime | None = None,
 ) -> ChatMessage | None:
     """Update a card inside the caller's transaction; the caller commits."""
     statement = update(ChatMessage).where(ChatMessage.id == message_id)
     if expected_statuses is not None:
         statement = statement.where(ChatMessage.proposal_status.in_(expected_statuses))
+    if expected_claimed_at is not None:
+        statement = statement.where(ChatMessage.proposal_status == "running", ChatMessage.claimed_at == expected_claimed_at)
     result = await session.execute(
         statement.values(proposal_json=proposal_json, proposal_status=proposal_status).returning(ChatMessage)
     )
@@ -267,6 +274,7 @@ async def set_proposal_in_session(
 
 async def set_proposal(
     message_id: str, *, proposal_json: str, proposal_status: str, expected_statuses: tuple[str, ...] | None = None,
+    expected_claimed_at: datetime | None = None,
 ) -> ChatMessage | None:
     async with get_session_maker()() as session:
         if proposal_status != "running":
@@ -279,11 +287,50 @@ async def set_proposal(
                 proposal_status = "cancelled"
         message = await set_proposal_in_session(
             session, message_id, proposal_json=proposal_json, proposal_status=proposal_status, expected_statuses=expected_statuses,
+            expected_claimed_at=expected_claimed_at,
         )
         if message is None:
             return None
+        if expected_claimed_at is not None and proposal_status != "running":
+            extras = _json_object(message.extras_json)
+            if extras.pop("item_checkpoint", None) is not None:
+                message.extras_json = json.dumps(extras)
         await calendar_proposal_queue.release(session, message)
         return await commit_and_publish(session, message)
+
+
+async def checkpoint_items(message_id: str, claimed_at: datetime, result: dict, *, initial: str | None = None) -> bool:
+    """Keep the changing result on the same row without rewriting up to 10,000 mail previews.
+
+    Lock only for the merge so concurrent queue changes and process evidence survive. The
+    selection is written once. Settlement folds the latest result back into proposal_json.
+    """
+    async with get_session_maker().begin() as session:
+        owner = (ChatMessage.id == message_id, ChatMessage.role == "proposal",
+                 ChatMessage.proposal_status == "running", ChatMessage.claimed_at == claimed_at)
+        raw = await session.scalar(select(ChatMessage.extras_json).where(*owner).with_for_update())
+        if raw is None:
+            return False
+        extras = _json_object(raw)
+        # Progress is fresh evidence of life even after a lost advisory-lock session.
+        claim = extras.get("confirmation_process")
+        if isinstance(claim, dict):
+            claim.pop("session_missing_since", None)
+        extras["item_checkpoint"] = result
+        fields = {"extras_json": json.dumps(extras, ensure_ascii=False)}
+        if initial is not None:
+            fields["proposal_json"] = initial
+        await session.execute(update(ChatMessage).where(*owner).values(**fields))
+        return True
+
+
+def proposal_payload(message: ChatMessage) -> dict:
+    proposal = _json_object(message.proposal_json)
+    if message.proposal_status == "running":
+        checkpoint = _json_object(message.extras_json).get("item_checkpoint")
+        if isinstance(checkpoint, dict):
+            proposal["result"] = checkpoint
+    return proposal
 
 
 async def pending_send_card_in_session(session: AsyncSession, proposal_id: str) -> ChatMessage | None:
@@ -459,7 +506,9 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
     # An older server may have claimed the card again without replacing the process marker.
     if not isinstance(claim, dict) or claim.get("claimed_at") != message.claimed_at.isoformat():
         return message
-    proposal = _json_object(message.proposal_json)
+    # Read a separate snapshot. Handling an uncertain session below must preserve the
+    # entire checkpoint, including the in-flight ID, throughout the grace period.
+    proposal = proposal_payload(message)
     kind = proposal.get("kind")
     if not isinstance(kind, str):
         return message
@@ -476,11 +525,14 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
         if kind == "send":
             item_id = "draft"
             code = "draft_save_unconfirmed" if claim.get("operation") == "save_draft" else "send_unconfirmed"
-        proposal["result"] = {
-            **result, "failed": [{"id": item_id, "code": code}, *result.get("failed", [])],
-        }
+        progress = result.get("item_progress") or result.get("search_progress")
+        problem = {"id": item_id, "code": code}
+        if isinstance(progress, dict) and (current := progress.pop("current_id", None)):
+            # Only this item could have reached the provider. The tail was never started.
+            problem.update(id=current, outcome="unconfirmed")
+        proposal["result"] = {**result, "failed": [problem, *result.get("failed", [])]}
         has_item_outcome = any(isinstance(item, dict) and item.get("outcome") in ("partial", "unconfirmed")
-                               for item in result.get("failed", []))
+                               for item in proposal["result"]["failed"])
         status = "partial" if (
             result.get("done") or result.get("undo_action_ids") or result.get("manual") or has_item_outcome
         ) else "failed"
@@ -510,8 +562,9 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
                 return marked or await session.get(ChatMessage, message.id) or message
             if not grace_elapsed:
                 return message
+        extras.pop("item_checkpoint", None)
         settled = (await session.execute(observed.values(
-            proposal_status=status, proposal_json=json.dumps(proposal)
+            proposal_status=status, proposal_json=json.dumps(proposal), extras_json=json.dumps(extras)
         ))).scalar_one_or_none()
         if settled is not None and kind == "send":
             await mail_draft_attachment.delete_for_proposal_in_session(session, settled.id)

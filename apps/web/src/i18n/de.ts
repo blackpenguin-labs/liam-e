@@ -1333,6 +1333,8 @@ export const de = {
     messages: (n: number) => plural(n, { zero: 'keine Mails', one: '# Mail', other: '# Mails' }),
   },
   proposal: {
+    unknownMail: 'Bei der nächsten Mail ist das Ergebnis unklar. Prüf sie, bevor du es erneut versuchst.',
+    stopped: (processed: number, total: number) => `Beim Abbruch waren ${numberFormat.format(processed)} von ${numberFormat.format(total)} bearbeitet.`,
     search: {
       count: (n: number) => plural(n, { one: '# Treffer beim Vorschlag', other: '# Treffer beim Vorschlag' }),
       scope: (folder: string, accounts: string) => `In „${folder}“ für ${accounts}`,

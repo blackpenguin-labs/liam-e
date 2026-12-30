@@ -1,4 +1,4 @@
-"""Start the durable mail worker and the lane that runs routines."""
+"""Start the mail, summary and routine workers."""
 
 import asyncio
 
@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 from api.calendar.sync import register_worker
 from api.mail.backfill import backfill_loop
-from api.mail.jobs import worker_loop
+from api.mail.jobs import summary_loop, worker_loop
 from api.routines.worker import routine_loop
 
 
@@ -17,6 +17,8 @@ async def startup(app: FastAPI) -> None:
     if mail_env.mail_worker_enabled:
         stop = asyncio.Event()
         app.state.mail_worker = (stop, asyncio.create_task(worker_loop(stop)))
+        summary_stop = asyncio.Event()
+        app.state.summary_worker = (summary_stop, asyncio.create_task(summary_loop(summary_stop)))
         if backfill_env.mail_backfill_days and mail_env.mail_sync_interval_minutes > 0:
             history_stop = asyncio.Event()
             app.state.backfill_worker = (history_stop, asyncio.create_task(backfill_loop(history_stop)))
