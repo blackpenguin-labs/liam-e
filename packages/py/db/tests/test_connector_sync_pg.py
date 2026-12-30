@@ -11,6 +11,7 @@ from sqlalchemy import select
 from api.mail import connector_mailbox, connectors, service, sync
 from db.accessors import chat_settings, mail_account, mail_message, mail_sync_state
 from db.engine import get_session_maker
+from db.models.mail_classification import MailClassification
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import MailMessage
 from db.models.task_series import TaskSeries
@@ -98,6 +99,7 @@ def test_connector_provider_restore_and_rearchive_commit_with_new_arrival(pg_db,
                                        internal_date=stamps["held"], labels_json='["INBOX","UNREAD"]')
                 session.add(restored)
                 session.add(MailInsight(message_id=original, model="synthetic"))
+                session.add(MailClassification(message_id=original, category="other", tags=[], model="synthetic"))
         assert (await sync.sync_account(account.id)).status == "ok"
         kept = restored.id if legacy_copy else original
         assert (await mail_message.known_uids(account.id, "INBOX"))["held"] == kept
@@ -119,6 +121,7 @@ def test_connector_provider_restore_and_rearchive_commit_with_new_arrival(pg_db,
             assert await mail_message.resolve_aliases([original, kept]) == {original: kept}
             async with get_session_maker()() as session:
                 assert await session.scalar(select(MailInsight.id).where(MailInsight.message_id == original)) is None
+                assert await session.get(MailClassification, original) is None
             assert await chat_settings.mail_preview(original, 1, None) is None
             grant = await chat_settings.update(1, [account.id])
             assert (await chat_settings.mail_preview(original, grant.version, None))[0].id == kept

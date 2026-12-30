@@ -29,6 +29,11 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `mail_rule` — versioned owner rule with `name`, `position` and `is_active`, an optional `account_id`, the `newsletter` switch and JSON lists for `sender_address`, `sender_domain`, `subject_contains`, `recipient` and their `except_` counterparts, and the actions `folder_id`, up to 20 `label_ids`, `mark_read` or `mark_unread`, and `archive`; updates and deletion require `expected_version`. Filing and rule behaviour: [mail-filing-and-rules.md](mail-filing-and-rules.md).
 - `mail_rule_run`, `mail_rule_action` — one run per rule version and mail with its local result and per-action outcomes; one provider-action claim per rule, mail and action kind across versions with the owning run, status and whether a dispatch may have happened.
 - `mail_insight` — summary (`points_json`), deadline, reply need, follow-up keys (`InsightFollowup`, older rows may hold free text that readers drop) and model per mail.
+- `mail_classification` — one row per indexed message with a category and up to three tags from the
+  fixed catalogue, plus the model and creation time. The insight call can store both rows in the
+  same transaction and keeps the first valid classification for that body. The category has a B-tree
+  index and the tag array has a GIN index for containment queries. Body changes and insight
+  invalidation clear the classification, as do index removals and duplicate merges.
 - `mail_job` — durable sync/insight queue with status, deduplication, attempts and lock time.
 - `mail_draft_attachment` — one browser-uploaded file of an open send proposal (`proposal_id`, `name`, `content_type`, `size`, `content` bytes, `created_at`); rows live only until the proposal card is confirmed or cancelled and are never a mail store.
 - `chat_conversation`, `chat_message` — history with proposals in `proposal_json` and `proposal_status`, mail references, proposals and model in `extras_json`. Older drafts carry `draft_json`. A `continuation` row records the clicked card in the unique, nullable `continues_proposal_id` ([chat.md](chat.md#continuing-after-confirmation)).
@@ -83,10 +88,11 @@ earlier scope.
 - Removed by account ID: `mail_message`, `mail_credential`, `mail_sync_state`, `mail_oauth_intent`,
   `mail_action`, `mail_unsubscribe_attempt`, `mail_unsubscribe_verdict`, `mail_rule_run`, `mail_rule` (only rules of this
   account), `mail_job` (payload `account_id`) and, through its foreign key, `mail_reference_snapshot`.
-- Removed by mail ID: `mail_filing` and `mail_label_assignment` of the account's indexed mail and of
-  its mail kept only as a reference snapshot; `mail_insight` of its indexed mail and every insight
-  whose mail is no longer in the index; `mail_rule_action` of its rules, its indexed mail and its
-  runs. A rule for every account stays, with the other accounts' runs and actions.
+- By mail ID, the delete clears `mail_filing` and `mail_label_assignment` for the account's indexed
+  mail and reference snapshots. It clears `mail_insight` and `mail_classification` for the account's
+  indexed mail and removes any orphaned rows from both tables. It also clears `mail_rule_action`
+  for the account's rules, indexed mail and runs. A rule for every account stays, with the other
+  accounts' runs and actions.
 - Taken out of stored selections: the account's entry in `chat_settings.account_ids` and
   `mcp_settings.account_ids`. Preferences scoped to the account become content-free removed rows,
   and their open candidates expire (`user_preference`, `preference_revision`, `preference_candidate`).

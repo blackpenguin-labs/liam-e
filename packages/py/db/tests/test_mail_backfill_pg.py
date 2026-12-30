@@ -14,6 +14,7 @@ from sqlalchemy import select, update
 from api.mail import agent_tools, backfill, service
 from db import engine
 from db.accessors import mail_account, mail_message, mail_rule, mail_sync_state, notification_settings
+from db.models.mail_classification import MailClassification
 from db.models.mail_job import MailJob
 from db.models.mail_message import IMAP_RETIRED, MailMessage
 from db.models.notification import Notification
@@ -1457,6 +1458,9 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
         assert await remembered(legacy) == ("ARCHIVE", mail_message.SEEN_IN_ARCHIVE + "7:5")
         assert set(await mail_message.known_uids(account.id, "ARCHIVE")) == {
             "7:1", "7:2", "7:9", mail_message.SEEN_IN_ARCHIVE + "7:5"}
+        old_news = (await mail_message.known_uids(account.id, "ARCHIVE"))["7:1"]
+        async with engine.get_session_maker().begin() as session:
+            session.add(MailClassification(message_id=old_news, category="newsletter", tags=[], model="synthetic"))
         generation[0] = "8"
         for _ in range(2):
             await scan()
@@ -1476,6 +1480,8 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
             assert [(m.id, m.folder, m.provider_uid) for m in archived if m.is_flagged] == [
                 (kept.id, IMAP_RETIRED, mail_message.SEEN_IN_ARCHIVE + "8:9")]
             assert await remembered(legacy) == ("ARCHIVE", mail_message.SEEN_IN_ARCHIVE + "8:5")
+            async with engine.get_session_maker()() as session:
+                assert await session.get(MailClassification, old_news) is None
         # The check asks for the kept row under its old UID too. The mailbox answers only for
         # UIDs of its live generation (`sync_imap._gone`), so nothing proves that mail gone.
         assert {uid for _, uid, _ in await mail_message.loaded_rows(account.id, "ARCHIVE", after="", limit=10)} == {
