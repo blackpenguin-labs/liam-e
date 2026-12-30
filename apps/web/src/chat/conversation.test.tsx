@@ -247,6 +247,8 @@ test.each([
   ['en', 'model_access', false],
   ['de', 'model_server_access', false],
   ['en', 'model_server_access', false],
+  ['de', 'context_too_large', false],
+  ['en', 'context_too_large', false],
   ['de', 'model_unavailable', true],
   ['en', 'model_unavailable', true],
 ] as const)('a %s %s error names its cause and offers a retry only when one can help', async (locale, code, retry) => {
@@ -622,6 +624,8 @@ for (const [code, action] of [
 test.each([
   ['de', 'model_access', false],
   ['en', 'model_access', false],
+  ['de', 'context_too_large', false],
+  ['en', 'context_too_large', false],
   ['de', 'model_unavailable', true],
   ['en', 'model_unavailable', true],
 ] as const)('a %s voice turn ending in %s names its cause and offers a retry only when one can help', async (locale, code, retry) => {
@@ -656,6 +660,8 @@ test.each([
 test.each([
   ['de', 'model_access'],
   ['en', 'model_access'],
+  ['de', 'context_too_large'],
+  ['en', 'context_too_large'],
   ['de', 'model_unavailable'],
   ['en', 'model_unavailable'],
 ] as const)('live voice in %s that ends in %s says why in its own status, without a retry', async (locale, code) => {
@@ -699,12 +705,12 @@ test.each([
     })
     const status = await waitFor(() => {
       const element = document.querySelector('.le-voice-status')
-      expect(element?.textContent).toBe(code === 'model_access' ? texts.audio.liveModelAccess : texts.audio.liveError)
+      expect(element?.textContent).toBe(code === 'model_access' ? texts.audio.liveModelAccess : code === 'context_too_large' ? texts.audio.liveContextTooLarge : texts.audio.liveError)
       return element!
     })
     // The chat notice gives the full reason; only a failure a retry can fix offers one.
     expect(screen.getByText(texts.errors[code]).closest('[role="alert"]')).not.toBeNull()
-    expect(screen.queryByRole('button', { name: texts.chat.retry }) !== null).toBe(code !== 'model_access')
+    expect(screen.queryByRole('button', { name: texts.chat.retry }) !== null).toBe(code === 'model_unavailable')
     // Voice mode's own controls stay its usual entry point and add no retry.
     expect(within(status.closest('.le-audio-controls') as HTMLElement).getAllByRole('button').map(button => button.getAttribute('aria-label'))).toEqual([texts.audio.liveStart])
     // Any other failure afterwards, here the microphone connection, keeps the generic status.

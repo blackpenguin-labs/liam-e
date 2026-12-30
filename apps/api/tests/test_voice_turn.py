@@ -206,7 +206,8 @@ async def test_revocation_after_audio_is_sent_prevents_done_until_playback(monke
     assert not any(e['event'] == 'done' for e in output)
 
 
-@pytest.mark.parametrize('ending', [ErrorEvent(code='model_access'), ErrorEvent(code='model_unavailable'), DoneEvent(conversation_id='c', message_id='m', stopped=True)])
+@pytest.mark.parametrize('ending', [ErrorEvent(code='model_access'), ErrorEvent(code='model_unavailable'),
+                                    ErrorEvent(code='context_too_large'), DoneEvent(conversation_id='c', message_id='m', stopped=True)])
 async def test_the_chats_own_last_event_ends_the_turn_without_a_revocation(monkeypatch, ending):
     """A chat error or a stopped reply is the turn's last event (#225); `context_revoked` is only
     for a real revocation, which the guard detects."""

@@ -114,6 +114,12 @@ checkout. Keep the existing project's name to retain access to its volumes. Set 
 
 The model server settings:
 
+- `MAIL_CHAT_CONTEXT_TOKENS` sets the [chat context window](agents/chat.md#chat-context-window)
+  in tokens (default 32,768, including 2,048 reserved for the reply). On the Docker host, use
+  the account that manages the stack. Check the context allocated to each chat model on the
+  server, set the smallest value in `deploy/selfhost/.env`, then run the Compose command above
+  from the repository root. The app estimates token use. Lower the setting if the server still
+  cuts off long requests. To restore the default, clear the value and run the same command again.
 - `LLM_BASE_URL` is the server's base URL including `/v1`, for example
   `http://192.0.2.10:8080/v1` for a server elsewhere on your network.
 - Plain `http` to a host other than localhost needs `LLM_ALLOW_INSECURE_HTTP=true`, because prompts

@@ -48,6 +48,7 @@ x-api: &api
     LLM_PROVIDER: openai_compatible
     LLM_BASE_URL: ${LLM_BASE_URL:?set LLM_BASE_URL}
     LLM_CHAT_MODELS: ${LLM_CHAT_MODELS:?set LLM_CHAT_MODELS}
+    MAIL_CHAT_CONTEXT_TOKENS: ${MAIL_CHAT_CONTEXT_TOKENS:-}
     LLM_ALLOW_INSECURE_HTTP: ${LLM_ALLOW_INSECURE_HTTP:-false}
     LLM_THINKING: ${LLM_THINKING:-}
     # Optional speech server for dictation and read-aloud (docs/self-hosting.md, "Speech").

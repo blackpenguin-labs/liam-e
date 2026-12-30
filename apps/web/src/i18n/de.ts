@@ -243,6 +243,7 @@ export const de = {
     runErrors: {
       chat_account_not_granted: 'Kein gewähltes Konto ist mehr für den Chat freigegeben.', context_revoked: 'Die Freigaben haben sich während des Laufs geändert.',
       model_unavailable: 'Das Modell war nicht erreichbar.', model_unknown: 'Das gewählte Modell gibt es nicht mehr.', time_limit: 'Der Lauf hat zu lange gedauert.',
+      context_too_large: 'Das Modell konnte so viel Text nicht auf einmal verarbeiten. Teile die Aufgabe in kleinere Schritte auf.',
       interrupted: 'Der Lauf wurde unterbrochen.', routine_missing: 'Die Routine gab es nicht mehr.', routine_paused: 'Die Routine wurde vorher pausiert.',
       previous_run_active: 'Der vorige Lauf war noch nicht fertig.', skill_not_found: 'Der Skill gibt es nicht mehr.', skill_disabled: 'Der Skill ist ausgeschaltet.',
     },
@@ -1026,6 +1027,7 @@ export const de = {
   audio: {
     liveStart: 'Sprachmodus starten', liveStop: 'Sprachmodus beenden', liveStarting: 'Mikrofon wird gestartet',
     liveTitle: 'Sprachmodus', liveListening: 'Zuhören', liveAnswering: 'Denkt nach', liveSpeaking: 'Antwortet', liveResuming: 'Zuhören wird fortgesetzt',
+    liveContextTooLarge: 'Zu viel Text für dieses Modell.',
     liveHint: 'Warte, bis liam-e zuhört, bevor du sprichst.', liveInterrupt: 'Antwort unterbrechen', liveError: 'Sprachmodus nicht verfügbar', liveModelAccess: 'Bei Mistral fehlt Zugang oder Guthaben.', liveModelServerAccess: 'Der Modellserver lehnt den Zugang ab.',
     speech: 'Antwort vorlesen', speechStop: 'Vorlesen beenden', speechPlay: 'Wiedergabe starten',
     speechLoading: 'Audio wird erzeugt …', speechPlaying: 'Die Antwort wird vorgelesen.',
@@ -1243,6 +1245,7 @@ export const de = {
     notification_settings_invalid: 'Für die Zusammenfassung braucht liam-e deine Zeitzone, und dieser Browser nennt keine, die liam-e kennt.',
     notification_settings_unavailable: 'Die Einstellungen sind gerade nicht erreichbar. Versuch es gleich noch mal.',
     model_unavailable: 'Das Modell antwortet gerade nicht. Versuch es gleich noch mal.',
+    context_too_large: 'Das Modell kann so viel Text nicht auf einmal verarbeiten. Kürze deine Anfrage oder teile die Aufgabe auf.',
     model_access: 'Mistral nimmt gerade keine Anfragen an, weil der Zugang oder das Guthaben fehlt. Ein neuer Versuch hilft erst, wenn das im Mistral-Konto geklärt ist.',
     model_server_access: 'Der Modellserver lehnt die Anfrage ab, weil der Zugang fehlt. Ein neuer Versuch hilft erst, wenn LLM_API_KEY oder der Zugang am Server geklärt ist.',
     model_unknown: 'Dieses Modell gibt es nicht mehr. Wähle im Modellmenü ein anderes oder starte eine neue Unterhaltung.',
