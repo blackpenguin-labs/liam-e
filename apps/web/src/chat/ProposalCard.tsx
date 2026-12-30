@@ -391,7 +391,7 @@ function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
  * `composer`: the conversation still shows its message field (not a restart notice in its place).
  * `fresh`: the card belongs to the turn this session ran last, however that turn ended, so one a standing approval carried out still offers „Rückgängig“.
  */
-export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false, fresh = false }: { message: ChatMessageOut; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean; fresh?: boolean }) {
+export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false, fresh = false, onContinue }: { message: ChatMessageOut; onContinue?: () => void; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean; fresh?: boolean }) {
   const { texts, locale } = useI18n()
   const client = useQueryClient()
   const [updated, setUpdated] = useState<ChatMessageOut | null>(null)
@@ -601,6 +601,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   return <>
     {current.queue_position != null && current.queue_total != null && <p className="le-hint" role="status">{texts.proposal.queuePosition(current.queue_position, current.queue_total)}</p>}
     {renderCard()}
+    {onContinue && !busy && !oldGrant && !message.context?.routine_run_id && current.proposal_status === 'done'
+      && proposal?.result && !proposal.standing_approval && !proposal.result.draft_saved && !proposal.result.manual?.length && !proposal.result.failed?.length
+      && (message.continuation === 'limit' ? <Notice tone="info">{texts.errors.continuation_limit}</Notice>
+        : message.continuation === 'available' && <Notice tone="info" action={{ label: texts.proposal.continueTask, onClick: onContinue }}>{texts.proposal.nextStep}</Notice>)}
     {Boolean(current.discarded_proposals) && <Notice tone="info">{texts.proposal.discardedProposals(current.discarded_proposals!)}</Notice>}
     {Boolean(current.skipped_proposals) && <Notice tone="info">{texts.proposal.skippedProposals(current.skipped_proposals!)}</Notice>}
     {/* This tab's own request has not answered: the card still reads as before the click, and the hint stands below it. */}

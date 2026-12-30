@@ -419,3 +419,38 @@ def test_queued_unsubscribe_keeps_its_selection_and_rechecks_each_route(pg_db, m
         assert (await chat_message.open_proposal(ctx.conversation_id)).id == archive.id
         write.assert_not_awaited()
     asyncio.run(run())
+
+
+def test_continuation_claim_is_single_use_and_only_after_the_last_marked_card(pg_db):
+    from api.routers.api.v1.chat.history import history
+
+    async def run():
+        ctx = await turn()
+        first, last = await task(ctx), await task(ctx)
+        answer = await chat_message.add_message(conversation_id=ctx.conversation_id, context_id=ctx.context_id,
+            role="assistant", extras_json=json.dumps({"continue_proposal_id": last.id}))
+        await proposals.confirm(first.id, selected_ids=[])
+        assert all(m.continuation is None for m in await history(ctx.conversation_id))
+        settled = await proposals.confirm(last.id, selected_ids=[])
+        assert [(m.id, m.continuation) for m in await history(ctx.conversation_id) if m.continuation] == [
+            (last.id, "available")]
+
+        async def click():
+            _, snapshot, _ = await chat_context.resolve(conversation_id=ctx.conversation_id, title="", model=None,
+                revision_id=None, account_id=None, app_prompt_version="test", task_source="all")
+            return await chat_message.start_continuation(settled, answer_id=answer.id, context_id=snapshot.id)
+
+        results = await asyncio.gather(click(), click())
+        assert sum(row is not None for row in results) == 1
+        assert all(m.continuation is None for m in await history(ctx.conversation_id))
+        rows = await chat_message.list_messages(ctx.conversation_id)
+        assert [row.continues_proposal_id for row in rows if row.role == "continuation"] == [last.id]
+        assert all(row.continues_proposal_id is None for row in rows if row.role != "continuation")
+        ctx.context_id = rows[-1].context_id
+        ctx.continuation = True
+        await chat_approval.enable("task", 1)
+        next_card = await task(ctx)
+        assert next_card.proposal_status == "pending"
+        assert not await chat_message.claim_proposal(next_card.id, standing_kind="task")
+        assert (await proposals.confirm(next_card.id, selected_ids=[])).proposal_status == "done"
+    asyncio.run(run())

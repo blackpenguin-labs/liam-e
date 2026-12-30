@@ -76,7 +76,7 @@ class ErrorEvent(EventModel):
     `context_too_large`: the current round exceeds the configured context even after trimming history.
     `model_unavailable`: any other model failure."""
     event: Literal['error'] = 'error'
-    code: Literal['model_unavailable', 'model_access', 'model_server_access', 'model_unknown', 'context_too_large', 'aborted', 'internal', 'context_revoked', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'preferences_unavailable']
+    code: Literal['model_unavailable', 'model_access', 'model_server_access', 'model_unknown', 'context_too_large', 'aborted', 'internal', 'context_revoked', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'preferences_unavailable', 'continuation_unavailable', 'continuation_limit']
 
 
 ChatEvent = Annotated[StartEvent | StatusEvent | DeltaEvent | MailsEvent | CalendarsEvent | ProposalEvent | SuggestionsEvent | DoneEvent | ErrorEvent, Field(discriminator='event')]

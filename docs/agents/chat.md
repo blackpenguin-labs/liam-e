@@ -522,6 +522,22 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   preference, skill or Google Tasks card, and none that changes an app folder or label
   ([routines.md](routines.md#what-a-routine-turn-may-propose)).
 
+## Continuing after confirmation
+
+A proposal tool can set `continue_after_confirmation` when the next step of the owner's
+request depends on its result. Only the finished answer stores the last marked card's ID
+in `extras_json`. Browser history offers „Weiter“ / “Continue” on that card after a confirmed
+`done` result. Saving a draft, a standing approval, an outstanding manual step, a routine
+run or an intervening request leaves no offer. Queued cards still wait for their own decisions.
+
+The click sends `continue_proposal_id` without text through the existing chat stream. The server
+checks the offer again and records a single `continuation` row under the conversation lock.
+The original request and a summary of the settled result stay in the model request even if
+older exchanges are trimmed. Both the source and new context must remain live. A continuation
+uses the original skill revision, skips preference extraction and cannot propose a rule,
+routine or preference. Its cards always require a separate click, including kinds with a
+standing approval. After three continuations, the next marked result asks for a new message.
+
 ## Follow-up suggestions
 
 `suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`

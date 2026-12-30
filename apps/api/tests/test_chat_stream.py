@@ -192,3 +192,19 @@ def test_stream_schema_exports_chat_event():
     for name in ('StartEvent', 'StatusEvent', 'DeltaEvent', 'MailsEvent', 'ProposalEvent', 'SuggestionsEvent', 'DoneEvent', 'ErrorEvent'):
         assert set(components[name]['properties']) == set(components[name]['required'])
     assert 'MailRefOut' in components and 'ChatMessageOut' in components
+
+
+def test_continue_stream_accepts_only_a_click_in_an_existing_text_conversation(monkeypatch):
+    from db.accessors import chat_conversation
+
+    monkeypatch.setattr(chat_conversation, 'get_conversation', AsyncMock(return_value=object()))
+    client, seen = _model_stream_app(monkeypatch)
+    click = {'conversation_id': 'c', 'continue_proposal_id': 'card', 'expected_mail_scope_version': 4}
+    for invalid in [{}, {'continue_proposal_id': 'card'}, {**click, 'text': 'New request'},
+                    {**click, 'voice_response': True}, {**click, 'context_message_id': 'other'},
+                    {**click, 'context_occurrence_id': 'other'}]:
+        assert client.post('/api/v1/chat/stream', json=invalid).status_code == 422
+    assert seen == []
+    assert client.post('/api/v1/chat/stream', json=click).status_code == 200
+    assert seen[0]['continue_proposal_id'] == 'card' and seen[0]['text'] == ''
+    assert seen[0]['expected_mail_scope_version'] == 4

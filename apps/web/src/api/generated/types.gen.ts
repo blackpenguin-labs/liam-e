@@ -984,6 +984,10 @@ export type ChatMessageOut = {
     content: string;
     context?: ContextOut | null;
     /**
+     * Continuation
+     */
+    continuation?: 'available' | 'limit' | null;
+    /**
      * Conversation Id
      */
     conversation_id: string;
@@ -1195,6 +1199,12 @@ export type ChatStreamRequest = {
      */
     context_occurrence_id?: string | null;
     /**
+     * Continue Proposal Id
+     *
+     * Resume a marked, confirmed card in this conversation instead of submitting text.
+     */
+    continue_proposal_id?: string | null;
+    /**
      * Conversation Id
      */
     conversation_id?: string | null;
@@ -1241,7 +1251,7 @@ export type ChatStreamRequest = {
     /**
      * Text
      */
-    text: string;
+    text?: string;
     /**
      * Voice Response
      *
@@ -2049,7 +2059,7 @@ export type ErrorEvent = {
     /**
      * Code
      */
-    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'context_too_large' | 'aborted' | 'internal' | 'context_revoked' | 'conversation_recipient_change_requires_new' | 'calendar_reference_unavailable' | 'preferences_unavailable';
+    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'context_too_large' | 'aborted' | 'internal' | 'context_revoked' | 'conversation_recipient_change_requires_new' | 'calendar_reference_unavailable' | 'preferences_unavailable' | 'continuation_unavailable' | 'continuation_limit';
     /**
      * Event
      */

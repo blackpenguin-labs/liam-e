@@ -7,7 +7,7 @@ from contextlib import suppress
 
 from db.accessors import chat_conversation
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, Field, RootModel, model_validator
 from starlette.responses import JSONResponse, StreamingResponse
 from mistralai_capabilities.fastapi.sse import event_stream_response, format_sse
 
@@ -29,7 +29,9 @@ class ChatEvent(RootModel[ChatEventUnion]):
 
 class ChatStreamRequest(BaseModel):
     conversation_id: str | None = None
-    text: str = Field(min_length=1, max_length=8000)
+    text: str = Field(default='', max_length=8000)
+    continue_proposal_id: str | None = Field(default=None, min_length=1, max_length=100,
+        description="Resume a marked, confirmed card in this conversation instead of submitting text.")
     expected_mail_scope_version: int | None = Field(default=None, ge=1)
     account_id: str | None = None
     prompt_revision_id: str | None = None
@@ -47,6 +49,16 @@ class ChatStreamRequest(BaseModel):
     task_source: Literal['none', 'all', 'unlinked', 'account', 'account_and_unlinked'] = 'none'
     task_source_account_id: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, description='Model for a new conversation; ignored when conversation_id is set (use PATCH on the conversation).')
+
+    @model_validator(mode='after')
+    def one_request(self):
+        if self.continue_proposal_id is None:
+            if not self.text:
+                raise ValueError('missing_text')
+        elif (not self.conversation_id or self.text or self.voice_response or self.context_message_id is not None
+              or self.context_occurrence_id is not None):
+            raise ValueError('invalid_continuation')
+        return self
 
 
 class EventStreamResponse(JSONResponse):

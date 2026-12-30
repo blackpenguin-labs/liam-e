@@ -69,6 +69,7 @@ class ChatMessageOut(BaseModel):
     claimed_at: datetime | None = None
     proposal: Proposal | None
     proposal_status: str
+    continuation: Literal['available', 'limit'] | None = None
     queue_position: int | None = None
     queue_total: int | None = None
     skipped_proposals: int = 0

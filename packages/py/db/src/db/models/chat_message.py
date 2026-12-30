@@ -1,6 +1,6 @@
 """One message in a chat conversation.
 
-``role`` is ``user``, ``assistant``, ``tool`` or ``proposal``; legacy rows may use
+``role`` is ``user``, ``continuation``, ``assistant``, ``tool`` or ``proposal``; legacy rows may use
 ``draft`` and ``draft_json``. Assistant messages that called tools carry their calls in
 ``tool_payload_json``. Proposals are stored in ``proposal_json`` with ``proposal_status``;
 their actions are executed only after ``POST /api/v1/chat/proposals/{proposal_id}/confirm``.
@@ -25,6 +25,8 @@ class ChatMessage(SQLModel, table=True):
     id: str = Field(default_factory=new_id, primary_key=True)
     conversation_id: str = Field(index=True)
     role: str
+    # Only a click starting a continuation fills this. Each card can start at most one turn.
+    continues_proposal_id: str | None = Field(default=None, unique=True, index=True)
     context_id: str | None = None
     content: str = ""
     tool_name: str = ""

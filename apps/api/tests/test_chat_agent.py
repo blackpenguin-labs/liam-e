@@ -54,9 +54,9 @@ async def store(fake_store, monkeypatch):
                                             'replacement': {'context_id': card.context_id}})
         rows.append(card)
         return card
-    async def set_proposal(id, *, proposal_json, proposal_status, expected_statuses):
+    async def set_proposal(id, *, proposal_json, proposal_status, expected_statuses=None):
         card = await get_message(id)
-        if card is None or card.proposal_status not in expected_statuses:
+        if card is None or (expected_statuses is not None and card.proposal_status not in expected_statuses):
             return None
         card.proposal_json = proposal_json
         card.proposal_status = proposal_status
@@ -72,7 +72,7 @@ async def store(fake_store, monkeypatch):
     contexts = {}
     def snapshot(id, ids=None, **fields):
         scope = fields.pop('account_scope_json', json.dumps({'account_ids': [account.id] if ids is None else ids, 'selection': None}))
-        row = ChatContext(id=id, conversation_id='synthetic', app_prompt_version='10', account_scope_json=scope, mail_scope_version=1, **fields)
+        row = ChatContext(id=id, conversation_id='synthetic', app_prompt_version='10', account_scope_json=scope, mail_scope_version=fields.pop('mail_scope_version', 1), **fields)
         contexts[id] = row
         return row
     async def resolve(**kw):
@@ -2647,3 +2647,175 @@ async def test_an_incomplete_narrowed_newsletter_lookup_keeps_unreturned_shown_s
     await execute_tool('find_newsletters', {}, ctx)
     await execute_tool('find_newsletters', {'sender': 'daily'}, ctx)
     assert ctx.newsletter_views == [view]
+
+
+@pytest.fixture
+async def steps(store, monkeypatch):
+    conversation = await store.create()
+    scheduled = Mock()
+    monkeypatch.setattr('api.preferences.extraction.schedule', scheduled)
+
+    async def click(card, *, answer_id, context_id):
+        assert store.rows[-1].id == answer_id
+        return await chat_message.add_message(conversation_id=card.conversation_id, context_id=context_id,
+            role='continuation', continues_proposal_id=card.id)
+
+    monkeypatch.setattr(chat_message, 'start_continuation', click)
+
+    async def turn(streams, card=None, **context):
+        snapshot = store.snapshot(f'turn-{len(store.rows)}', **context)
+        snapshot.conversation_id = conversation.id
+        fake = FakeMistral(streams=streams)
+        monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+        events = [event async for event in agent.run_turn_events(
+            conversation_id=conversation.id, resolved_context=(conversation, snapshot, None),
+            text='' if card else 'Create the Projects folder, then move the email there.',
+            continue_proposal_id=card.id if card else None)]
+        return events, fake
+
+    return NS(conversation=conversation, turn=turn, scheduled=scheduled)
+
+
+async def test_continue_after_confirmed_folder_prepares_move_without_confirming_it(store, steps, monkeypatch, standing_approvals):
+    from api.mail import action_backends, proposals, provider_destinations, provider_folders
+    from api.routers.api.v1.chat.history import history
+
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', subject='Project', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    folder = provider_folders.ProviderFolder(id='folder', name='Projects')
+    monkeypatch.setattr(provider_destinations, 'existing_names', AsyncMock(return_value=[]))
+    create = AsyncMock(return_value=folder)
+    monkeypatch.setattr(provider_destinations, 'create_destination', create)
+    monkeypatch.setattr(action_backends, 'folder_backend', lambda account: NS(list_folders=AsyncMock(return_value=[folder])))
+    first = chunk('propose_provider_destination', {'account_id': store.account.id, 'name': folder.name,
+        'reason': 'Create folder', 'continue_after_confirmation': True})
+    events, fake = await steps.turn([[first], ['Please confirm.']])
+    assert events[-1].event == 'done'
+    tool = next(t['function'] for t in fake.requests[0]['tools'] if t['function']['name'] == 'propose_provider_destination')
+    assert tool['parameters']['properties']['continue_after_confirmation']['type'] == 'boolean'
+    card, = [r for r in store.rows if r.role == 'proposal']
+    assert card.proposal_status == 'pending'
+    create.assert_not_awaited()
+    assert not any(m.continuation for m in await history(steps.conversation.id))
+
+    async def claim(id, **kwargs):
+        assert id == card.id and card.proposal_status == 'pending'
+        card.proposal_status = 'running'
+        return card
+
+    monkeypatch.setattr(chat_message, 'claim_proposal', claim)
+    assert (await proposals.confirm(card.id, selected_ids=[])).proposal_status == 'done'
+    create.assert_awaited_once()
+    assert len(fake.requests) == 2
+    assert [m.id for m in await history(steps.conversation.id) if m.continuation == 'available'] == [card.id]
+    standing_approvals.append('move')
+    confirm = AsyncMock()
+    monkeypatch.setattr(proposals, 'confirm_by_standing_approval', confirm)
+    events, fake = await steps.turn([
+        [chunk('list_provider_folders', {'account_id': store.account.id})],
+        [chunk('propose_action', {'kind': 'move', 'message_ids': [mail.id], 'destination': folder.name, 'reason': 'File'})],
+        ['Ready.'],
+    ], card)
+    assert events[-1].event == 'done'
+    second, = [event.message for event in events if event.event == 'proposal']
+    assert second.proposal.kind == 'move' and second.proposal_status == 'pending'
+    confirm.assert_not_awaited()
+    steps.scheduled.assert_called_once()
+    request = fake.requests[0]
+    assert not {'propose_rule', 'propose_routine', 'propose_preference'} & {t['function']['name'] for t in request['tools']}
+    receipt = json.loads(request['messages'][-1]['content'].splitlines()[1])
+    assert receipt == {'proposal_id': card.id, 'kind': 'provider_destination', 'status': 'done',
+                       'result': {'done': 1, 'untrusted_destination_name': folder.name}}
+    assert '"status": "done"' in next(m['content'] for m in request['messages'] if m['role'] == 'tool')
+    assert [r.role for r in store.rows if r.role in ('user', 'continuation')] == ['user', 'continuation']
+    repeated, retry = await steps.turn([], card)
+    assert repeated[0].code == 'continuation_unavailable' and not retry.requests
+
+
+@pytest.mark.parametrize('case', ['pending', 'failed', 'partial', 'cancelled', 'unknown', 'running',
+                                   'standing', 'saved', 'unmarked', 'revoked', 'routine', 'stopped', 'newer'])
+async def test_no_continuation_for_ineligible_cards(store, steps, case):
+    from api.mail.proposals import Proposal, ProposalResult
+    from api.routers.api.v1.chat.history import history
+
+    snapshot = store.snapshot('source', routine_run_id='run' if case == 'routine' else None, revoked=case == 'revoked')
+    snapshot.conversation_id = steps.conversation.id
+    fields = dict(conversation_id=snapshot.conversation_id, context_id=snapshot.id)
+    await chat_message.add_message(**fields, role='user', content='First')
+    proposal = Proposal(kind='archive', reason='', items=[], standing_approval=case == 'standing',
+                        result=ProposalResult(done=1, draft_saved=case == 'saved'))
+    status = case if case in ('pending', 'failed', 'partial', 'cancelled', 'unknown', 'running') else 'done'
+    card = await chat_message.add_message(**fields, role='proposal', proposal_status=status, proposal_json=proposal.model_dump_json())
+    await chat_message.add_message(**fields, role='assistant', stopped=case == 'stopped',
+        extras_json=json.dumps({} if case == 'unmarked' else {'continue_proposal_id': card.id}))
+    if case == 'newer':
+        await chat_message.add_message(**fields, role='user', content='New request')
+    assert not any(m.continuation for m in await history(snapshot.conversation_id))
+    events, fake = await steps.turn([], card)
+    assert events[0].code == 'continuation_unavailable' and not fake.requests
+    assert not any(r.role == 'continuation' for r in store.rows)
+
+
+async def test_continuation_limit_and_explicit_request_gates(store, steps):
+    from api.mail import continuations
+    from api.routers.api.v1.chat.history import history
+
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    card = None
+    blocked = ['propose_rule', 'propose_preference', 'propose_routine']
+    for depth in range(continuations.LIMIT + 1):
+        call = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'continue_after_confirmation': True})
+        attempts = [[chunk(name, {})] for name in blocked] if depth == 1 else []
+        events, fake = await steps.turn([*attempts, [call], ['Confirm.']], card)
+        assert events[-1].event == 'done'
+        if attempts:
+            assert [json.loads(m['content']) for m in fake.requests[-1]['messages'] if m.get('name') in blocked] == [
+                {'error': 'explicit_request_required'} for _ in blocked]
+        card = next(r for r in reversed(store.rows) if r.role == 'proposal')
+        card.proposal_json = json.dumps({**json.loads(card.proposal_json), 'result': {'done': 1}})
+        card.proposal_status = 'done'
+        assert [m.continuation for m in await history(steps.conversation.id) if m.continuation] == [
+            'limit' if depth == continuations.LIMIT else 'available']
+    events, fake = await steps.turn([], card)
+    assert events[0].code == 'continuation_limit' and not fake.requests
+    steps.scheduled.assert_called_once()
+    events, _ = await steps.turn([[call], ['A new task.']])
+    assert events[-1].event == 'done' and steps.scheduled.call_count == 2
+    fresh = next(r for r in reversed(store.rows) if r.role == 'proposal')
+    fresh.proposal_json = json.dumps({**json.loads(fresh.proposal_json), 'result': {'done': 1}})
+    fresh.proposal_status = 'done'
+    assert [m.continuation for m in await history(steps.conversation.id) if m.continuation] == ['available']
+
+
+@pytest.mark.parametrize('boundary', ['mail', 'task', 'calendar', 'google', 'revoked_after_click'])
+async def test_continuation_rechecks_access_before_calling_model(store, steps, monkeypatch, boundary):
+    mail = MailMessage(account_id=store.account.id, provider_uid='1', folder='INBOX')
+    store.mail.messages[mail.id] = mail
+    call = chunk('propose_action', {'kind': 'archive', 'message_ids': [mail.id], 'continue_after_confirmation': True})
+    await steps.turn([[call], ['Confirm.']])
+    card = next(row for row in store.rows if row.role == 'proposal')
+    card.proposal_json = json.dumps({**json.loads(card.proposal_json), 'result': {'done': 1}})
+    card.proposal_status = 'done'
+    if boundary == 'revoked_after_click':
+        monkeypatch.setattr(agent.chat_context, 'is_live', AsyncMock(side_effect=lambda id:
+            id != card.context_id or store.rows[-1].role != 'continuation'))
+    changes = {'mail': {'mail_scope_version': 2}, 'calendar': {'calendar_scope_json': '["other"]'},
+               'task': {'task_scope_json': '{"source":"all"}'}, 'google': {'google_tasks_scope_json': '{"list_ids":["other"]}'}}
+    events, fake = await steps.turn([], card, **changes.get(boundary, {}))
+    assert events[-1].code == 'context_revoked' and not fake.requests
+    steps.scheduled.assert_called_once()
+
+
+def test_continuation_marker_is_limited_to_proposal_tools_outside_routine_runs():
+    from api.mail.agent_tools import PROPOSAL_TOOL_KINDS, TurnContext, tools_for_context
+
+    tools = agent.TOOL_REGISTRY.list_tools()
+    names = tuple(tool.name for tool in tools)
+    proposing = {tool.name for tool in tools if tool.kind == 'propose'}
+    assert proposing == set(PROPOSAL_TOOL_KINDS)
+    for unattended in (True, False):
+        ctx = TurnContext('chat', None, date.today(), allowed_tools=names, unattended=unattended)
+        functions = [entry['function'] for entry in tools_for_context(ctx)]
+        marked = {fn['name'] for fn in functions if 'continue_after_confirmation' in fn['parameters']['properties']}
+        assert marked == (set() if unattended else proposing)

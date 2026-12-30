@@ -1813,6 +1813,21 @@
               }
             ]
           },
+          "continuation": {
+            "anyOf": [
+              {
+                "enum": [
+                  "available",
+                  "limit"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Continuation"
+          },
           "conversation_id": {
             "title": "Conversation Id",
             "type": "string"
@@ -2191,6 +2206,20 @@
             ],
             "title": "Context Occurrence Id"
           },
+          "continue_proposal_id": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Resume a marked, confirmed card in this conversation instead of submitting text.",
+            "title": "Continue Proposal Id"
+          },
           "conversation_id": {
             "anyOf": [
               {
@@ -2307,8 +2336,8 @@
             "title": "Task Source Account Id"
           },
           "text": {
+            "default": "",
             "maxLength": 8000,
-            "minLength": 1,
             "title": "Text",
             "type": "string"
           },
@@ -2338,9 +2367,6 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "text"
-        ],
         "title": "ChatStreamRequest",
         "type": "object"
       },
@@ -3728,7 +3754,9 @@
               "context_revoked",
               "conversation_recipient_change_requires_new",
               "calendar_reference_unavailable",
-              "preferences_unavailable"
+              "preferences_unavailable",
+              "continuation_unavailable",
+              "continuation_limit"
             ],
             "title": "Code",
             "type": "string"
