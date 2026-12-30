@@ -185,34 +185,50 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
   }
 }
 
-function SearchConfirmation({ proposal, title, reason, busy, disabled, onConfirm, onCancel }: {
+function SearchConfirmation({ proposal, title, reason, busy, disabled, onConfirm, onCancel, deselected, onDeselectedChange }: {
   proposal: Proposal; title: string; reason: string; busy: boolean; disabled?: boolean;
-  onConfirm: () => void; onCancel: () => void;
+  onConfirm: (senders?: string[]) => void; onCancel: () => void;
+  deselected: Set<string>; onDeselectedChange: (value: Set<string>) => void;
 }) {
   const { texts } = useI18n()
   const search = proposal.search
   if (!search) return null
   const t = texts.proposal.search
   const folder = search.provider_folder ?? t.folders[search.folder as keyof typeof t.folders] ?? search.folder
+  const criteria = <>
+    {proposal.kind === 'filing' && <p>{t.count(search.match_count)}</p>}
+    <p>{t.scope(folder, Object.values(search.accounts).join(', '))}</p>
+    {search.query && <p>{t.query(search.query)}</p>}
+    {search.sender_address && <p>{t.sender(search.sender_address)}</p>}
+    {search.unread_only && <p>{t.unread}</p>}
+    {search.sender_counts && <p>{t.protectedSenders}</p>}
+    <p className="le-hint">{t.recheck}</p>
+  </>
+  const sample = <ul className="le-confirm-list" aria-label={t.sample}>
+    {proposal.items.map(item => <li key={item.id} className="le-confirm-item flex-wrap wrap-anywhere">
+      <strong>{texts.mail.subjectText(item.title)}</strong><span className="le-hint">{item.subtitle}</span>
+    </li>)}
+  </ul>
+  if (search.sender_counts && (proposal.kind === 'archive' || proposal.kind === 'trash')) {
+    const senders = Object.entries(search.sender_counts)
+    const count = senders.reduce((sum, [address, n]) => deselected.has(address) ? sum : sum + n, 0)
+    const label = texts.proposal.confirm[proposal.kind]
+    const overview = search.overview_total && search.overview_total > senders.length
+      ? t.overview(senders.length, search.overview_total) : ''
+    return <div className="wrap-anywhere"><ConfirmCard title={texts.proposal.titles[proposal.kind](count)} reason={[reason, overview].filter(Boolean).join(' ')}
+      items={senders.map(([id, n]) => ({ id, title: id, subtitle: t.senderCount(n) }))}
+      option={<>{criteria}{sample}</>} busy={busy} confirmDisabled={disabled} confirmLabel={() => label(count)}
+      deselected={deselected} onDeselectedChange={onDeselectedChange} onConfirm={onConfirm} onCancel={onCancel} /></div>
+  }
   return <section className="le-confirm le-rise">
     <div className="le-confirm-head">
       <h3 className="le-confirm-title">{title}</h3>
       <span className="le-hint">{reason}</span>
     </div>
-    <div className="le-confirm-option">
-      {proposal.kind === 'filing' && <p>{t.count(search.match_count)}</p>}
-      <p>{t.scope(folder, Object.values(search.accounts).join(', '))}</p>
-      {search.query && <p>{t.query(search.query)}</p>}
-      {search.sender_address && <p>{t.sender(search.sender_address)}</p>}
-      <p className="le-hint">{t.recheck}</p>
-    </div>
-    <ul className="le-confirm-list" aria-label={t.sample}>
-      {proposal.items.map(item => <li key={item.id} className="le-confirm-item flex-wrap wrap-anywhere">
-        <strong>{texts.mail.subjectText(item.title)}</strong><span className="le-hint">{item.subtitle}</span>
-      </li>)}
-    </ul>
+    <div className="le-confirm-option">{criteria}</div>
+    {sample}
     <div className="le-confirm-foot">
-      <Button variant="primary" disabled={busy || disabled} onClick={onConfirm}>{t.confirm}</Button>
+      <Button variant="primary" disabled={busy || disabled} onClick={() => onConfirm()}>{t.confirm}</Button>
       <Button variant="ghost" disabled={busy} onClick={onCancel}>{texts.controls.cancel}</Button>
     </div>
   </section>
@@ -694,8 +710,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     </>)
     if (current.proposal_status !== 'pending') return null
     const searchActions = {
-      onConfirm: () => { void apply(() => unwrap(chatProposalConfirm({
-        path: { proposal_id: current.id }, body: { selected_ids: [], acknowledge: 'search' }, throwOnError: true,
+      deselected: cardState(client, current.id).deselected ?? new Set<string>(),
+      onDeselectedChange: (value: Set<string>) => { cardState(client, current.id).deselected = value; refresh(n => n + 1) },
+      onConfirm: (selected_senders?: string[]) => { void apply(() => unwrap(chatProposalConfirm({
+        path: { proposal_id: current.id }, body: { selected_ids: [], acknowledge: 'search', ...(selected_senders && { selected_senders }) }, throwOnError: true,
       })), true) },
       onCancel: () => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) },
     }
@@ -836,6 +854,8 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const reason = page ? [
       list.unsubscribePage(page.offset, items.length, page.total),
       page.unchecked ? list.unsubscribeUnchecked(page.unchecked) : '',
+      page.unread_only && list.search.unreadArchive,
+      page.unread_only && list.search.protectedSenders,
       details,
     ].filter(Boolean).join(' ') : details
     if (proposal.search) return <>

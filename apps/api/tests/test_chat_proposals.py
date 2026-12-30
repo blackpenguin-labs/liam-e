@@ -1313,3 +1313,75 @@ async def test_unsubscribe_distinguishes_preflight_failure_and_confirmed_deliver
     post.assert_not_awaited()
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(card.id, selected_ids=[sender_id])
+
+
+@pytest.mark.parametrize("kind", ["archive", "trash"])
+async def test_sender_search_requires_an_exact_selection_and_keeps_undo(store, fake_store, monkeypatch, kind):
+    await fake_store.save_state(account_id=store.id, connector_verified=True,
+                                connector_cursor=encode(("named", "anchor", "proof"), ""))
+    bulk, other = "bulk@example.org", "other@example.org"
+    for i in range(61):
+        fake_store.messages[str(i)] = MailMessage(id=str(i), account_id=store.id, provider_uid=str(i),
+                                                   sender_address=bulk if i < 60 else other)
+
+    async def preview(filters, *, limit):
+        assert filters.is_read is False and filters.sender_addresses == (bulk, other)
+        return {bulk: 60, other: 1}, list(fake_store.messages.values())[:limit]
+
+    async def current(filters, *, ids=None):
+        assert filters.sender_addresses == (bulk,) and filters.created_before is not None
+        return [id for id, row in fake_store.messages.items() if row.sender_address in filters.sender_addresses
+                and (ids is None or id in ids) and row.created_at <= filters.created_before and not row.is_read]
+
+    async def apply(id, action):
+        assert action == kind
+        if id == "0":
+            fake_store.messages["late"] = MailMessage(id="late", account_id=store.id, provider_uid="late", sender_address=bulk)
+            fake_store.messages["2"].is_read = True
+        return SimpleNamespace(id=f"undo-{id}")
+
+    dispatch = AsyncMock(side_effect=apply)
+    monkeypatch.setattr(proposals.actions, "apply_action", dispatch)
+    monkeypatch.setattr(proposals.mail_access, "proposal_sender_preview", preview)
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_ids", current)
+    ctx = TurnContext("chat", None, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool("propose_action", {
+        "kind": kind, "search": {"sender_addresses": [bulk.upper(), other], "unread_only": True},
+    }, ctx)
+    row = outcome.proposal_message
+    assert row.proposal_status == "pending"
+    card = proposals.proposal_view(row)
+    assert card.search.sender_counts == {bulk: 60, other: 1} and card.search.match_count == 61
+    assert not proposals.standing_approval_allowed(card)
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+    with TestClient(app) as client:
+        path = f"/proposals/{row.id}/confirm"
+        body = {"selected_ids": [], "acknowledge": "search"}
+        for invalid in ({}, {"selected_senders": []}, {"selected_senders": [bulk, bulk]},
+                        {"selected_senders": [bulk, "outside@example.org"]}, {"selected_ids": [bulk]}):
+            assert client.post(path, json=body | invalid).status_code == 422
+            assert row.proposal_status == "pending"
+            dispatch.assert_not_awaited()
+        selected = body | {"selected_senders": [bulk]}
+        response = client.post(path, json=selected)
+        assert response.status_code == 200 and response.json()["proposal_status"] == "done"
+        assert client.post(path, json=selected).status_code == 409
+    expected = [str(i) for i in range(60) if i != 2]
+    assert [call.args[0] for call in dispatch.await_args_list] == expected
+    result = proposals.proposal_view(row).result
+    assert result.search_progress.total == 60 and result.search_progress.skipped == 1
+    assert result.done == 59 and result.undo_action_ids == [f"undo-{id}" for id in expected]
+
+
+@pytest.mark.parametrize("search", [
+    {"sender_addresses": None}, {"sender_addresses": []}, {"sender_addresses": ["a@example.org", "A@example.org"]},
+    {"sender_addresses": [f"{i}@example.org" for i in range(51)]},
+    {"sender_addresses": ["a@example.org"], "sender_address": "b@example.org"},
+    {"sender_addresses": ["a@example.org"], "unread_only": "yes"},
+    {"sender_addresses": ["a@example.org"], "folder": "TRASH"},
+])
+async def test_invalid_sender_search_cannot_widen_into_an_ordinary_search(search):
+    ctx = TurnContext("chat", None, date.today(), account_ids=["a"])
+    outcome = await execute_tool("propose_action", {"kind": "trash", "search": search}, ctx)
+    assert json.loads(outcome.content) == {"error": "invalid_arguments"}

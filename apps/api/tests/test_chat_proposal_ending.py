@@ -224,7 +224,7 @@ async def test_a_final_write_stored_without_an_answer_is_not_repeated_over_a_new
     row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Example", items=[
         proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="link", target=link)]))
 
-    async def manual(item, result, claimed):
+    async def manual(item, result, claimed, page):
         result.manual.append(proposals.ManualStep(id=item.id, link=link, attempt_id="attempt"))
 
     set_proposal = proposals.message_access.set_proposal

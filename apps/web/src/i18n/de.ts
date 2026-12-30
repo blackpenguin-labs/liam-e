@@ -601,11 +601,13 @@ export const de = {
         },
       },
       inbox_cleanup: {
-        name: 'Posteingang aufräumen', description: 'Sortiert den Posteingang in Antwort nötig, Frist und erledigt und schlägt Archivieren, Einsortieren, Gelesen-Markieren oder Papierkorb vor.',
+        name: 'Posteingang aufräumen', description: 'Zeigt wichtige ungelesene Mails und schlägt vor, welche Newsletter du abbestellen und welche Mails du archivieren oder in den Papierkorb legen kannst.',
         steps: {
-          collect_inbox: { title: 'Posteingang sichten', description: 'Konten lesen und den Posteingang durchsuchen.' },
-          sort_mail: { title: 'Mails sortieren', description: 'Zusammenfassungen und einzelne Mails lesen und in Antwort, Frist und erledigt einteilen.' },
-          propose_cleanup: { title: 'Aufräumen vorschlagen', description: 'Archivieren, Einsortieren, als gelesen markieren oder Papierkorb als Karte vorschlagen.' },
+          collect_inbox: { title: 'Posteingang sichten', description: 'Ungelesene Mails nach Konto und Absender gruppieren.' },
+          sort_mail: { title: 'Wichtige Mails zeigen', description: 'Persönliche Mails, Markierungen, Fristen und offene Antworten zuerst zeigen.' },
+          unsubscribe: { title: 'Newsletter abbestellen', description: 'Newsletter mit Abmeldeweg zur Auswahl stellen.' },
+          propose_cleanup: { title: 'Aufräumen vorschlagen', description: 'Archiv und Papierkorb getrennt nach Absendern vorschlagen.' },
+          summary: { title: 'Überblick geben', description: 'Offene Schritte und übrige Absender nennen.' },
         },
       },
       newsletters: {
@@ -657,6 +659,7 @@ export const de = {
     steps: 'Ablauf',
     kinds: { read: 'Nur lesen', propose: 'Mit Bestätigung', ui: 'Anzeige' },
     toolNames: {
+      inbox_overview: 'Ungelesene Mails nach Absender gruppieren',
       collect_daily_briefing: 'Tagesüberblick sammeln',
       create_draft: 'Mailentwurf vorschlagen',
       find_newsletters: 'Newsletter finden',
@@ -1344,6 +1347,11 @@ export const de = {
       query: (query: string) => `Suchtext „${query}“`,
       sender: (address: string) => `Von ${address}`,
       folders: { INBOX: 'Posteingang', ARCHIVE: 'Archiv', TRASH: 'Papierkorb', SPAM: 'Spam' },
+      unread: 'Nur ungelesene Mails',
+      protectedSenders: 'Absender mit markierten Mails, Fristen oder offenen Antworten bleiben ausgenommen.',
+      senderCount: (n: number) => plural(n, { one: '# Mail', other: '# Mails' }),
+      overview: (n: number, total: number) => `${numberFormat.format(n)} von ${numberFormat.format(total)} Absendern aus der Übersicht.`,
+      unreadArchive: 'Ich archiviere nur ungelesene Mails im Posteingang.',
       recheck: 'Beim Bestätigen gilt die aktuelle Trefferliste. Die Anzahl kann sich ändern.',
       sample: 'Beispiele aus der Suche',
       confirm: 'Auf alle Treffer anwenden',

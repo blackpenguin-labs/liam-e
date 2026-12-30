@@ -116,7 +116,7 @@ def test_approved_tools_match_owner_decision_and_creator_tools_stay_reserved():
     assert {tool.name for tool in TOOL_REGISTRY.authorable_tools()} == APPROVED
     for name in ("propose_rule", "propose_preference", "list_authorable_tools", "propose_skill"):
         assert not TOOL_REGISTRY.get(name).authorable
-    assert {t.name for t in TOOL_REGISTRY.list_tools() if t.builtin_only} == {"list_authorable_tools", "propose_skill"}
+    assert {t.name for t in TOOL_REGISTRY.list_tools() if t.builtin_only} == {"list_authorable_tools", "propose_skill", "inbox_overview"}
     creator = next(spec for spec in BUILTIN_SKILLS if spec.slug == "skill_creator")
     # No mail, calendar or task reads: drafts never see foreign content.
     assert set(creator.allowed_tools) == CREATOR_TOOLS
@@ -128,7 +128,7 @@ def test_approved_tools_match_owner_decision_and_creator_tools_stay_reserved():
 def test_rest_skills_cannot_reference_creator_tools(creator_store):
     client = TestClient(build_app())
     secret = "synthetic-creator-instructions"
-    for tool in ("propose_skill", "list_authorable_tools"):
+    for tool in ("propose_skill", "list_authorable_tools", "inbox_overview"):
         res = client.post("/api/v1/skills", json={"slug": f"x-{tool}", "name": f"X {tool}", "description": "d",
                                                   "instructions": secret, "allowed_tools": [tool]})
         assert res.status_code == 422 and res.json()["detail"]["code"] == "skill_tool_not_authorable"

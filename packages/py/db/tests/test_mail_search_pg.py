@@ -893,3 +893,64 @@ def test_a_very_long_body_keeps_addresses_and_single_words_searchable(pg_db):
         assert [found.id for found in await m.list_page(query="9c3f")] == [dense.id]
 
     _run(scenario)
+
+
+def test_unread_cleanup_pages_verified_groups_and_rechecks_entire_senders(pg_db):
+    async def scenario():
+        from api.mail.agent_tools import TurnContext, execute_tool
+        from db.accessors import mail_account, mail_message as m
+        from db.engine import get_session_maker
+        from db.models.mail_insight import MailInsight
+        from db.models.mail_message import MailMessage
+
+        account, other = [await mail_account.create_account(
+            provider="imap", auth_type="imap_password", email_address=f"{name}@example.org"
+        ) for name in ("owner", "other")]
+        addresses = [f"sender{i:02}@example.org" for i in range(60)]
+        rows = [MailMessage(account_id=account.id, provider_uid=str(i), subject=f"Subject {i}",
+                            sender_address=addresses[i % 60], internal_date=NOW - timedelta(minutes=i),
+                            list_unsubscribe="<https://news.example.org/leave>" if i == 0 else "",
+                            is_flagged=i == 2) for i in range(500)]
+        read = MailMessage(account_id=account.id, sender_address=addresses[0], provider_uid="read", is_read=True)
+        async with get_session_maker().begin() as session:
+            session.add_all(rows + [read,
+                MailInsight(message_id=rows[1].id, deadline=NOW.date(), model="test-only"),
+                MailInsight(message_id=rows[3].id, needs_reply=True, model="test-only"),
+                MailMessage(account_id=account.id, sender_address=addresses[0], provider_uid="hidden",
+                            unverified_connector=True, is_flagged=True),
+                MailMessage(account_id=other.id, sender_address=addresses[0], provider_uid="outside"),
+                MailMessage(account_id=account.id, sender_address=addresses[0], provider_uid="archive", folder="ARCHIVE"),
+            ])
+
+        ctx = TurnContext("chat", account.id, NOW.date(), account_ids=[account.id, other.id],
+                          allowed_tools=("inbox_overview",))
+        arguments = {"limit": 17}
+        groups = []
+        while True:
+            result = json.loads((await execute_tool("inbox_overview", arguments, ctx)).content)
+            assert result["sender_count"] == 60 and result["missing_insights"] == 498
+            groups.extend(result["untrusted_senders"])
+            if not result["next_cursor"]:
+                break
+            arguments["cursor"] = result["next_cursor"]
+        assert [row["address"] for row in groups] == addresses
+        assert {row["account_id"] for row in groups} == {account.id}
+        assert [row["unread"] for row in groups] == [9] * 20 + [8] * 40
+        assert groups[0]["total"] == 10 and groups[0]["usable_unsubscribe"] is True
+        assert groups[0]["subjects"] == ["Subject 0", "Subject 60", "Subject 120"]
+        assert groups[0]["attention"] == 0 and groups[1]["deadlines"] == 1
+        assert groups[2]["flagged"] == 1 and groups[3]["needs_reply"] == 1
+        assert groups[1]["attention_ids"] == [rows[1].id]
+        filters = m.ProposalSearchFilters([account.id], "INBOX", "", None, False, is_read=False,
+                                          sender_addresses=tuple(addresses[:5]))
+        counts, sample = await m.proposal_sender_preview(filters, limit=5)
+        assert counts == {addresses[0]: 9, addresses[4]: 9}
+        assert [mail.id for mail in sample] == [rows[i].id for i in (0, 4, 60, 64, 120)]
+        ids = await m.proposal_search_ids(filters)
+        assert set(ids) == {row.id for row in rows if row.sender_address in counts}
+        async with get_session_maker().begin() as session:
+            session.add(MailInsight(message_id=rows[4].id, needs_reply=True, model="test-only"))
+            session.add(MailMessage(account_id=account.id, sender_address=addresses[0], provider_uid="late"))
+        assert set(await m.proposal_search_ids(filters, ids=ids)) == {row.id for row in rows[::60]}
+
+    _run(scenario)

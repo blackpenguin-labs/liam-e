@@ -607,11 +607,13 @@ export const en = {
         },
       },
       inbox_cleanup: {
-        name: 'Clean up inbox', description: 'Sorts the inbox into needs a reply, has a deadline or can go, then proposes archive, file, mark read or trash.',
+        name: 'Clean up inbox', description: 'Shows important unread email first, then suggests what to unsubscribe from, archive or move to trash.',
         steps: {
-          collect_inbox: { title: 'Look through the inbox', description: 'Read accounts and search the inbox.' },
-          sort_mail: { title: 'Sort email', description: 'Read summaries and single emails and sort them into reply, deadline and done.' },
-          propose_cleanup: { title: 'Propose cleanup', description: 'Propose archive, file, mark read or trash as a card.' },
+          collect_inbox: { title: 'Review the inbox', description: 'Group unread email by account and sender.' },
+          sort_mail: { title: 'Show important email', description: 'Show personal and flagged emails, deadlines and emails to reply to first.' },
+          unsubscribe: { title: 'Unsubscribe from newsletters', description: 'Choose which newsletters to unsubscribe from.' },
+          propose_cleanup: { title: 'Propose cleanup', description: 'Choose senders separately for archiving and moving to trash.' },
+          summary: { title: 'Summarize the steps', description: 'Show what’s pending and how many senders are left.' },
         },
       },
       newsletters: {
@@ -663,6 +665,7 @@ export const en = {
     steps: 'Steps',
     kinds: { read: 'Read only', propose: 'Needs confirmation', ui: 'Display' },
     toolNames: {
+      inbox_overview: 'Group unread email by sender',
       collect_daily_briefing: 'Collect daily overview',
       create_draft: 'Propose email draft',
       find_newsletters: 'Find newsletters',
@@ -1350,6 +1353,11 @@ export const en = {
       query: query => `Search text “${query}”`,
       sender: address => `From ${address}`,
       folders: { INBOX: 'Inbox', ARCHIVE: 'Archive', TRASH: 'Trash', SPAM: 'Spam' },
+      unread: 'Unread email only',
+      protectedSenders: 'Senders with flagged emails, deadlines or emails to reply to are excluded.',
+      senderCount: emails,
+      overview: (n, total) => `${numberFormat.format(n)} of ${numberFormat.format(total)} senders from the overview.`,
+      unreadArchive: 'I’ll archive only unread emails in the inbox.',
       recheck: 'Confirming applies the action to the current matches. The count may change.',
       sample: 'Examples from the search',
       confirm: 'Apply to all matches',

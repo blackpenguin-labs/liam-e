@@ -28,7 +28,7 @@ def _cost(value, *, prose=False) -> int:
 def _message_cost(message: dict) -> int:
     # These reads return bounded mail prose. Charging each non-ASCII byte as a token
     # would price an 8,000-character CJK mail at 24,000 tokens before the app rules.
-    mail_read = message['role'] == 'tool' and message.get('name') in ('get_message', 'get_thread')
+    mail_read = message['role'] == 'tool' and message.get('name') in ('get_message', 'get_thread', 'inbox_overview')
     return _cost(message, prose=message['role'] == 'system' or mail_read)
 
 

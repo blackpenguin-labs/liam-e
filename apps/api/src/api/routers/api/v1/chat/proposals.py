@@ -5,7 +5,7 @@ import logging
 from db.accessors import chat_message
 from db.accessors import mail_draft_attachment as draft_attachment_access
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from api.errors import quiet_validation_route, refuse
 from api.mail import action_capabilities, attachments, proposals, quotes
@@ -46,6 +46,7 @@ class ProposalConfirmIn(BaseModel):
     model_config = ConfigDict(extra='forbid')
     preference_decision: PreferenceDecision | None = None
     selected_ids: list[str]
+    selected_senders: list[str] | None = Field(default=None, min_length=1, max_length=50)
     manual_attempt_id: str | None = None
     body: str | None = None
     task_edit: TaskCreateCommand | None = None
@@ -111,7 +112,7 @@ async def confirm(proposal_id: str, body: ProposalConfirmIn) -> ChatMessageOut:
             proposal_id, selected_ids=body.selected_ids, body=body.body, task_edit=body.task_edit,
             preference_decision=body.preference_decision, skill_edit=body.skill_edit,
             attachment_ids=body.attachment_ids, manual_attempt_id=body.manual_attempt_id,
-            acknowledge=body.acknowledge,
+            acknowledge=body.acknowledge, selected_senders=body.selected_senders,
         )
     except quotes.QuoteReadError as error:
         status, text = _READ_REFUSALS[error.code]

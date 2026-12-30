@@ -139,8 +139,10 @@ Besides `daily_briefing` and `skill_creator`, the catalog ships `mail_rules`
 ("Mailregeln"), `folders_labels`, `inbox_cleanup`, `newsletters`, `replies` and
 `plan_from_mail`. Each lists its least-privilege `allowed_tools` in
 `api/skills/catalog.py` (all of them also get `show_mails` and
-`suggest_followups`) and uses only existing tools; every change stays a
-confirmation card and standing approvals apply unchanged. `mail_rules` is the
+`suggest_followups`). Every change stays a confirmation card and standing
+approvals apply unchanged. The owner can keep `inbox_cleanup` attached. It uses
+the built-in-only read tool `inbox_overview` and limits `propose_action` to
+unsubscribe, archive and trash [on selectable cards](agents/chat.md#actions-on-search-matches). `mail_rules` is the
 only one with `propose_rule`, a tool that is not authorable: choosing the skill
 counts as the explicit rule request for that turn. None of them empties the
 trash. Names, descriptions and step titles are localized by slug in the web

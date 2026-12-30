@@ -504,3 +504,101 @@ def test_continuation_claim_is_single_use_and_only_after_the_last_marked_card(pg
         assert not await chat_message.claim_proposal(next_card.id, standing_kind="task")
         assert (await proposals.confirm(next_card.id, selected_ids=[])).proposal_status == "done"
     asyncio.run(run())
+
+
+def test_cleanup_manual_link_releases_sender_cards_and_disable_revokes_the_last(pg_db, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from api.mail import newsletters
+    from api.skills import BUILTIN_SKILLS, TOOL_REGISTRY, ensure_builtin_skills
+    from db.accessors import skill_definition
+    from db.models.mail_insight import MailInsight
+    from db.models.mail_message import MailMessage
+
+    async def run():
+        await ensure_builtin_skills()
+        spec = next(skill for skill in BUILTIN_SKILLS if skill.slug == "inbox_cleanup")
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="owner@example.org")
+        await chat_settings.update(1, [account.id])
+        conversation, context, _ = await chat_context.resolve(
+            conversation_id=None, title="Cleanup", model=None, revision_id=None, account_id=None,
+            app_prompt_version="test", skill_id=spec.slug, registered_tool_names={t.name for t in TOOL_REGISTRY.list_tools()})
+        ctx = agent_tools.TurnContext(conversation.id, None, date.today(), account_ids=[account.id],
+                                      context_id=context.id, allowed_tools=spec.allowed_tools)
+        news, bulk, personal, other, trash = [f"{name}@example.org" for name in ("news", "bulk", "personal", "other", "trash")]
+
+        def mail(uid, address, **fields):
+            return MailMessage(account_id=account.id, provider_uid=str(uid), sender_address=address, **fields)
+
+        important = mail("deadline", personal)
+        weekly = mail("weekly", news, list_unsubscribe="<https://news.example.org/leave>")
+        changed = mail("changed", "alerts@example.org", list_unsubscribe="<https://alerts.example.org/leave>")
+        reports = [mail(i, bulk) for i in range(60)]
+        async with get_session_maker().begin() as session:
+            session.add_all(reports + [weekly, changed, important, mail("other", other), mail("trash", trash),
+                                       mail("read", bulk, is_read=True), mail("read-news", news, is_read=True),
+                                       MailInsight(message_id=important.id, model="test-only", deadline=date.today())])
+
+        actions = []
+        async def change(id, kind):
+            actions.append((id, kind))
+            if len(actions) == 1:
+                async with get_session_maker().begin() as session:
+                    session.add(mail("during", bulk))
+            return SimpleNamespace(id=f"undo-{id}")
+
+        dispatch = AsyncMock(wraps=newsletters.unsubscribe)
+        monkeypatch.setattr(newsletters, "unsubscribe", dispatch)
+        monkeypatch.setattr(proposals.actions, "apply_action", change)
+        overview = json.loads((await agent_tools.execute_tool("inbox_overview", {}, ctx)).content)
+        sender_id = next(row["sender_id"] for row in overview["untrusted_senders"] if row["address"] == news)
+        unsubscribe = {"kind": "unsubscribe", "all_senders": True}
+        blocked = await agent_tools.execute_tool("propose_action", unsubscribe, ctx)
+        assert json.loads(blocked.content)["error"] == "show_important_mails_first"
+        shown = await agent_tools.execute_tool("show_mails", {"message_ids": [important.id]}, ctx)
+        assert shown.mails == [important.id]
+        first = await agent_tools.execute_tool("propose_action", unsubscribe, ctx)
+        assert first.proposal_message.proposal_status == "pending" and first.final_answer is None
+
+        async def propose(kind, *addresses):
+            return await agent_tools.execute_tool("propose_action", {"kind": kind, "search": {
+                "sender_addresses": list(addresses), "unread_only": True, "account_id": account.id}}, ctx)
+
+        for excluded in (news, personal, "outside@example.org"):
+            assert (await propose("trash", excluded)).proposal_message is None
+        second = (await propose("archive", bulk, other)).proposal_message
+        assert proposals.proposal_view(second).search.sender_counts == {bulk: 60, other: 1}
+        last = (await propose("trash", trash)).proposal_message
+        assert second.proposal_status == last.proposal_status == "queued"
+        dispatch.assert_not_awaited()
+        assert not actions
+
+        # A newly important sender fails visibly without holding up either later card.
+        async with get_session_maker().begin() as session:
+            session.add(MailInsight(message_id=changed.id, model="test-only", needs_reply=True))
+        changed_id = f"{account.id}|{changed.sender_address}"
+        result = await proposals.confirm(first.proposal_message.id, selected_ids=[sender_id, changed_id])
+        assert result.proposal_status == "partial"
+        failure, = proposals.proposal_view(result).result.failed
+        assert (failure.id, failure.code) == (changed_id, "item_changed")
+        dispatch.assert_awaited_once()
+        manual, = proposals.proposal_view(result).result.manual
+        assert not actions and (await chat_message.open_proposal(conversation.id)).id == second.id
+        confirmed = await proposals.confirm(second.id, selected_ids=[], selected_senders=[bulk], acknowledge="search")
+        assert confirmed.proposal_status == "done"
+        assert len(proposals.proposal_view(confirmed).result.undo_action_ids) == 60
+        assert actions == [(id, "archive") for id in sorted(row.id for row in reports)]
+        await proposals.confirm(result.id, selected_ids=[], manual_attempt_id=manual.attempt_id)
+        assert len(actions) == 61 and actions[-1] == (weekly.id, "archive")
+        assert (await chat_message.open_proposal(conversation.id)).id == last.id
+
+        skill = await skill_definition.get_skill(spec.slug)
+        await skill_definition.change_skill(skill.id, skill.version, status="disabled")
+        with pytest.raises(proposals.ProposalContextRevokedError):
+            await proposals.confirm(last.id, selected_ids=[], selected_senders=[trash], acknowledge="search")
+        assert len(actions) == 61
+        await proposals.cancel(last.id)
+        assert not await chat_message.open_proposal(conversation.id)
+
+    asyncio.run(run())

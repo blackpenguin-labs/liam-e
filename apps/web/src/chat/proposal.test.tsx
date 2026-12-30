@@ -147,6 +147,35 @@ test('a coded confirmation refusal keeps its message and leaves the card usable'
   expect(loadHistory).not.toHaveBeenCalled()
 })
 
+test('a sender search counts selected emails and confirms only checked addresses', async () => {
+  const initial: ChatMessageOut = {
+    ...message(), proposal: {
+      kind: 'archive', reason: 'Ältere Berichte', items: [],
+      search: {
+        accounts: { a: 'mail@example.org' }, folder: 'INBOX', query: '', match_count: 61, unread_only: true,
+        sender_counts: { 'bulk@example.org': 60, 'news@example.org': 1 }, overview_total: 64,
+      },
+    },
+  }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
+    ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 60, undo_action_ids: ['undo'] } },
+  } } as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: '61 Mails archivieren?' })).toBeTruthy()
+  expect(screen.getByText(/2 von 64 Absendern aus der Übersicht/)).toBeTruthy()
+  expect(screen.getByText(de.proposal.search.unread)).toBeTruthy()
+  expect(screen.getByText(de.proposal.search.protectedSenders)).toBeTruthy()
+  const bulk = screen.getByRole('checkbox', { name: /bulk@example\.org.*60 Mails/ })
+  fireEvent.click(screen.getByRole('checkbox', { name: /news@example\.org.*1 Mail/ }))
+  fireEvent.click(bulk)
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: '0 archivieren' }).disabled).toBe(true)
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(bulk)
+  fireEvent.click(screen.getByRole('button', { name: '60 archivieren' }))
+  expect(confirm.mock.calls[0]?.[0]?.body).toEqual({ selected_ids: [], acknowledge: 'search', selected_senders: ['bulk@example.org'] })
+  expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
+})
+
 test('a search card shows the preview, polls for progress and reports a partial result', async () => {
   const initial: ChatMessageOut = {
     ...message(), proposal: {

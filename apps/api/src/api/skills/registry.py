@@ -136,7 +136,12 @@ class ToolRegistry:
         return [self._tools[name] for name in unique]
 
     def schemas_for(self, names: Iterable[str]) -> list[dict[str, Any]]:
-        return [tool.schema() for tool in self.resolve_for_execution(names)]
+        tools = self.resolve_for_execution(names)
+        if any(tool.name == "inbox_overview" for tool in tools):
+            from api.skills.cleanup import action_schema
+
+            return [action_schema(tool.schema()) if tool.name == "propose_action" else tool.schema() for tool in tools]
+        return [tool.schema() for tool in tools]
 
     def _ensure_bootstrapped(self) -> None:
         if self._bootstrapped:
@@ -154,9 +159,11 @@ def register_default_tools(registry: ToolRegistry) -> None:
     from api.skills.base_tools import BASE_TOOLS
     from api.skills.briefing import DAILY_BRIEFING_TOOL
     from api.skills.creator import CREATOR_TOOLS
+    from api.skills.cleanup import OVERVIEW_TOOL
 
     for tool in BASE_TOOLS:
         registry.register(tool)
     registry.register(DAILY_BRIEFING_TOOL)
+    registry.register(OVERVIEW_TOOL)
     for tool in CREATOR_TOOLS:
         registry.register(tool)
