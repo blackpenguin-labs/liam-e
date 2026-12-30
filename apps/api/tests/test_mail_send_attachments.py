@@ -900,6 +900,19 @@ async def test_fetch_original_from_imap(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_bounded_imap_download_peeks_and_limits_the_decoded_part(monkeypatch):
+    connection = FakeAttachmentIMAP(_imap_raw())
+    connection.select = Mock(wraps=connection.select)
+    connection.uid = Mock(wraps=connection.uid)
+    _imap_patches(monkeypatch, connection)
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    with pytest.raises(attachments.AttachmentTooLarge):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="Abrechnung_2025.pdf", download=True, max_bytes=8)
+    connection.select.assert_called_once_with('"INBOX"', readonly=True)
+    assert connection.uid.call_args_list[-1].args == ("FETCH", "42", "(BODY.PEEK[])")
+
+
+@pytest.mark.anyio
 async def test_fetch_original_from_imap_counts_unnamed_parts(monkeypatch):
     """A part with disposition attachment but no file name occupies an index, like in the sync."""
     _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_raw(unnamed_first=True)))
@@ -954,6 +967,54 @@ def _fake_provider(monkeypatch, handle):
                         lambda **kwargs: real(transport=httpx.MockTransport(handle), base_url="https://provider.example.org"))
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("large", [False, True])
+async def test_bounded_gmail_download_checks_actual_bytes(monkeypatch, large):
+    data = b"abcde" if large else b"abcd"
+
+    def handle(request):
+        assert request.method == "GET"
+        if request.url.path.endswith("/attachments/file"):
+            return httpx.Response(200, json={"data": base64.urlsafe_b64encode(data).decode()})
+        return httpx.Response(200, json={"payload": {"parts": [
+            {"filename": "a.txt", "mimeType": "text/plain", "body": {"size": 4, "attachmentId": "file"}},
+        ]}})
+
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "a.txt", "size": 4}]))
+    account = MailAccount(provider="google", auth_type="oauth2")
+    fetch = attachments.fetch_original(account, message, index=0, name="a.txt", download=True, max_bytes=4)
+    if large:
+        with pytest.raises(attachments.AttachmentTooLarge):
+            await fetch
+    else:
+        assert (await fetch).data == data
+
+
+@pytest.mark.anyio
+async def test_bounded_graph_download_stops_the_stream_at_the_limit(monkeypatch):
+    class OversizedFile(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"a" * 8192
+            yield b"b" * 8192
+            pytest.fail("The remainder of the oversized response was read")
+
+    def handle(request):
+        assert request.method == "GET"
+        assert request.headers["accept-encoding"] == "identity"
+        if request.url.path.endswith("/attachments"):
+            assert request.url.params["$select"] == "id,name,size,contentType"
+            return httpx.Response(200, json={"value": [{"id": "one", "name": "a.txt", "contentType": "text/plain"}]})
+        assert request.url.path.endswith("/attachments/one/$value")
+        return httpx.Response(200, stream=OversizedFile())
+
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "a.txt", "size": 4}]))
+    account = MailAccount(provider="microsoft", auth_type="oauth2")
+    with pytest.raises(attachments.AttachmentTooLarge):
+        await attachments.fetch_original(account, message, index=0, name="a.txt", download=True, max_bytes=8192)
 
 
 @pytest.mark.anyio

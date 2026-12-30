@@ -52,6 +52,7 @@ VOICE_CHAT_CATALOG_TIMEOUT = 2
 # text may only be an introduction, so the model gets its next round.
 CLOSING_TOOL = 'suggest_followups'
 DISPLAY_TOOLS = frozenset({CLOSING_TOOL, 'show_mails'})
+MAIL_READ_TOOLS = frozenset({'search_messages', 'get_message', 'get_thread', 'read_attachment'})
 
 
 def _closes_answer(text: str, calls: list[dict]) -> bool:
@@ -635,6 +636,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     if not isinstance(args, dict): raise ValueError
                 except (ValueError, TypeError):
                     args = None
+                transient = False
                 if args is None:
                     content = json.dumps({'error':'invalid_arguments'})
                 else:
@@ -653,7 +655,12 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             if voice_metrics is not None:
                                 voice_metrics.tool_ms += (time.monotonic() - tool_started) * 1000
                                 voice_metrics.tool_started_at = None
+                        if name in MAIL_READ_TOOLS and not await chat_context.is_live(snapshot.id):
+                            if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
+                            yield ErrorEvent(code='context_revoked')
+                            return
                         content = outcome.content
+                        transient = outcome.transient
                         for id in outcome.mails:
                             if id not in mails and len(mails) < 10: mails.append(id)
                         for ref in outcome.calendars:
@@ -679,7 +686,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     except Exception as error:
                         logger.warning('%s', type(error).__name__)
                         content = json.dumps({'error':'tool_failed'})
-                await message_access.add_message(conversation_id=conversation.id, role='tool', context_id=snapshot.id, tool_name=name, tool_payload_json=json.dumps({'tool_call_id':persisted_ids.get(call['id'], call['id'])}), content=content)
+                stored_content = json.dumps({'error': 'transient_result_expired'}) if transient else content
+                await message_access.add_message(conversation_id=conversation.id, role='tool', context_id=snapshot.id, tool_name=name, tool_payload_json=json.dumps({'tool_call_id':persisted_ids.get(call['id'], call['id'])}), content=stored_content)
                 messages.append({'role':'tool', 'name':name, 'tool_call_id':call['id'], 'content':content})
             if _closes_answer(round_text, payload):
                 async with aclosing(finish()) as closing_events:
