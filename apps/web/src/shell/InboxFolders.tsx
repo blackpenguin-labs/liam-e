@@ -14,11 +14,13 @@ import { foldersQuery } from '../settings/mailQueries'
 export function InboxFolders({ accounts, children }: { accounts: AccountSummaryOut[]; children: ReactNode }) {
   const { texts } = useI18n()
   const inMail = useLocation({ select: location => location.pathname.startsWith('/mail') })
-  const [chosen, setChosen] = useState<boolean>()
-  const open = chosen ?? inMail
+  // A toggle holds until the owner enters or leaves the mail view; there the default applies again.
+  const [toggled, setToggled] = useState<{ inMail: boolean; open?: boolean }>({ inMail })
+  if (toggled.inMail !== inMail) setToggled({ inMail })
+  const open = (toggled.inMail === inMail ? toggled.open : undefined) ?? inMail
   const id = useId()
   return <>
-    <div className="le-nav-row">{children}{accounts.length > 0 && <IconButton icon={open ? 'chevron-down' : 'chevron-right'} label={open ? texts.shell.hideFolders : texts.shell.showFolders} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setChosen(!open)} />}</div>
+    <div className="le-nav-row">{children}{accounts.length > 0 && <IconButton icon={open ? 'chevron-down' : 'chevron-right'} label={open ? texts.shell.hideFolders : texts.shell.showFolders} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setToggled({ inMail, open: !open })} />}</div>
     {open && accounts.length > 0 && <FolderList id={id} accounts={accounts} />}
   </>
 }

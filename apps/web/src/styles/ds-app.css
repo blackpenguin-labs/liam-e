@@ -170,6 +170,8 @@
 /* In the sidebar a long list scrolls by itself; the drawer scrolls as a whole. */
 .le-side .le-nav-folders { flex: 0 1 auto; min-height: var(--control-height-lg); max-height: 40dvh; overflow-y: auto; }
 .le-nav-folders > * { flex-shrink: 0; }
+/* On a short window the folder list gives way first, so conversations stay reachable. */
+.le-side .le-nav-folders ~ .le-shell-conversations { min-height: calc(3 * var(--control-height-lg)); }
 .le-nav-sub[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
 .le-nav-sub .le-ico { flex: none; }
 .le-nav-sub-name { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
