@@ -24,8 +24,10 @@ test('catches up with a large backlog within 1.5 seconds of ticks', async () => 
   let text = ''
   const writer = createTypewriter({ onText: value => { text = value }, schedule: clock.schedule })
   writer.push('a'.repeat(2000))
-  let ticks = 0
-  while (clock.pending()) { clock.tick(); ticks++ }
+  let ticks = 0, largest = 0
+  while (clock.pending()) { const before = text.length; clock.tick(); ticks++; largest = Math.max(largest, text.length - before) }
+  // About a line at most, never a whole paragraph at once (DESIGN.md, flow of an answer).
+  expect(largest).toBeLessThanOrEqual(60)
   expect(text).toHaveLength(2000)
   expect(ticks * 24).toBeLessThanOrEqual(1500)
   await writer.finish()

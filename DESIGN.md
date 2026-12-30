@@ -802,8 +802,9 @@ Quoted German labels and examples in this section are UI text.
 
 1. The request appears on the right as a bubble in `accent`.
 2. Below, `le-working` with three dots shows what the assistant is doing („Durchsuche 4 Konten …“).
-3. Text streams in evenly (buffered, about three characters per 24 ms, never whole paragraphs at
-   once), with a pulsing `accent` dot at the end.
+3. Text streams in evenly (buffered, about three characters per 24 ms; backed-up text catches up
+   in steps of at most 60 characters, never whole paragraphs at once), with a pulsing `accent` dot
+   at the end.
 4. Mail cards and confirmation cards appear only once their content is complete. A mail card shows
    sender, account and time, followed by subject and one line of preview text in `small` and
    `ink-muted`, ending in an ellipsis.
