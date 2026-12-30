@@ -1605,3 +1605,15 @@ test('a calendar card waits for a verified receipt before offering Continue', as
   expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
   expect(confirm).toHaveBeenCalledTimes(1)
 })
+
+test('a mail card stays while the saved answer reloads it, so the view does not jump up', async () => {
+  const { client } = setup('/chat/c'); await send()
+  spyOn(sdk, 'chatMailReferenceGet').mockImplementation((() => new Promise(() => {})) as never)
+  const mail = { id: 'mail1', account_id: 'a', color_index: 0, subject: 'Frist', sender_name: 'Anna', snippet: 'Einwände bis Freitag möglich', internal_date: null, deadline: null, is_flagged: false }
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'mails', mails: [mail] }); frame({ event: 'done', conversation_id: 'c', message_id: 'm', stopped: false }) })
+  expect(await screen.findByText(mail.snippet)).toBeTruthy()
+  history = [{ id: 'm', conversation_id: 'c', role: 'assistant', content: 'Fertig', created_at: '', extras: { mails: ['mail1'] }, proposal: null, proposal_status: '', stopped: false, context: currentContext, tool_name: '' }]
+  act(() => { client.setQueryData(['history', 'c'], history) })
+  await waitFor(() => expect(screen.queryByText('Meine Frage')).toBeNull())
+  expect(screen.getByText(mail.snippet)).toBeTruthy()
+})
