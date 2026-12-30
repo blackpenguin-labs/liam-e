@@ -21,6 +21,7 @@ const originalMatchMedia = window.matchMedia
 let stream: ReadableStreamDefaultController<Uint8Array>
 let signal: AbortSignal
 let history: ChatMessageOut[] = []
+let runningUserId: string | null = null
 let requestBody: Record<string, unknown>
 let summary: MailSummaryOut = { accounts: [], unread_total: 0, newsletter_senders: 0, last_sync_at: null }
 // A test can hold the account summary back to see the state while it loads.
@@ -38,6 +39,7 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   spyOn(sdk, 'calendarSettingsGet').mockResolvedValue({ data: { version: 1, default_source_id: null } } as never)
   spyOn(sdk, 'promptsList').mockImplementation((async () => ({ data: [] })) as never)
   spyOn(sdk, 'skillsList').mockImplementation((async () => ({ data: [] })) as never)
+  spyOn(sdk, 'chatTurnStop').mockResolvedValue({ data: true } as never)
   spyOn(sdk, 'chatHistory').mockImplementation((async () => { if (historyGone) throw { detail: { code: 'conversation_not_found' } }; return { data: history } }) as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => { await summaryGate; return { data: summary } }) as never)
   spyOn(sdk, 'chatModelsList').mockImplementation((async () => ({ data: [] })) as never)
@@ -45,7 +47,7 @@ function setup(path = '/', historyGone = false, selection: string | null = null,
   spyOn(sdk, 'chatApprovalsGet').mockImplementation((async () => ({ data: { kinds: [], revision: 1, changed_at: null, owner_bound: false }, response: { ok: true } })) as never)
   spyOn(sdk, 'googleTasksGet').mockResolvedValue({ data: { binding_id: 'binding', needs_reconnect: false } } as never)
   spyOn(sdk, 'chatTaskSettingsGet').mockImplementation((async () => ({ data: taskDefault })) as never)
-  spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: [{ id: 'c', title: 'Test', model: 'm1', version: 5, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: selection ? [selection] : ['a'], selection }), created_at: '', updated_at: '' }] })) as never)
+  spyOn(sdk, 'chatConversationsList').mockImplementation((async () => ({ data: [{ id: 'c', title: 'Test', model: 'm1', version: 5, running_user_message_id: runningUserId, prompt_revision_id: null, account_scope_json: JSON.stringify({ account_ids: selection ? [selection] : ['a'], selection }), created_at: '', updated_at: '' }] })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } })
   function VoiceTrigger() {
     const { send } = useChatSession()
@@ -66,7 +68,7 @@ async function send() {
   fireEvent.change(input, { target: { value: 'Meine Frage' } })
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
 }
-afterEach(() => { cleanup(); mock.restore(); summaryGate = null; taskDefault = noTasks; globalThis.fetch = originalFetch; window.matchMedia = originalMatchMedia })
+afterEach(() => { cleanup(); mock.restore(); runningUserId = null; summaryGate = null; taskDefault = noTasks; globalThis.fetch = originalFetch; window.matchMedia = originalMatchMedia })
 
 // A turn's context as history stores it, with the task access the conversation started with.
 const scopedContext = (tasks: object, google = false) => ({
@@ -209,7 +211,8 @@ test('shows status, streams text and stops the answer', async () => {
   expect(await screen.findByText('Eine Antwort')).toBeTruthy()
   expect(document.querySelector('.le-sr[aria-live="polite"]')?.textContent).toBe('')
   fireEvent.click(screen.getByRole('button', { name: 'Anhalten' }))
-  expect(signal.aborted).toBe(true)
+  await waitFor(() => expect(signal.aborted).toBe(true))
+  expect(sdk.chatTurnStop).toHaveBeenCalledWith({ path: { conversation_id: 'c' }, body: { user_message_id: 'u' }, throwOnError: true })
   expect(await screen.findByText('Angehalten – die Antwort ist unvollständig.')).toBeTruthy()
   expect(screen.getByRole('button', { name: 'Noch mal fragen' }).closest('.le-chat-retry')).toBeTruthy()
 })
@@ -1604,6 +1607,178 @@ test('a calendar card waits for a verified receipt before offering Continue', as
   expect(await screen.findByText(de.errors.continuation_unavailable)).toBeTruthy()
   expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
   expect(confirm).toHaveBeenCalledTimes(1)
+})
+
+test('reopening a running conversation polls until the stored answer and its card arrive', async () => {
+  runningUserId = 'u'
+  setup('/chat/c')
+  history = [historyRow('u', 'user', {})]
+  expect(await screen.findByText(de.status.thinking)).toBeTruthy()
+  expect(await screen.findByRole('button', { name: de.controls.stop })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.controls.send })).toBeNull()
+  history = [...history, historyRow('answer', 'assistant', {}), historyRow('card', 'proposal', {})]
+  runningUserId = null
+  expect(await screen.findByText('Antwort answer', {}, { timeout: 3500 })).toBeTruthy()
+  expect(await screen.findByRole('button', { name: de.controls.send })).toBeTruthy()
+  expect(document.getElementById('message-card')).toBeTruthy()
+  expect(screen.queryByText(de.status.thinking)).toBeNull()
+  expect(sdk.chatTurnStop).not.toHaveBeenCalled()
+})
+
+test.each(['disconnect', 'resume'])('an accepted turn switches to stored history on %s and can still be stopped', async reason => {
+  setup('/chat/c')
+  await send()
+  runningUserId = 'u'
+  history = [historyRow('u', 'user', {})]
+  await act(async () => { frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' }); frame({ event: 'delta', text: 'Teil' }) })
+  await screen.findByText('Teil')
+  await act(async () => {
+    if (reason === 'disconnect') stream.error(new TypeError('network'))
+    else document.dispatchEvent(new Event('visibilitychange'))
+  })
+  expect(await screen.findByText(de.status.thinking)).toBeTruthy()
+  expect(screen.queryByText(de.errors.aborted)).toBeNull()
+  expect(screen.queryByText('Teil')).toBeNull()
+  expect(sdk.chatTurnStop).not.toHaveBeenCalled()
+  history = [...history, { ...historyRow('a', 'assistant', {}), stopped: true }]
+  runningUserId = null
+  fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  expect(await screen.findByText(de.chat.stopped)).toBeTruthy()
+  expect(sdk.chatTurnStop).toHaveBeenCalledWith({ path: { conversation_id: 'c' }, body: { user_message_id: 'u' }, throwOnError: true })
+})
+
+test('a refused stop leaves the running answer visible and offers another stop', async () => {
+  runningUserId = 'u'
+  setup('/chat/c')
+  spyOn(sdk, 'chatTurnStop').mockRejectedValueOnce(new Error('test-only'))
+  fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  expect(await screen.findByText(de.errors.turn_stop_failed)).toBeTruthy()
+  expect(screen.queryByText(de.chat.stopped)).toBeNull()
+  expect(screen.getByRole('button', { name: de.controls.stop })).toBeTruthy()
+})
+
+test('a concurrent turn refusal explains why the message remains in the composer', async () => {
+  setup('/chat/c')
+  await screen.findByPlaceholderText(de.chat.placeholder)
+  globalThis.fetch = (async () => Response.json({ detail: { code: 'turn_running' } }, { status: 409 })) as unknown as typeof fetch
+  runningUserId = 'another'
+  await send()
+  expect(await screen.findByText(de.errors.turn_running)).toBeTruthy()
+  expect(await screen.findByText(de.status.thinking)).toBeTruthy()
+  expect((screen.getByPlaceholderText(de.chat.placeholder) as HTMLTextAreaElement).value).toBe('Meine Frage')
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+  expect(sdk.chatTurnStop).not.toHaveBeenCalled()
+})
+
+test('completion while the opening history read is pending still fetches the final answer', async () => {
+  runningUserId = 'u'
+  const { client } = setup('/chat/c')
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  const user = historyRow('u', 'user', {})
+  spyOn(sdk, 'chatHistory').mockImplementationOnce(async () => {
+    await gate
+    return { data: [user] } as never
+  })
+  await screen.findByText(de.status.thinking)
+  history = [user, historyRow('final', 'assistant', {})]
+  runningUserId = null
+  await act(() => client.refetchQueries({ queryKey: ['conversations'] }))
+  await waitFor(() => expect(screen.queryByText(de.status.thinking)).toBeNull())
+  await act(async () => { finish() })
+  expect(await screen.findByText('Antwort final')).toBeTruthy()
+})
+
+test.each(['/', '/chat/c'])('a lost start at %s finds the accepted request without another send', async path => {
+  const { router } = setup(path)
+  const recover = spyOn(sdk, 'chatTurnRecover').mockResolvedValue({ data: {
+    event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm1',
+  } } as never)
+  await send()
+  const requestId = requestBody.request_id
+  expect(typeof requestId).toBe('string')
+  runningUserId = 'u'
+  history = [historyRow('u', 'user')]
+  await act(async () => { stream.error(new TypeError('network')) })
+  expect(await screen.findByText(de.status.thinking)).toBeTruthy()
+  expect(router.state.location.pathname).toBe('/chat/c')
+  expect(recover.mock.calls[0]?.[0].body).toEqual({ request_id: String(requestId), stop: false })
+  expect(screen.queryByText(de.errors.aborted)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+  expect((screen.getByPlaceholderText(de.chat.placeholder) as HTMLTextAreaElement).value).toBe('')
+  expect(sdk.chatTurnStop).not.toHaveBeenCalled()
+})
+
+test('Stop can reach the submitted request even when start never arrives', async () => {
+  setup()
+  const recover = spyOn(sdk, 'chatTurnRecover').mockResolvedValue({ data: {
+    event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm1',
+  } } as never)
+  await send()
+  history = [historyRow('u', 'user'), { ...historyRow('a', 'assistant'), stopped: true }]
+  fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  await act(async () => { stream.close() })
+  expect(await screen.findByText(de.chat.stopped)).toBeTruthy()
+  expect(recover.mock.calls[0]?.[0].body).toEqual({ request_id: String(requestBody.request_id), stop: true })
+  expect(screen.queryByText(de.errors.aborted)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+})
+
+test('unknown delivery preserves the draft and offers no resend', async () => {
+  setup('/chat/c')
+  const recover = spyOn(sdk, 'chatTurnRecover').mockRejectedValue(new Error('offline'))
+  await send()
+  await act(async () => { stream.close() })
+  expect(await screen.findByText(de.errors.turn_unknown, {}, { timeout: 2500 })).toBeTruthy()
+  expect(recover).toHaveBeenCalledTimes(3)
+  expect(screen.queryByText(de.errors.aborted)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+  expect((screen.getByPlaceholderText(de.chat.placeholder) as HTMLTextAreaElement).value).toBe('Meine Frage')
+})
+
+test.each(['model_unavailable', 'context_revoked', 'context_too_large'] as const)('polling shows a detached %s error', async code => {
+  runningUserId = 'u'
+  const { client } = setup('/chat/c')
+  history = [historyRow('u', 'user')]
+  await screen.findByText(de.status.thinking)
+  history = [historyRow('u', code === 'context_too_large' ? 'continuation' : 'user', { turn_error: code })]
+  runningUserId = null
+  await act(async () => { await client.invalidateQueries({ queryKey: ['conversations'] }) })
+  expect(await screen.findByText(de.errors[code])).toBeTruthy()
+  expect(screen.queryByText(de.status.thinking)).toBeNull()
+  expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
+})
+
+test('Stop overtakes a pending status check and a late result cannot revive the turn', async () => {
+  setup('/chat/c')
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const start = { event: 'start', conversation_id: 'c', user_message_id: 'u', model: 'm1' }
+  const recover = spyOn(sdk, 'chatTurnRecover')
+    .mockImplementationOnce((async () => { await pending; return { data: 'unknown' } }) as never)
+    .mockResolvedValue({ data: start } as never)
+  await send()
+  await act(async () => { stream.close() })
+  expect(recover.mock.calls[0]?.[0].body.stop).toBe(false)
+  history = [historyRow('u', 'user'), { ...historyRow('a', 'assistant'), stopped: true }]
+  fireEvent.click(await screen.findByRole('button', { name: de.controls.stop }))
+  expect(recover.mock.calls[1]?.[0].body.stop).toBe(true)
+  expect(await screen.findByText(de.chat.stopped)).toBeTruthy()
+  await act(async () => { release() })
+  expect(recover).toHaveBeenCalledTimes(2)
+  expect(screen.queryByText(de.errors.turn_unknown)).toBeNull()
+})
+
+test('the live error and the stored error for the same request appear only once', async () => {
+  setup('/chat/c')
+  await send()
+  history = [historyRow('u', 'user', { turn_error: 'model_unavailable' })]
+  await act(async () => {
+    frame({ event: 'start', conversation_id: 'c', user_message_id: 'u' })
+    frame({ event: 'error', code: 'model_unavailable' })
+  })
+  await screen.findByText('Frage u')
+  expect(screen.getAllByText(de.errors.model_unavailable)).toHaveLength(1)
 })
 
 test('a mail card stays while the saved answer reloads it, so the view does not jump up', async () => {

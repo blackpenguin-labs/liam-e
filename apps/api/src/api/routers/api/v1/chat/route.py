@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from api.errors import quiet_validation_route, refuse
 from api.locales import Locale
 from api.routers.api.v1.google_tasks import require_google_tasks_owner
-from api.mail import agent
+from api.mail import agent, chat_turns
 from api.mail.models_catalog import list_chat_models, require_available_model
 from . import schemas
 
@@ -43,7 +43,12 @@ async def chat_turn(body: ChatTurnRequest, request: Request = None) -> schemas.C
     conversation_id = ''
     user_id = ''
     try:
-        async for event in agent.run_turn_events(conversation_id=body.conversation_id or None, text=body.message, account_id=body.account_id, expected_mail_scope_version=body.expected_mail_scope_version, prompt_revision_id=body.prompt_revision_id, skill_id=body.skill_id, skill_revision_id=body.skill_revision_id, model=body.model, context_message_id=body.context_message_id, context_occurrence_id=body.context_occurrence_id, calendar_source_ids=body.calendar_source_ids, calendar_timezone=body.calendar_timezone, google_tasks_enabled=body.google_tasks_enabled, task_source=body.task_source, task_source_account_id=body.task_source_account_id, without_preferences=body.without_preferences, locale=body.locale):
+        with chat_turns.reserve(body.conversation_id or None, stream=False) as turn:
+            events = turn.start(agent.run_turn_events(
+                conversation_id=body.conversation_id or None, text=body.message, typed_turn=turn,
+                **body.model_dump(exclude={'message', 'conversation_id'}),
+            ))
+        async for event in events:
             if event.event == 'start':
                 conversation_id, user_id = event.conversation_id, event.user_message_id
             elif event.event == 'error':

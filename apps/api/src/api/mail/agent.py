@@ -5,7 +5,7 @@ import logging
 import time
 import uuid
 from decimal import Decimal
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -15,6 +15,7 @@ from db.accessors import chat_conversation as conversation_access, chat_message 
 from db.accessors import mail_account, mail_insight, mail_job, mail_message, mail_sync_state, chat_context, calendar_occurrence, calendar_source, preference_revision
 from api.calendar.chat_target import choice_for_clarification, previous_choice
 from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
+from api.mail.chat_turns import Turn
 from api.mail.context_resolver import resolve_context
 from env.mail import env as mail_env
 from api.mail.chat_client import ACCESS_ERROR_STATUSES, mistral_client, status_code
@@ -263,7 +264,7 @@ def _routine_calendar_limit(conversation, routine_row) -> list[str] | None:
     return routine_row.calendar_source_ids
 
 
-async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None, continue_proposal_id: str | None = None) -> AsyncIterator[ChatEvent]:
+async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None, continue_proposal_id: str | None = None, typed_turn: Turn | None = None) -> AsyncGenerator[ChatEvent]:
     """All rounds share one persisted snapshot; revocation is checked at each boundary.
 
     ``routine_row`` is read only in the turn of a routine run (a context marked with the run): the
@@ -278,6 +279,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         conversation_id=conversation_id, text=text, account_id=account_id, context_message_id=context_message_id, context_occurrence_id=context_occurrence_id, expected_mail_scope_version=expected_mail_scope_version,
         model=model, prompt_revision_id=prompt_revision_id, skill_id=skill_id, skill_revision_id=skill_revision_id, calendar_source_ids=calendar_source_ids, calendar_timezone=calendar_timezone,
         task_source=task_source, task_source_account_id=task_source_account_id, google_tasks_enabled=google_tasks_enabled, without_preferences=without_preferences)
+    if typed_turn:
+        typed_turn.bind(conversation.id)
     account_scope = json.loads(snapshot.account_scope_json)
     scope_ids = account_scope['account_ids']
     account_id = account_scope.get('selection')
@@ -394,7 +397,6 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     ctx = None
 
     async def save(stopped):
-        nonlocal saved
         if saved: return None
         extras = ChatExtrasOut(
             newsletters=ctx.newsletter_views if ctx and not stopped else [],
@@ -411,10 +413,26 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             choice = await choice_for_clarification(ctx, all_text)
             if choice:
                 extras['calendar_clarification'] = choice.model_dump()
-        row = await message_access.add_message(conversation_id=conversation.id, role='assistant', content=all_text,
-            stopped=stopped, context_id=snapshot.id, extras_json=json.dumps(extras))
-        saved = True
-        return row
+
+        async def write():
+            nonlocal saved
+            row = await message_access.add_message(conversation_id=conversation.id, role='assistant', content=all_text,
+                stopped=stopped, context_id=snapshot.id, extras_json=json.dumps(extras))
+            saved = True
+            if typed_turn:
+                typed_turn.answer = DoneEvent(conversation_id=conversation.id, message_id=row.id, stopped=stopped)
+            return row
+
+        if not typed_turn:
+            return await write()
+        # A stop can race the commit of a finished answer. Let that write settle before
+        # cancellation checks "saved", or the same turn could append a second, stopped row.
+        task = asyncio.create_task(write())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
     async def finish(final_answer: str | None = None):
         """Save the answer and report what belongs to it, ending with ``done``."""

@@ -968,6 +968,10 @@ export type ChatExtrasOut = {
      * Suggestions
      */
     suggestions?: Array<string>;
+    /**
+     * Turn Error
+     */
+    turn_error?: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'context_too_large' | 'aborted' | 'internal' | 'context_revoked' | 'conversation_recipient_change_requires_new' | 'calendar_reference_unavailable' | 'preferences_unavailable' | 'continuation_unavailable' | 'continuation_limit' | null;
 };
 
 /**
@@ -1232,6 +1236,12 @@ export type ChatStreamRequest = {
      * Prompt Revision Id
      */
     prompt_revision_id?: string | null;
+    /**
+     * Request Id
+     *
+     * Browser reference for recovering a lost start event.
+     */
+    request_id?: string | null;
     /**
      * Skill Id
      */
@@ -1600,6 +1610,10 @@ export type ConversationOut = {
      * Routine Id
      */
     routine_id?: string | null;
+    /**
+     * Running User Message Id
+     */
+    running_user_message_id?: string | null;
     /**
      * Title
      */
@@ -4751,6 +4765,20 @@ export type ReconcileOut = {
 };
 
 /**
+ * RecoverTurn
+ */
+export type RecoverTurn = {
+    /**
+     * Request Id
+     */
+    request_id: string;
+    /**
+     * Stop
+     */
+    stop?: boolean;
+};
+
+/**
  * RegisteredToolOut
  */
 export type RegisteredToolOut = {
@@ -7115,6 +7143,16 @@ export type StatusEvent = {
 };
 
 /**
+ * StopTurn
+ */
+export type StopTurn = {
+    /**
+     * User Message Id
+     */
+    user_message_id: string;
+};
+
+/**
  * SubscribeIn
  */
 export type SubscribeIn = {
@@ -9341,6 +9379,38 @@ export type ChatConversationUpdateResponses = {
 
 export type ChatConversationUpdateResponse = ChatConversationUpdateResponses[keyof ChatConversationUpdateResponses];
 
+export type ChatTurnStopData = {
+    body: StopTurn;
+    path: {
+        /**
+         * Conversation Id
+         */
+        conversation_id: string;
+    };
+    query?: never;
+    url: '/api/v1/chat/conversations/{conversation_id}/stop';
+};
+
+export type ChatTurnStopErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatTurnStopError = ChatTurnStopErrors[keyof ChatTurnStopErrors];
+
+export type ChatTurnStopResponses = {
+    /**
+     * Response Chat Turn Stop
+     *
+     * Successful Response
+     */
+    200: boolean;
+};
+
+export type ChatTurnStopResponse = ChatTurnStopResponses[keyof ChatTurnStopResponses];
+
 export type ChatHistoryData = {
     body?: never;
     path?: never;
@@ -9610,6 +9680,33 @@ export type ChatStreamResponses = {
 };
 
 export type ChatStreamResponse = ChatStreamResponses[keyof ChatStreamResponses];
+
+export type ChatTurnRecoverData = {
+    body: RecoverTurn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/chat/stream/recover';
+};
+
+export type ChatTurnRecoverErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatTurnRecoverError = ChatTurnRecoverErrors[keyof ChatTurnRecoverErrors];
+
+export type ChatTurnRecoverResponses = {
+    /**
+     * Response Chat Turn Recover
+     *
+     * Successful Response
+     */
+    200: StartEvent | ErrorEvent | 'pending' | 'unknown';
+};
+
+export type ChatTurnRecoverResponse = ChatTurnRecoverResponses[keyof ChatTurnRecoverResponses];
 
 export type GoogleTasksDisconnectData = {
     body: Selection;
