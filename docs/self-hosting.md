@@ -17,7 +17,7 @@ to test the workflows you plan to use.
 
 | Service | Image | Role |
 | --- | --- | --- |
-| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; checks browser sign-in through oauth2-proxy and passes the public MCP routes below directly to the API. |
+| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; checks browser sign-in through oauth2-proxy and passes the public MCP routes below directly to the API. The three app icons are served without sign-in. |
 | `oauth2-proxy` | `quay.io/oauth2-proxy/oauth2-proxy` | OIDC client of your identity provider; handles `/oauth2/*` (sign-in, callback, sign-out). |
 | `api` | built from `deploy/docker/Dockerfile.api` (`api` target) | FastAPI with the mail worker, `DEPLOYMENT_PROFILE=selfhosted`. |
 | `web` | built from `deploy/docker/Dockerfile.web` (`runtime` target) | The web app; calls `/api` on its own origin. |
@@ -335,6 +335,10 @@ for the MCP transport.
 - `/.well-known/oauth-authorization-server`
 - `/api/oauth/register`
 - `/api/oauth/token`
+
+Also serve `GET` and `HEAD` of `/app-180.png`, `/app-192.png` and `/app-512.png` from the web app
+without sign-in. iOS loads the home screen icon without the session cookie and shows a letter if it
+is redirected. After changing the proxy, remove the app from the home screen and add it again.
 
 Keep `/api/oauth/authorize`, `/mcp-consent`, the settings and every other app route behind
 sign-in. Preserve the authorization GET query across login. Restrict consent to the configured
