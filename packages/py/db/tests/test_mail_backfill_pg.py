@@ -389,6 +389,63 @@ def test_gmail_self_delivery_preserves_existing_references(pg_db):
     asyncio.run(run())
 
 
+def test_gmail_label_history_restores_spam_to_inbox(pg_db, monkeypatch):
+    from api.mail import sync
+    from api.mail.sync_types import BODY_VERSION, HTML_VERSION
+
+    labels = ["INBOX", "UNREAD", "STARRED", "Label_1"]
+    requests = []
+    incomplete = True
+
+    def respond(request):
+        uid = request.url.path.rsplit("/", 1)[1]
+        requests.append((uid, request.url.params.get("format")))
+        if uid == "history":
+            entries = [{"message": {"id": "returning"}}]
+            if incomplete:
+                entries.append({"message": {"id": 42}})
+            return httpx.Response(200, json={"historyId": "2", "history": [{"labelsAdded": entries}]})
+        assert uid == "returning" and request.url.params["format"] == "minimal"
+        return httpx.Response(200, json={"id": uid, "labelIds": labels})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+
+    async def run():
+        nonlocal incomplete
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        await mail_sync_state.save_state(account_id=account.id, cursor="1")
+        stored = await mail_message.upsert_message(account_id=account.id, folder="SPAM", provider_uid="returning",
+            labels_json='["SPAM"]', body_text="Stored content", body_version=BODY_VERSION, html_version=HTML_VERSION,
+            html_status="unavailable", is_read=True)
+        result = await sync.sync_account(account.id)
+        assert result.status == "ok" and result.cursor == "1"
+        assert await mail_message.known_uids(account.id, "INBOX") == {}
+        assert (await mail_message.get_message(stored.id)).labels_json == '["SPAM"]'
+
+        incomplete = False
+        for replay in (False, True):
+            if replay:
+                # Older full reads could add an inbox row while leaving a copy in spam.
+                duplicate = await mail_message.upsert_message(account_id=account.id, folder="SPAM",
+                    provider_uid="returning", labels_json='["SPAM"]')
+            result = await sync.sync_account(account.id)
+            assert result.status == "ok" and result.cursor == "2" and not result.new_message_ids
+            assert await mail_message.known_uids(account.id, "INBOX") == {"returning": stored.id}
+            assert await mail_message.known_uids(account.id, "SPAM") == {}
+            restored = await mail_message.get_message(stored.id)
+            assert restored.body_text == "Stored content"
+            assert json.loads(restored.labels_json) == labels and restored.is_flagged and not restored.is_read
+            if replay:
+                assert duplicate.id in restored.connector_alias_ids
+        assert requests == [("history", None), ("returning", "minimal")] * 3
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
 def test_account_choice_fences_old_pages_and_extends_without_duplicates(pg_db, monkeypatch):
     from api.mail.sync_types import HistoryPage
 

@@ -1534,7 +1534,9 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
         MailMessage.account_id == account_id, MailMessage.provider_uid.in_(inbox | archived),
         or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
             # A loaded sent mail follows its message to the inbox or to the trash.
-            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed))),
+            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed)),
+            # A point read can bring a stored spam mail back without fetching its body.
+            and_(MailMessage.folder == "SPAM", MailMessage.provider_uid.in_(inbox & restored))),
     ).order_by(MailMessage.id).with_for_update())).all()
     by_uid: dict[str, dict[str, MailMessage]] = {}
     for row in rows:
@@ -1563,7 +1565,9 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
             keep, duplicate = (stored, active) if keep_archive else (active, stored)
             await _merge_copy(session, keep, duplicate, verified=verified)
         else:
-            keep = next(iter(copies.values()))
+            keep = active or stored or copies["SPAM"]
+        if trash is None and (spam := copies.get("SPAM")) is not None and spam is not keep:
+            await _merge_copy(session, keep, spam, verified=verified)
         if uid in restored and target == "INBOX":
             restored_ids[uid] = keep.id
         if keep.folder != target:
