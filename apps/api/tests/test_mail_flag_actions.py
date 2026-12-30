@@ -163,20 +163,18 @@ async def test_gmail_changes_only_the_starred_label(token, kind, body):
 
 @pytest.mark.parametrize('flagged, operation', [(True, '+FLAGS'), (False, '-FLAGS')])
 @pytest.mark.parametrize('status', ['OK', 'NO'])
-def test_imap_stores_the_flagged_flag_and_reports_a_refusal(monkeypatch, flagged, operation, status):
+def test_imap_stores_the_flagged_flag_and_reports_a_refusal(flagged, operation, status):
     connection = MagicMock()
     connection.capabilities = ()
     connection.login.return_value = connection.select.return_value = ('OK', [])
     connection.response.return_value = ('UIDVALIDITY', [b'9'])
     fetched = b'1 (UID 7 FLAGS (\\Flagged))' if flagged else b'1 (UID 7 FLAGS (\\Seen))'
     connection.uid.side_effect = lambda command, *args: (status, [fetched] if command == 'FETCH' else [])
-    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
     account = MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='me@example.test')
     message = MailMessage(id='one', account_id='a', provider_uid='7', folder='INBOX')
 
     def change():
-        return action_backends.ImapBackend(account)._change(
-            'imap.example.test', 993, 'test-only', message, 'INBOX', None, '9', flagged)
+        return action_backends.ImapBackend(account)._change(connection, message, 'INBOX', None, '9', flagged)
 
     if status == 'OK':
         assert change() == {'provider_uid': '7'}
@@ -187,18 +185,17 @@ def test_imap_stores_the_flagged_flag_and_reports_a_refusal(monkeypatch, flagged
 
 
 @pytest.mark.parametrize('fetched', [[None], [b'1 (UID 7 FLAGS (\\Seen))'], [b'1 (UID 70 FLAGS (\\Flagged))']])
-def test_imap_ok_for_a_vanished_uid_is_not_a_flag_change(monkeypatch, fetched):
+def test_imap_ok_for_a_vanished_uid_is_not_a_flag_change(fetched):
     connection = MagicMock()
     connection.capabilities = ()
     connection.login.return_value = connection.select.return_value = ('OK', [])
     connection.uid.side_effect = lambda command, *args: ('OK', fetched if command == 'FETCH' else [None])
     connection.response.return_value = ('UIDVALIDITY', [b'9'])
-    monkeypatch.setattr(transport, 'open_imap', lambda host, port: connection)
     account = MailAccount(id='a', provider='imap', auth_type='imap_password', email_address='me@example.test')
     message = MailMessage(id='one', account_id='a', provider_uid='7', folder='INBOX')
 
     with pytest.raises(RuntimeError, match='unconfirmed'):
-        action_backends.ImapBackend(account)._change('imap.example.test', 993, 'test-only', message, 'INBOX', None, '9', True)
+        action_backends.ImapBackend(account)._change(connection, message, 'INBOX', None, '9', True)
 
 
 @pytest.mark.parametrize('kind', ['flag', 'unflag'])

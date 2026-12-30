@@ -8,6 +8,7 @@ stored. There is no other way to execute a proposal.
 import asyncio
 import json
 import logging
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from itertools import batched
@@ -862,6 +863,16 @@ async def _archive_sender(account_id: str, address: str, claimed: ChatMessage, r
     await newsletters.archive_sender(account_id, address, archived)
 
 
+@asynccontextmanager
+async def _reuse_imap_action_connections():
+    connections = action_backends.ImapActionConnections()
+    with connections.activate():
+        try:
+            yield
+        finally:
+            await _uninterrupted(connections.close())
+
+
 async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: ChatMessage) -> None:
     account_id, _, address = item.id.partition("|")
     attempt_id = await attempts.begin(account_id, address, item.method or "none")
@@ -950,7 +961,7 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
     # Each archived mail's undo ID goes to the card at once, so an archiving that breaks off at a
     # later mail keeps the IDs of the mails it had moved. A stop of this step waits for the
     # archiving: no mail is left moved without its undo ID.
-    async with _Ending(message.id, proposal.kind, settle) as ending:
+    async with _Ending(message.id, proposal.kind, settle) as ending, _reuse_imap_action_connections():
         await _uninterrupted(_archive_sender(account_id, address, claimed, result))
     if ending.stored is None:
         raise ProposalStateError
@@ -1036,6 +1047,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail(error.code)
     except actions.ActionDeleteUnconfirmedError:
         result.failed.append(ItemProblem(id=item.id, code="delete_unconfirmed", outcome="unconfirmed"))
+    except actions.ActionUpdateUnconfirmedError:
+        result.failed.append(ItemProblem(id=item.id, code="interrupted", outcome="unconfirmed"))
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
     except actions.ActionUndoUnconfirmedError:
@@ -1856,7 +1869,7 @@ async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list
         result.failed.extend(ItemProblem(id=id, code="interrupted", outcome="unconfirmed" if id == current_id else None)
                              for id in ids[result.progress.processed:])
 
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending:
+    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, _reuse_imap_action_connections():
         try:
             if filters is not None and current:
                 ids = await mail_access.proposal_search_ids(filters)
@@ -2093,7 +2106,7 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
             result.failed.append(ItemProblem(id="draft", code="send_unconfirmed"))
 
     # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending:
+    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, _reuse_imap_action_connections():
         items = _select_items(proposal, selected)
         if proposal.kind == "send":
             assert proposal.draft is not None

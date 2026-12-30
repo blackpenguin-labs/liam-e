@@ -38,6 +38,10 @@ class ActionFailedError(RuntimeError):
     """The provider could not complete an action."""
 
 
+class ActionUpdateUnconfirmedError(ActionFailedError):
+    """The connection was lost after a provider write may have started."""
+
+
 class ActionDeleteUnconfirmedError(ActionFailedError):
     """A permanent delete may have changed the provider without a confirmed result."""
 
@@ -426,7 +430,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
     if gmail_studio(account) or kind == "trash" or (kind == "restore" and message.folder == "TRASH"):
         try:
             updates = await backend.apply(message, kind)
-        except (ActionUnsupportedError, HTTPException):
+        except (ActionUnsupportedError, ActionUpdateUnconfirmedError, HTTPException):
             raise
         except connector_throttle.RateLimited as error:
             _log_action_failure(account, kind, connector_throttle.CODE)
@@ -477,7 +481,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
             # A concurrent move may have changed folder and provider ID; a flag change only owns the flag.
             await message_access.set_state(message_id, **(
                 {"is_flagged": previous["is_flagged"]} if kind in FLAG_ACTIONS else previous))
-        if isinstance(error, (ActionUnsupportedError, write_result.PermissionMissing)):
+        if isinstance(error, (ActionUnsupportedError, ActionUpdateUnconfirmedError, write_result.PermissionMissing)):
             raise
         _log_action_failure(account, kind, type(error).__name__)
         raise ActionFailedError() from None

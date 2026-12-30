@@ -214,6 +214,14 @@ with UID EXPUNGE. Without either extension, plain EXPUNGE requires an empty dele
 before copying and only the selected UID flagged afterwards. Another client can still flag
 mail between the last check and EXPUNGE.
 
+Confirming a mail card or search reuses one signed-in IMAP session per account across its
+messages and search batches. Each new session loads the current credentials and checks the
+host. Each mail still checks its source and keeps its own result and undo ID where applicable.
+If a connection drops during a write or its readback, the card records that mail as unconfirmed
+and continues with the remaining mails. The next mail for that account opens a fresh session.
+Permanent deletion uses its checked recovery below if a write may have run. Sessions close when
+the run ends, including when a standing approval stops after the current mail.
+
 A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored
 write evidence applies to that binding. Folder actions and their inverses check the live source
