@@ -1,15 +1,45 @@
 import { expect, test } from 'bun:test'
 import { createTypewriter } from './typewriter'
 
-test('drains large buffers three code points per tick and finish waits', async () => {
+function manualClock() {
   let fn: (() => void) | undefined
-  const scheduler = { set(f: () => void, ms: number) { expect(ms).toBe(24); fn = f; return f }, clear() { fn = undefined } }
+  return {
+    schedule: { set(f: () => void, ms: number) { expect(ms).toBe(24); fn = f; return f }, clear() { fn = undefined } },
+    pending: () => fn !== undefined,
+    tick() { const next = fn!; fn = undefined; next() },
+  }
+}
+
+test('reveals a small buffer three code points per tick and finish waits', async () => {
+  const clock = manualClock()
   let text = '', finished = false
-  const writer = createTypewriter({ onText: value => { text = value }, schedule: scheduler })
-  writer.push('😀'.repeat(300))
+  const writer = createTypewriter({ onText: value => { text = value }, schedule: clock.schedule })
+  writer.push('😀'.repeat(24))
   void writer.finish().then(() => { finished = true })
-  for (let i = 1; i <= 100; i++) { const tick = fn!; fn = undefined; tick(); expect(Array.from(text)).toHaveLength(i * 3); if (i < 100) expect(finished).toBe(false) }
+  for (let i = 1; i <= 8; i++) { clock.tick(); expect(Array.from(text)).toHaveLength(i * 3); if (i < 8) expect(finished).toBe(false) }
   await Promise.resolve(); expect(finished).toBe(true)
+})
+test('catches up with a large backlog within 1.5 seconds of ticks', async () => {
+  const clock = manualClock()
+  let text = ''
+  const writer = createTypewriter({ onText: value => { text = value }, schedule: clock.schedule })
+  writer.push('a'.repeat(2000))
+  let ticks = 0
+  while (clock.pending()) { clock.tick(); ticks++ }
+  expect(text).toHaveLength(2000)
+  expect(ticks * 24).toBeLessThanOrEqual(1500)
+  await writer.finish()
+})
+test('cancel stops a backlog', () => {
+  const clock = manualClock()
+  let text = ''
+  const writer = createTypewriter({ onText: value => { text = value }, schedule: clock.schedule })
+  writer.push('a'.repeat(2000))
+  clock.tick()
+  const shown = text.length
+  writer.cancel(); writer.push('b')
+  expect(clock.pending()).toBe(false)
+  expect(text).toHaveLength(shown)
 })
 test('reduced motion emits immediately; flush and cancel settle', async () => {
   let text = ''
