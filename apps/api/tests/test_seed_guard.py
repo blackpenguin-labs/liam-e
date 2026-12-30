@@ -51,7 +51,7 @@ async def seeded(fake_store, monkeypatch):
         chats[card.id] = card
         return card
 
-    async def update(id, **kwargs):
+    async def update(id, *, expected_statuses=None, expected_claimed_at=None, **kwargs):
         for key, value in kwargs.items():
             setattr(chats[id], key, value)
         return chats[id]
@@ -69,6 +69,7 @@ async def seeded(fake_store, monkeypatch):
     monkeypatch.setattr(dev_seed, "seed_skill_card", AsyncMock(return_value=False))
     monkeypatch.setattr(dev_seed.chat_access, "add_message", add)
     monkeypatch.setattr(dev_seed.chat_access, "replace_with_proposal", replace_card)
+    monkeypatch.setattr(proposals.message_access, "checkpoint_items", AsyncMock(return_value=True))
     monkeypatch.setattr(proposals.message_access, "get_message", AsyncMock(side_effect=lambda id: chats.get(id)))
     monkeypatch.setattr(proposals.message_access, "claim_proposal", claim)
     monkeypatch.setattr(proposals.message_access, "set_proposal", update)

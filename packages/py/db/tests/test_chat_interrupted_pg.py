@@ -170,3 +170,110 @@ def test_recovery_keeps_checkpoint_outcomes_and_uses_the_current_row(pg_db, monk
         }
 
     asyncio.run(run())
+
+
+def test_killed_list_confirmation_keeps_120_receipts_and_only_one_unknown(pg_db, monkeypatch):
+    async def run():
+        from api.mail import proposals
+        from api.mail.chat_schemas import to_message_out
+        from db.accessors import chat_context, chat_settings
+        from db.accessors import chat_message as m
+        from db.engine import get_session_maker
+        from db.models.mail_account import MailAccount
+        from db.models.mail_message import MailMessage
+        from env.db import env
+
+        account = MailAccount(provider="google", auth_type="oauth2", email_address="test@example.org")
+        ids = [f"mail-{index}" for index in range(200)]
+        async with get_session_maker().begin() as session:
+            session.add(account)
+            session.add_all([MailMessage(id=id, provider_uid=id, account_id=account.id) for id in ids])
+        await chat_settings.update(1, [account.id])
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None,
+            revision_id=None, account_id=account.id, app_prompt_version="test")
+        card = await proposals.create_proposal(conversation.id, proposals.Proposal(kind="archive", reason="Test",
+            items=[proposals.ProposalItem(id=id, kind="mail", title="", subtitle="") for id in ids]),
+            context_id=context.id)
+
+        # Kill the actual confirmation process without unwinding _Ending. Only the provider
+        # action is synthetic. The claim, selected mail, progress and recovery use Postgres.
+        process = await asyncio.create_subprocess_exec(sys.executable, "-c", """
+import asyncio
+import json
+import sys
+from types import SimpleNamespace
+from api.mail import proposals
+from env.db import env
+
+async def run():
+    env.database_url, card, ids = json.loads(sys.stdin.readline())
+    seen = []
+    async def archive(id, kind):
+        assert kind == "archive" and id == ids[len(seen)]
+        seen.append(id)
+        if len(seen) == 121:
+            print("waiting", flush=True)
+            await asyncio.Event().wait()
+        return SimpleNamespace(id="undo-" + id)
+    proposals.actions.apply_action = archive
+    await proposals.confirm(card, selected_ids=ids)
+
+asyncio.run(run())
+""", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        try:
+            process.stdin.write((json.dumps([env.async_database_url, card.id, ids]) + "\n").encode())
+            await process.stdin.drain()
+            assert await asyncio.wait_for(process.stdout.readline(), 30) == b"waiting\n"
+            running = await m.get_message(card.id)
+            progress = to_message_out(running).proposal.result.item_progress
+            assert (progress.processed, progress.total, progress.current_id) == (120, 200, ids[120])
+            assert (await m.end_interrupted_proposal(running)).proposal_status == "running"
+        finally:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+        # A first read across process namespaces only starts the grace period. A later
+        # reader with local process evidence still sees the same in-flight item.
+        with monkeypatch.context() as patch:
+            patch.setattr(m._claim_process, "is_gone", AsyncMock(return_value=None))
+            running = await m.end_interrupted_proposal(running)
+            assert running.proposal_status == "running"
+            assert to_message_out(running).proposal.result.item_progress.current_id == ids[120]
+        settled = await m.end_interrupted_proposal(running)
+        result = proposals.proposal_view(settled).result
+        assert settled.proposal_status == "partial" and result.done == 120
+        assert result.undo_action_ids == ["undo-" + id for id in ids[:120]]
+        assert [(p.id, p.code, p.outcome) for p in result.failed] == [(ids[120], "interrupted", "unconfirmed")]
+        assert result.item_progress.current_id is None and result.item_progress.processed == 120
+        assert "item_checkpoint" not in json.loads(settled.extras_json)
+        assert not await m.checkpoint_items(card.id, running.claimed_at, {"done": 200})
+        assert await m.set_proposal(card.id, proposal_status="done", proposal_json="{}",
+                                    expected_claimed_at=running.claimed_at) is None
+        assert (await m.end_interrupted_proposal(running)).proposal_json == settled.proposal_json
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(card.id, selected_ids=ids)
+
+    asyncio.run(run())
+
+
+def test_progress_and_settlement_cannot_touch_a_newer_running_claim(pg_db):
+    async def run():
+        from db.accessors import chat_context
+        from db.accessors import chat_message as m
+
+        conversation, context, _ = await chat_context.resolve(conversation_id=None, title="Test", model=None,
+            revision_id=None, account_id=None, app_prompt_version="test")
+        card = await m.add_message(conversation_id=conversation.id, context_id=context.id, role="proposal",
+            proposal_status="pending", proposal_json=json.dumps({"kind": "archive"}))
+        first = await m.claim_proposal(card.id)
+        await m.set_proposal(card.id, proposal_status="pending", proposal_json=card.proposal_json)
+        second = await m.claim_proposal(card.id)
+        assert not await m.checkpoint_items(card.id, first.claimed_at, {"done": 1}, initial="{}")
+        for status in ("running", "partial"):
+            assert await m.set_proposal(card.id, proposal_status=status, proposal_json="{}",
+                                        expected_claimed_at=first.claimed_at) is None
+        current = await m.get_message(card.id)
+        assert current.proposal_status == "running" and current.claimed_at == second.claimed_at
+        assert (current.proposal_json, current.extras_json) == (second.proposal_json, second.extras_json)
+
+    asyncio.run(run())

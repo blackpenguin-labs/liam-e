@@ -2629,6 +2629,26 @@ export type ItemProblem = {
 };
 
 /**
+ * ItemProgress
+ *
+ * For listed items, processed counts the selection in card order.
+ */
+export type ItemProgress = {
+    /**
+     * Current Id
+     */
+    current_id?: string | null;
+    /**
+     * Processed
+     */
+    processed?: number;
+    /**
+     * Total
+     */
+    total: number;
+};
+
+/**
  * KeysIn
  */
 export type KeysIn = {
@@ -4413,6 +4433,7 @@ export type ProposalResult = {
      */
     failed?: Array<ItemProblem>;
     google_task?: TaskWriteOut | null;
+    item_progress?: ItemProgress | null;
     /**
      * Manual
      */
@@ -5984,6 +6005,10 @@ export type ScheduleOut = {
  * SearchProgress
  */
 export type SearchProgress = {
+    /**
+     * Current Id
+     */
+    current_id?: string | null;
     /**
      * Processed
      */

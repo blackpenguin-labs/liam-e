@@ -1342,6 +1342,8 @@ export const en = {
     messages: n => n === 0 ? 'no emails' : emails(n),
   },
   proposal: {
+    unknownMail: 'The outcome for the next email is unknown. Check it before trying again.',
+    stopped: (processed, total) => `Processed ${numberFormat.format(processed)} of ${numberFormat.format(total)} before the action stopped.`,
     search: {
       count: n => numberFormat.format(n) + (n === 1 ? ' match when proposed' : ' matches when proposed'),
       scope: (folder, accounts) => `In “${folder}” for ${accounts}`,

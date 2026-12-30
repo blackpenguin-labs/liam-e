@@ -407,6 +407,85 @@ def test_claim_next_skips_locked_rows(pg_db):
     asyncio.run(run())
 
 
+def test_job_lanes_claim_disjoint_queued_and_stale_jobs(pg_db):
+    async def run():
+        from db.accessors import mail_job
+        from db.engine import get_session_maker
+
+        stale = timedelta(minutes=5)
+        now = datetime.now(UTC) + timedelta(seconds=1)
+        mail = [await mail_job.enqueue(kind, {}, dedupe_key=kind) for kind in ("sync", "push")]
+        assert await mail_job.claim_next(now, stale_after=stale, summaries=True) is None
+
+        await mail_job.enqueue("insights", {}, dedupe_key="insights")
+        async with get_session_maker().begin() as session:
+            mail_job.queue_verified_insights(session, "account", ["message"], 1)
+
+        async def claim(at, summaries):
+            return await mail_job.claim_next(at, stale_after=stale, summaries=summaries)
+
+        async def claim_both(at, attempt):
+            claimed = await asyncio.gather(claim(at, False), claim(at, True), claim(at, True))
+            assert claimed[0].id in {job.id for job in mail}
+            assert {job.kind for job in claimed[1:]} == set(mail_job.INSIGHT_KINDS)
+            assert (await claim(at, False)).id == next(job.id for job in mail if job.id != claimed[0].id)
+            assert {job.attempts for job in claimed} == {attempt}
+            assert await claim(at, True) is None
+            assert await claim(at, False) is None
+            return {job.id for job in claimed[1:]}
+
+        first = await claim_both(now, 1)
+        assert await claim_both(now + stale * 2, 2) == first
+
+        for job in mail:
+            assert await mail_job.finish(job.id, 2)
+        assert await claim(now + stale * 4, False) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("settlement", ["done", "failed", "retry", "defer"])
+def test_sync_during_summary_gets_a_follow_up_batch(pg_db, settlement):
+    async def run():
+        from db.accessors import mail_account, mail_job
+        from db.engine import get_session_maker
+
+        account = await mail_account.create_account(
+            provider="imap", auth_type="imap_password", email_address="summary@example.org",
+        )
+
+        async def publish():
+            async with get_session_maker().begin() as session:
+                await mail_job.queue_insights(session, account.id)
+
+        stale = timedelta(minutes=10)
+        await publish()
+        now = datetime.now(UTC) + timedelta(seconds=1)
+        first = await mail_job.claim_next(now, stale_after=stale, summaries=True)
+        await publish()
+        await publish()
+        assert await mail_job.claim_next(now, stale_after=stale, summaries=True) is None
+
+        later = now + timedelta(minutes=1)
+        if settlement == "done":
+            assert await mail_job.finish(first.id, first.attempts)
+        elif settlement == "defer":
+            assert await mail_job.defer(first.id, first.attempts, run_after=later)
+        else:
+            retry_at = later if settlement == "retry" else None
+            assert await mail_job.fail(first.id, first.attempts, "Error", retry_at=retry_at)
+        if settlement in ("defer", "retry"):
+            assert await mail_job.claim_next(now, stale_after=stale, summaries=True) is None
+
+        follow_up = await mail_job.claim_next(later, stale_after=stale, summaries=True)
+        assert json.loads(follow_up.payload_json) == {"account_id": account.id}
+        assert (follow_up.id == first.id) == (settlement in ("defer", "retry"))
+        assert await mail_job.finish(follow_up.id, follow_up.attempts)
+        assert await mail_job.claim_next(later, stale_after=stale, summaries=True) is None
+
+    asyncio.run(run())
+
+
 def test_claim_next_reclaims_stale_running_job(pg_db):
     async def run():
         from db.accessors import mail_job as j

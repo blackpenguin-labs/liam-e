@@ -194,6 +194,7 @@ async def test_a_stop_between_two_mails_keeps_what_ran_with_its_undo_ids(claims,
     # The mail under way is finished and recorded, never left changed without an undo ID.
     assert (card.result.done, card.result.undo_action_ids) == (2, ["undo-0", "undo-1"])
     assert [(problem.id, problem.code) for problem in card.result.failed] == [("2", "interrupted")]
+    assert card.result.item_progress.processed == 2
     assert action.await_count == 2
     # Nothing runs again, with or without a click.
     assert (await proposals.confirm_by_standing_approval(stored)).proposal_status == "partial"
@@ -331,6 +332,11 @@ async def test_an_approved_filing_assigns_every_mail_in_the_turns_scope(store, f
     monkeypatch.setattr(proposals.context_access, "get_context_in_session", AsyncMock(return_value=context))
     assign = AsyncMock()
     monkeypatch.setattr(mail_filing, "create_and_assign", assign)
+    monkeypatch.setattr(mail_filing, "resolve_selection", AsyncMock())
+    monkeypatch.setattr(mail_filing.user_preference, "lock", AsyncMock())
+    async def save(session, proposal_id, **fields):
+        return await proposals.message_access.set_proposal(proposal_id, **fields)
+    monkeypatch.setattr(proposals.message_access, "set_proposal_in_session", save)
     session = MagicMock()
     session.commit = AsyncMock()
     session_manager = MagicMock()
@@ -363,7 +369,7 @@ async def test_an_approved_filing_assigns_every_mail_in_the_turns_scope(store, f
         return
     card = proposals.proposal_view(row)
     assert row.proposal_status == "done" and card.standing_approval is True and card.result.done == 2
-    assert options == [{"standing_kind": "filing"}]
+    assert options == [{"standing_kind": "filing", "operation": "confirm"}]
     assert sorted(assign.await_args.args[0]) == ["invoice", "receipt"]
     assert assign.await_args.kwargs["account_ids"] == [store.id]
     assert json.loads(outcome.content)["status"] == "done"

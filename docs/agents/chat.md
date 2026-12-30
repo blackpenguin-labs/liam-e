@@ -351,6 +351,24 @@ with usable routes. The tool reports missing senders, unusable routes, overflow 
 refused because the card closed. Chat history displays these omissions, including on stopped
 answers, and only names addresses resolved by the server.
 
+## Progress on confirmation cards
+
+The browser polls history every three seconds while a confirmation is outstanding or a card is
+running. A click on a listed selection, a search or a manual unsubscribe step runs to completion
+even if the browser disconnects. A stopped standing approval still finishes the current mail.
+
+Listed cards store the selection in card order. `result.item_progress` counts processed and
+selected entries, including failures and manual steps. Searches retain `result.search_progress`.
+Before each provider action the card records the preceding results and the one ID that might
+be in flight. A listed card stores its changing result in `extras_json.item_checkpoint` so that
+emptying the trash writes the full selection only at the start and end. `proposal_view` and
+interruption recovery read the same combined payload. A delivered unsubscribe is recorded before
+archiving and each archive adds its undo ID. A manual step commits its completion with its claim.
+Progress and settlement require the same running claim time. A failed checkpoint stops further
+dispatches. Recovery keeps the counts, failures, manual steps and undo IDs, marks only the
+in-flight item unconfirmed and never resumes the run. A recovered partial card offers Undo
+when its result appears, also on a page opened after the interruption.
+
 ## Confirmation queue (#719)
 
 One conversation has at most one pending card. The first proposal of a turn takes that slot.
@@ -448,8 +466,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   folder or label, calendar, Google Tasks) stores its result through one helper,
   `proposals._Ending`. Whichever way the work leaves (a result, an error, a cancellation, a
   cancellation that arrives again while the result is stored, or one that arrived while the claim
-  committed, see `_claimed`), the card's final write runs to its end. A search and a manual
-  unsubscribe step are not stopped by a cancelled request at all; they run on (`_uninterrupted`).
+  committed, see `_claimed`), the card's final write runs to its end. Confirmed selections,
+  searches and manual unsubscribe steps use `_uninterrupted` to survive a cancelled request.
   What a path cannot know it stores as unknown, never as done: `interrupted` for a folder or
   label, for a mail whose action broke off without a record, for the mails a search that broke
   off had not handled and for a search that broke off before it knew its matches (that card is
@@ -457,8 +475,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   as `unknown` (as `failed` with `calendar_unavailable` when it has no write record), a Google
   Tasks card as `unknown`. Google Tasks commits its claim together with the receipt, so its card
   is ended only while it still runs under this confirmation's own `claimed_at`: a claim that was
-  rolled back leaves the card pending, and a card another request runs is not touched. A filing
-  search commits each batch together with the card's count. However a batch breaks off (an error
+  rolled back leaves the card pending, and a card another request runs is not touched. Filing
+  by search or by multiple IDs commits each batch together with the card's count. However a batch breaks off (an error
   or a stop, at that commit or right after it), the search reads the stored card before it writes
   to it again, so the card keeps a batch that went through and does not list it as failed
   (`_keep_stored_progress`). If the read fails, the search stops and leaves the stored checkpoint
@@ -475,11 +493,11 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   A refused draft save checks the open slot and the replacement marker under the write lock.
   A replaced draft stays closed even if its successor has already settled. A claim that commits while its
   acknowledgement is lost also leaves a `running` card for the same recovery and hint.
-  Confirmations that claim and change in one transaction (task, filing, rule, preference, skill,
+  Confirmations that claim and change in one transaction (task, single-item filing, rule, preference, skill,
   routine) need none of this: a rollback leaves the card pending.
 - **Still running after 15 minutes.** A claim stores `claimed_at`. The web app shows a card of any
   kind that is still `running` 15 minutes later with a hint that the outcome is unknown
-  (`useRunningLong` in `ProposalCard.tsx`); a search keeps its progress line, a calendar or Google
+  (`useRunningLong` in `ProposalCard.tsx`); a multi-item card keeps its progress line, a calendar or Google
   Tasks card its own check. The time counts from `claimed_at` and from nothing later: progress of
   a search does not start it again. A row from before `claimed_at` counts from `created_at`. The
   tab that sent the confirmation or the draft save counts from its click until the card shows
@@ -488,9 +506,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   server (no response, or an error without a code), the tab reads the card's stored status again
   (`checkStoredStatus`), after a draft save as after a confirmation: a card claimed on the server
   then shows as running and counts from its `claimed_at`. A calendar card offers its own check
-  instead. On an open page a timer shows the hint the moment the time is up. It also asks for the
-  card once more, because the page stops asking after a minute, and does not wait for that
-  answer. Browser history reads settle a running claim using its recorded process identity.
+  instead. On an open page a timer shows the hint the moment the time is up, even if a history
+  read has yet to answer. Polling continues until the card settles. Browser history reads settle a running claim using its recorded process identity.
   In the same Linux PID namespace, process start time distinguishes an exited process from a
   reused PID. Across containers, each claiming process holds a dedicated Postgres session advisory
   lock. When local process identity is unavailable, recovery records the first time it sees the

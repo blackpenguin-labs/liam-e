@@ -641,12 +641,18 @@ class FakeStore:
 
     enqueue = job_enqueue
 
-    async def job_claim_next(self, now, *, stale_after):
-        eligible = [j for j in self.jobs.values() if (j.status == "queued" and j.run_after <= now) or (j.status == "running" and j.locked_at and j.locked_at < now - stale_after)]
+    async def job_claim_next(self, now, *, stale_after, summaries=None):
+        eligible = [
+            j for j in self.jobs.values()
+            if (summaries is None or summaries == (j.kind in mail_job.INSIGHT_KINDS))
+            and ((j.status in ("queued", mail_job.READY_REFRESH) and j.run_after <= now)
+                 or (j.status in mail_job.RUNNING and j.locked_at and j.locked_at < now - stale_after))
+        ]
         if not eligible:
             return None
         job = min(eligible, key=lambda j: (j.run_after, j.id))
-        job.status, job.locked_at, job.attempts = "running", now, job.attempts + 1
+        job.status = mail_job.RUNNING_REFRESH if job.kind == mail_job.VERIFIED_INSIGHTS else "running"
+        job.locked_at, job.attempts = now, job.attempts + 1
         return job
 
     async def job_cancel(self, job_id):
@@ -657,7 +663,7 @@ class FakeStore:
 
     async def job_finish(self, job_id, attempt):
         job = self.jobs[job_id]
-        if job.status != "running" or job.attempts != attempt:
+        if job.status not in mail_job.RUNNING or job.attempts != attempt:
             return False
         job.status = "done"
         job.locked_at = None
@@ -665,18 +671,19 @@ class FakeStore:
 
     async def job_fail(self, job_id, attempt, error_code, *, retry_at):
         job = self.jobs[job_id]
-        if job.status != "running" or job.attempts != attempt:
+        if job.status not in mail_job.RUNNING or job.attempts != attempt:
             return False
-        job.status = "queued" if retry_at else "failed"
+        job.status = "failed"
         job.last_error = error_code
         job.locked_at = None
         if retry_at:
+            job.status = mail_job.READY_REFRESH if job.kind == mail_job.VERIFIED_INSIGHTS else "queued"
             job.run_after = retry_at
         return True
 
     async def job_defer(self, job_id, attempt, *, run_after, payload=None):
         job = self.jobs[job_id]
-        if job.status != "running" or job.attempts != attempt:
+        if job.status not in mail_job.RUNNING or job.attempts != attempt:
             return False
         job.status = mail_job.READY_REFRESH if job.kind == mail_job.VERIFIED_INSIGHTS else "queued"
         job.attempts -= 1
