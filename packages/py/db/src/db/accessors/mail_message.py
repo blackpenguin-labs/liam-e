@@ -1173,7 +1173,7 @@ async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection
         return list((await session.scalars(statement)).all())
 
 
-async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None) -> list[MailMessage]:
+async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
     # Keep both index expressions literal so they also match under a generic prepared plan.
     date_key = literal_column(LIST_DATE_SQL, DateTime(timezone=True))
     folder_key = literal_column(LIST_FOLDER_SQL, String)
@@ -1202,6 +1202,12 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
         stmt = stmt.where(_important())
     if with_attachments:
         stmt = stmt.where(MailMessage.has_attachments.is_(True))
+    if sender_address is not None:
+        stmt = stmt.where(func.lower(MailMessage.sender_address) == sender_address.lower())
+    if date_from is not None:
+        stmt = stmt.where(MailMessage.internal_date >= date_from)
+    if date_to is not None:
+        stmt = stmt.where(MailMessage.internal_date <= date_to)
     if before is not None:
         stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or LIST_DATE_EPOCH, before[1]))
     if query:
@@ -1209,6 +1215,21 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
     stmt = stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
     async with get_session_maker()() as session:
         return list((await session.execute(stmt)).scalars().all())
+
+
+async def list_chat_thread(message_id: str, account_ids: list[str], *, limit: int) -> list[MailMessage]:
+    """Resolve a visible anchor and its account-local thread in the same read."""
+    anchor = select(MailMessage.account_id, MailMessage.thread_id).where(
+        matches_ids([message_id]), MailMessage.account_id.in_(account_ids),
+        MailMessage.unverified_connector.is_(False), MailMessage.thread_id != "",
+    ).subquery()
+    stmt = select(MailMessage).join(anchor, and_(
+        MailMessage.account_id == anchor.c.account_id, MailMessage.thread_id == anchor.c.thread_id,
+    )).where(MailMessage.unverified_connector.is_(False)).order_by(
+        MailMessage.internal_date.asc().nulls_last(), MailMessage.id.asc(),
+    ).limit(limit)
+    async with get_session_maker()() as session:
+        return list((await session.scalars(stmt)).all())
 
 
 async def count_unread(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None) -> dict[str, int]:
