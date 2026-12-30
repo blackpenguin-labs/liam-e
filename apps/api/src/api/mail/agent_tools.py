@@ -2,7 +2,7 @@
 import json
 import re
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Annotated, Literal, get_args
 
@@ -10,7 +10,7 @@ from db.accessors import chat_context, chat_message, mail_account, mail_insight,
 from db.models.chat_message import ChatMessage
 from db.models.mail_folder import DestinationColor
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from api.calendar.chat_target import CalendarChoice, appointment_part, appointment_parts, pending_for_request
 from api.locales import DEFAULT_LOCALE, Locale
 from api.mail import action_backends, action_capabilities, actions, provider_destinations, provider_folders, providers
@@ -20,6 +20,7 @@ from api.mail.chat_events import StatusEvent
 from api.mail.chat_schemas import SkippedUnsubscribeOut
 from api.mail.seed_ids import is_seed_account
 from api.mail.sync_types import unstorable
+from api.skills.cleanup import Cleanup
 from api.skills.registry import TOOL_REGISTRY
 from api.skills.runtime import check_tool_allowed
 from api.skills.types import ToolOutcome
@@ -67,6 +68,13 @@ class TurnContext:
     newsletter_views: list[newsletters.NewsletterView] = field(default_factory=list, init=False)
     newsletter_names: dict[tuple[str, str], str] = field(default_factory=dict, init=False)
     folder_lists: dict[str, list[provider_folders.ProviderFolder]] = field(default_factory=dict, init=False)
+
+    cleanup: Cleanup = field(default_factory=Cleanup, init=False)
+
+    @property
+    def cleaning(self) -> bool:
+        # Only the built-in cleanup revision can have this builtin-only tool.
+        return self.allowed_tools is not None and 'inbox_overview' in self.allowed_tools
 
     @property
     def requested_calendar(self) -> CalendarChoice | None:
@@ -212,7 +220,7 @@ def _step_in_scope(text: str, tool: str, ctx: TurnContext) -> bool:
 _UNSUBSCRIBE_WORDS = re.compile(r'abbestell|abmeld|unsubscribe', re.IGNORECASE)
 _NEVER_STEPS = frozenset({'propose_rule', 'propose_routine', 'propose_preference'})
 # Tools that need at least one mail account in the conversation's grant.
-_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination',
+_MAIL_STEP_TOOLS = frozenset({'list_accounts', 'inbox_overview', 'list_provider_labels', 'list_provider_folders', 'propose_provider_destination',
                               'propose_provider_destination_rename', 'propose_provider_destination_delete', 'search_messages',
                               'get_message', 'get_thread', 'read_attachment', 'get_insights',
                               'find_newsletters', 'propose_action', 'propose_empty_trash', 'create_draft', 'propose_filing', 'list_folders',
@@ -338,7 +346,7 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
         if name == 'search_messages' and 'provider_folders' not in available_actions:
             schema = deepcopy(schema)
             del schema['function']['parameters']['properties']['provider_folder']
-        if name == 'propose_action':
+        if name == 'propose_action' and not ctx.cleaning:
             schema = deepcopy(schema)
             properties = schema['function']['parameters']['properties']
             properties['kind']['enum'] = [kind for kind in properties['kind']['enum']
@@ -485,6 +493,13 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None,
         payload['excluded_accounts'] = proposal.excluded_accounts
     if proposal.search is not None:
         payload['match_count'] = proposal.search.match_count
+        if proposal.search.sender_counts:
+            payload['sender_count'] = len(proposal.search.sender_counts)
+            payload['untrusted_sender_addresses'] = list(proposal.search.sender_counts)
+            if proposal.search.overview_total:
+                payload['overview_total'] = proposal.search.overview_total
+                ctx.cleanup.reserved.update((id, address) for id in proposal.search.accounts for address in proposal.search.sender_counts)
+                payload.update(ctx.cleanup.remaining())
     return result(payload, proposal_message=row)
 
 
@@ -499,13 +514,23 @@ def _unsubscribe_item(sender_id: str, sender: newsletters.NewsletterSender, loca
         target=sender.link, message_id=getattr(sender, 'message_id', None))
 
 
-async def _propose_all_unsubscribes(ctx: TurnContext) -> ToolOutcome:
+async def _propose_all_unsubscribes(ctx: TurnContext, sender_ids: list[str] | None = None) -> ToolOutcome:
     if ctx.unsubscribe_proposal_id:
         return result({'error': 'unsubscribe_already_proposed'})
     if ctx.continuation:
         return result({'error': 'explicit_request_required'})
 
-    senders, unchecked = await newsletters.unsubscribe_candidates(ctx.account_ids)
+    if ctx.cleaning:
+        routes = {id: sender for id, sender in ctx.cleanup.routes.items()
+                  if (sender.account_id, sender.address) not in ctx.cleanup.reserved}
+        if sender_ids is None:
+            sender_ids = list(routes)
+        if not sender_ids or not set(sender_ids) <= routes.keys():
+            return result({'error': 'sender_not_found'})
+        senders = [routes[id] for id in dict.fromkeys(sender_ids)]
+        unchecked = len(ctx.cleanup.unchecked)
+    else:
+        senders, unchecked = await newsletters.unsubscribe_candidates(ctx.account_ids)
     items = list({sender.sender_id: _unsubscribe_item(sender.sender_id, sender, ctx.locale) for sender in senders}.values())
     total = len(items)
     first_count = min(total, UNSUBSCRIBE_ITEM_LIMIT)
@@ -518,7 +543,7 @@ async def _propose_all_unsubscribes(ctx: TurnContext) -> ToolOutcome:
         first, *rest = [
             proposals.Proposal(
                 kind='unsubscribe', reason='', items=items[offset:offset + UNSUBSCRIBE_ITEM_LIMIT],
-                unsubscribe_page=proposals.UnsubscribePage(offset=offset, total=total, unchecked=unchecked))
+                unsubscribe_page=proposals.UnsubscribePage(offset=offset, total=total, unchecked=unchecked, unread_only=ctx.cleaning))
             for offset in range(0, total, UNSUBSCRIBE_ITEM_LIMIT)]
         outcome = await _proposal(ctx, first, followups=tuple(rest))
         if outcome.proposal_message is None:
@@ -527,6 +552,12 @@ async def _propose_all_unsubscribes(ctx: TurnContext) -> ToolOutcome:
         ctx.unsubscribe_proposal_id = card.id
         payload = json.loads(outcome.content)
         payload.update(count=first_count, total=total, unchecked=unchecked)
+        if ctx.cleaning:
+            # Leave the turn open for the archive and trash cards and the summary.
+            ctx.cleanup.reserved.update((sender.account_id, sender.address) for sender in senders)
+            payload.update(ctx.cleanup.remaining())
+            outcome.content = json.dumps(payload, ensure_ascii=False)
+            return outcome
         outcome.content = json.dumps(payload, ensure_ascii=False)
         if card.proposal_status == 'queued':
             answer = (f'Die nächste Newsletter-Karte enthält {first_count} von {total} Absendern.' if de
@@ -546,8 +577,8 @@ async def _propose_all_unsubscribes(ctx: TurnContext) -> ToolOutcome:
 
 
 async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome:
-    if arguments.get('all_senders') is True:
-        return await _propose_all_unsubscribes(ctx)
+    if ctx.cleaning or arguments.get('all_senders') is True:
+        return await _propose_all_unsubscribes(ctx, arguments.get('sender_ids'))
     sender_ids = dict.fromkeys(arguments['sender_ids'])
     if any(len(parts := sender_id.split('|', 1)) != 2 or not all(parts) or parts[0] not in ctx.account_ids
            for sender_id in sender_ids):
@@ -665,11 +696,16 @@ def _valid_action(arguments: dict) -> bool:
             and isinstance(arguments.get('reason', ''), str))
 
 
+SenderAddress = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320)]
+
+
 class SearchArguments(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
 
     query: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ''
-    sender_address: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=320)] | None = None
+    sender_address: SenderAddress | None = None
+    sender_addresses: list[SenderAddress] | None = Field(default=None, min_length=1, max_length=50)
+    unread_only: bool = False
     account_id: str | None = None
     folder: Literal['INBOX', 'ARCHIVE', 'TRASH'] | None = None
     provider_folder: str | None = None
@@ -737,6 +773,21 @@ async def _propose_search(arguments, ctx, *, filing: proposals.FilingCommand | N
             return result({'error': 'provider_folder_not_found'})
         folder = source.key
     kind = 'filing' if filing is not None else arguments['kind']
+    if (target.sender_addresses is not None or target.unread_only) and (kind not in ('archive', 'trash') or folder != 'INBOX'):
+        return result({'error': 'invalid_arguments'})
+    if 'sender_addresses' in target.model_fields_set and target.sender_addresses is None:
+        return result({'error': 'invalid_arguments'})
+    addresses = tuple(address.lower() for address in target.sender_addresses or [])
+    if addresses and (target.sender_address or not _valid_addresses(addresses) or any(map(unstorable, addresses))
+                      or len(set(addresses)) != len(addresses)):
+        return result({'error': 'invalid_arguments'})
+    if ctx.cleaning:
+        if not addresses or not target.unread_only:
+            return result({'error': 'use_unread_sender_search'})
+        if account_id is None and len(ctx.account_ids) > 1 and len(ctx.cleanup.reviewed) < ctx.cleanup.total:
+            return result({'error': 'specify_account_or_finish_overview'})
+        if not ctx.cleanup.includes(account_id, addresses):
+            return result({'error': 'sender_not_available'})
     if kind not in proposals.SEARCH_PROPOSAL_KINDS:
         return result({'error': 'invalid_arguments'})
     scoped = {account_id} if account_id else set(ctx.account_ids)
@@ -773,8 +824,15 @@ async def _propose_search(arguments, ctx, *, filing: proposals.FilingCommand | N
         return _unavailable_action_result(accounts, unavailable) if unavailable else result({'error': 'no_valid_items'})
     search = proposals.ProposalSearch(query=target.query, sender_address=target.sender_address,
         folder=folder, provider_folder=target.provider_folder, accounts={id: a.email_address for id, a in eligible.items()},
-        match_count=0, matcher=mail_message.SEARCH_MATCHER)
-    count, sample = await mail_message.proposal_search_preview(search.filters(kind), limit=proposals.SEARCH_SAMPLE_SIZE)
+        unread_only=target.unread_only, match_count=0, matcher=mail_message.SEARCH_MATCHER)
+    if addresses:
+        filters = replace(search.filters(kind), sender_addresses=addresses)
+        counts, sample = await mail_message.proposal_sender_preview(filters, limit=proposals.SEARCH_SAMPLE_SIZE)
+        search.sender_counts = {address: counts[address] for address in addresses if address in counts}
+        search.overview_total = ctx.cleanup.total or None
+        count = sum(search.sender_counts.values())
+    else:
+        count, sample = await mail_message.proposal_search_preview(search.filters(kind), limit=proposals.SEARCH_SAMPLE_SIZE)
     if not count:
         return result({'error': 'no_valid_items'})
     search.match_count = count
@@ -966,6 +1024,12 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'use_create_draft'})
         if not _valid_action(arguments):
             return result({'error': 'invalid_arguments'})
+        if ctx.cleaning:
+            if arguments['kind'] != 'unsubscribe' and (arguments['kind'] not in ('archive', 'trash') or 'search' not in arguments):
+                return result({'error': 'tool_not_permitted'})
+            missing = ctx.cleanup.attention_ids - ctx.cleanup.shown
+            if missing and len(ctx.cleanup.shown & ctx.cleanup.attention_ids) < 10:
+                return result({'error': 'show_important_mails_first', 'message_ids': sorted(missing)[:10]})
     if name in ('list_provider_labels', 'list_provider_folders') and (
         arguments.keys() != {'account_id'} or not isinstance(arguments['account_id'], str) or not arguments['account_id']
     ):
@@ -1411,6 +1475,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         for id in dict.fromkeys(arguments.get('message_ids', [])):
             if id in verified_messages: ids.append(id)
             if len(ids) == 10: break
+        if ctx.cleaning:
+            ctx.cleanup.shown.update(ids)
+            ctx.cleanup.reserved.update((verified_messages[id].account_id, verified_messages[id].sender_address.lower())
+                                        for id in ids)
         return result({'ok':True}, mails=ids)
     if name == 'suggest_followups':
         # A suggestion is sent back as the user's next message (#342): keep a step only when it names a

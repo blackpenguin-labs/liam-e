@@ -7918,6 +7918,22 @@
             "title": "Selected Ids",
             "type": "array"
           },
+          "selected_senders": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 50,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Selected Senders"
+          },
           "skill_edit": {
             "anyOf": [
               {
@@ -8297,6 +8313,18 @@
             "title": "Match Count",
             "type": "integer"
           },
+          "overview_total": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overview Total"
+          },
           "provider_folder": {
             "anyOf": [
               {
@@ -8325,6 +8353,28 @@
               }
             ],
             "title": "Sender Address"
+          },
+          "sender_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "exclusiveMinimum": 0.0,
+                  "type": "integer"
+                },
+                "maxProperties": 50,
+                "minProperties": 1,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Counts"
+          },
+          "unread_only": {
+            "default": false,
+            "title": "Unread Only",
+            "type": "boolean"
           }
         },
         "required": [
@@ -14894,6 +14944,11 @@
             "minimum": 0.0,
             "title": "Unchecked",
             "type": "integer"
+          },
+          "unread_only": {
+            "default": false,
+            "title": "Unread Only",
+            "type": "boolean"
           }
         },
         "required": [

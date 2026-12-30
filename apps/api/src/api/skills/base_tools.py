@@ -408,6 +408,8 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             "Use message_ids for selected mail "
             "or search for every current match. A search uses the inbox by default, can be limited to one account, "
             "and accepts a text query and/or an exact sender_address. For a named provider folder, specify account_id and provider_folder instead of folder. "
+            "For archive and trash, search.unread_only limits the inbox to unread mail. Use search.sender_addresses "
+            "instead of sender_address for up to 50 selectable senders. Senders with flagged mail, deadlines or reply needs are excluded. "
             "Using search always requires a click and cannot be combined with IDs, unsubscribe, permanent deletion or emptying the trash. "
             "Check action_capabilities from list_accounts. For Outlook or IMAP moves, first call list_provider_folders "
             "for each account this turn and use the exact path. For Gmail move (from Inbox) or label, use exact names from "
@@ -422,7 +424,12 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             {
                 "kind": {"type": "string", "enum": ["archive", "trash", "mark_read", "spam", "mark_unread", "restore", "move", "label", "unsubscribe", "flag", "unflag", "delete"]},
                 "message_ids": _A,
-                "search": _MAIL_SEARCH,
+                "search": {**_MAIL_SEARCH, "properties": {
+                    **_MAIL_SEARCH["properties"],
+                    "sender_addresses": {"type": "array", "items": _MAIL_SEARCH["properties"]["sender_address"],
+                                         "minItems": 1, "maxItems": 50, "uniqueItems": True},
+                    "unread_only": {"type": "boolean"},
+                }},
                 "sender_ids": _A,
                 "all_senders": {"type": "boolean", "description": "Set to true only for an unsubscribe request covering all newsletters in chat scope."},
                 "destination": _S,

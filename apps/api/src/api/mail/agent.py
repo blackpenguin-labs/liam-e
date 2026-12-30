@@ -53,7 +53,7 @@ VOICE_CHAT_CATALOG_TIMEOUT = 2
 # text may only be an introduction, so the model gets its next round.
 CLOSING_TOOL = 'suggest_followups'
 DISPLAY_TOOLS = frozenset({CLOSING_TOOL, 'show_mails'})
-MAIL_READ_TOOLS = frozenset({'search_messages', 'get_message', 'get_thread', 'read_attachment'})
+MAIL_READ_TOOLS = frozenset({'inbox_overview', 'search_messages', 'get_message', 'get_thread', 'read_attachment'})
 
 
 def _closes_answer(text: str, calls: list[dict]) -> bool:

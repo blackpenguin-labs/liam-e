@@ -4336,6 +4336,10 @@ export type ProposalConfirmIn = {
      * Selected Ids
      */
     selected_ids: Array<string>;
+    /**
+     * Selected Senders
+     */
+    selected_senders?: Array<string> | null;
     skill_edit?: SkillEdit | null;
     task_edit?: TaskCreateCommand | null;
 };
@@ -4509,6 +4513,10 @@ export type ProposalSearch = {
      */
     match_count: number;
     /**
+     * Overview Total
+     */
+    overview_total?: number | null;
+    /**
      * Provider Folder
      */
     provider_folder?: string | null;
@@ -4520,6 +4528,16 @@ export type ProposalSearch = {
      * Sender Address
      */
     sender_address?: string | null;
+    /**
+     * Sender Counts
+     */
+    sender_counts?: {
+        [key: string]: number;
+    } | null;
+    /**
+     * Unread Only
+     */
+    unread_only?: boolean;
 };
 
 /**
@@ -7969,6 +7987,10 @@ export type UnsubscribePage = {
      * Unchecked
      */
     unchecked: number;
+    /**
+     * Unread Only
+     */
+    unread_only?: boolean;
 };
 
 /**

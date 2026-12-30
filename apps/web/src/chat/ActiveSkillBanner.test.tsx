@@ -20,7 +20,7 @@ function show(skill: ActiveSkillSelection, persistence: 'turn' | 'until_stopped'
   )
 }
 
-test.each(['mail_rules', 'folders_labels', 'inbox_cleanup', 'newsletters', 'replies', 'plan_from_mail'])('%s lasts one turn and does not offer "until stopped"', (slug) => {
+test.each(['mail_rules', 'folders_labels', 'newsletters', 'replies', 'plan_from_mail'])('%s lasts one turn and does not offer "until stopped"', (slug) => {
   expect(isTurnOnlySkill({ slug, origin: 'builtin' })).toBe(true)
   // Even an entry that carries the sticky duration shows the one-turn state and offers no choice.
   show(selection(slug), 'until_stopped')
@@ -30,9 +30,9 @@ test.each(['mail_rules', 'folders_labels', 'inbox_cleanup', 'newsletters', 'repl
   expect(screen.getByText(de.skills.activeDuration)).toBeTruthy()
 })
 
-test('existing skills and custom skills with a built-in slug keep the duration choice', () => {
-  expect(isTurnOnlySkill({ slug: 'daily_briefing', origin: 'builtin' })).toBe(false)
+test.each(['daily_briefing', 'inbox_cleanup'])('%s keeps the duration choice', slug => {
+  expect(isTurnOnlySkill({ slug, origin: 'builtin' })).toBe(false)
   expect(isTurnOnlySkill({ slug: 'mail_rules', origin: 'custom' })).toBe(false)
-  show(selection('daily_briefing'), 'until_stopped')
+  show(selection(slug), 'until_stopped')
   expect(screen.getByRole('button', { name: de.skills.durationUntilStopped })).toBeTruthy()
 })

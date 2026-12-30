@@ -581,6 +581,12 @@ async def unsubscribe_candidates(account_ids: list[str]) -> tuple[list[Newslette
     if not account_ids:
         return [], 0
     rows, accounts = await _sender_rows(chat_only=True, account_ids=account_ids)
+    senders, unchecked = await resolve_candidates(rows, accounts, account_ids)
+    return senders, len(unchecked)
+
+
+async def resolve_candidates(rows, accounts, account_ids: list[str]) -> tuple[list[NewsletterSender], set[tuple[str, str]]]:
+    """Use the same bounded route checks for an overview page and an all-newsletters card."""
     scope = set(account_ids)
     candidates = [row for row in rows if row.account_id in scope and _may_have_route(row)]
     fetches = _Fetches(CHAT_FETCH_LIMIT)
@@ -597,11 +603,13 @@ async def unsubscribe_candidates(account_ids: list[str]) -> tuple[list[Newslette
         return _sender(row, account, method, link, message_id=message_id), False
 
     senders: list[NewsletterSender] = []
-    unchecked = 0
+    unchecked = set()
     for offset in range(0, len(candidates), VERIFY_PARALLEL):
         batch = candidates[offset:offset + VERIFY_PARALLEL]
-        for sender, incomplete in await asyncio.gather(*(resolve(row) for row in batch)):
-            unchecked += incomplete
+        results = await asyncio.gather(*(resolve(row) for row in batch))
+        for row, (sender, incomplete) in zip(batch, results, strict=True):
+            if incomplete:
+                unchecked.add((row.account_id, row.sender_address))
             if sender is not None:
                 senders.append(sender)
     return senders, unchecked
@@ -685,7 +693,8 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
     return outcome
 
 
-async def archive_sender(account_id: str, address: str, archived: Callable[[str], Awaitable[None]] | None = None) -> list[str]:
+async def archive_sender(account_id: str, address: str, archived: Callable[[str], Awaitable[None]] | None = None,
+                         *, filters: mail_message.ProposalSearchFilters | None = None) -> list[str]:
     """Archive the sender's inbox mail one by one and return the undo IDs.
 
     ``archived`` receives each undo ID as soon as its archive has succeeded. The returned list
@@ -694,13 +703,16 @@ async def archive_sender(account_id: str, address: str, archived: Callable[[str]
     """
     # Archiving is best effort. A failure here does not undo a delivered unsubscribe request.
     try:
-        messages = await mail_message.message_ids_from_sender(account_id, address)
+        messages = (await mail_message.proposal_search_ids(filters) if filters else
+                    await mail_message.message_ids_from_sender(account_id, address))
     except Exception as error:
         logger.warning('%s', type(error).__name__)
         return []
     ids = []
     for message_id in messages:
         try:
+            if filters and not await mail_message.proposal_search_ids(filters, ids=[message_id]):
+                continue
             action = await actions.apply_action(message_id, 'archive')
         except Exception as error:
             logger.warning('%s', type(error).__name__)

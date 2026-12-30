@@ -219,6 +219,9 @@ class ProposalSearch(BaseModel):
 
     query: str = Field(max_length=500)
     sender_address: str | None = Field(default=None, min_length=1, max_length=320)
+    sender_counts: dict[str, Annotated[int, Field(gt=0)]] | None = Field(default=None, min_length=1, max_length=50)
+    overview_total: int | None = Field(default=None, gt=0)
+    unread_only: bool = False
     folder: str
     provider_folder: str | None = None
     accounts: dict[str, str] = Field(min_length=1)
@@ -235,8 +238,9 @@ class ProposalSearch(BaseModel):
             folder=self.folder,
             query=self.query,
             sender_address=self.sender_address,
+            sender_addresses=tuple(self.sender_counts) if self.sender_counts is not None else None,
             include_retired=kind == "filing",
-            is_read={"mark_read": False, "mark_unread": True}.get(kind),
+            is_read=False if self.unread_only else {"mark_read": False, "mark_unread": True}.get(kind),
             is_flagged={"flag": False, "unflag": True}.get(kind) if self.folder == "INBOX" else None,
         )
 
@@ -286,6 +290,7 @@ class UnsubscribePage(BaseModel):
     offset: int = Field(ge=0)
     total: int = Field(gt=0)
     unchecked: int = Field(ge=0)
+    unread_only: bool = False
 
 
 class Proposal(BaseModel):
@@ -324,6 +329,11 @@ class Proposal(BaseModel):
         if self.search is not None and (
             self.kind not in SEARCH_PROPOSAL_KINDS or not self.search.match_count or len(self.items) > SEARCH_SAMPLE_SIZE
             or any(is_seed_account(account_id) for account_id in self.search.accounts)
+            or ((self.search.sender_counts is not None or self.search.unread_only)
+                and (self.kind not in ("archive", "trash") or self.search.folder != "INBOX"))
+            or (self.search.sender_counts is not None and (
+                self.search.sender_address is not None or sum(self.search.sender_counts.values()) != self.search.match_count
+            ))
             or (self.kind in action_capabilities.DESTINATION_ACTIONS
                 and self.search.accounts.keys() != self.provider_changes.keys() | self.provider_folders.keys())
         ):
@@ -873,12 +883,22 @@ async def _checkpoint(claimed: ChatMessage, result: ProposalResult, *, initial: 
         raise _CheckpointError
 
 
-async def _archive_sender(account_id: str, address: str, claimed: ChatMessage, result: ProposalResult) -> None:
+def _cleanup_filters(account_id: str, address: str, claimed: ChatMessage) -> mail_access.ProposalSearchFilters:
+    return mail_access.ProposalSearchFilters(
+        [account_id], "INBOX", "", None, False, is_read=False,
+        sender_addresses=(address.lower(),), created_before=claimed.claimed_at)
+
+
+async def _archive_sender(account_id: str, address: str, claimed: ChatMessage, result: ProposalResult,
+                          page: UnsubscribePage | None) -> None:
     async def archived(action_id: str) -> None:
         result.undo_action_ids.append(action_id)
         await _checkpoint(claimed, result)
 
-    await newsletters.archive_sender(account_id, address, archived)
+    if page and page.unread_only:
+        await newsletters.archive_sender(account_id, address, archived, filters=_cleanup_filters(account_id, address, claimed))
+    else:
+        await newsletters.archive_sender(account_id, address, archived)
 
 
 @asynccontextmanager
@@ -891,8 +911,11 @@ async def _reuse_imap_action_connections():
             await _uninterrupted(connections.close())
 
 
-async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: ChatMessage) -> None:
+async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: ChatMessage, page: UnsubscribePage | None) -> None:
     account_id, _, address = item.id.partition("|")
+    if page and page.unread_only and not await mail_access.proposal_search_ids(_cleanup_filters(account_id, address, claimed)):
+        result.failed.append(ItemProblem(id=item.id, code="item_changed"))
+        return
     attempt_id = await attempts.begin(account_id, address, item.method or "none")
     outcome = newsletters.UnsubscribeOutcome(item.id, "failed", error_code="item_gone")
     sender = account = None
@@ -944,7 +967,7 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: Chat
     assert sender is not None
     # Keep each undo ID as the archive progresses, even if a later archive fails.
     try:
-        await _archive_sender(sender.account_id, sender.address, claimed, result)
+        await _archive_sender(sender.account_id, sender.address, claimed, result, page)
     except _CheckpointError:
         raise
     except Exception as error:
@@ -980,7 +1003,7 @@ async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: s
     # later mail keeps the IDs of the mails it had moved. A stop of this step waits for the
     # archiving: no mail is left moved without its undo ID.
     async with _Ending(message.id, proposal.kind, settle) as ending, _reuse_imap_action_connections():
-        await _uninterrupted(_archive_sender(account_id, address, claimed, result))
+        await _uninterrupted(_archive_sender(account_id, address, claimed, result, proposal.unsubscribe_page))
     if ending.stored is None:
         raise ProposalStateError
     return ending.stored
@@ -995,7 +1018,7 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
 
     try:
         if kind == "unsubscribe":
-            await _unsubscribe(item, result, claimed)
+            await _unsubscribe(item, result, claimed, proposal.unsubscribe_page)
             return
         mail = await mail_access.get_message(item.id)
         if mail is None:
@@ -1811,11 +1834,22 @@ async def _keep_stored_progress(proposal_id: str, proposal: Proposal, claimed_at
     return False
 
 
-async def _confirm_search(proposal_id: str, proposal: Proposal) -> ChatMessage:
+async def _confirm_search(proposal_id: str, proposal: Proposal, selected_senders: list[str] | None) -> ChatMessage:
     search = proposal.search
     assert search is not None
+    if search.sender_counts is not None:
+        selected = set(selected_senders or ())
+        if not selected or len(selected) != len(selected_senders or ()) or not selected <= search.sender_counts.keys():
+            raise ProposalSelectionError("selection_invalid")
+        # Persist only the confirmed selection, in card order, with the first search checkpoint.
+        search.sender_counts = {key: n for key, n in search.sender_counts.items() if key in selected}
+        search.match_count = sum(search.sender_counts.values())
+    elif selected_senders is not None:
+        raise ProposalSelectionError("selection_invalid")
     filters = search.filters(proposal.kind)
     claimed = await _claim_mail_card(proposal_id, required_accounts=filters.account_ids)
+    if filters.sender_addresses:
+        filters = replace(filters, created_before=claimed.claimed_at)
     proposal.result = ProposalResult(search_progress=SearchProgress(total=0))
     return await _run_batches(claimed, proposal, filters.account_ids, filters=filters)
 
@@ -1912,9 +1946,21 @@ async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list
 
         async def apply(id: str, result: ProposalResult, mail_targets: set[str]) -> None:
             assert search is not None
-            item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
-            connections.begin_mail()
-            await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
+            # A sender can acquire a flag or an insight while the preceding mail is in flight.
+            matched = True
+            if filters and filters.sender_addresses:
+                try:
+                    matched = bool(await mail_access.proposal_search_ids(filters, ids=[id]))
+                    if not matched:
+                        progress.skipped += 1
+                except Exception as error:
+                    logger.warning("proposal_search_recheck_failed %s", type(error).__name__)
+                    result.failed.append(ItemProblem(id=id, code="search_failed"))
+                    matched = False
+            if matched:
+                item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
+                connections.begin_mail()
+                await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
             result.progress.processed += 1
             result.progress.current_id = None
 
@@ -1982,7 +2028,7 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
                   preference_decision: preference_candidates.PreferenceDecision | None = None,
                   skill_edit: SkillEdit | None = None, attachment_ids: Sequence[str] = (),
                   manual_attempt_id: str | None = None, standing: bool = False,
-                  acknowledge: str | None = None) -> ChatMessage:
+                  acknowledge: str | None = None, selected_senders: list[str] | None = None) -> ChatMessage:
     """Execute a pending card. ``standing`` marks a confirmation made by a standing approval
     instead of a click: every check is the same, the claim also requires the approval, and the
     card records it."""
@@ -1996,7 +2042,9 @@ async def confirm(proposal_id: str, *, selected_ids: list[str], body: str | None
                 or preference_decision is not None or skill_edit is not None or attachment_ids or manual_attempt_id is not None):
             raise ProposalSelectionError("selection_invalid")
         # A dropped confirmation response must not interrupt provider writes or lose their results.
-        return await _uninterrupted(_confirm_search(proposal_id, proposal))
+        return await _uninterrupted(_confirm_search(proposal_id, proposal, selected_senders))
+    if selected_senders is not None:
+        raise ProposalSelectionError("selection_invalid")
     if proposal.kind in TRASH_DELETE_KINDS:
         # A destructive kind needs an explicit acknowledgement of that kind, so the confirmation
         # payload of an older client that does not know the kind is refused here.

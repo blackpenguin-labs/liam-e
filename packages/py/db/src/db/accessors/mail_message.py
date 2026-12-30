@@ -12,7 +12,7 @@ from sqlalchemy import (
     DateTime, Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
     literal_column, not_, or_, select, table, text, tuple_, update,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, distinct_on, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, aggregate_order_by, distinct_on, insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1117,6 +1117,49 @@ async def _text_matches(query: str, *, session: AsyncSession | None = None):
     return or_(*matches) if matches else false()
 
 
+def _attention():
+    return or_(MailMessage.is_flagged.is_(True), MailInsight.deadline.is_not(None), MailInsight.needs_reply.is_(True))
+
+
+async def unread_inbox_senders(account_ids: list[str], *, after: tuple[str, str] | None, limit: int) -> list[dict]:
+    """Page verified inbox groups with unread mail. Compute coverage before applying the cursor."""
+    address = func.lower(MailMessage.sender_address)
+    partition = (MailMessage.account_id, address)
+    recent = (MailMessage.is_read, MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc())
+    ranked = (select(MailMessage.account_id, address.label("address"), MailMessage.id,
+                     func.left(MailMessage.subject, 160).label("subject"), MailMessage.internal_date,
+                     MailMessage.is_read, MailMessage.is_flagged, MailInsight.deadline, MailInsight.needs_reply,
+                     MailInsight.id.is_(None).label("missing"), _attention().label("attention"),
+                     func.row_number().over(partition_by=partition, order_by=recent).label("rank"),
+                     func.row_number().over(partition_by=(*partition, _attention()), order_by=recent).label("priority_rank"))
+              .join(MailAccount, MailAccount.id == MailMessage.account_id)
+              .outerjoin(MailInsight, MailInsight.message_id == MailMessage.id)
+              .where(MailAccount.is_active.is_(True), MailMessage.account_id.in_(account_ids),
+                     MailMessage.folder == "INBOX", MailMessage.unverified_connector.is_(False)).subquery())
+    r = ranked.c
+    unread = r.is_read.is_(False)
+    top = and_(unread, r.rank <= 3)
+    groups = (select(r.account_id, r.address, func.count().label("total"),
+                     func.count().filter(unread).label("unread"),
+                     func.max(r.internal_date).filter(unread).label("newest"),
+                     func.array_agg(aggregate_order_by(r.subject, r.rank)).filter(top).label("subjects"),
+                     func.max(r.id).filter(r.rank == 1).label("newest_id"),
+                     func.count().filter(r.is_flagged).label("flagged"),
+                     func.count().filter(r.deadline.is_not(None)).label("deadlines"),
+                     func.count().filter(r.needs_reply).label("needs_reply"),
+                     func.count().filter(r.attention).label("attention"),
+                     func.array_agg(aggregate_order_by(r.id, r.rank)).filter(and_(r.attention, r.priority_rank <= 10)).label("attention_ids"),
+                     func.count().filter(and_(unread, r.missing)).label("missing_insights"))
+              .group_by(r.account_id, r.address).having(func.bool_or(unread)).subquery())
+    page = select(groups, func.count().over().label("sender_count"),
+                  func.sum(groups.c.missing_insights).over().label("missing_count")).subquery()
+    statement = select(page).order_by(page.c.account_id, page.c.address).limit(limit)
+    if after is not None:
+        statement = statement.where(tuple_(page.c.account_id, page.c.address) > after)
+    async with get_session_maker()() as session:
+        return [dict(row) for row in (await session.execute(statement)).mappings()]
+
+
 @dataclass(frozen=True)
 class ProposalSearchFilters:
     account_ids: list[str]
@@ -1126,6 +1169,9 @@ class ProposalSearchFilters:
     include_retired: bool
     is_read: bool | None = None
     is_flagged: bool | None = None
+
+    sender_addresses: tuple[str, ...] | None = None
+    created_before: datetime | None = None
 
     async def conditions(self, session: AsyncSession | None = None) -> list:
         """Every condition of the search. Resolving the text query takes one read (``_text_matches``),
@@ -1144,10 +1190,37 @@ class ProposalSearchFilters:
             yield MailMessage.folder != IMAP_RETIRED
         if self.sender_address is not None:
             yield func.lower(MailMessage.sender_address) == self.sender_address.lower()
+        if self.sender_addresses is not None:
+            address = func.lower(MailMessage.sender_address)
+            yield address.in_(self.sender_addresses)
+            # Protect the whole sender, even when the important mail itself misses the
+            # text or unread filter. An unverified row cannot influence the selection.
+            protected = (select(MailMessage.account_id, address)
+                         .outerjoin(MailInsight, MailInsight.message_id == MailMessage.id)
+                         .where(MailMessage.account_id.in_(self.account_ids), MailMessage.folder == "INBOX",
+                                MailMessage.unverified_connector.is_(False), address.in_(self.sender_addresses),
+                                _attention()).correlate(None))
+            yield tuple_(MailMessage.account_id, address).not_in(protected)
+        if self.created_before is not None:
+            yield MailMessage.created_at <= self.created_before
         if self.is_read is not None:
             yield MailMessage.is_read.is_(self.is_read)
         if self.is_flagged is not None:
             yield MailMessage.is_flagged.is_(self.is_flagged)
+
+
+async def proposal_sender_preview(filters: ProposalSearchFilters, *, limit: int) -> tuple[dict[str, int], list[MailMessage]]:
+    """One snapshot for the selectable senders, their counts and the ordinary search sample."""
+    matches = (select(MailMessage.id, func.lower(MailMessage.sender_address).label("address"))
+               .where(*await filters.conditions()).cte())
+    counts = select(matches.c.address, func.count().label("n")).group_by(matches.c.address).subquery()
+    totals = select(func.jsonb_object_agg(counts.c.address, counts.c.n)).scalar_subquery()
+    statement = (select(MailMessage, totals).join(matches, matches.c.id == MailMessage.id)
+                 .options(load_only(MailMessage.id, MailMessage.account_id, MailMessage.subject, MailMessage.sender))
+                 .order_by(MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc()).limit(limit))
+    async with get_session_maker()() as session:
+        rows = (await session.execute(statement)).all()
+    return (rows[0][1] if rows else {}), [mail for mail, _ in rows]
 
 
 async def proposal_search_preview(filters: ProposalSearchFilters, *, limit: int) -> tuple[int, list[MailMessage]]:
@@ -1354,7 +1427,8 @@ async def count_newsletter_senders(*, chat_only: bool = False, account_ids: list
 
 
 async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None,
-                             sender_address: str | None = None) -> list[NewsletterRow]:
+                             sender_address: str | None = None,
+                             sender_keys: Collection[tuple[str, str]] | None = None) -> list[NewsletterRow]:
     partition = (MailMessage.account_id, MailMessage.sender_address)
     date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
     ranked = select(
@@ -1373,6 +1447,8 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
         ranked = ranked.where(MailMessage.account_id.in_(account_ids))
     if sender_address is not None:
         ranked = ranked.where(MailMessage.sender_address == sender_address)
+    if sender_keys is not None:
+        ranked = ranked.where(tuple_(*partition).in_(sender_keys))
     if chat_only:
         ranked = ranked.where(MailMessage.unverified_connector.is_(False))
     ranked = ranked.subquery()

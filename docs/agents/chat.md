@@ -93,7 +93,7 @@ provider (positive integer, default 32,768). Choose the smallest window the mode
 actually allocates to any configured chat model. Before each call `api/mail/chat_budget.py`
 reserves 2,048 tokens for the reply and estimates the assembled request, including that round's
 tool schemas and refreshed card states. It estimates one token per 2.5 UTF-8 bytes for the app
-prompt, request options and results from `get_message` or `get_thread`. For other conversation data
+prompt, request options and results from `get_message`, `get_thread` or `inbox_overview`. For other conversation data
 it counts two ASCII letters or spaces per token and other bytes individually. Each message also
 includes a framing allowance. The server's tokenizer and chat template can differ.
 
@@ -260,7 +260,7 @@ Executable tools are registered only in trusted server application code (`api/sk
 `api/mail/agent_tools.py`). Built-in skills (`api/skills/catalog.py`, currently `daily_briefing`
 with the domain aggregation tool `collect_daily_briefing` in `api/skills/briefing.py`, and
 `skill_creator`, and the everyday skills `mail_rules`, `folders_labels`, `inbox_cleanup`,
-`newsletters`, `replies` and `plan_from_mail`, which use only existing tools) and custom
+`newsletters`, `replies` and `plan_from_mail`) and custom
 skills live in `skill_definition`/`skill_revision` and reference registered tools explicitly.
 Turns activate a skill only when `skill_id` or `skill_revision_id` is passed on that turn request
 (turn-scoped, never sticky to later turns or other chats); `chat_context` records `skill_id`,
@@ -298,8 +298,9 @@ that explicit request (`_rule_skill_active` in `api/mail/agent_tools.py` recheck
 origin, slug and status); the server-resolved skill binding decides, never mail text. Every other
 turn keeps the word check. The sync keeps an existing custom skill with one of the built-in slugs
 untouched. A custom skill that only shares a built-in's name stays a separate entry; the `/` menu
-shows each entry's `/slug`, so the two stay distinguishable. A skill lasts one turn, so the
-instructions tell the model that follow-ups continue in the standard chat.
+shows each entry's `/slug`, so the two stay distinguishable. The owner can keep `inbox_cleanup`
+attached to the conversation. The browser then passes its revision again on follow-up turns.
+The other everyday skills return to standard chat after one turn.
 
 ## Chat mail access (#80)
 
@@ -346,8 +347,29 @@ progress on the card, and reports failed batches alongside successful changes. N
 execution are left for a later proposal. Search cards always require an explicit click and cannot
 permanently delete mail, empty the trash or unsubscribe.
 
-Repeated unsubscribe calls in one turn share a card and keep the first 50 distinct senders
-with usable routes. The tool reports missing senders, unusable routes, overflow and additions
+For archive and trash, `search.unread_only` restricts the inbox to unread mail. Instead of one
+`sender_address`, `search.sender_addresses` accepts up to 50 distinct exact addresses. The preview
+counts matches per address and omits empty groups. A sender with any verified flagged inbox
+mail or a stored deadline or reply need in that inbox is excluded in that account. The same
+filter applies to the preview, confirmation snapshot, batch and individual dispatch checks.
+The owner confirms a nonempty subset of the displayed keys as `selected_senders` alongside
+the ordinary search acknowledgement. Missing, duplicate or unknown entries fail before the
+claim. The search also excludes rows indexed after the claim and keeps the usual undo receipts.
+
+The built-in `inbox_cleanup` uses `inbox_overview` to page through verified inbox groups by
+account and address. The total and protection counts cover the inbox. Dates, recent subjects
+and missing insight counts describe unread mail. The tool resolves unsubscribe routes only
+for that page with the newsletter listing checks. An incomplete check returns null.
+The skill presents up to ten important mails with `show_mails` first. The model identifies
+personal mail. Shown senders and those already proposed in this turn are excluded from later
+selections. While more pages remain in a multi-account chat, a sender search must name one
+account to avoid matching an unreviewed group elsewhere. Unsubscribe uses the existing
+newsletter pages for eligible senders from the reviewed groups. Its tool result leaves the
+turn open for the archive and trash cards. A manual link can be finished after the next
+card appears. Both immediate and manual newsletter archiving use the unread sender filters.
+
+Outside cleanup, repeated unsubscribe calls with sender IDs in one turn share a card and keep
+the first 50 distinct senders with usable routes. The tool reports missing senders, unusable routes, overflow and additions
 refused because the card closed. Chat history displays these omissions, including on stopped
 answers, and only names addresses resolved by the server.
 
@@ -621,7 +643,7 @@ standing approval. After three continuations, the next marked result asks for a 
 `suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`
 narrows the `tool` enum to the tools offered in that turn (display tools excluded) and stores them on
 `TurnContext.step_tools`; the handler drops a step whose tool is not among them, a question, a repeat and
-legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. The server cannot check that a step's text matches its tool; as a backstop to the prompt rule it drops steps that ask for payments, calls, websites or links, an unsubscribe step unless a sender in scope has a route confirmation accepts (`newsletters.route_usable`), and a step whose words name a core action (draft, task, calendar, unsubscribe, filing) must name a tool that performs it; archive, delete and spam need `propose_action`, since `propose_filing` only files into app folders and labels. An unsubscribe card leaves out senders without a usable route. A clicked chip is sent as the next user message, with exactly the skill revision of the turn that offered it — except for the six one-turn built-in skills (`mail_rules`, `folders_labels`, `inbox_cleanup`, `newsletters`, `replies`, `plan_from_mail`), whose chips omit the skill and continue in the standard chat; the chip is hidden while that revision is not the skill's active one or the owner has ended the skill or chosen another skill. The web also hides question
+legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. The server cannot check that a step's text matches its tool; as a backstop to the prompt rule it drops steps that ask for payments, calls, websites or links, an unsubscribe step unless a sender in scope has a route confirmation accepts (`newsletters.route_usable`), and a step whose words name a core action (draft, task, calendar, unsubscribe, filing) must name a tool that performs it; archive, delete and spam need `propose_action`, since `propose_filing` only files into app folders and labels. An unsubscribe card leaves out senders without a usable route. A clicked chip is sent as the next user message, with exactly the skill revision of the turn that offered it — except for the five one-turn built-in skills (`mail_rules`, `folders_labels`, `newsletters`, `replies`, `plan_from_mail`), whose chips omit the skill and continue in the standard chat; the chip is hidden while that revision is not the skill's active one or the owner has ended the skill or chosen another skill. The web also hides question
 chips saved with older answers.
 
 A round that wrote answer text, calls only `suggest_followups`, with or without `show_mails`, and
