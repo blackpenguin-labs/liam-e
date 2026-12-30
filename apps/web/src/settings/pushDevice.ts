@@ -33,14 +33,24 @@ function supported(): boolean {
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof window !== 'undefined' && 'PushManager' in window && 'Notification' in window
 }
 
+/** The app opened from the Home Screen, where it has its own icon, rather than a browser tab. */
+function installedApp(): boolean {
+  const nav = navigator as Navigator & { standalone?: boolean }
+  return nav.standalone === true || (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches)
+}
+
+/** Whether the installed app may not badge its icon: iOS allows that only with notification
+ * permission, which deleting and adding the app again removes. */
+export function badgeNeedsPermission(): boolean {
+  return supported() && installedApp() && window.Notification.permission !== 'granted'
+}
+
 /** iPhone and iPad offer Web Push only to the app on the Home Screen (iOS and iPadOS 16.4 and later). */
 function outsideHomeScreenApp(): boolean {
   const nav = navigator as Navigator & { standalone?: boolean }
   // iPadOS reports itself as a Mac; touch points tell the two apart.
   const apple = /iPad|iPhone|iPod/.test(nav.userAgent) || (/Macintosh/.test(nav.userAgent) && nav.maxTouchPoints > 1)
-  if (!apple) return false
-  const standalone = nav.standalone === true || (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches)
-  return !standalone
+  return apple && !installedApp()
 }
 
 /** The app's service worker, or nothing where none is registered (the development server). */

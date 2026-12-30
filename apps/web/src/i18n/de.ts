@@ -861,6 +861,8 @@ export const de = {
     description: 'liam-e meldet sich auf diesem Gerät, wenn es etwas Neues gibt, auch wenn die App geschlossen ist. Die Liste der Benachrichtigungen in der App gibt es unabhängig davon.',
     loading: 'Benachrichtigungen werden geladen …',
     loadError: 'Der Stand ist gerade nicht abrufbar.',
+    badgeHint: 'Ohne Erlaubnis für Benachrichtigungen zeigt das App-Symbol keine Zahl, etwa nach einer Neuinstallation.',
+    badgeHintAction: 'Benachrichtigungen einrichten',
     notSetUp: 'Benachrichtigungen auf Geräten sind für diese App noch nicht eingerichtet. Wie das geht, steht in der Betriebsanleitung.',
     unsupported: 'Dieser Browser kann keine Benachrichtigungen empfangen.',
     homeScreen: 'Auf iPhone und iPad geht das nur in der App auf dem Home-Bildschirm. Tippe in Safari auf „Teilen“ und dann auf „Zum Home-Bildschirm“, öffne liam-e von dort und schalte die Benachrichtigungen hier ein.',
