@@ -301,9 +301,13 @@ def test_complete_attribution_keeps_the_preceding_signature_paragraph(signature,
     assert sample.pieces == [authored]
 
 
-@pytest.mark.parametrize("ending", ["schrieb:", "Sam Beispiel schrieb\n<sam@example.test>:"])
+@pytest.mark.parametrize("ending", [
+    "schrieb:",
+    "sam@example.test\nschrieb:",
+    "Sam Beispiel schrieb\n<sam@example.test>:",
+])
 def test_wrapped_attribution_without_a_date_preserves_ambiguous_line(ending):
-    authored = "Danke.\n\nAlex"
+    authored = "Danke.\n\nSam Beispiel"
     text = f"{authored}\n{ending}\n> Quoted text"
     sample = sent_mail._sample(mail_message.SetupSentMail("mail", text, None, "absent", True))
     assert sample.pieces == [authored]

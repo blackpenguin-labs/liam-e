@@ -306,15 +306,15 @@ If the message is verified present and unflagged, the action is reported as fail
 its outcome stays unconfirmed. This recovery never issues an expunge. If UID EXPUNGE is refused,
 IMAP removes a deletion flag added by this attempt and verifies the previous flag state.
 When an expunge result cannot be verified in the session, a fresh session checks the same mailbox
-and UIDVALIDITY. After a definitive refusal, recovery selects the mailbox writable if this
-attempt added the deletion flag. It rechecks the trash role before selecting, then verifies
-UIDVALIDITY and Message-ID before retrying the flag removal. Other expunge recovery checks select
-the mailbox read-only. A positive absence check settles the deletion when expunge did not return a
-definitive refusal. If the result still cannot be established, the card reports it as unconfirmed
-and keeps the index row. It does not retry the expunge. If a later confirmed card proves that the
-exact UID is absent in the current trash mailbox with the stored UIDVALIDITY, it reports the mail
-as gone without counting it as a new deletion. A UID that still exists but whose Message-ID does
-not match blocks deletion.
+and UIDVALIDITY. Recovery selects the mailbox writable when this attempt may have added the
+deletion flag and UID EXPUNGE was refused or never attempted. It rechecks the trash role before
+selecting, then verifies UIDVALIDITY and Message-ID before retrying the flag removal. Other expunge
+recovery checks select the mailbox read-only. A positive absence check settles the deletion when
+expunge did not return a definitive refusal. If the result still cannot be established, the card
+reports it as unconfirmed and keeps the index row. It does not retry the expunge. If a later
+confirmed card proves that the exact UID is absent in the current trash mailbox with the stored
+UIDVALIDITY, it reports the mail as gone without counting it as a new deletion. A UID that still
+exists but whose Message-ID does not match blocks deletion.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action

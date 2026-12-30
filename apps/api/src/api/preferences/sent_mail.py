@@ -69,6 +69,9 @@ _REPLY_HEADER = re.compile(
     rf"^{_GERMAN_NAME_ADDRESS_END}{_BEFORE_QUOTE}|"
     # A bare contact address can be an authored signature line. Skip it when the
     # following line or two already supply the sender of a marked quote.
+    # Before bare "schrieb:", a name above a bare address could be the quoted
+    # sender or the author's sign-off. Keep that line unless there is separate
+    # header evidence, such as a bracketed address or an "Am" date prefix.
     rf"^(?!{_BARE_ADDRESS_LINE}(?:(?![ \t]*schrieb[ \t]*:){_GERMAN_REPLY_END}|"
     rf"{_GERMAN_WRAPPED_SENDER_END}|{_GERMAN_NAME_ADDRESS_END}){_BEFORE_QUOTE})"
     # Skip an unquoted wrap as a unit so its last line cannot match as a standalone header.
