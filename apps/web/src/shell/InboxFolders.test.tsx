@@ -54,6 +54,17 @@ test('lists app folders and provider folders, without labels or accounts without
   await waitFor(() => expect(router.state.location.search).toEqual({ account: ['a'], provider_folder: 'PROVIDER:1' }))
   expect(navigated).toBe(2)
 })
+test('a toggle ends when the owner enters or leaves the mail view', async () => {
+  const { router } = setup({ path: '/mail' })
+  fireEvent.click(await screen.findByRole('button', { name: 'Ordner ausblenden' }))
+  await router.navigate({ to: '/' })
+  fireEvent.click(await screen.findByRole('button', { name: 'Ordner anzeigen' }))
+  await screen.findByRole('button', { name: 'Ordner ausblenden' })
+  await router.navigate({ to: '/mail' })
+  expect(await screen.findByRole('button', { name: 'Ordner ausblenden' })).toBeTruthy()
+  await router.navigate({ to: '/' })
+  expect(await screen.findByRole('button', { name: 'Ordner anzeigen' })).toBeTruthy()
+})
 test('says so when there is no folder', async () => {
   setup({ path: '/mail', folders: [] })
   spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({ data: [], response: { ok: true } } as never)
