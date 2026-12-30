@@ -104,8 +104,9 @@ earlier scope.
   `sender_domain`, `recipient`, `subject_contains` and the corresponding `except_*` criteria.
 - Mail text copied into independent records also stays, including folder and label names
   (`mail_folder.name`), prompts (`prompt_template.name`, `prompt_revision.content`,
-  `routine.name` and `prompt`), skills (`skill_revision.name`, `description`, `instructions`
-  and `workflow_steps_json`), and preference values outside the deleted account's scope
+  `routine.name` and `prompt`), skills (`skill_definition.name` and `description`, and
+  `skill_revision.name`, `description`, `instructions` and `workflow_steps_json`), and preference
+  values outside the deleted account's scope
   (`preference_revision.value`, `preference_candidate.value`). This also covers copies in
   calendar titles (`calendar_event.title`, `calendar_occurrence.title`) and open calendar writes
   (`calendar_write.request_json`), and copies in Google Tasks export titles, cached tasks and

@@ -1368,31 +1368,36 @@ def test_manual_batch_rechecks_rule_version_inside_transaction(pg_db, monkeypatc
     asyncio.run(run())
 
 
-def test_manual_apply_skips_account_deleted_after_candidate_scan(pg_db, monkeypatch):
+@pytest.mark.parametrize(('deleted_id', 'live_id'), [('a', 'b'), ('b', 'a')])
+def test_manual_apply_skips_account_deleted_after_candidate_scan(pg_db, monkeypatch, deleted_id, live_id):
     async def run():
         from unittest.mock import AsyncMock
         from api.routers.api.v1.mail import rules as router
         from db.accessors import mail_account, mail_message, mail_rule, mail_rule_run
+        from db.engine import get_session_maker
+        from db.models.mail_account import MailAccount
 
-        account = await mail_account.create_account(
-            provider='imap', auth_type='imap_password', email_address='owner@example.org')
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id=deleted_id, provider='imap', auth_type='imap_password',
+                                    email_address='owner@example.org'))
         message = await mail_message.upsert_message(
-            account_id=account.id, folder='INBOX', provider_uid='test', sender_address='person@example.org')
+            account_id=deleted_id, folder='INBOX', provider_uid='test', sender_address='person@example.org')
         rule = await mail_rule.create(name='Example', sender_domain='example.org', mark_read=True)
         body = router.ApplyIn(expected_version=rule.version, confirm_apply=True)
         assert (await router.apply_rule(rule.id, body))['provider_queued'] == 1
         assert [row.message_id for row in await mail_rule_run.list_for_rule(rule.id)] == [message.id]
 
-        other_account = await mail_account.create_account(
-            provider='imap', auth_type='imap_password', email_address='other@example.org')
+        async with get_session_maker().begin() as session:
+            session.add(MailAccount(id=live_id, provider='imap', auth_type='imap_password',
+                                    email_address='other@example.org'))
         other_message = await mail_message.upsert_message(
-            account_id=other_account.id, folder='INBOX', provider_uid='test', sender_address='person@example.org')
+            account_id=live_id, folder='INBOX', provider_uid='test', sender_address='person@example.org')
         original = router.matching_messages
 
         async def delete_after_scan(current):
             async for candidate in original(current):
                 yield candidate
-            assert await mail_account.delete_account(account.id)
+            assert await mail_account.delete_account(deleted_id)
 
         monkeypatch.setattr(router, 'matching_messages', delete_after_scan)
         reserve_run = AsyncMock(wraps=mail_rule_run._create_once)
@@ -1402,7 +1407,7 @@ def test_manual_apply_skips_account_deleted_after_candidate_scan(pg_db, monkeypa
             'matched': 1, 'app_changed': 0, 'provider_skipped': 0, 'provider_queued': 1, 'conflicts': 1,
         }
         reserve_run.assert_awaited_once()
-        assert reserve_run.await_args.args[1:] == (rule.id, rule.version, other_message.id, other_account.id)
+        assert reserve_run.await_args.args[1:] == (rule.id, rule.version, other_message.id, live_id)
         assert [row.message_id for row in await mail_rule_run.list_for_rule(rule.id)] == [other_message.id]
 
     asyncio.run(run())

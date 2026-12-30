@@ -44,6 +44,8 @@ _GERMAN_DATE_LINE = (
 )
 _GERMAN_ADDRESS = r"<[^\s<>@]+@\w[^\s<>]*>"
 _GERMAN_NAME_ADDRESS_END = rf"(?![^\S\n]*>)[^\n:]+ schrieb[ \t]*\n[ \t]*{_GERMAN_ADDRESS}[ \t]*:"
+_BARE_ADDRESS_LINE = r"[ \t]*[^\s<>@]+@\w[^\s<>]*[ \t]*\n"
+_GERMAN_WRAPPED_SENDER_END = rf"{_GERMAN_ADDRESS_LINE}[ \t]*schrieb[ \t]*:"
 _REPLY_HEADER = re.compile(
     r"(?im)^[ \t]*(?:On [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)wrote|"
     r"Le [^\n]*(?:\n[^\n>]+){0,2}?(?:[ \t]+|\n[ \t]*)a écrit)[^\S\n]*:[^\S\n]*$|"
@@ -65,8 +67,15 @@ _REPLY_HEADER = re.compile(
     rf"(?!{_GERMAN_ADDRESS_LINE}){_GERMAN_WRAP_LINE}"
     rf"[ \t]*schrieb[ \t]*:){_BEFORE_QUOTE}|"
     rf"^{_GERMAN_NAME_ADDRESS_END}{_BEFORE_QUOTE}|"
+    # A bare contact address can be an authored signature line. Skip it when the
+    # following line or two already supply the sender of a marked quote.
+    # Before bare "schrieb:", a name above a bare address could be the quoted
+    # sender or the author's sign-off. Keep that line unless there is separate
+    # header evidence, such as a bracketed address or an "Am" date prefix.
+    rf"^(?!{_BARE_ADDRESS_LINE}(?:(?![ \t]*schrieb[ \t]*:){_GERMAN_REPLY_END}|"
+    rf"{_GERMAN_WRAPPED_SENDER_END}|{_GERMAN_NAME_ADDRESS_END}){_BEFORE_QUOTE})"
     # Skip an unquoted wrap as a unit so its last line cannot match as a standalone header.
-    rf"^(?:{_GERMAN_ADDRESS_LINE}(?:{_GERMAN_WRAP_LINE})??|[ \t]*Am [^\n]*\n(?:{_GERMAN_WRAP_LINE})??)"
+    rf"(?:{_GERMAN_ADDRESS_LINE}(?:{_GERMAN_WRAP_LINE})??|[ \t]*Am [^\n]*\n(?:{_GERMAN_WRAP_LINE})??)"
     rf"{_GERMAN_REPLY_END}(?:{_BEFORE_QUOTE}|(?P<unquoted_wrap>[ \t]*$))|"
     r"^(?![^\S\n]*>)[^\n:]+ schrieb[ \t]*:[ \t]*$|"
     # A bare colon before a marked quote identifies only that line.
