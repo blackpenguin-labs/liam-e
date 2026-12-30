@@ -17,11 +17,11 @@ second draft.
 from __future__ import annotations
 
 import asyncio
-import base64
 import imaplib
 import logging
 import time
 from contextlib import contextmanager, nullcontext
+from email import policy
 from email.message import EmailMessage
 from typing import Any, Iterator, Sequence
 
@@ -122,7 +122,7 @@ def _accepted(response: httpx.Response) -> httpx.Response:
 
 
 async def _save_gmail(token: str, message: EmailMessage, reply_to: MailMessage | None) -> dict[str, Any]:
-    resource = {"raw": base64.urlsafe_b64encode(message.as_bytes()).decode().rstrip("=")}
+    resource = {"raw": send.gmail_raw(message)}
     if reply_to and reply_to.thread_id:
         resource["threadId"] = reply_to.thread_id
     async with httpx.AsyncClient(timeout=60, base_url=providers.GMAIL_API) as client:
@@ -141,6 +141,7 @@ async def _save_graph(token: str, *, quoted: quotes.Quote, to: list[str], cc: Se
     async with httpx.AsyncClient(timeout=60, base_url=providers.GRAPH_API) as client:
         original = reply_to or forward_of
         if original is None:
+            attachments_module.check_total_bytes(sum(len(file.data) for file in attachments))
             if attachments:
                 payload["attachments"] = [attachments_module.graph_attachment(attachment) for attachment in attachments]
             # A created message is a draft in the drafts folder until it is sent.
@@ -215,8 +216,13 @@ def _append_imap(account: MailAccount, host: str, port: int, password: str, mess
     from api.mail.action_backends import _ok
 
     with _drafts_mailbox(account, host, port, password) as (connection, target):
+        raw = message.as_bytes(policy=policy.SMTP)
+        for capability in connection.capabilities:
+            name, _, limit = capability.partition("=")
+            if name == "APPENDLIMIT" and limit.isascii() and limit.isdecimal() and len(raw) > int(limit):
+                raise attachments_module.MessageSizeError("message_too_large")
         try:
-            answer = connection.append(target, "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), message.as_bytes())
+            answer = connection.append(target, "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()), raw)
         except imaplib.IMAP4.abort:
             raise DraftUnconfirmedError() from None
         except imaplib.IMAP4.error:

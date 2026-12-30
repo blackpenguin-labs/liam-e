@@ -237,3 +237,36 @@ def test_inline_check_is_browser_only_bound_to_preview_and_has_no_send_effect(cl
     assert client.get(get, params={"revision": form(client)["revision"]}).json() == "checked"
     assert read.await_count == 2 and not fake_store.actions
     smtp.send_message.assert_not_called()
+
+
+def test_oversized_quote_returns_the_same_size_refusal_on_replay(client, fake_store, smtp, monkeypatch):
+    from api.mail import quotes
+
+    message = fake_store.messages["original"]
+    message.html_status = "too_large"
+    raw = b"Content-Type: text/html; charset=UTF-8\r\n\r\n<p>Original</p>"
+    read = AsyncMock(return_value=(raw, False))
+    monkeypatch.setattr(original, "fetch_raw", read)
+    monkeypatch.setattr(quotes, "_MAX_HTML", len("<p>Original</p>") - 1)
+    fields = form(client)
+    for _ in range(2):
+        result = submit(client, fields)
+        assert result.status_code == 413
+        assert result.json()["detail"]["code"] == "quote_too_large"
+    read.assert_awaited_once()
+    assert len(fake_store.actions) == 1
+    smtp.send_message.assert_not_called()
+
+
+def test_outlook_preview_warns_about_provider_quote_without_fetching_original(client, fake_store, smtp, monkeypatch):
+    fake_store.accounts["account"].provider = "microsoft"
+    message = fake_store.messages["original"]
+    message.html_status = "available"
+    message.body_html = '<p>Table</p><img src="cid:image">'
+    revision = form(client)["revision"]
+    read = AsyncMock()
+    monkeypatch.setattr(original, "fetch_raw", read)
+    assert client.get(PATH + "/quote-images", params={"revision": "stale"}).json() == "unknown"
+    assert client.get(PATH + "/quote-images", params={"revision": revision}).json() == "outlook"
+    read.assert_not_awaited()
+    smtp.send_message.assert_not_called()

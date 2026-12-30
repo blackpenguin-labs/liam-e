@@ -344,15 +344,19 @@ Both need explicit confirmation. Retry requires a currently usable inbox route.
 
 ## Replies and forwards
 
-The editor and send card show a text preview and the quote format. Connector accounts,
-plain originals and cards stored before the format field use the displayed plain quote.
+The editor and send card show a text preview and the quote format. The formatting notice
+names the style blocks, CSS classes, unsupported style rules and form contents removed from
+HTML. The Outlook notice explains that formatted quotes use the provider's own header block.
+Connector accounts, plain originals and cards stored before the format field use the
+displayed plain quote.
 For formatted or still unknown originals, the revision binds the stored HTML and delivery
 identity without putting HTML in chat. The owner's text stays separate until assembly.
 
 The open editor or pending card checks inline images through the browser-only
 `mail_message_quote_images` GET. It checks the revision and, for cards, the live context
 and bound original. Only the result reaches the browser. The preview distinguishes an
-omitted image from an inconclusive check. It cannot inspect a future Outlook draft.
+omitted image from an inconclusive check. For Outlook it returns a notice after the access
+checks, since the provider's actual draft and its images only exist after confirmation.
 
 Gmail and SMTP sends and Gmail and IMAP drafts share the MIME builder. It keeps the text
 alternative and uses `quotes.py` to sanitize HTML and resolve referenced inline images.
@@ -361,11 +365,20 @@ Graph uses the sanitized provider draft below the owner's text and reconciles it
 images alongside the selected files. Both paths consider up to 100 distinct inline image
 references independently of the upload count, with the per-file and total byte limits.
 Missing, invalid, oversized and deselected images lose their source in the quote. An
-ordinary attachment can travel only as a selected file.
+ordinary attachment can travel only as a selected file. Inline images and selected files
+share the outbound byte budget, counting an original carried inline only once. The limit
+also applies to plain sends through connectors. Gmail send and draft creation check the
+assembled MIME against the app's 25 MiB cap. SMTP and IMAP draft saving also check any
+numeric server-wide SIZE or APPENDLIMIT advertised on the connection. Graph checks files
+that need a new upload against the single-request attachment limit and checks the combined
+size before updating or sending the temporary draft.
 
-An unavailable formatted body stops dispatch with `quote_unavailable`. A provider read
-failure before dispatch keeps the cause and reopens the card with its uploads under the
-same single-slot rule as a refused draft save. A retry needs another click and a new claim.
+An unavailable formatted body stops dispatch with `quote_unavailable`. HTML beyond
+2,000,000 UTF-8 bytes or a source beyond the read bound stops with `quote_too_large`.
+The app requires the confirmed quote format even when the index has plain text available.
+A provider read failure before dispatch keeps the cause and reopens the card with its uploads
+under the same single-slot rule as a refused draft save. A retry needs another click and a new claim.
+An IMAP login refusal without a clear authentication failure becomes a read failure.
 If a failed Graph save cannot remove the unfinished draft, the existing
 `draft_save_unconfirmed` outcome takes precedence.
 

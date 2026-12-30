@@ -36,7 +36,7 @@ def parse_headers(raw: bytes) -> list[dict[str, str]]:
         return []
 
 
-def _imap_fetch(account, message, host, port, password, max_bytes, expected=None):
+def _imap_fetch(account, message, host, port, password, max_bytes, expected=None, *, exact=False):
     connection = transport.open_imap(host, port)
     try:
         service.login_for_original(connection, account.email_address, password)
@@ -55,9 +55,12 @@ def _imap_fetch(account, message, host, port, password, max_bytes, expected=None
         size = re.search(rb'RFC822\.SIZE\s+(\d+)', b" ".join(part for part in parts if isinstance(part, bytes)), re.I)
         body = body[:max_bytes]
         if size:
+            declared = int(size.group(1))
+            if exact and len(body) < declared <= max_bytes:
+                raise RuntimeError("Incomplete IMAP message")
             # A literal shorter than the declared size is a short read: an incomplete original,
             # which must never be verified as complete.
-            truncated = len(body) < int(size.group(1))
+            truncated = len(body) < declared
         else:
             truncated = len(body) >= max_bytes
         return body, truncated
@@ -96,7 +99,7 @@ async def fetch_raw(account, message, *, max_bytes: int = MAX_SOURCE_BYTES, exac
             expected = getattr(message, "imap_uidvalidity", None) or await message_access.legacy_imap_uidvalidity(message)
             if not expected:
                 raise ActionUnsupportedError()
-        raw, truncated = await asyncio.to_thread(_imap_fetch, account, message, host, int(credentials.get("imap_port", 993)), password, max_bytes, expected)
+        raw, truncated = await asyncio.to_thread(_imap_fetch, account, message, host, int(credentials.get("imap_port", 993)), password, max_bytes, expected, exact=exact)
     else:
         headers = await _headers(account)
         uid = quote(message.provider_uid, safe='')
