@@ -762,25 +762,35 @@ async def test_imap_cleanup_retries_temporary_provider_failures(store, fake_stor
     assert not server.deleted
 
 
-@pytest.mark.parametrize("ambiguous_listing", [False, True])
-async def test_imap_lost_delete_reply_recovers_only_with_a_reliable_listing(
-    store, fake_store, monkeypatch, ambiguous_listing,
+@pytest.mark.parametrize("reply_lost", [False, True])
+@pytest.mark.parametrize("readback,retryable", [
+    pytest.param(None, False, id="complete"),
+    pytest.param([b"incomplete LIST row"], False, id="malformed"),
+    pytest.param([None], True, id="empty"),
+    pytest.param([b'() "/" "Bestehend/April"'], True, id="no-inbox"),
+])
+async def test_imap_delete_recovers_only_with_a_reliable_listing(
+    store, fake_store, monkeypatch, reply_lost, readback, retryable,
 ):
-    class LostReplyServer(FilingImapServer):
-        broken_listing = False
+    class ReadBackServer(FilingImapServer):
+        incomplete = False
 
         def list(self, *args):
-            if self.broken_listing:
-                return "OK", [b"incomplete LIST row"]
+            if self.incomplete:
+                return "OK", readback
             return super().list(*args)
 
         def delete(self, name):
-            super().delete(name)
-            self.broken_listing = ambiguous_listing
-            raise TimeoutError("Delete reply lost")
+            result = super().delete(name)
+            self.incomplete = readback is not None
+            if reply_lost:
+                raise TimeoutError("Delete reply lost")
+            return result
 
-    server = LostReplyServer()
+    server = ReadBackServer()
     server.boxes.add("Bestehend/April")
+    server.boxes.remove("INBOX")
+    server.boxes.add("Inbox")
     mock_imap(monkeypatch, server)
     row, ctx = await setup(fake_store, "imap", "imap_password")
     for wire in ("Bestehend", "Bestehend/April"):
@@ -791,11 +801,16 @@ async def test_imap_lost_delete_reply_recovers_only_with_a_reliable_listing(
 
     confirmed = await proposals.confirm(outcome.proposal_message.id, selected_ids=[])
     result = proposals.proposal_view(confirmed).result
-    if ambiguous_listing:
+    if readback is not None:
+        assert not result.done
         assert result.failed[0].code == "interrupted"
         assert "Bestehend" in fake_store.messages
         job, = fake_store.jobs.values()
-        server.broken_listing = False
+        if retryable:
+            assert await jobs.run_once(job.run_after)
+            assert job.status == "queued" and job.last_error == "folder_delete_unconfirmed"
+            assert "Bestehend" in fake_store.messages
+        server.incomplete = False
         assert await jobs.run_once(job.run_after)
         assert job.status == "done"
     else:
@@ -1027,19 +1042,31 @@ async def test_imap_owner_folder_updates_both_index_keys(store, fake_store, monk
     assert fake_store.messages["unrelated"].folder == alias
 
 
-async def test_imap_cleanup_recovers_a_legacy_archive_only_receipt(store, fake_store, monkeypatch):
+@pytest.mark.parametrize("aliases,remaining", [
+    (None, {"newer", "sent"}),
+    ([], {"archive", "newer", "sent"}),
+    (["SENT"], {"archive", "newer"}),
+])
+async def test_imap_cleanup_uses_legacy_archive_only_without_explicit_aliases(
+    store, fake_store, monkeypatch, aliases, remaining,
+):
     server = FilingImapServer()
     mock_imap(monkeypatch, server)
     row, _ = await setup(fake_store, "imap", "imap_password")
-    message = MailMessage(id="stale", account_id=row.id, folder="ARCHIVE", provider_uid="12:1")
-    fake_store.messages[message.id] = message
+    archive = MailMessage(id="archive", account_id=row.id, folder="ARCHIVE", provider_uid="12:1")
+    sent = MailMessage(id="sent", account_id=row.id, folder="SENT", provider_uid="12:2", created_at=archive.created_at)
+    newer = MailMessage(id="newer", account_id=row.id, folder="SENT", provider_uid="12:3",
+                        created_at=sent.created_at + timedelta(seconds=1))
+    fake_store.messages.update({message.id: message for message in (archive, sent, newer)})
     kind = provider_destinations.FOLDER_DELETE_CLEANUP
-    job = await fake_store.enqueue(kind, {
-        "account_id": row.id, "folder_ids": ["Archive"], "archive_indexed_before": message.created_at.isoformat(),
-    }, dedupe_key=kind)
+    payload = {"account_id": row.id, "folder_ids": ["Archive"], "archive_indexed_before": newer.created_at.isoformat()}
+    if aliases is not None:
+        payload.update(imap_aliases=aliases, alias_indexed_before=sent.created_at.isoformat())
+    job = await fake_store.enqueue(kind, payload, dedupe_key=kind)
 
     assert await jobs.run_once(job.run_after)
-    assert job.status == "done" and not fake_store.messages
+    assert job.status == "done"
+    assert set(fake_store.messages) == remaining
     assert not server.deleted
 
 

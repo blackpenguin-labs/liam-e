@@ -147,9 +147,11 @@ filings and label assignments for that account. It checks Graph descendants by I
 moved out of the tree is kept. Confirmation queues the exact folder IDs and aliases before it
 dispatches DELETE. A Graph 404 establishes absence for the exact ID. An IMAP NO without an explicit
 access denial triggers a strict LIST to distinguish a vanished mailbox from a refusal. A lost reply
-triggers a read-back, and the worker retries incomplete index cleanup after verifying absence. A definite refusal cancels
-the queued cleanup. Temporary lookup or database errors and a folder still present during
-recovery get up to three attempts in all. A permanent error or exhausted retries end recovery
+triggers a read-back, and the worker retries incomplete index cleanup after verifying absence.
+An empty IMAP LIST or one without INBOX leaves absence unconfirmed and the index intact.
+A definite refusal cancels the queued cleanup. Temporary lookup or database errors, a folder still
+present and a successful IMAP LIST without INBOX get up to three attempts in all.
+A permanent error or exhausted retries end recovery
 with a recorded error code and a log without mail data. The worker
 never issues another delete. If the provider confirmed the delete but index cleanup failed, the card
 reports that the folder was deleted and the picker may still show it until cleanup finishes.

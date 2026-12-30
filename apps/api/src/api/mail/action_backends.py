@@ -1003,17 +1003,23 @@ class ImapBackend:
 
     def _missing_folder_ids(self, host: str, port: int, password: str, folder_ids: list[str]) -> set[str]:
         with self._connection(host, port, password) as connection:
-            return set(folder_ids) - self._listed_mailboxes(connection)
+            listed = self._listed_mailboxes(connection)
+        return set(folder_ids) - listed if listed is not None else set()
 
     @staticmethod
-    def _listed_mailboxes(connection) -> set[str]:
-        return {wire for _, wire in imap_mailboxes(_ok(connection.list('""', '"*"')), strict=True)}
+    def _listed_mailboxes(connection) -> set[str] | None:
+        listed = {wire for _, wire in imap_mailboxes(_ok(connection.list('""', '"*"')), strict=True)}
+        # A full LIST must include INBOX. Without it, no mailbox can be confirmed absent.
+        return listed if any(wire.upper() == "INBOX" for wire in listed) else None
 
     def _mailbox_still_listed(self, connection, wire: str) -> bool:
         try:
-            return wire in self._listed_mailboxes(connection)
+            listed = self._listed_mailboxes(connection)
         except (imaplib.IMAP4.error, OSError, RuntimeError, ValueError) as error:
             raise ActionDeleteUnconfirmedError() from error
+        if listed is None:
+            raise ActionDeleteUnconfirmedError()
+        return wire in listed
 
     @staticmethod
     def _require_mutable_mailbox(listing: list, wire: str) -> None:

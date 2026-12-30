@@ -227,7 +227,7 @@ async def _folder_delete_cleanup(payload: dict[str, Any]) -> None:
     try:
         aliases = payload.get("imap_aliases", [])
         cutoff = payload.get("alias_indexed_before")
-        if legacy_cutoff := payload.get("archive_indexed_before"):
+        if "imap_aliases" not in payload and (legacy_cutoff := payload.get("archive_indexed_before")):
             aliases, cutoff = ["ARCHIVE"], legacy_cutoff
         cleaned = await provider_destinations.reconcile_folder_delete(
             payload["account_id"], payload["folder_ids"], imap_aliases=aliases,
