@@ -212,10 +212,12 @@ function SearchConfirmation({ proposal, title, reason, busy, disabled, onConfirm
   if (search.sender_counts && (proposal.kind === 'archive' || proposal.kind === 'trash')) {
     const senders = Object.entries(search.sender_counts)
     const count = senders.reduce((sum, [address, n]) => deselected.has(address) ? sum : sum + n, 0)
-    const label = texts.proposal.confirm[proposal.kind]
+    const isArchive = proposal.kind === 'archive'
+    const senderTitle = isArchive ? texts.proposal.titles.archive : texts.proposal.titles.trash
+    const label = isArchive ? texts.proposal.confirm.archive : texts.proposal.confirm.trash
     const overview = search.overview_total && search.overview_total > senders.length
       ? t.overview(senders.length, search.overview_total) : ''
-    return <div className="wrap-anywhere"><ConfirmCard title={texts.proposal.titles[proposal.kind](count)} reason={[reason, overview].filter(Boolean).join(' ')}
+    return <div className="wrap-anywhere"><ConfirmCard title={senderTitle(count)} reason={[reason, overview].filter(Boolean).join(' ')}
       items={senders.map(([id, n]) => ({ id, title: id, subtitle: t.senderCount(n) }))}
       option={<>{criteria}{sample}</>} busy={busy} confirmDisabled={disabled} confirmLabel={() => label(count)}
       deselected={deselected} onDeselectedChange={onDeselectedChange} onConfirm={onConfirm} onCancel={onCancel} /></div>
