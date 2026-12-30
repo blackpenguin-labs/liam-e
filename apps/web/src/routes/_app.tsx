@@ -10,6 +10,7 @@ import { MobileHeader, MobileModelSlot } from '../shell/MobileHeader'
 import { useBreakpoint } from '../shell/useBreakpoint'
 import { ChatSessionProvider } from '../chat/session'
 import { useInboxHeading } from '../mail/heading'
+import { useAppBadge } from '../pwa/appBadge'
 import { settingsLocation } from '../settings/sections'
 import { useMovedAnchors } from '../shell/movedAnchors'
 import { IdentityPauseNotice } from '../shell/IdentityPauseNotice'
@@ -26,6 +27,7 @@ export function Shell() {
   const client = useQueryClient()
   const readOnly = useMatches({ select: matches => matches.some(match => match.staticData.readOnlyStartup) })
   const { data: summary } = useQuery({ ...summaryQuery(), enabled: !readOnly })
+  useAppBadge(summary?.unread_total)
   const previousSummary = useRef<{ syncing: boolean, lastSync: number | null } | null>(null)
   useEffect(() => {
     if (!summary) return
