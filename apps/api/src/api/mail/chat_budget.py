@@ -12,21 +12,24 @@ HISTORY_NOTE = (
 _LETTERS = (string.ascii_letters + ' ').encode()
 
 
-def _cost(value, *, fixed=False) -> int:
+def _cost(value, *, prose=False) -> int:
     """Estimate tokens including JSON structure, plus framing for the provider's chat template.
 
-    The known prose and schemas use 2.5 UTF-8 bytes per token. For arbitrary history allow
+    The app prompt, schemas and mail text use 2.5 UTF-8 bytes per token. For other data allow
     only two ASCII letters/spaces per token and charge other bytes individually (including
     digits, punctuation, non-Latin text and opaque tool data). No provider tokenizer is assumed.
     """
     data = json.dumps(value, ensure_ascii=False).encode()
-    if fixed:
+    if prose:
         return 16 + (len(data) * 2 + 4) // 5
     return 16 + (len(data) + len(data.translate(None, _LETTERS)) + 1) // 2
 
 
 def _message_cost(message: dict) -> int:
-    return _cost(message, fixed=message['role'] == 'system')
+    # These reads return bounded mail prose. Charging each non-ASCII byte as a token
+    # would price an 8,000-character CJK mail at 24,000 tokens before the app rules.
+    mail_read = message['role'] == 'tool' and message.get('name') in ('get_message', 'get_thread')
+    return _cost(message, prose=message['role'] == 'system' or mail_read)
 
 
 def _mail_reference(mail: dict) -> dict:
@@ -40,6 +43,7 @@ def _short_result(payload) -> str:
             short['untrusted_mail'] = _mail_reference(mail)
         if isinstance(mails := payload.get('untrusted_mails'), list):
             short['untrusted_mails'] = [_mail_reference(m) for m in mails if isinstance(m, dict)]
+            short.update({key: payload[key] for key in ('has_more', 'next_cursor') if key in payload})
     return json.dumps(short, ensure_ascii=False)
 
 
@@ -52,7 +56,7 @@ def fit_request(request: dict, turns: dict[str, list[int]]) -> bool:
     """
     messages = request['messages']
     sizes = [_message_cost(m) for m in messages]
-    overhead = _cost({**request, 'messages': []}, fixed=True)
+    overhead = _cost({**request, 'messages': []}, prose=True)
     excess = overhead + sum(sizes) + REPLY_RESERVE - env.mail_chat_context_tokens
     if excess <= 0:
         return True
@@ -76,6 +80,8 @@ def fit_request(request: dict, turns: dict[str, list[int]]) -> bool:
                 cards[i] = {k: payload[k] for k in ('proposal_id', 'status', 'standing_approval',
                                                      'requires_confirmation') if k in payload}
                 continue
+            if isinstance(payload, dict) and 'error' in payload:
+                continue  # A failed or expired read is not a shortened success.
             short = {**message, 'content': _short_result(payload)}
             size = _message_cost(short)
             if size < sizes[i]:

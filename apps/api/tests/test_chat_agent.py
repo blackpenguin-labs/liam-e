@@ -545,6 +545,78 @@ def assert_budget_and_pairs(request, budget):
     assert not pending
 
 
+def full_thread(store, monkeypatch, sample):
+    rows = [MailMessage(account_id=store.account.id, provider_uid=str(i), subject=f'Planning {i}',
+                        sender='team@example.org', internal_date=datetime(2026, 1, 1, i, tzinfo=UTC),
+                        body_text=(sample * 2000)[:8000], snippet=(sample * 100)[:400]) for i in range(11)]
+    store.mail.messages[rows[0].id] = rows[0]
+    monkeypatch.setattr(mail_message, 'list_chat_thread', AsyncMock(return_value=rows))
+    return rows
+
+
+@pytest.mark.parametrize(('tool', 'sample'), [
+    ('get_thread', 'Meeting notes for the team. '),
+    ('get_message', 'План встречи'),
+    ('get_message', '会議の予定'),
+])
+async def test_default_budget_fits_a_full_mail_read_in_a_new_chat(store, monkeypatch, tool, sample):
+    from env.chat_context import Env
+
+    monkeypatch.delenv('MAIL_CHAT_CONTEXT_TOKENS', raising=False)
+    monkeypatch.setattr(chat_budget, 'env', Env())
+    rows = full_thread(store, monkeypatch, sample)
+    events, fake = await run(store, monkeypatch, [[chunk(tool, {'message_id': rows[0].id})], ['Done']])
+    assert events[-1].event == 'done', events[-1]
+    first, second = fake.requests
+    for request in fake.requests:
+        assert_budget_and_pairs(request, chat_budget.env.mail_chat_context_tokens)
+    assert second['tools'] == first['tools']
+    assert second['messages'][:-2] == first['messages']
+    result = json.loads(second['messages'][-1]['content'])
+    if tool == 'get_thread':
+        mail_message.list_chat_thread.assert_awaited_once_with(rows[0].id, [store.account.id], limit=11)
+        assert result['has_more'] is True
+        assert [m['body_text'] for m in result['untrusted_mails']] == [row.body_text[:2000] for row in rows[:10]]
+    else:
+        assert result['untrusted_mail']['body_text'] == rows[0].body_text
+
+
+async def test_shortened_history_keeps_read_errors_thread_and_search_continuations(store, monkeypatch):
+    from api.mail import chat_attachments, chat_search
+
+    conversation = await store.create()
+    rows = full_thread(store, monkeypatch, 'Meeting notes. ')
+    mail_message.list_page.return_value = rows
+    monkeypatch.setattr(chat_attachments, 'read', AsyncMock(return_value={'untrusted_attachment': {'text': 'Notes'}}))
+    calls = [chunk('get_message', {'message_id': 'missing'}),
+             chunk('read_attachment', {'message_id': rows[0].id, 'index': 0}, 'call2', 1),
+             chunk('get_thread', {'message_id': rows[0].id}, 'call3', 2),
+             chunk('search_messages', {'limit': 10}, 'call4', 3)]
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', 64000)
+    events, _ = await run(store, monkeypatch, [calls, ['Done']],
+                          resolved_context=(conversation, store.snapshot('old'), None))
+    assert events[-1].event == 'done'
+    original = [row.content for row in store.rows]
+
+    budget = 26000
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
+    events, fake = await run(store, monkeypatch, [['Done']],
+                             resolved_context=(conversation, store.snapshot('current'), None))
+    assert events[-1].event == 'done'
+    request, = fake.requests
+    assert_budget_and_pairs(request, budget)
+    results = {m['name']: json.loads(m['content']) for m in request['messages'] if m['role'] == 'tool'}
+    assert results['get_message'] == {'error': 'message_not_found'}
+    assert results['read_attachment'] == {'error': 'transient_result_expired'}
+    for name in ('get_thread', 'search_messages'):
+        assert results[name]['shortened'] and results[name]['has_more']
+        mails = results[name]['untrusted_mails']
+        assert [m['id'] for m in mails] == [row.id for row in rows[:10]]
+        assert all('body_text' not in m and 'snippet' not in m for m in mails)
+    assert results['search_messages']['next_cursor'] == chat_search.next_cursor(rows[9], None)
+    assert [row.content for row in store.rows[:len(original)]] == original
+
+
 async def test_budget_shortens_old_results_then_drops_whole_turns_across_rounds(store, recorder, monkeypatch):
     budget = 27000
     monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
@@ -617,7 +689,7 @@ async def test_short_request_unchanged_at_exact_limit_and_refused_one_token_belo
     assert events[-1].event == 'done'
     request, = recorder.requests
     assert chat_budget.HISTORY_NOTE not in str(request)
-    exact = (chat_budget._cost({**request, 'messages': []}, fixed=True) + chat_budget.REPLY_RESERVE
+    exact = (chat_budget._cost({**request, 'messages': []}, prose=True) + chat_budget.REPLY_RESERVE
              + sum(chat_budget._message_cost(m) for m in request['messages']))
     scheduled = Mock()
     monkeypatch.setattr('api.preferences.extraction.schedule', scheduled)
@@ -650,7 +722,7 @@ async def test_short_history_replays_verbatim_and_last_round_counts_only_offered
                    dict(role='assistant', content='Found one')]:
         store.rows.append(ChatMessage(conversation_id=conversation.id, context_id=old.id, **fields))
     # This result fits on the last round only because this provider receives no schemas then.
-    mail = MailMessage(id='one', account_id=store.account.id, provider_uid='one', body_text='界' * 4800)
+    mail = MailMessage(id='one', account_id=store.account.id, provider_uid='one', body_text='界' * 8000)
     store.mail.messages[mail.id] = mail
     recorder.rounds.extend([[chunk('get_message', {'message_id': mail.id}).data.choices[0].delta], [NS(content='Done')]])
     events = [e async for e in agent.run_turn_events(conversation_id=conversation.id, text='Read it')]
