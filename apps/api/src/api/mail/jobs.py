@@ -254,9 +254,12 @@ def _retry_at(claimed_at: datetime, attempt: int) -> datetime:
     return max(claimed_at, datetime.now(timezone.utc)) + timedelta(seconds=30 * attempt)
 
 
-async def run_once(now: datetime | None = None, *, on_synced: Callable[[str], None] | None = None) -> bool:
+async def run_once(
+    now: datetime | None = None, *, summaries: bool | None = None, on_synced: Callable[[str], None] | None = None,
+) -> bool:
     now = now or datetime.now(timezone.utc)
-    job = await mail_job.claim_next(now, stale_after=timedelta(minutes=mail_env.mail_sync_stale_minutes))
+    job = await mail_job.claim_next(now, stale_after=timedelta(minutes=mail_env.mail_sync_stale_minutes),
+                                   summaries=summaries)
     if job is None:
         return False
     attempt = job.attempts
@@ -406,13 +409,24 @@ async def _worker_loop(
             except Exception:
                 pass  # Retry on the next tick without exposing provider data.
         try:
-            if await run_once(on_synced=on_synced):
+            if await run_once(summaries=False, on_synced=on_synced):
                 continue
         except Exception:
             pass  # Database failures must not terminate the worker.
         else:
             on_idle()
         await wait(stop, max(0.01, mail_env.mail_worker_poll_seconds))
+
+
+async def summary_loop(stop: asyncio.Event) -> None:
+    """Run one summary batch at a time alongside the mail worker."""
+    while not stop.is_set():
+        try:
+            if await run_once(summaries=True):
+                continue
+        except Exception as error:
+            _logger.warning("Summary worker failed (%s)", type(error).__name__)
+        await _wait_for_stop(stop, max(0.01, mail_env.mail_worker_poll_seconds))
 
 
 async def _wait_for_stop(stop: asyncio.Event, timeout: float) -> None:

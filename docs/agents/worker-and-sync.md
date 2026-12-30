@@ -3,8 +3,13 @@
 Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its index, and its rules apply here too.
 
 `api/mail/jobs.py` processes the durable `mail_job` queue in the **API process**.
-`MAIL_WORKER_ENABLED` (default `true`) starts the worker at API startup;
-`MAIL_WORKER_POLL_SECONDS` (default `2`) controls the wait between checks.
+`MAIL_WORKER_ENABLED` (default `true`) starts both lanes at API startup. The mail lane handles
+sync (including calendar sync), rules, folder cleanup and push. The summary lane handles
+`insights` and `verified_insights`, one job at a time. Both claim from `mail_job` with disjoint
+kind filters, including when reclaiming stale jobs. Sync and push can run while a summary waits
+for the model. `MAIL_WORKER_POLL_SECONDS` (default `2`) controls each lane's wait between checks.
+At shutdown the API signals both lanes and waits for them to exit before disposing of the
+database. After ten seconds it cancels any lane still working and waits for cancellation to finish.
 `MAIL_SYNC_INTERVAL_MINUTES` (default `5`, `0` disables periodic sync) controls enqueueing
 active accounts; recently synced accounts and accounts whose last error was `auth_expired` are
 skipped. Manual sync and the OAuth callback after reconnection enqueue these accounts too; the
@@ -17,8 +22,11 @@ a missing or unreadable workspace secret, missing Mistral access and a mail host
 allowlist fail at once, because only the owner can fix them. The job records the sync error code. A sync that stores new mail, or drops an insight because the
 text changed, stores the account's insight job in the same transaction (`mail_job.queue_insights`,
 key `insights:<account>`), so the mail and the job that fills in its summary exist together or not
-at all; never queue it in a second step after the commit. An open job is kept, and one that waits
-for a later moment is moved to now. The worker uses the saved language, or the last confirmed browser hint in browser mode;
+at all; never queue it in a second step after the commit. A queued job waiting for a later moment
+is moved to now. If the job is already running, the sync marks it for a follow-up because it may
+have read its batch already. A retry or deferral covers the new mail on its next claim. If the
+running job finishes or fails for good, its settlement queues a fresh job in the same transaction.
+The summary worker uses the saved language, or the last confirmed browser hint in browser mode;
 when no browser hint exists it falls back to English. Each failed summary logs only the cause
 class and HTTP status. If the model API rejects a call with 401, 402 or 403, the job stops its
 batch and insight jobs pause: the wait starts at five minutes, doubles per consecutive access error
@@ -34,13 +42,12 @@ never paused keeps one batch per run. Any answer from the model clears the pause
 is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
 errors and timeouts do not pause; the batch continues with the next mail.
 
-Routine runs (#304) do not go through `mail_job`. They have their own queue (`routine_run`) and
-their own loop beside this worker, so a model call that takes minutes never holds up a sync
+Routine runs (#304) use their own queue (`routine_run`) and loop beside the two mail job lanes
 ([routines.md](routines.md#the-lane)).
 
 When a sync job finishes, the mail worker queues an in-memory newsletter precheck for its account.
-One account runs at a time, starting when the job queue is idle. The precheck runs alongside the
-job loop and stops starting reads while it is busy. It checks only the newest inbox mail per sender
+One account runs at a time, starting when the mail lane is idle. The precheck runs alongside that
+lane and starts new reads only while the lane is idle. It checks only the newest inbox mail per sender
 with a one-click candidate, up to 40 candidates and ten originals per run, with a one-second pause
 after each fetch. Later runs resume from the last sender checked until the scan reaches the end.
 It skips seed accounts and providers without originals. Incomplete checks stay eligible at the
@@ -851,7 +858,7 @@ stored, the routes report the feature as unavailable and the list above works un
   the HTTP clients of `pywebpush`; it only encrypts (RFC 8291) and `py_vapid` only signs (RFC 8292).
 - **Deadline.** `send` gives one message `push._DEADLINE` seconds of wall-clock time, name lookup
   included. The HTTP client's timeout only bounds each single step and the lookup has none, and
-  the job runs in the serial worker, so without the deadline one slow endpoint would hold up mail
+  the job runs in the mail lane, so without the deadline one slow endpoint would hold up mail
   sync. A job sends to all its subscriptions at the same time, so that one deadline bounds the job.
 - **Key.** A push service accepts a message only when it is signed with the key the browser
   subscribed with (RFC 8292). `push_subscribe` therefore names that key: `push.subscribe` answers

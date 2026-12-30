@@ -422,3 +422,72 @@ async def test_worker_not_started_when_disabled(monkeypatch):
     app = FastAPI()
     await mail_worker.startup(app)
     assert not hasattr(app.state, "mail_worker")
+    assert not hasattr(app.state, "summary_worker")
+
+
+@pytest.mark.parametrize("kind,cancel_at_shutdown", [("insights", False), (jobs.mail_job.VERIFIED_INSIGHTS, True)])
+async def test_sync_and_push_run_while_summary_waits(fake_store, monkeypatch, kind, cancel_at_shutdown):
+    from fastapi import FastAPI
+    from mistralai_capabilities.fastapi.hooks import FastAPIHooks
+
+    from api.lifespan.shutdown import database
+    from api.lifespan.shutdown import mail_worker as stop_workers
+
+    summary_started = asyncio.Event()
+    push_ran = asyncio.Event()
+    calls = []
+
+    async def summarize(**_):
+        calls.append("summary")
+        summary_started.set()
+        try:
+            if cancel_at_shutdown:
+                await asyncio.Future()
+            else:
+                await app.state.summary_worker[0].wait()
+        finally:
+            calls.append("summary stopped")
+        return jobs.insights.Filled(stored=0, read=0)
+
+    async def sync_account(_account_id):
+        calls.append("sync")
+        return SyncResult(status="ok", synced=0, cursor="", error_code="")
+
+    async def deliver(_payload):
+        calls.append("push")
+        push_ran.set()
+
+    async def dispose():
+        assert all(getattr(app.state, name)[1].done() for name in ("mail_worker", "summary_worker"))
+        calls.append("dispose")
+
+    monkeypatch.setattr(mail_worker.mail_env, "mail_worker_enabled", True)
+    monkeypatch.setattr(mail_worker.mail_env, "mail_sync_interval_minutes", 0)
+    monkeypatch.setattr(mail_worker.mail_env, "mail_worker_poll_seconds", 0.01)
+    monkeypatch.setattr(stop_workers, "_STOP_TIMEOUT", 0.05)
+    monkeypatch.setattr(mail_worker, "routine_loop", lambda stop: stop.wait())
+    monkeypatch.setattr(jobs, "resolve_locale", AsyncMock(return_value="en"))
+    monkeypatch.setattr(jobs.insights, "fill_missing", summarize)
+    monkeypatch.setattr(jobs.sync, "sync_account", sync_account)
+    monkeypatch.setattr(jobs.push, "deliver", deliver)
+    monkeypatch.setattr(database, "dispose_engine", dispose)
+
+    app = FastAPI()
+    hooks = FastAPIHooks.discover()
+    hooks.configure(app)
+    payload = {"message_ids": ["message"]} if kind == jobs.mail_job.VERIFIED_INSIGHTS else {}
+    summary = await fake_store.enqueue(kind, payload, dedupe_key=kind)
+    await hooks.startup(app)
+    try:
+        await asyncio.wait_for(summary_started.wait(), timeout=2)
+        sync = await fake_store.enqueue("sync", {"account_id": "account"}, dedupe_key="sync")
+        push = await fake_store.enqueue(jobs.push.JOB_KIND, {}, dedupe_key="push")
+        await asyncio.wait_for(push_ran.wait(), timeout=2)
+        assert calls == ["summary", "sync", "push"]
+        assert summary.status in jobs.mail_job.RUNNING
+        assert sync.status == push.status == "done"
+    finally:
+        await hooks.shutdown(app)
+    assert calls == ["summary", "sync", "push", "summary stopped", "dispose"]
+    assert summary.status == (jobs.mail_job.RUNNING_REFRESH if cancel_at_shutdown else "done")
+    assert summary.attempts == sync.attempts == push.attempts == 1
