@@ -112,6 +112,8 @@ services:
 
   api:
     <<: *api
+    # Allow for request drain, a provider operation in flight and the final database writes.
+    stop_grace_period: 180s
     depends_on:
       migrate:
         condition: service_completed_successfully

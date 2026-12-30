@@ -2162,7 +2162,7 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
 async def _uninterrupted[T](work: Coroutine[Any, Any, T]) -> T:
     """Run ``work`` to its end even if the caller is cancelled meanwhile, then pass the cancellation on.
 
-    A stopped or dropped answer cancels the turn while it confirms a card under a standing approval.
+    An explicit stop can cancel a turn while it confirms a card under a standing approval.
     """
     task = asyncio.ensure_future(work)
     cancelled = False

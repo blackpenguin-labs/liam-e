@@ -1,6 +1,7 @@
 """Contract tests for streamed chat turns."""
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
@@ -38,6 +39,13 @@ async def store(fake_store, monkeypatch):
         m = ChatMessage(**kw); rows.append(m); return m
     async def get_message(id): return next((r for r in rows if r.id == id), None)
     async def list_messages(id): return [r for r in rows if r.conversation_id == id]
+    @asynccontextmanager
+    async def error_transaction():
+        async def get_request(model, id, *, with_for_update):
+            assert model is ChatMessage and with_for_update
+            return await get_message(id)
+        yield NS(get=get_request)
+    monkeypatch.setattr(chat_message, 'get_session_maker', lambda: NS(begin=error_transaction))
     async def replace_card(card, *, followups=()):
         from db.accessors import calendar_proposal_queue
         for r in rows:
@@ -58,7 +66,7 @@ async def store(fake_store, monkeypatch):
         for following in followups:
             calendar_proposal_queue.enqueue(NS(add=rows.append), card, following)
         return card
-    async def set_proposal(id, *, proposal_json, proposal_status, expected_statuses=None):
+    async def set_proposal(id, *, proposal_json, proposal_status, expected_statuses=None, expected_claimed_at=None):
         card = await get_message(id)
         if card is None or (expected_statuses is not None and card.proposal_status not in expected_statuses):
             return None

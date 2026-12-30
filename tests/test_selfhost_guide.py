@@ -84,3 +84,19 @@ def test_selfhost_compose_and_env_example_expose_mail_insight_max_tokens():
     assert api_env["MAIL_INSIGHT_MAX_TOKENS"] == "${MAIL_INSIGHT_MAX_TOKENS:-800}"
     env_example = (ROOT / "deploy/selfhost/env.example").read_text().splitlines()
     assert "MAIL_INSIGHT_MAX_TOKENS=" in env_example
+
+
+def test_api_shutdown_leaves_time_after_open_requests_for_chat_cleanup():
+    import json
+    import re
+    import yaml
+
+    compose = yaml.safe_load((ROOT / "compose.selfhost.yaml").read_text())
+    grace = int(compose["services"]["api"]["stop_grace_period"].removesuffix("s"))
+    manifest = json.loads((ROOT / "mistral.json").read_text())
+    api = next(module for module in manifest["modules"] if module["name"] == "api")
+    for command in ((ROOT / "deploy/docker/Dockerfile.api").read_text(), api["deploy"]["startCommand"]):
+        # Uvicorn waits for the SSE request *before* running application shutdown hooks.
+        drain = int(re.search(r"--timeout-graceful-shutdown (\d+)", command)[1])
+        assert 0 < drain <= 3
+        assert grace - drain >= 120 + 30  # Provider timeout and three worker waits.

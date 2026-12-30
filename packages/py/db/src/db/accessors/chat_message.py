@@ -65,6 +65,14 @@ async def add_message(
         return message
 
 
+async def record_turn_error(message_id: str, code: str) -> None:
+    """Keep the terminal code on the request, including a continuation without answer text."""
+    async with get_session_maker().begin() as session:
+        row = await session.get(ChatMessage, message_id, with_for_update=True)
+        if row is not None and row.role in ("user", "continuation"):
+            row.extras_json = json.dumps({**_json_object(row.extras_json), "turn_error": code})
+
+
 async def start_continuation(card: ChatMessage, *, answer_id: str, context_id: str) -> ChatMessage | None:
     """Compare the history and result again while claiming the click. Never claim the card."""
     async with get_session_maker().begin() as session:

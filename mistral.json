@@ -31,7 +31,7 @@
         ]
       },
       "deploy": {
-        "startCommand": "uv run --frozen --no-dev --no-sync uvicorn api.main:app --host \"$HOST\" --port \"$PORT\" --proxy-headers --timeout-graceful-shutdown 20",
+        "startCommand": "uv run --frozen --no-dev --no-sync uvicorn api.main:app --host \"$HOST\" --port \"$PORT\" --proxy-headers --timeout-graceful-shutdown 3",
         "preStartCommands": [
           "uv run --frozen --no-dev --no-sync python -m cli pre-start"
         ]

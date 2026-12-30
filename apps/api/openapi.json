@@ -1780,6 +1780,32 @@
             },
             "title": "Suggestions",
             "type": "array"
+          },
+          "turn_error": {
+            "anyOf": [
+              {
+                "enum": [
+                  "model_unavailable",
+                  "model_access",
+                  "model_server_access",
+                  "model_unknown",
+                  "context_too_large",
+                  "aborted",
+                  "internal",
+                  "context_revoked",
+                  "conversation_recipient_change_requires_new",
+                  "calendar_reference_unavailable",
+                  "preferences_unavailable",
+                  "continuation_unavailable",
+                  "continuation_limit"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Error"
           }
         },
         "title": "ChatExtrasOut",
@@ -2286,6 +2312,19 @@
               }
             ],
             "title": "Prompt Revision Id"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Browser reference for recovering a lost start event.",
+            "title": "Request Id"
           },
           "skill_id": {
             "anyOf": [
@@ -2985,6 +3024,17 @@
               }
             ],
             "title": "Routine Id"
+          },
+          "running_user_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running User Message Id"
           },
           "title": {
             "title": "Title",
@@ -8668,6 +8718,25 @@
         "title": "ReconcileOut",
         "type": "object"
       },
+      "RecoverTurn": {
+        "properties": {
+          "request_id": {
+            "format": "uuid",
+            "title": "Request Id",
+            "type": "string"
+          },
+          "stop": {
+            "default": false,
+            "title": "Stop",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "title": "RecoverTurn",
+        "type": "object"
+      },
       "RegisteredToolOut": {
         "properties": {
           "authorable": {
@@ -13186,6 +13255,19 @@
         "title": "StatusEvent",
         "type": "object"
       },
+      "StopTurn": {
+        "properties": {
+          "user_message_id": {
+            "title": "User Message Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_message_id"
+        ],
+        "title": "StopTurn",
+        "type": "object"
+      },
       "SubscribeIn": {
         "additionalProperties": false,
         "properties": {
@@ -17054,6 +17136,57 @@
         "summary": "Update a chat conversation"
       }
     },
+    "/api/v1/chat/conversations/{conversation_id}/stop": {
+      "post": {
+        "description": "Return true only when this turn was stopped and its partial answer saved.",
+        "operationId": "chat_turn_stop",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopTurn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Chat Turn Stop",
+                  "type": "boolean"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop a specific typed chat turn"
+      }
+    },
     "/api/v1/chat/history": {
       "get": {
         "description": "Return every message of one conversation in conversation order.\n\n``conversation_id`` selects the conversation; an unknown id answers 404.",
@@ -17468,6 +17601,60 @@
           }
         },
         "summary": "Chat Stream"
+      }
+    },
+    "/api/v1/chat/stream/recover": {
+      "post": {
+        "description": "Return the first event if known. A start identifies the turn even if it already ended.",
+        "operationId": "chat_turn_recover",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverTurn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/StartEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorEvent"
+                    },
+                    {
+                      "enum": [
+                        "pending",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    }
+                  ],
+                  "title": "Response Chat Turn Recover"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Recover the start of a typed turn and optionally request Stop"
       }
     },
     "/api/v1/google-tasks": {

@@ -17,13 +17,15 @@ class ConversationOut(BaseModel):
     # Set on a conversation a routine run started (#304); it is removed after retention unless the
     # owner continued it.
     routine_id: str | None = None
+    running_user_message_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
     @classmethod
-    def from_model(cls, conversation: ChatConversation) -> "ConversationOut":
+    def from_model(cls, conversation: ChatConversation, *, running_user_message_id: str | None = None) -> "ConversationOut":
         return cls(
             id=conversation.id,
+            running_user_message_id=running_user_message_id,
             title=conversation.title,
             model=conversation.model,
             prompt_revision_id=conversation.prompt_revision_id,

@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from db.accessors import chat_context
 from db.accessors.prompt_template import StaleVersion
 from api.errors import refuse
+from api.mail import chat_turns
 from api.mail.models_catalog import list_chat_models, require_available_model
 from api.mcp.exposure import agent_caller
 
@@ -24,9 +25,21 @@ async def list_conversations(request: Request = None) -> list[schemas.Conversati
     conversations = await conversation_access.list_conversations()
     # Routines are browser-only (#304): an agent caller sees neither a routine's name (the title)
     # nor the id that would open its conversation.
-    if request is not None and agent_caller(request):
+    external = request is not None and agent_caller(request)
+    if external:
         conversations = [c for c in conversations if getattr(c, "routine_id", None) is None]
-    return [schemas.ConversationOut.from_model(c) for c in conversations]
+    return [schemas.ConversationOut.from_model(c, running_user_message_id=(
+        None if external else chat_turns.running_message(c.id))) for c in conversations]
+
+
+class StopTurn(BaseModel):
+    user_message_id: str
+
+
+@router.post("/{conversation_id}/stop", operation_id="chat_turn_stop", summary="Stop a specific typed chat turn")
+async def stop_turn(conversation_id: str, body: StopTurn) -> bool:
+    """Return true only when this turn was stopped and its partial answer saved."""
+    return await chat_turns.stop(conversation_id, body.user_message_id)
 
 
 class ChatConversationUpdateIn(BaseModel):
@@ -61,4 +74,4 @@ async def update_conversation(conversation_id: str, body: ChatConversationUpdate
         raise refuse(404, 'context_unavailable', 'Die Unterhaltung oder Vorlage ist nicht verfügbar. Lade die Übersicht neu.') from None
     if conversation is None:
         raise refuse(404, 'conversation_not_found', 'Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.')
-    return schemas.ConversationOut.from_model(conversation)
+    return schemas.ConversationOut.from_model(conversation, running_user_message_id=chat_turns.running_message(conversation.id))

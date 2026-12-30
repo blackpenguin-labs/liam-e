@@ -23,7 +23,11 @@ class SkippedUnsubscribeOut(BaseModel):
     address: str | None = Field(default=None, max_length=320)
 
 
+ChatErrorCode = Literal['model_unavailable', 'model_access', 'model_server_access', 'model_unknown', 'context_too_large', 'aborted', 'internal', 'context_revoked', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'preferences_unavailable', 'continuation_unavailable', 'continuation_limit']
+
+
 class ChatExtrasOut(BaseModel):
+    turn_error: ChatErrorCode | None = None
     newsletters: list[NewsletterView] = Field(default_factory=list)
     mails: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
