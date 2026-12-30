@@ -1441,10 +1441,15 @@ export const en = {
       disabledRules: names => `Disabled rules: ${names}.`,
     },
     partialMailAction: n => ` Couldn’t change ${emails(n)}.`,
+    rateLimited: n => `The mail provider is limiting requests. ${emails(n)} ${n === 1 ? 'was' : 'were'} left unchanged.`,
     irreversibleUnsubscribe: 'Unsubscribing can’t be undone.',
     irreversibleSend: 'You can’t recall a sent email.',
     irreversibleDelete: 'Permanent deletion can’t be undone.',
     manualConfirm: 'Confirm selection',
+    unsubscribePage: (offset, count, total) => offset
+      ? `Senders ${numberFormat.format(offset + 1)}–${numberFormat.format(offset + count)} of ${numberFormat.format(total)}.`
+      : `${numberFormat.format(count)} of ${numberFormat.format(total)} senders.`,
+    unsubscribeUnchecked: count => plural(count, { one: 'I couldn’t check # sender.', other: 'I couldn’t check # senders.' }),
     manualHint: 'For links, I’ll archive emails only after you mark the unsubscribe step as done.',
     manualPending: 'Unsubscribe on the linked page, then mark the step as done.',
     manualDone: 'Mark done and archive',

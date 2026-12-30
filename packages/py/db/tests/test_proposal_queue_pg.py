@@ -421,6 +421,56 @@ def test_queued_unsubscribe_keeps_its_selection_and_rechecks_each_route(pg_db, m
     asyncio.run(run())
 
 
+def test_bulk_unsubscribe_publishes_all_pages_and_writes_only_after_confirmation(pg_db, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from api.mail import newsletters
+    from db.accessors import mail_message
+
+    async def run():
+        ctx = await turn("Unsubscribe from all newsletters.")
+        account, = ctx.account_ids
+        expected = []
+        for index in range(120):
+            address = f"news{index:03d}@example.org"
+            expected.append(f"{account}|{address}")
+            await mail_message.upsert_message(account_id=account, folder="INBOX", provider_uid=str(index),
+                                              sender_address=address, list_unsubscribe="<mailto:leave@example.org>")
+        dispatch = AsyncMock(return_value=newsletters.UnsubscribeOutcome(expected[50], "done"))
+        monkeypatch.setattr(newsletters, "unsubscribe", dispatch)
+        monkeypatch.setattr(newsletters, "archive_sender", AsyncMock(return_value=[]))
+
+        outcome = await agent_tools.execute_tool("propose_action", {"kind": "unsubscribe", "all_senders": True}, ctx)
+        first = outcome.proposal_message
+        assert first.proposal_status == "pending"
+        assert [row.id for row in agent.visible_messages(await chat_message.list_messages(ctx.conversation_id))
+                if row.role == "proposal"] == [first.id]
+        second, third = [row for row in await chat_message.list_messages(ctx.conversation_id)
+                         if row.proposal_status == "queued"]
+        with pytest.raises(proposals.ProposalStateError):
+            await proposals.confirm(second.id, selected_ids=[expected[50]])
+        dispatch.assert_not_awaited()
+
+        await mail_message.upsert_message(account_id=account, folder="INBOX", provider_uid="51",
+                                          sender_address="news051@example.org", list_unsubscribe="<mailto:changed@example.org>")
+        await proposals.cancel(first.id)
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == second.id
+        dispatch.assert_not_awaited()
+        confirmed = await proposals.confirm(second.id, selected_ids=expected[50:52])
+        assert confirmed.proposal_status == "partial"
+        failure, = proposals.proposal_view(confirmed).result.failed
+        assert (failure.id, failure.code) == (expected[51], "item_changed")
+        dispatch.assert_awaited_once()
+        assert dispatch.await_args.args[0].sender_id == expected[50]
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == third.id
+        await proposals.cancel(third.id)
+        assert await chat_message.open_proposal(ctx.conversation_id) is None
+        visible = agent.visible_messages(await chat_message.list_messages(ctx.conversation_id))
+        assert [item.id for row in visible if row.role == "proposal" for item in proposals.proposal_view(row).items] == expected
+
+    asyncio.run(run())
+
+
 def test_continuation_claim_is_single_use_and_only_after_the_last_marked_card(pg_db):
     from api.routers.api.v1.chat.history import history
 

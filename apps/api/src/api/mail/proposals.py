@@ -40,7 +40,7 @@ from api.mail.seed_ids import is_seed_account
 from api.mail import attachments as attachments_module
 from api.mail import drafts
 from api.mail.rule_schemas import NewFilingDestination, RuleCommand, RuleIn
-from api.mail import action_backends, actions, connector_write_results as write_result, netguard, newsletters, providers, quotes, send, service, transport
+from api.mail import action_backends, actions, connector_write_results as write_result, gmail_requests, netguard, newsletters, providers, quotes, send, service, transport
 from api.errors import refuse
 from api.tasks import google_chat, google_connection, google_provider, google_write
 from api.tasks import patch as task_patch
@@ -282,11 +282,18 @@ class ProposalResult(BaseModel):
         return progress
 
 
+class UnsubscribePage(BaseModel):
+    offset: int = Field(ge=0)
+    total: int = Field(gt=0)
+    unchecked: int = Field(ge=0)
+
+
 class Proposal(BaseModel):
     kind: ProposalKind
     reason: str
     items: list[ProposalItem]
     search: ProposalSearch | None = None
+    unsubscribe_page: UnsubscribePage | None = None
     draft: SendDraft | None = None
     google_task: google_chat.GoogleTaskProposal | None = None
     task: task_proposals.TaskProposal | None = None
@@ -309,6 +316,11 @@ class Proposal(BaseModel):
 
     @model_validator(mode="after")
     def validate_kind(self):
+        if self.unsubscribe_page and (
+            self.kind != "unsubscribe" or not self.items
+            or self.unsubscribe_page.offset + len(self.items) > self.unsubscribe_page.total
+        ):
+            raise ValueError("invalid unsubscribe page")
         if self.search is not None and (
             self.kind not in SEARCH_PROPOSAL_KINDS or not self.search.match_count or len(self.items) > SEARCH_SAMPLE_SIZE
             or any(is_seed_account(account_id) for account_id in self.search.accounts)
@@ -470,7 +482,8 @@ def proposal_view(message: ChatMessage) -> Proposal | None:
     return None
 
 
-async def create_proposal(conversation_id: str, proposal: Proposal, *, context_id: str | None = None, extras_json: str = "") -> ChatMessage:
+async def create_proposal(conversation_id: str, proposal: Proposal, *, context_id: str | None = None,
+                          extras_json: str = "", followups: tuple[Proposal, ...] = ()) -> ChatMessage:
     fields = dict(conversation_id=conversation_id, role="proposal", content=proposal.reason,
         proposal_json=proposal.model_dump_json(context={"storage": True}), proposal_status="pending",
         context_id=context_id, extras_json=extras_json)
@@ -479,6 +492,11 @@ async def create_proposal(conversation_id: str, proposal: Proposal, *, context_i
             if proposal.calendar is not None:
                 return await message_access.replace_with_calendar_proposal(
                     ChatMessage(**fields), proposal.calendar.source_id, proposal.calendar.connection_ref)
+            if followups:
+                return await message_access.replace_with_proposal(ChatMessage(**fields), followups=tuple(
+                    ChatMessage(conversation_id=conversation_id, role="proposal", content=page.reason,
+                                context_id=context_id, proposal_json=page.model_dump_json(context={"storage": True}))
+                    for page in followups))
             return await message_access.replace_with_proposal(ChatMessage(**fields))
         except IntegrityError:
             if attempt:
@@ -1023,7 +1041,7 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
                 return
             await action_capabilities.require_action(account, kind)
             if account.id not in label_lists:
-                label_lists[account.id] = await action_backends.LabelBackend(account).list_user_labels()
+                label_lists[account.id] = await action_backends.LabelBackend(account).list_user_labels(paced=True)
             live = label_lists[account.id]
             if any(live.get(id) != name for id, name in (change.add | change.remove).items()):
                 fail("provider_label_changed")
@@ -1051,6 +1069,8 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         result.failed.append(ItemProblem(id=item.id, code="interrupted", outcome="unconfirmed"))
     except actions.ActionPartialError as error:
         result.failed.append(ItemProblem(id=item.id, code=error.error_code or "action_failed", outcome=error.outcome))
+    except gmail_requests.RateLimited as error:
+        result.failed.append(ItemProblem(id=item.id, code=gmail_requests.CODE, outcome=None if error.retryable else "unconfirmed"))
     except actions.ActionUndoUnconfirmedError:
         fail("interrupted")
     except HTTPException as error:
@@ -1871,6 +1891,7 @@ async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list
 
     async with (
         _Ending(proposal_id, proposal.kind, settle, lost) as ending,
+        gmail_requests.bulk(),
         _reuse_imap_action_connections() as connections,
     ):
         try:
@@ -2112,6 +2133,7 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
     # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
     async with (
         _Ending(proposal_id, proposal.kind, settle, lost) as ending,
+        gmail_requests.bulk(),
         _reuse_imap_action_connections() as connections,
     ):
         items = _select_items(proposal, selected)

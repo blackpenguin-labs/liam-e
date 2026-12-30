@@ -323,9 +323,12 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const skipped = searchProgress?.skipped ?? 0
   if (searchProgress?.total === 0 && message.proposal_status === 'done') return <Notice tone="info">{texts.proposal.search.empty}</Notice>
   const entirelyFailed = message.proposal_status === 'failed'
-  const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing') : undefined
+  const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing' && item.code !== 'provider_rate_limited') : undefined
   const deleteKind = proposal.kind === 'delete' || proposal.kind === 'empty_trash'
-  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed').length
+  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed' && item.code !== 'provider_rate_limited').length
+  const throttled = failed.filter(item => item.code === 'provider_rate_limited' && !item.outcome).length
+  const throttledUnconfirmed = failed.filter(item => item.code === 'provider_rate_limited' && item.outcome === 'unconfirmed').length
+  const throttledPartial = failed.some(item => item.code === 'provider_rate_limited' && item.outcome === 'partial')
   // An unsubscribe request whose delivery is unknown is neither requested nor failed.
   const unsubscribeUnknown = proposal.kind === 'unsubscribe' && unconfirmed > 0
   const onlyUnknown = unsubscribeUnknown && !result?.done && !result?.manual?.length
@@ -349,7 +352,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const uncertain = failed.some(item => item.code === 'interrupted' && item.outcome === 'unconfirmed')
   const unknownDeletions = failed.filter(item => item.code === 'delete_unconfirmed').length
   const stopped = progress && ((progress.processed ?? 0) < progress.total || interrupted)
-  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed - Number(interrupted)
+  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed - throttled - throttledUnconfirmed - Number(interrupted)
   const partial = texts.proposal.partial
   const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
   const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
@@ -358,6 +361,9 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
       {interrupted && !unsubscribeUnknown && otherFailure?.code !== 'interrupted' && <> {texts.proposalErrors.interrupted}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
+      {throttled > 0 && <> {texts.proposal.rateLimited(throttled)}</>}
+      {throttledUnconfirmed > 0 && <> {texts.inbox.providerRateUnconfirmed}</>}
+      {throttledPartial && !throttled && !throttledUnconfirmed && <> {texts.errors.provider_rate_limited}</>}
       {stopped && <> {texts.proposal.stopped(progress.processed ?? 0, progress.total)}</>}
       {uncertain && !onlyUnknown && <> {stopped && !unsubscribeUnknown ? texts.proposal.unknownMail : texts.proposalErrors.interrupted}</>}
       {deleteKind && unknownDeletions > 0 && <> {texts.proposal.deleteUnconfirmed(unknownDeletions)}</>}
@@ -671,7 +677,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       </p>{longRunning}</>)
     }
     if (current.proposal_status === 'cancelled') return settled(<p className="le-hint">{texts.proposal.cancelled}</p>)
-    if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {
+    if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome || item.code === 'provider_rate_limited')) {
       const failures = proposal.result?.failed ?? []
       const failure = failures.find(item => item.code === 'provider_permission_missing') ?? failures[0]
       return settled(<Notice tone="danger">
@@ -825,7 +831,13 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const hasLinks = proposal.kind === 'unsubscribe' && items.some(item => item.method === 'link')
     const confirmLabel = hasLinks ? () => list.manualConfirm : folders.size ? list.folderMoveConfirm : list.confirm[proposal.kind]
     const excluded = proposal.excluded_accounts ?? []
-    const reason = [proposal.reason, hasLinks && list.manualHint, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
+    const page = proposal.unsubscribe_page
+    const details = [proposal.reason, hasLinks && list.manualHint, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
+    const reason = page ? [
+      list.unsubscribePage(page.offset, items.length, page.total),
+      page.unchecked ? list.unsubscribeUnchecked(page.unchecked) : '',
+      details,
+    ].filter(Boolean).join(' ') : details
     if (proposal.search) return <>
       <SearchConfirmation proposal={proposal} title={title(proposal.search.match_count)} reason={reason} busy={busy} {...searchActions} />
       {error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>

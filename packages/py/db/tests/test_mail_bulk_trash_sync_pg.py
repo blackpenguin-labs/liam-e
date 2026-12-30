@@ -104,10 +104,14 @@ def test_toolbar_bulk_trash_sync_and_group_undo(pg_db, monkeypatch, record_prope
             for name in names:
                 event = ready[name] = asyncio.Event()
 
-                async def delayed(*args, fetch=modules[name].fetch_changes, fetched=event, **kwargs):
+                async def delayed(*args, fetch=modules[name].fetch_changes, fetched=event, gmail=name == "OAuth", **kwargs):
                     changes = await fetch(*args, **kwargs)
                     if not fetched.is_set():
-                        assert {row["provider_uid"] for row in changes.upserts} == set(UIDS)
+                        if gmail:
+                            assert changes.label_updates == {uid: ["INBOX"] for uid in UIDS}
+                            assert changes.confirmed_inbox == set(UIDS) and not changes.upserts
+                        else:
+                            assert {row["provider_uid"] for row in changes.upserts} == set(UIDS)
                         fetched.set()
                         await release.wait()
                     return changes

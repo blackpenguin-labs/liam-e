@@ -4294,6 +4294,7 @@ export type Proposal = {
     } & TaskStateCommand) | ({
         action: 'patch';
     } & TaskPatchCommand) | null;
+    unsubscribe_page?: UnsubscribePage | null;
 };
 
 /**
@@ -7912,6 +7913,24 @@ export type UndoOut = {
      * Unsupported
      */
     unsupported?: Array<string>;
+};
+
+/**
+ * UnsubscribePage
+ */
+export type UnsubscribePage = {
+    /**
+     * Offset
+     */
+    offset: number;
+    /**
+     * Total
+     */
+    total: number;
+    /**
+     * Unchecked
+     */
+    unchecked: number;
 };
 
 /**

@@ -16,7 +16,7 @@ from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount, gmail_studio
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
-from api.mail import action_capabilities, connectors, providers, service, transport
+from api.mail import action_capabilities, connectors, gmail_requests, netguard, providers, service, transport
 from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionDeleteUnconfirmedError, ActionKind, ActionUnsupportedError, ActionUpdateUnconfirmedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
@@ -79,21 +79,27 @@ class LabelBackend:
         self.account = account
         self.connector = connector
 
+    async def _action_headers(self) -> dict[str, str]:
+        gmail_requests.check(self.account.id)
+        return await _headers(self.account)
+
     async def is_flagged(self, message: MailMessage) -> bool:
         """Read the live mark, as the index only knows the last sync. Gmail Studio reads it while writing."""
         if self.connector:
             return message.is_flagged
-        headers = await _headers(self.account)
+        headers = await self._action_headers()
         async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
-            response = await client.get(f"/messages/{quote(message.provider_uid, safe='')}", params={"format": "minimal"})
-            response.raise_for_status()
+            response = await self._request(client, 20, "GET", f"/messages/{quote(message.provider_uid, safe='')}", params={"format": "minimal"})
             return "STARRED" in response.json().get("labelIds", [])
 
-    async def list_user_labels(self) -> dict[str, str]:
-        headers = await _headers(self.account)
+    async def list_user_labels(self, *, paced: bool = False) -> dict[str, str]:
+        headers = await self._action_headers() if paced else await _headers(self.account)
         async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
-            response = await client.get("/labels")
-            response.raise_for_status()
+            if paced:
+                response = await self._request(client, 1, "GET", "/labels")
+            else:
+                response = await client.get("/labels")
+                response.raise_for_status()
             return {label["id"]: label["name"] for label in response.json()["labels"]
                     if label["type"] == "user"}
 
@@ -198,11 +204,10 @@ class LabelBackend:
         self, message: MailMessage, *, add: set[str], remove: set[str], move: bool = False,
     ) -> tuple[dict, dict]:
         """Return confirmed index fields and the inverse of this specific change."""
-        headers = await _headers(self.account)
+        headers = await self._action_headers()
         path = f"/messages/{quote(message.provider_uid, safe='')}"
         async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
-            response = await client.get(path, params={"format": "minimal"})
-            response.raise_for_status()
+            response = await self._request(client, 20, "GET", path, params={"format": "minimal"})
             current = set(response.json().get("labelIds", []))
             if move and connectors.observed_folder(current) != "INBOX":
                 raise ActionUnsupportedError()
@@ -216,11 +221,11 @@ class LabelBackend:
                    "is_flagged": "STARRED" in labels, "labels_json": json.dumps(sorted(labels))}
         return updates, {"add": sorted(removed), "remove": sorted(added)}
 
-    @staticmethod
-    async def _modify(client: httpx.AsyncClient, path: str, added: list[str], removed: list[str]) -> httpx.Response:
-        response = await client.post(path + "/modify", json={"addLabelIds": added, "removeLabelIds": removed})
-        response.raise_for_status()
-        return response
+    async def _request(self, client: httpx.AsyncClient, units: int, method: str, path: str, **kwargs) -> httpx.Response:
+        return await gmail_requests.request(client, self.account.id, units, method, path, **kwargs)
+
+    async def _modify(self, client: httpx.AsyncClient, path: str, added: list[str], removed: list[str]) -> httpx.Response:
+        return await self._request(client, 5, "POST", path + "/modify", json={"addLabelIds": added, "removeLabelIds": removed})
 
     async def apply(self, message: MailMessage, kind: ActionKind) -> dict:
         # Folder state remains authoritative even if a connector omitted labels.
@@ -318,21 +323,32 @@ class LabelBackend:
         if self.connector:
             await write_connector_labels(self.account, message, added=added, removed=removed)
         else:
-            headers = await _headers(self.account)
+            headers = await self._action_headers()
             path = f"/messages/{quote(message.provider_uid, safe='')}"
             async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+                untrashed = None
                 if kind == "trash" or ("TRASH" in added):
-                    response = await client.post(path + "/trash")
-                    response.raise_for_status()
+                    await self._request(client, 20, "POST", path + "/trash")
                     return {"labels_json": json.dumps(sorted(desired))}
-                elif "TRASH" in removed or (kind == "restore" and message.folder == "TRASH"):
-                    response = await client.post(path + "/untrash")
-                    response.raise_for_status()
+                if "TRASH" in removed or (kind == "restore" and message.folder == "TRASH"):
+                    untrashed = await self._request(client, 5, "POST", path + "/untrash")
                 # TRASH is managed by its dedicated endpoints, not modify.
                 added = [label for label in added if label != "TRASH"]
                 removed = [label for label in removed if label != "TRASH"]
                 if added or removed:
-                    await self._modify(client, path, added, removed)
+                    try:
+                        await self._modify(client, path, added, removed)
+                    except gmail_requests.RateLimited:
+                        if untrashed is None:
+                            raise
+                        labels = None
+                        with suppress(ValueError):
+                            data = untrashed.json()
+                            if isinstance(data, dict) and data.get("id") == message.provider_uid:
+                                observed = data.get("labelIds", [])
+                                if isinstance(observed, list) and all(isinstance(label, str) for label in observed):
+                                    labels = observed
+                        raise gmail_requests.RateLimited(retryable=False, labels=labels) from None
         return {"labels_json": json.dumps(sorted(desired))}
 
 
