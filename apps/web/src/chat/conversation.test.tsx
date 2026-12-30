@@ -1535,3 +1535,73 @@ test('a sender without a current route only offers a rule, in English', async ()
   expect(screen.queryByRole('button', { name: en.proposal.newsletter.retry })).toBeNull()
   expect(screen.getByRole('button', { name: en.proposal.newsletter.rule })).toBeTruthy()
 })
+
+test.each(['de', 'en'] as const)('only Continue starts the dependent turn with the saved scope and keeps the draft (%s)', async locale => {
+  const texts = locale === 'de' ? de : en
+  const { client } = setup('/chat/c', false, 'a', false, locale)
+  const input = await screen.findByPlaceholderText(texts.chat.placeholder) as HTMLTextAreaElement
+  const context = scopedContext({ source: 'account', account_id: 'a' })
+  const card = { ...historyRow('first', 'proposal'), context }
+  const done: ChatMessageOut = { ...card, proposal_status: 'done', proposal: { ...card.proposal!, result: { done: 1 } } }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => {
+    history = [{ ...done, continuation: 'available' }]
+    return { data: done }
+  }) as never)
+  act(() => { client.setQueryData(['history', 'c'], [card]) })
+  fireEvent.change(input, { target: { value: 'Unsent' } })
+  expect(screen.queryByRole('button', { name: texts.proposal.continueTask })).toBeNull()
+  fireEvent.click(await screen.findByRole('button', { name: texts.proposal.confirm.archive(1) }))
+  const next = await screen.findByRole('button', { name: texts.proposal.continueTask })
+  expect(requestBody).toEqual({})
+  fireEvent.click(next)
+  await waitFor(() => expect(requestBody).toMatchObject({
+    conversation_id: 'c', continue_proposal_id: 'first', account_id: 'a', expected_mail_scope_version: 4,
+    task_source: 'account', task_source_account_id: 'a',
+  }))
+  expect(requestBody.text).toBeUndefined()
+  await act(async () => {
+    frame({ event: 'start', conversation_id: 'c', user_message_id: 'click' })
+    frame({ event: 'proposal', message: { ...historyRow('second', 'proposal'), context } })
+    frame({ event: 'done', conversation_id: 'c', message_id: 'answer', stopped: false })
+  })
+  expect(await screen.findByRole('button', { name: texts.proposal.confirm.archive(1) })).toBeTruthy()
+  expect(input.value).toBe('Unsent')
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(screen.queryByRole('button', { name: texts.proposal.continueTask })).toBeNull()
+})
+
+test('a calendar card waits for a verified receipt before offering Continue', async () => {
+  const { client } = setup('/chat/c')
+  await screen.findByPlaceholderText(de.chat.placeholder)
+  const card: ChatMessageOut = {
+    ...historyRow('appointment', 'proposal'), context: { ...currentContext, calendar_scope_json: '["team"]' },
+    proposal: { kind: 'calendar', reason: '', items: [], calendar: { action: 'create', source_id: 'team', timezone: 'UTC' } },
+  }
+  const sources = [{ id: 'team', name: 'Team', is_active: true, chat_access: 'writable' }]
+  spyOn(sdk, 'calendarSourcesList').mockResolvedValue({ data: sources } as never)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => {
+    history = [{ ...card, proposal_status: 'unknown' }]
+    return { data: history[0] }
+  }) as never)
+  spyOn(sdk, 'chatProposalCheck').mockImplementation((async () => {
+    history = [{ ...card, proposal_status: 'done', continuation: 'available',
+      proposal: { ...card.proposal!, result: { done: 1, calendar_status: 'done' } } }]
+    return { data: { ...history[0], continuation: null } }
+  }) as never)
+  act(() => {
+    client.setQueryData(['calendar', 'sources'], sources)
+    client.setQueryData(['history', 'c'], [card])
+  })
+  fireEvent.click(await screen.findByRole('button', { name: de.calendar.cardConfirm }))
+  const check = await screen.findByRole('button', { name: de.calendar.check })
+  expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
+  fireEvent.click(check)
+  const next = await screen.findByRole('button', { name: de.proposal.continueTask })
+  expect(requestBody).toEqual({})
+  fireEvent.click(next)
+  await waitFor(() => expect(requestBody.continue_proposal_id).toBe('appointment'))
+  await act(async () => { frame({ event: 'error', code: 'continuation_unavailable' }) })
+  expect(await screen.findByText(de.errors.continuation_unavailable)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
+  expect(confirm).toHaveBeenCalledTimes(1)
+})

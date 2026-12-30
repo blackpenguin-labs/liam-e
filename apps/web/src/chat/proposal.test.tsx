@@ -2303,3 +2303,18 @@ test('an unchanged skill reads the same on both sides of a routine change', asyn
   expect(before).toContain('Skill: Tagesbriefing')
   expect(proposed).toContain('Skill: Tagesbriefing')
 })
+
+test.each(['pending', 'cancelled', 'failed', 'partial', 'running', 'unknown'])('a %s card never offers Continue', status => {
+  const next = mock(() => {})
+  const card: ChatMessageOut = { ...message(status, { done: 1 }), continuation: 'available' }
+  render(<QueryClientProvider client={testClient()}><TestRouter><ProposalCard message={card} onContinue={next} /></TestRouter></QueryClientProvider>)
+  expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
+  expect(next).not.toHaveBeenCalled()
+})
+
+test('the continuation limit explains how to resume and offers no further click', () => {
+  const card: ChatMessageOut = { ...message('done', { done: 1 }), continuation: 'limit' }
+  render(<QueryClientProvider client={testClient()}><TestRouter><ProposalCard message={card} onContinue={() => {}} /></TestRouter></QueryClientProvider>)
+  expect(screen.getByText(de.errors.continuation_limit)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
+})

@@ -41,12 +41,17 @@ class RegisteredTool:
     builtin_only: bool = False
 
     def schema(self) -> dict[str, Any]:
+        parameters = self.parameters
+        if self.kind == "propose":
+            parameters = {**parameters, "properties": {
+                **parameters["properties"], "continue_after_confirmation": {"type": "boolean"},
+            }}
         return {
             "type": "function",
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": parameters,
             },
         }
 

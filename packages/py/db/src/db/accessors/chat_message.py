@@ -15,6 +15,7 @@ from db.engine import get_session_maker, proposal_claim_lock
 from db.models._common import utcnow
 from db.models.chat_message import ChatMessage
 from db.models.chat_context import ChatContext
+from db.models.chat_conversation import ChatConversation
 from db.models.mail_account import MailAccount, ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models import mail_account as account_model
 from db.models.mail_message import MailMessage
@@ -43,6 +44,9 @@ async def add_message(
     context_id: str | None = None,
 ) -> ChatMessage:
     async with get_session_maker()() as session:
+        if role == "user":
+            # Serialize a new request with a click on the preceding answer in another tab.
+            await session.get(ChatConversation, conversation_id, with_for_update=True)
         message = ChatMessage(
             conversation_id=conversation_id,
             context_id=context_id,
@@ -59,6 +63,32 @@ async def add_message(
         session.add(message)
         await session.commit()
         return message
+
+
+async def start_continuation(card: ChatMessage, *, answer_id: str, context_id: str) -> ChatMessage | None:
+    """Compare the history and result again while claiming the click. Never claim the card."""
+    async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
+        conversation = await session.get(ChatConversation, card.conversation_id, with_for_update=True)
+        if conversation is None or conversation.routine_id is not None:
+            return None
+        latest = await session.scalar(select(ChatMessage.id).where(
+            ChatMessage.conversation_id == conversation.id
+        ).order_by(ChatMessage.created_at.desc()).limit(1))
+        if latest != answer_id:
+            return None
+        source = await session.get(ChatContext, card.context_id)
+        if (source is None or source.revoked or source.routine_run_id is not None
+                or source.conversation_id != conversation.id):
+            return None
+        current = await session.get(ChatMessage, card.id, with_for_update=True)
+        if (current is None or current.context_id != source.id or current.conversation_id != conversation.id
+                or current.proposal_status != "done" or current.proposal_json != card.proposal_json):
+            return None
+        click = ChatMessage(conversation_id=conversation.id, context_id=context_id,
+                            role="continuation", continues_proposal_id=card.id)
+        session.add(click)
+        return click
 
 
 async def claim_proposal(message_id: str, *, required_accounts: Collection[str] = (),
@@ -123,8 +153,7 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
     kind still has a standing approval, read under a shared row lock in this transaction, so a
     turn-off committed before the claim leaves the card pending. The same UPDATE records
     ``standing_approval`` in the card, so a card recovered after an interrupted run keeps it.
-    A card from the turn of a routine run is never claimed that way: the owner was not there, so
-    it waits for a click whatever is approved.
+    Routine runs and continuations always leave their cards for the owner's click.
     """
     # A second owner click can consume a waiting unsubscribe link on a settled card.
     # Compare the exact result so parallel clicks cannot overwrite one another's progress.
@@ -145,7 +174,10 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
         return None
     marker: dict[str, str] = {}
     if standing_kind is not None:
-        if context.routine_run_id is not None:
+        if context.routine_run_id is not None or await session.scalar(select(ChatMessage.id).where(
+            ChatMessage.conversation_id == context.conversation_id, ChatMessage.context_id == context.id,
+            ChatMessage.role == "continuation",
+        ).limit(1)):
             return None
         if not await chat_approval.permits_in_session(session, standing_kind):
             return None

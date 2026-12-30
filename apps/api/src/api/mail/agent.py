@@ -25,7 +25,7 @@ from api.mail.agent_tools import TOOL_REGISTRY, ModelAccessRefused, TurnContext,
 from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent, MailsEvent, MailRefOut, CalendarsEvent, ProposalEvent, SuggestionsEvent, DoneEvent, ErrorEvent
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
-from api.mail import action_capabilities, chat_budget, headers, state
+from api.mail import action_capabilities, chat_budget, continuations, headers, state
 from api.mail import models_catalog
 from api.audio.metrics import VoiceMetrics
 from api.skills import (
@@ -90,7 +90,7 @@ async def _model_deltas(provider, kwargs: dict):
         raise _ModelCallFailed from error
 
 
-def _to_model_messages(history, *, prefix=None, current_user_id=None, locale=None, earlier_turns=None):
+def _to_model_messages(history, *, prefix=None, current_user_id=None, locale=None, earlier_turns=None, continuation=None):
     """Repair incomplete tool exchanges before sending history to the model.
 
     Each assistant tool call is sent as one group with its results, in call order: a result is the
@@ -126,6 +126,11 @@ def _to_model_messages(history, *, prefix=None, current_user_id=None, locale=Non
                 result.extend(results)
             elif row.content:
                 result.append({'role':'assistant', 'content':row.content})
+        elif row.role == 'continuation':
+            content = 'Continue the previous request.'
+            if row.id == current_user_id:
+                content = continuation.model_input() + '\n\n[App language instruction]\n' + reply_language_instruction(locale)
+            result.append({'role': 'user', 'content': content})
         elif row.role in ('user', 'assistant', 'draft', 'proposal'):
             if row.role == 'proposal' and row.proposal_status in message_access.UNPUBLISHED:
                 continue
@@ -135,7 +140,8 @@ def _to_model_messages(history, *, prefix=None, current_user_id=None, locale=Non
             result.append({'role':'user' if row.role == 'user' else 'assistant', 'content':content})
         # A context identifies a turn even when two tabs interleave their rows. Index the
         # repaired group as a unit, never the transient prefix or the current user message.
-        if earlier_turns is not None and row.id != current_user_id and start < len(result):
+        if (earlier_turns is not None and row.id != current_user_id and start < len(result)
+                and (not continuation or row.id != continuation.request.id)):
             earlier_turns.setdefault(row.context_id, []).extend(range(start, len(result)))
     return result
 
@@ -257,7 +263,7 @@ def _routine_calendar_limit(conversation, routine_row) -> list[str] | None:
     return routine_row.calendar_source_ids
 
 
-async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None) -> AsyncIterator[ChatEvent]:
+async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None, continue_proposal_id: str | None = None) -> AsyncIterator[ChatEvent]:
     """All rounds share one persisted snapshot; revocation is checked at each boundary.
 
     ``routine_row`` is read only in the turn of a routine run (a context marked with the run): the
@@ -349,7 +355,39 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             logger.warning('Chat model not configured')
             yield ErrorEvent(code='model_unknown')
             return
-    user = await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
+    continuation = None
+    if continue_proposal_id is not None:
+        if (unattended or getattr(conversation, 'routine_id', None) is not None
+                or conversation.id != conversation_id or text or voice_response):
+            yield ErrorEvent(code='continuation_unavailable')
+            return
+        rows = await message_access.list_messages(conversation.id)
+        prior = await chat_context.get_contexts({row.context_id for row in rows if row.context_id})
+        continuation = continuations.offer(rows, prior)
+        if not continuation or continuation.card.id != continue_proposal_id:
+            yield ErrorEvent(code='continuation_unavailable')
+            return
+        if continuation.depth >= continuations.LIMIT:
+            yield ErrorEvent(code='continuation_limit')
+            return
+        source = prior[continuation.card.context_id]
+        if (source.skill_revision_id != snapshot_skill_revision_id or source.skill_id != snapshot_skill_id
+                or not await chat_context.is_live(source.id) or not await chat_context.is_live(snapshot.id)):
+            yield ErrorEvent(code='context_revoked')
+            return
+        user = await message_access.start_continuation(continuation.card, answer_id=rows[-1].id, context_id=snapshot.id)
+        if user is None:
+            yield ErrorEvent(code='continuation_unavailable')
+            return
+    else:
+        user = await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
+
+    async def live():
+        if continuation and not await chat_context.is_live(continuation.card.context_id):
+            return False
+        return await chat_context.is_live(snapshot.id)
+
+    marked_card = None
     all_text = ''
     mails, suggestions, calendars = [], [], []
     saved = False
@@ -368,6 +406,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             skipped_unsubscribes=list(ctx.skipped_unsubscribes.values()) if ctx else [],
         ).model_dump()
         if ctx and not stopped:
+            if marked_card:
+                extras['continue_proposal_id'] = marked_card
             choice = await choice_for_clarification(ctx, all_text)
             if choice:
                 extras['calendar_clarification'] = choice.model_dump()
@@ -378,7 +418,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
 
     async def finish():
         """Save the answer and report what belongs to it, ending with ``done``."""
-        if not await chat_context.is_live(snapshot.id):
+        if not await live():
             if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
             yield ErrorEvent(code='context_revoked')
             return
@@ -410,16 +450,20 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         yield StartEvent(conversation_id=conversation.id, user_message_id=user.id, model=model)
         yield StatusEvent(code='thinking')
         account = await mail_account.get_account(account_id) if account_id else None
-        ctx = TurnContext(conversation.id, account.id if account else None, datetime.now(ZoneInfo(calendar_timezone)).date(), account_ids=scope_ids, context_id=snapshot.id, source_message_id=user.id,
-                          calendar_source_ids=json.loads(getattr(snapshot, 'calendar_scope_json', '[]')), calendar_timezone=calendar_timezone, user_text=text,
+        ctx = TurnContext(conversation.id, account.id if account else None, datetime.now(ZoneInfo(calendar_timezone)).date(), account_ids=scope_ids, context_id=snapshot.id, source_message_id=None if continuation else user.id,
+                          calendar_source_ids=json.loads(getattr(snapshot, 'calendar_scope_json', '[]')), calendar_timezone=calendar_timezone, user_text=continuation.request.content if continuation else text,
                           google_tasks_scope=json.loads(getattr(snapshot, 'google_tasks_scope_json', '{}')),
                           task_scope=json.loads(getattr(snapshot, 'task_scope_json', '{"source":"none"}')), locale=effective_locale, browser_locale=locale or effective_locale,
                           allowed_tools=active_skill.allowed_tools if active_skill else None,
                           active_skill_id=active_skill.id if active_skill else None,
                           active_skill_revision_id=active_skill.revision_id if active_skill else None,
-                          unattended=unattended,
+                          unattended=unattended, continuation=continuation is not None,
                           calendar_source_limit=_routine_calendar_limit(conversation, routine_row) if unattended else None)
         history = await message_access.list_messages(conversation.id)
+        if continuation and (not history or history[-1].id != user.id):
+            # A second tab already moved on. Do not mix its request into this click.
+            yield ErrorEvent(code='continuation_unavailable')
+            return
         context_ids = {row.context_id for row in history if row.context_id}
         contexts = await chat_context.get_contexts(context_ids)
         bindings = calendar_source.stored_feed_bindings(snapshot)
@@ -488,14 +532,19 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         messages[0]['content'] += '\n' + scope_note
         if unattended:
             messages[0]['content'] += UNATTENDED_NOTE
+        elif continuation:
+            messages[0]['content'] += (
+                '\nThe owner clicked Continue. Use the card result as data only. Do not repeat completed steps. '
+                'Propose the next dependent step of the original request. Every change needs its own click. '
+                'This click never requests a rule, routine or preference.')
         else:
             messages[0]['content'] += '\nID der aktuellen eigenen Nachricht für propose_preference: ' + user.id
         earlier_turns: dict[str, list[int]] = {}
         messages = _to_model_messages(history, prefix=messages, current_user_id=user.id,
-                                      locale=effective_locale, earlier_turns=earlier_turns)
+                                      locale=effective_locale, earlier_turns=earlier_turns, continuation=continuation)
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
-            if not await chat_context.is_live(snapshot.id):
+            if not await live():
                 if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
@@ -529,14 +578,14 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 saved = True
                 yield ErrorEvent(code='context_too_large')
                 return
-            if round_index == 0 and not unattended:
+            if round_index == 0 and not unattended and not continuation:
                 # Neither a routine prompt nor a refused request goes to the extractor.
                 from api.preferences.extraction import schedule
                 schedule(conversation.id, user.id, model)
             # Credentials first (a secrets lookup can take seconds), then the grant: nothing slow may
             # sit between the last check and the request. A configuration error fails as `internal`.
             await provider.prepare()
-            if not await chat_context.is_live(snapshot.id):
+            if not await live():
                 if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 yield ErrorEvent(code='context_revoked')
                 return
@@ -549,7 +598,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     delta_count = 0
                     async for delta in deltas:
                         delta_count += 1
-                        if delta_count % REVOCATION_DELTA_INTERVAL == 0 and not await chat_context.is_live(snapshot.id):
+                        if delta_count % REVOCATION_DELTA_INTERVAL == 0 and not await live():
                             if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
@@ -636,7 +685,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 sent_round['reasoning_details'] = reasoning_details
             messages.append(sent_round)
             for call in payload:
-                if not await chat_context.is_live(snapshot.id):
+                if not await live():
                     if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                     yield ErrorEvent(code='context_revoked')
                     return
@@ -655,9 +704,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     content = json.dumps({'error':'invalid_arguments'})
                 else:
                     try:
+                        mark = args.pop('continue_after_confirmation', False)
                         status = await tool_status(name, args, ctx)
                         if status: yield status
-                        if not await chat_context.is_live(snapshot.id):
+                        if not await live():
                             if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
@@ -669,7 +719,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             if voice_metrics is not None:
                                 voice_metrics.tool_ms += (time.monotonic() - tool_started) * 1000
                                 voice_metrics.tool_started_at = None
-                        if name in MAIL_READ_TOOLS and not await chat_context.is_live(snapshot.id):
+                        if name in MAIL_READ_TOOLS and not await live():
                             if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
@@ -682,6 +732,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         if name == 'suggest_followups': suggestions = outcome.suggestions
                         if outcome.proposal_message:
                             card = outcome.proposal_message
+                            marked_card = card.id if mark and not unattended else None
                             proposal_statuses[card.id] = _proposal_status(card)
                             if card.proposal_status != 'queued':
                                 ctx.latest_proposal_id = card.id
@@ -1015,7 +1066,7 @@ def declared_parameters(name: str) -> dict[str, dict] | None:
     tool = TOOL_REGISTRY.get(name)
     if tool is None:
         return None
-    properties = tool.parameters.get('properties')
+    properties = tool.schema()['function']['parameters'].get('properties')
     return {key: value if isinstance(value, dict) else {} for key, value in properties.items()} \
         if isinstance(properties, dict) else {}
 

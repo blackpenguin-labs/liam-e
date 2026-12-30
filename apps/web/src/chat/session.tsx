@@ -11,7 +11,7 @@ import { isTurnOnlySkill, type ActiveSkillSelection } from './skill-selection'
 
 type ErrorCode = ErrorEvent['code'] | ChatRefusal
 /** Whether sending the same turn again could succeed. Refused model access lasts until it is fixed in the Mistral account. */
-export const retryHelps = (code: ErrorCode | undefined) => code !== 'context_too_large' && code !== 'model_access' && code !== 'model_server_access' && code !== 'google_tasks_owner_required'
+export const retryHelps = (code: ErrorCode | undefined) => code !== 'continuation_limit' && code !== 'continuation_unavailable' && code !== 'context_too_large' && code !== 'model_access' && code !== 'model_server_access' && code !== 'google_tasks_owner_required'
 type State = { phase: 'idle' | 'working' | 'streaming' | 'done' | 'stopped' | 'error'; status?: StatusEvent; text: string; mails: MailRefOut[]; calendars?: CalendarRefOut[]; proposal: ChatMessageOut | null; suggestions: string[]; errorCode?: ErrorCode; conversationId?: string; messageId?: string; userMessageId?: string; model?: string; request?: ChatStreamRequest }
 export type TaskScope = { google?: boolean; source: 'none' | 'all' | 'unlinked' | 'account' | 'account_and_unlinked'; account_id?: string }
 export type SkillPersistence = 'turn' | 'until_stopped'
@@ -119,7 +119,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
             if (!options?.preserveDraft) setComposerTexts(previous => {
               return previous[composerKey] === request.text ? { ...previous, [composerKey]: '' } : previous
             })
-            if (request.skill_id) {
+            if (request.skill_id && !request.continue_proposal_id) {
               setSelectedSkills(previous => {
                 const current = previous[composerKey]
                 if (!current || current.skill.id !== request.skill_id) return previous

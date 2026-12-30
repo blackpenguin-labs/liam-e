@@ -46,6 +46,7 @@ class TurnContext:
     active_skill_revision_id: str | None = None
     # The turn of a routine run: nobody is present, so nothing runs without a click (#304).
     unattended: bool = False
+    continuation: bool = False
     # The calendars the routine of an unattended turn stores: the ceiling for what the turn learns
     # about calendars it cannot read. None outside a routine, and for one that follows every calendar.
     calendar_source_limit: list[str] | None = None
@@ -286,6 +287,7 @@ PROPOSAL_TOOL_KINDS: dict[str, frozenset[str]] = {
 # names one anyway.
 UNATTENDED_EXCLUDED_TOOLS = frozenset({'search_google_tasks', 'list_routines'}) | {
     name for name, kinds in PROPOSAL_TOOL_KINDS.items() if not kinds & proposals.ROUTINE_PROPOSAL_KINDS}
+EXPLICIT_REQUEST_TOOLS = frozenset({'propose_rule', 'propose_routine', 'propose_preference'})
 
 
 class ModelAccessRefused(Exception):
@@ -295,10 +297,11 @@ class ModelAccessRefused(Exception):
 
 
 def _unattended_schema(schema: dict) -> dict:
-    """The schema a routine run is offered: filing without the option to create an app folder or label."""
-    if schema['function']['name'] != 'propose_filing':
+    """Routine cards cannot request a continuation or create an app folder or label."""
+    if schema['function']['name'] not in PROPOSAL_TOOL_KINDS:
         return schema
     schema = deepcopy(schema)
+    schema['function']['parameters']['properties'].pop('continue_after_confirmation', None)
     schema['function']['parameters']['properties'].pop('new_destination', None)
     return schema
 
@@ -313,6 +316,8 @@ def tools_for_context(ctx: TurnContext, available_actions: set[str] | None = Non
     schemas = TOOLS if ctx.allowed_tools is None else TOOL_REGISTRY.schemas_for(ctx.allowed_tools)
     if ctx.unattended:
         schemas = [_unattended_schema(schema) for schema in schemas if schema['function']['name'] not in UNATTENDED_EXCLUDED_TOOLS]
+    if ctx.continuation:
+        schemas = [schema for schema in schemas if schema['function']['name'] not in EXPLICIT_REQUEST_TOOLS]
     if available_actions is None:
         return _bind_steps(ctx, schemas)
     tools = []
@@ -455,9 +460,9 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
     # A kind the owner approved once for all runs through the confirm path right away; any other
-    # card, and one whose claim was refused, stays pending for the owner's click. A routine run
-    # never takes that path: its cards always wait for the click (the claim refuses it as well).
-    if row.proposal_status == 'pending' and not ctx.unattended and proposal.kind != 'unsubscribe':
+    # card, and one whose claim was refused, stays pending for the owner's click. Routine runs
+    # and continuations always wait for the click (the claim checks this as well).
+    if row.proposal_status == 'pending' and not ctx.unattended and not ctx.continuation and proposal.kind != 'unsubscribe':
         row = await proposals.confirm_by_standing_approval(row)
     payload: dict[str, str | bool | int | list[str]] = {
         'proposal_id': row.id, 'status': 'pending', 'note': 'Der Nutzer muss den Vorschlag bestätigen.'}
@@ -773,6 +778,8 @@ async def _propose_mail_action(arguments, ctx, messages):
 
 
 async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutcome:
+    if ctx.continuation and name in EXPLICIT_REQUEST_TOOLS:
+        return result({'error': 'explicit_request_required'})
     if ctx.unattended and name in UNATTENDED_EXCLUDED_TOOLS:
         # First of all, so the answer is the same whatever skill the routine names.
         return result({'error': 'tool_unavailable_in_routine'})

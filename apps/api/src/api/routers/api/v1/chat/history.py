@@ -11,6 +11,7 @@ from fastapi import APIRouter, Query, Request
 
 from api.errors import refuse
 from api.mail.agent import visible_messages
+from api.mail import continuations
 from api.mail.chat_schemas import ContextOut, to_message_out
 from api.mcp.exposure import agent_caller, agent_operation_refused
 from api.mail.proposals import MAIL_ACTION_FOLDERS, TRASH_DELETE_KINDS
@@ -119,8 +120,12 @@ async def history(
                 advanced = True
         if advanced:
             # Recovery may have published another card from a calendar clarification.
-            messages, contexts = await authorized_messages(await message_access.list_messages(conversation_id))
+            rows = await message_access.list_messages(conversation_id)
+            messages, contexts = await authorized_messages(rows)
     replaced = await context_access.replaced_feed_contexts(contexts)
+    offer = None
+    if not external and getattr(conversation, "routine_id", None) is None:
+        offer = continuations.offer(rows, contexts)
     result = []
     for message in messages:
         output = to_message_out(message)
@@ -133,5 +138,7 @@ async def history(
         if context:
             output.context = ContextOut.model_validate(context, from_attributes=True)
             output.context.calendar_sources_replaced = context.id in replaced
+            if offer and message.id == offer.card.id and context.id not in replaced:
+                output.continuation = "limit" if offer.depth >= continuations.LIMIT else "available"
         result.append(output)
     return result
