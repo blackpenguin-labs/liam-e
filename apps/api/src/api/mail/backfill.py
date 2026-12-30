@@ -136,25 +136,27 @@ class Progress:
 
     @classmethod
     def resume(cls, saved: str, account: MailAccount, now: datetime, last_sync_at: datetime | None = None,
-               *, gmail_poll_started: datetime | None = None) -> "Progress":
+               *, gmail_rebuild_started: datetime | None = None) -> "Progress":
         days = effective_days(account)
         previous = cls.load(saved)
         stamp = int(now.timestamp())
-        poll_boundary = gmail_poll_started or last_sync_at
+        poll_boundary = gmail_rebuild_started or last_sync_at
         upper = int(min(now, poll_boundary).timestamp()) if poll_boundary else stamp
         gmail_inbox_until = None
         if account.provider == providers.GOOGLE:
+            # For older state with no recorded inbox boundary, account creation predates the
+            # live cursor. The last poll's completion time or a later round's upper bound may
+            # include arrivals the delta still needs to process. Even a wider span can leave
+            # mail between account creation and the lost boundary unindexed until a rebuild.
+            legacy_until = int(min(now, account.created_at).timestamp())
             if previous is None:
-                # A live poll saves its start. Older sync states without an import checkpoint
-                # still need to list up to their last sync.
-                gmail_inbox_until = upper
+                gmail_inbox_until = upper if gmail_rebuild_started is not None else legacy_until
             else:
                 gmail_inbox_until = previous.gmail_inbox_until
                 if gmail_inbox_until is None:
-                    # Preserve a legacy inbox listing's window. Once that window is gone,
-                    # the current round may already extend into mail owned by the delta.
+                    # A legacy listing only carries its own inbox window while it is open.
                     gmail_inbox_until = (previous.window("INBOX")[1] if "INBOX" in previous.pages
-                                         else int(min(now, account.created_at).timestamp()))
+                                         else legacy_until)
                 previous.gmail_inbox_until = gmail_inbox_until
         if previous and previous.days != days:
             if gmail_inbox_until is not None:

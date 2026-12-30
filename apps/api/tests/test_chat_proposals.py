@@ -15,7 +15,7 @@ from db.models.mail_message import MailMessage
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.mail import connectors, proposals, service, transport
+from api.mail import connectors, newsletters, proposals, service, transport
 from api.mail.agent_tools import TurnContext, execute_tool
 from api.mail.chat_schemas import to_message_out
 from api.mail.connector_mailbox import encode
@@ -975,25 +975,31 @@ async def test_provider_label_proposal_rejects_unknown_labels_and_checks_bound_n
     write.assert_not_awaited()
 
 
-async def test_confirm_mailto_unknown_send_outcome_is_unconfirmed_not_failed(store, fake_store, monkeypatch):
-    from api.mail import newsletters
-
+@pytest.mark.parametrize("error", [newsletters.send.SendUnconfirmed, newsletters.write_result.WriteUnconfirmed])
+async def test_confirm_mailto_unknown_send_outcome_stays_pending(store, fake_store, monkeypatch, error):
     address = "weekly@example.org"
     target = "mailto:leave@example.org"
     sender_id = f"{store.id}|{address}"
     sender = newsletters.NewsletterSender(sender_id, store.id, address, "Weekly", 1, 0, None, "mailto", target)
     monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
-    monkeypatch.setattr(newsletters.send, "send_message", AsyncMock(side_effect=newsletters.send.SendUnconfirmed()))
+    send = AsyncMock(side_effect=error())
+    monkeypatch.setattr(newsletters.send, "send_message", send)
     archive = AsyncMock()
-    monkeypatch.setattr(newsletters.actions, "apply_action", archive)
+    monkeypatch.setattr(newsletters, "archive_sender", archive)
     item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
     card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
     stored = await proposals.confirm(card.id, selected_ids=[sender_id])
     attempt, = fake_store.attempts.values()
     # The only item of the card has an unknown outcome: the stored card and its item say so.
-    problem, = proposals.proposal_view(stored).result.failed
+    result = proposals.proposal_view(stored).result
+    problem, = result.failed
     assert (problem.code, problem.outcome) == ("interrupted", "unconfirmed")
-    assert stored.proposal_status == "partial" and attempt.outcome != "failed"
+    assert (stored.proposal_status, attempt.outcome) == ("partial", "pending")
+    assert result.done == 0 and not result.manual and not result.undo_action_ids
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(card.id, selected_ids=[sender_id])
+    assert len(fake_store.attempts) == 1
+    send.assert_awaited_once()
     archive.assert_not_awaited()
 
 

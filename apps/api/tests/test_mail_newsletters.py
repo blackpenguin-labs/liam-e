@@ -260,6 +260,15 @@ def test_mailto_sends_through_the_account(monkeypatch):
     send.assert_awaited_once_with(account, to=['news@beispiel-shop.test'], subject='Stop', body='Please')
 
 
+@pytest.mark.parametrize("error", [newsletters.send.SendUnconfirmed, newsletters.write_result.WriteUnconfirmed])
+def test_mailto_reports_unknown_send_outcome(monkeypatch, error):
+    send = AsyncMock(side_effect=error())
+    monkeypatch.setattr(newsletters.send, "send_message", send)
+    outcome = run(newsletters.unsubscribe(sender("mailto", "mailto:leave@example.org"), SimpleNamespace(id="a")))
+    assert (outcome.status, outcome.error_code) == ("unconfirmed", None)
+    send.assert_awaited_once()
+
+
 def test_archive_sender_archives_all_inbox_mails_of_sender(monkeypatch):
     monkeypatch.setattr(mail_message, 'message_ids_from_sender', AsyncMock(return_value=['1', '2']))
     archive = AsyncMock(side_effect=[SimpleNamespace(id='x'), SimpleNamespace(id='y')])

@@ -234,13 +234,15 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 state.cursor = cursor if changes.incomplete else sync_connector.incremental_cursor(position)
             else:
                 state.cursor = position
-                if changes.full_rebuild and not changes.incomplete:
+                complete_rebuild = changes.full_rebuild and not changes.incomplete
+                if complete_rebuild:
                     state.backfill_cursor = ""
-                # The next Gmail delta owns arrivals during this poll, even after a worker
-                # restart. A rebuild takes its new historyId before listing the inbox.
+                # A complete Gmail rebuild takes a new historyId before listing the inbox.
+                # A delta using an older cursor can still have deliveries from before this poll.
                 if provider is sync_gmail and not state.backfill_cursor:
                     state.backfill_cursor = backfill.Progress.resume(
-                        "", account, datetime.now(UTC), gmail_poll_started=previous.last_sync_at,
+                        "", account, datetime.now(UTC),
+                        gmail_rebuild_started=previous.last_sync_at if complete_rebuild else None,
                     ).encode()
             state.status, state.last_error = "ok", ""
             # The published sync proves the sign-in works: it ends the sign-in episode in this commit.
