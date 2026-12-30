@@ -509,8 +509,10 @@ async def store(fake_store, monkeypatch):
     async def open_card(conversation_id):
         return next((row for row in rows.values() if row.conversation_id == conversation_id and row.proposal_status == "pending"), None)
 
-    async def update(id, *, proposal_json, proposal_status, expected_statuses=None):
+    async def update(id, *, proposal_json, proposal_status, expected_statuses=None, expected_claimed_at=None):
         row = rows[id]
+        if expected_claimed_at is not None and row.claimed_at != expected_claimed_at:
+            return None
         if expected_statuses is not None and row.proposal_status not in expected_statuses:
             return None
         # Mirrors the partial unique index: one open card per conversation.

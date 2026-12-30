@@ -56,8 +56,14 @@ def _agent_proposal(proposal):
         update["reason"] = ""
     if proposal.result is not None:
         result_fields = type(proposal.result).model_fields
-        update["result"] = proposal.result.model_copy(
+        result = proposal.result.model_copy(
             update={name: result_fields[name].get_default(call_default_factory=True) for name in _BROWSER_ONLY_RESULT_FIELDS})
+        # The in-flight ID can identify a search match outside the published preview.
+        if result.search_progress:
+            result.search_progress = result.search_progress.model_copy(update={"current_id": None})
+        if result.item_progress:
+            result.item_progress = result.item_progress.model_copy(update={"current_id": None})
+        update["result"] = result
     return proposal.model_copy(update=update)
 
 

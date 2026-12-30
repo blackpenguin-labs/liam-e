@@ -4763,6 +4763,36 @@
         "title": "ItemProblem",
         "type": "object"
       },
+      "ItemProgress": {
+        "description": "For listed items, processed counts the selection in card order.",
+        "properties": {
+          "current_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Id"
+          },
+          "processed": {
+            "default": 0,
+            "title": "Processed",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total"
+        ],
+        "title": "ItemProgress",
+        "type": "object"
+      },
       "KeysIn": {
         "additionalProperties": false,
         "properties": {
@@ -8047,6 +8077,16 @@
               }
             ]
           },
+          "item_progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ItemProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "manual": {
             "items": {
               "$ref": "#/components/schemas/ManualStep"
@@ -11096,6 +11136,17 @@
       },
       "SearchProgress": {
         "properties": {
+          "current_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Id"
+          },
           "processed": {
             "default": 0,
             "title": "Processed",
