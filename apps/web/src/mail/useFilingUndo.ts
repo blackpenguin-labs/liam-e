@@ -1,5 +1,5 @@
 import { useQueryClient, type InfiniteData, type QueryClient } from '@tanstack/react-query'
-import { mailFilingAssign, mailFolderCreateAndAssign } from '../api/generated/sdk.gen'
+import { mailFilingAssign, mailFolderCreateAndAssign, mailMessageGet } from '../api/generated/sdk.gen'
 import type { FilingIn, MailMessagesListData, MessageDetailOut, MessageListItemOut, MessagePageOut } from '../api/generated/types.gen'
 import { unwrap } from '../api/unwrap'
 import { useI18n } from '../i18n/I18n'
@@ -37,7 +37,7 @@ const details = { queryKey: ['message'] }
 type ListFilters = MailMessagesListData['query']
 
 // Carry the last saved state to queued requests even if the mail left its cached list.
-type PendingMail = { tail: Promise<unknown>; state?: FilingState }
+type PendingMail = { tail: Promise<unknown>; state?: FilingState | null }
 const queues = new WeakMap<QueryClient, Map<string, PendingMail>>()
 
 function queueFiling(client: QueryClient, ids: string[], run: (mails: Map<string, PendingMail>) => Promise<void>) {
@@ -109,22 +109,66 @@ async function remember(client: QueryClient, { message_ids, ...change }: FilingI
   refreshFiling(client)
 }
 
-async function assignFiling(body: FilingIn) {
-  await unwrap(mailFilingAssign({ body, throwOnError: true }))
+const FILING_TIMEOUT_MS = 15_000
+
+export class FilingTimeout extends Error {}
+
+async function filingRequest<T>(request: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new FilingTimeout())
+      controller.abort()
+    }, FILING_TIMEOUT_MS)
+  })
+  try {
+    return await Promise.race([request(controller.signal), deadline])
+  } finally {
+    clearTimeout(timer)
+  }
 }
+
+const assignFiling = (body: FilingIn) =>
+  filingRequest(signal => unwrap(mailFilingAssign({ body, signal, throwOnError: true })))
 
 export function useFilingUndo() {
   const client = useQueryClient(), filed = useFiledNotice(), { texts } = useI18n()
   const run = (requested: string[], fallback: FilingState[], save: (ids: string[]) => Promise<{ change: FilingChange; text: string }>) => {
     // A detail query can be keyed by an alias even though its data contains the canonical ID.
-    const ids = [...new Set(requested.map(id => client.getQueryData<MessageDetailOut>(['message', id])?.id
-      ?? (requested.length === 1 ? fallback[0]?.id : undefined) ?? id))]
-    return queueFiling(client, ids, async mails => {
+    const queueResolved = (resolved: string[], snapshots: FilingState[]) =>
+      file([...new Set(resolved)], snapshots, save)
+    const known = requested.map(id => client.getQueryData<MessageDetailOut>(['message', id])?.id
+      ?? (requested.length === 1 ? fallback[0]?.id ?? id : undefined)
+      ?? (fallback.some(mail => mail.id === id) || cachedFiling(client, id) ? id : undefined))
+    if (known.every(id => id !== undefined)) return queueResolved(known, fallback)
+    // A bulk selection may contain an alias whose detail has never been opened. Resolve it
+    // before reserving queue slots so aliases and canonical IDs share the same filing and Undo.
+    return Promise.all(requested.map(async (id, index): Promise<{ id: string; mail?: FilingState }> => {
+      const canonical = known[index]
+      if (canonical !== undefined) return { id: canonical }
+      const mail = await filingRequest(signal => unwrap(mailMessageGet({ path: { message_id: id }, signal, throwOnError: true })))
+      if (mail.local_reference_only) throw new Error()
+      return { id: mail.id, mail }
+    })).then(results => queueResolved(results.map(result => result.id),
+      [...fallback, ...results.flatMap(result => result.mail ? [result.mail] : [])]))
+  }
+  const file = (ids: string[], fallback: FilingState[], save: (ids: string[]) => Promise<{ change: FilingChange; text: string }>) =>
+    queueFiling(client, ids, async mails => {
       const before = ids.flatMap(id => {
-        const mail = mails.get(id)?.state ?? cachedFiling(client, id) ?? fallback.find(mail => mail.id === id)
+        const pending = mails.get(id)!.state
+        // A timed-out write may have committed. Queued work cannot undo from that old snapshot.
+        if (pending === null) return []
+        const mail = pending ?? cachedFiling(client, id) ?? fallback.find(mail => mail.id === id)
         return mail ? [mail] : []
       })
-      const { change, text } = await save(ids)
+      const { change, text } = await save(ids).catch(cause => {
+        if (cause instanceof FilingTimeout) {
+          for (const mail of mails.values()) mail.state = null
+          refreshFiling(client)
+        }
+        throw cause
+      })
       const after = before.map(mail => applyFiling(mail, change))
       for (const mail of after) mails.get(mail.id)!.state = mail
       await remember(client, { message_ids: ids, ...change })
@@ -146,11 +190,17 @@ export function useFilingUndo() {
             await assignFiling(body)
             for (const id of body.message_ids) {
               const pending = mails.get(id)!
+              if (pending.state === null) continue
               const mail = pending.state ?? cachedFiling(client, id) ?? after.find(mail => mail.id === id)
               if (mail) pending.state = applyFiling(mail, body)
             }
             await remember(client, body)
-          } catch { failed = true }
+          } catch (cause) {
+            if (cause instanceof FilingTimeout) {
+              for (const id of body.message_ids) mails.get(id)!.state = null
+            }
+            failed = true
+          }
         }
         if (failed) {
           refreshFiling(client)
@@ -158,7 +208,6 @@ export function useFilingUndo() {
         }
       }) : undefined)
     })
-  }
   return {
     assign: (ids: string[], before: FilingState[], change: FilingChange, text: string) =>
       run(ids, before, async message_ids => {
@@ -166,9 +215,9 @@ export function useFilingUndo() {
         return { change, text }
       }),
     createAndAssign: (id: string, before: FilingState | undefined, name: string, kind: 'folder' | 'label') =>
-      run([id], before ? [before] : [], async () => {
-        const created = await unwrap(mailFolderCreateAndAssign({ body: { message_id: id, name, kind }, throwOnError: true }))
-        void client.invalidateQueries({ queryKey: ['mail-folders'] })
+      run([id], before ? [before] : [], async ([message_id]) => {
+        const created = await filingRequest(signal => unwrap(mailFolderCreateAndAssign({ body: { message_id: message_id!, name, kind }, signal, throwOnError: true })))
+          .finally(() => { void client.invalidateQueries({ queryKey: ['mail-folders'] }) })
         return kind === 'folder'
           ? { change: { folder_id: created.id! }, text: texts.mailFiling.movedToFolder(created.name) }
           : { change: { add_labels: [created.id!] }, text: texts.mailFiling.labelAdded(created.name) }

@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react'
 import type { FilingIn, MessageListItemOut } from '../api/generated/types.gen'
 import { Button, IconButton, Menu, Notice, Tooltip, type MenuItem } from '../ds'
 import { useI18n } from '../i18n/I18n'
-import { useFilingUndo } from './useFilingUndo'
+import { FilingTimeout, useFilingUndo } from './useFilingUndo'
 import { foldersQuery } from '../settings/mailQueries'
 import { sortDestinations } from './filingOrder'
 import { shortcutHint } from './inboxShortcuts'
@@ -14,17 +14,17 @@ export type FilingRequest = { kind: 'folder' | 'label'; serial: number }
 export function FilingMenu({ ids, messages = [], onDone, compact = false, iconSize = 'lg', request, showShortcuts = false, create = [] }: { ids: string[]; messages?: MessageListItemOut[]; onDone?: () => void; compact?: boolean; iconSize?: 'md' | 'lg'; request?: FilingRequest; showShortcuts?: boolean; create?: MenuItem[] }) {
   const { texts, locale } = useI18n(), t = texts.mailFiling
   const query = useQuery(foldersQuery()), filing = useFilingUndo()
-  const [busy, setBusy] = useState(false), [error, setError] = useState(false), [done, setDone] = useState(false)
+  const [busy, setBusy] = useState(false), [error, setError] = useState<string>(), [done, setDone] = useState(false)
   const [mode, setMode] = useState<'all' | 'folder' | 'label'>('all')
   useEffect(() => { if (request) setMode(request.kind) }, [request])
   const assign = async (change: Omit<FilingIn, 'message_ids'>, text: string) => {
     if (!ids.length || busy) return
-    setBusy(true); setError(false); setDone(false)
+    setBusy(true); setError(undefined); setDone(false)
     try {
       await filing.assign(ids, messages, change, text)
       setDone(true)
       onDone?.()
-    } catch { setError(true) } finally { setBusy(false) }
+    } catch (cause) { setError(cause instanceof FilingTimeout ? t.createUnknown : t.error) } finally { setBusy(false) }
   }
   const rows = sortDestinations(query.data ?? [], locale)
   const hasState = messages.length === ids.length && ids.length > 0
@@ -44,5 +44,5 @@ export function FilingMenu({ ids, messages = [], onDone, compact = false, iconSi
   // Creating stays reachable while the destinations load or fail; their group joins once they are there.
   const groups = create.length && mode === 'all' ? [...(query.data ? [{ label: t.filters, items }] : []), { label: t.createGroup, items: create }] : undefined
   const disabled = !ids.length || busy || (!groups && (query.isPending || query.isError))
-  return <><Menu skipDisabled={mode === 'label'} header={header} openRequest={request?.serial} onOpen={() => setMode('all')} trigger={props => compact ? <IconButton {...props} icon="folder" label={t.file} shortcut={showShortcuts ? shortcuts : undefined} size={iconSize} disabled={disabled} /> : <Tooltip content={showShortcuts ? `${t.file} (${shortcuts})` : t.file}><Button {...props} variant="secondary" disabled={disabled}>{t.file}</Button></Tooltip>} groups={groups} items={groups ? undefined : items} />{error && <Notice tone="danger">{t.error}</Notice>}{done && <span role="status" className="le-sr">{t.done}</span>}</>
+  return <><Menu skipDisabled={mode === 'label'} header={header} openRequest={request?.serial} onOpen={() => setMode('all')} trigger={props => compact ? <IconButton {...props} icon="folder" label={t.file} shortcut={showShortcuts ? shortcuts : undefined} size={iconSize} disabled={disabled} /> : <Tooltip content={showShortcuts ? `${t.file} (${shortcuts})` : t.file}><Button {...props} variant="secondary" disabled={disabled}>{t.file}</Button></Tooltip>} groups={groups} items={groups ? undefined : items} />{error && <Notice tone="danger">{error}</Notice>}{done && <span role="status" className="le-sr">{t.done}</span>}</>
 }

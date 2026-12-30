@@ -5,13 +5,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import * as sdk from '../api/generated/sdk.gen'
 import { CreateFilingDialog } from './CreateFilingDialog'
 
-afterEach(() => { cleanup(); mock.restore() })
+const originalTimeout = globalThis.setTimeout
+afterEach(() => { cleanup(); mock.restore(); globalThis.setTimeout = originalTimeout })
 
 test.each(['folder', 'label'] as const)('creating a %s files only after explicit save', async kind => {
   const create = spyOn(sdk, 'mailFolderCreateAndAssign').mockResolvedValue({ data: { id: 'new', name: 'Projects', kind } } as never)
   const close = mock(() => {})
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(<QueryClientProvider client={client}><CreateFilingDialog messageId="mail" kind={kind} onClose={close} onSuccess={() => {}} /></QueryClientProvider>)
+  render(<QueryClientProvider client={client}><CreateFilingDialog messageId="alias" message={{ id: 'mail' }} kind={kind} onClose={close} onSuccess={() => {}} /></QueryClientProvider>)
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Projects' } })
   expect(create).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }))
@@ -29,14 +30,24 @@ test('cancelling the dialog writes nothing', () => {
   expect(create).not.toHaveBeenCalled()
 })
 
-test('repeated save while a create is pending sends only one operation', async () => {
-  const create = spyOn(sdk, 'mailFolderCreateAndAssign').mockImplementation((() => new Promise(() => {})) as never)
+test('a stalled create sends once, reports an unknown result and permits a later save', async () => {
+  globalThis.setTimeout = ((fn: () => void, ms: number) =>
+    originalTimeout(fn, ms === 15_000 ? 10 : ms)) as typeof setTimeout
+  const create = spyOn(sdk, 'mailFolderCreateAndAssign').mockReturnValueOnce(new Promise<never>(() => {}))
+    .mockResolvedValue({ data: { id: 'new', name: 'Projects', kind: 'folder' } } as never)
+  const close = mock(() => {})
   const client = new QueryClient()
-  render(<QueryClientProvider client={client}><CreateFilingDialog messageId="mail" kind="folder" onClose={() => {}} onSuccess={() => {}} /></QueryClientProvider>)
+  render(<QueryClientProvider client={client}><CreateFilingDialog messageId="mail" kind="folder" onClose={close} /></QueryClientProvider>)
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Projects' } })
   const form = screen.getByLabelText('Name').closest('form')!
   fireEvent.submit(form); fireEvent.submit(form)
-  await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+  expect(await screen.findByText(/Die Antwort fehlt/)).toBeTruthy()
+  expect(create).toHaveBeenCalledTimes(1)
+  expect(create.mock.calls[0]?.[0]?.signal?.aborted).toBe(true)
+  expect(close).not.toHaveBeenCalled()
+  fireEvent.submit(form)
+  await waitFor(() => expect(close).toHaveBeenCalledTimes(1))
+  expect(create).toHaveBeenCalledTimes(2)
 })
 
 test.each([
