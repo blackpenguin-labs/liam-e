@@ -13,6 +13,7 @@ import { Button as ActionButton, IconButton, MailReference, Notice, QuickAction 
 import { staleAccount } from '../../ds/accountStale'
 import { providerLabel } from '../../ds/providerLabel'
 import { useI18n } from '../../i18n/I18n'
+import { BadgePermissionHint } from '../../settings/BadgePermissionHint'
 import { useHydrated } from '../../shell/useHydrated'
 export const Route = createFileRoute('/_app/')({
   staticData: { landing: true },
@@ -133,6 +134,7 @@ function Greeting() {
     {about && <h1 className="le-sr">{texts.mail.askInChat}</h1>}
     {(!about || turnError || summary.isError) && <div className="le-chat-messages le-chat-thread le-chat-start-scroll"><div className="le-chat-start">
       {!about && <h1 className="display le-greeting">{texts.chat.greetingFirst}<br /><span>{texts.chat.greetingSecond}</span></h1>}
+      {!about && <BadgePermissionHint onOpen={() => { void navigate({ to: '/settings/notifications' }) }} />}
       {turnError && <Notice tone="danger" action={state.errorCode === 'preferences_unavailable' ? { label: texts.preferences.continueWithout, onClick: () => { void retryWithoutPreferences() } } : modelGone || skillGone || !retryHelps(state.errorCode) ? undefined : state.errorCode === 'chat_account_not_granted' && search.chatAccount ? { label: texts.shell.newConversation, onClick: resetFocus } : { label: texts.chat.retry, onClick: () => { void retry() } }}>{texts.errors[state.errorCode ?? 'internal']}</Notice>}
       {invalidFocusedAccount && <Notice tone="info" action={{ label: texts.shell.newConversation, onClick: resetFocus }}>{texts.errors.chat_account_not_granted}</Notice>}
       {summary.isPending && <p className="le-hint">{texts.chat.loadingSummary}</p>}
