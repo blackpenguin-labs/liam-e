@@ -165,6 +165,16 @@ expect_sign_in "$base/api/health/ready" >/dev/null
 expect_sign_in -H 'X-Auth-Request-User: owner-test' -H 'X-Liam-Proxy-Secret: test-only-forged' \
   "$base/api/v1/mail/accounts" >/dev/null
 
+echo "== the app icons are public, so iOS can load the home screen icon"
+for icon in app-180.png app-192.png app-512.png; do
+  result=$("${curl_tls[@]}" --output /dev/null --write-out '%{http_code} %{content_type}' "$base/$icon")
+  test "$result" = '200 image/png' || die "expected a public $icon, got $result"
+done
+for path in /APP-180.png /app-180.png/x //app-180.png /app-1.png /favicon.svg; do
+  expect_sign_in "$base$path" >/dev/null
+done
+expect_sign_in -X POST "$base/app-180.png" >/dev/null
+
 echo "== only MCP transport, discovery and the two public OAuth endpoints bypass sign-in"
 expect_api_refusal agent_access_disabled -X POST "$base/api/mcp"
 expect_api_refusal agent_access_disabled -X POST "$base/api/oauth/register"
