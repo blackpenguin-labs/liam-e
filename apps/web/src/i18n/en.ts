@@ -1482,6 +1482,7 @@ export const en = {
     partialChanged: n => ' ' + plural(n, { one: '# sender changed how to unsubscribe.', other: '# senders changed how to unsubscribe.' }),
     queuePosition: (position, total) => `Proposal ${numberFormat.format(position)} of ${numberFormat.format(total)}`,
     replaced: 'A new proposal replaced this one.',
+    discardedProposals: n => plural(n, { one: '# waiting proposal discarded.', other: '# waiting proposals discarded.' }),
     skippedProposals: n => plural(n, { one: '# proposal was skipped because it was no longer available.', other: '# proposals were skipped because they were no longer available.' }),
     undo: 'Undo', undone: 'Action undone.', cancelled: 'Canceled. Everything stays as it was.', running: 'Applying change …',
     runningLong: 'The outcome is unknown. The action has been running for over 15 minutes. Check with your provider whether it went through before you try again.',

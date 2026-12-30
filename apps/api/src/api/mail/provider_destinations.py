@@ -340,6 +340,10 @@ async def reconcile_folder_delete(
     )
 
 
+class FolderCountUnavailable(FolderNotEmptyError):
+    """The provider did not establish the folder's contents."""
+
+
 async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:
     """Check emptiness for the folder just resolved by the proposal tool.
 
@@ -352,11 +356,15 @@ async def check_delete_allowed(account: MailAccount, destination: ProviderDestin
     backend = action_backends.folder_backend(account)
     if isinstance(backend, action_backends.GraphBackend):
         messages, children = await backend.folder_item_count(destination.id)
-        if messages is None or children is None or messages or children:
+        if messages or children:
             raise FolderNotEmptyError(destination.name)
+        if messages is None or children is None:
+            raise FolderCountUnavailable(destination.name)
     else:
         count = await backend.mailbox_message_count(destination.id)
-        if count is None or count:
+        if count is None:
+            raise FolderCountUnavailable(destination.name)
+        if count:
             raise FolderNotEmptyError(destination.name)
 
 

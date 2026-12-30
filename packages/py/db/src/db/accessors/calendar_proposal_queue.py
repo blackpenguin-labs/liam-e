@@ -1,8 +1,10 @@
 """Keep prepared proposals behind the conversation's single confirmation card."""
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
+from typing import NamedTuple
 
 from sqlalchemy import select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -55,8 +57,47 @@ def _metadata(raw: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+SETTLED = ("cancelled", "done", "partial", "failed")
+ACTIVE = ("pending", "running", "unknown")
+
+
+def waiting_clause():
+    # The JSON is stored as text and older rows can contain malformed JSON.
+    return (ChatMessage.proposal_status.in_(SETTLED)
+            & ChatMessage.extras_json.contains('"calendar_followups"')
+            & ~ChatMessage.extras_json.contains('"calendar_sequence_closed": true'))
+
+
+def waiting(card: ChatMessage) -> bool:
+    if card.proposal_status not in SETTLED:
+        return False
+    extras = _metadata(card.extras_json)
+    return (isinstance(extras.get("calendar_followups"), list)
+            and bool(extras["calendar_followups"]) and not extras.get("calendar_sequence_closed"))
+
+
+async def open_head(session, conversation_id: str) -> ChatMessage | None:
+    """The card occupying the slot, including a settled head waiting for provider checks."""
+    rows = await session.scalars(select(ChatMessage).where(
+        ChatMessage.conversation_id == conversation_id, ChatMessage.role == "proposal",
+        ChatMessage.proposal_status.in_(ACTIVE) | waiting_clause(),
+    ).order_by(ChatMessage.created_at.desc()).with_for_update())
+    return next((row for row in rows if not _metadata(row.extras_json).get("replacement")
+                 and (row.proposal_status in ACTIVE or waiting(row))), None)
+
+
+ProviderCheck = Callable[[], Awaitable[bool]]
+CommandCheck = bool | ProviderCheck
+
+
+class DeferredCheck(NamedTuple):
+    card_id: str
+    payload: str
+    run: ProviderCheck
+
+
 # The API supplies the typed command checks. The DB package does not import the API.
-validate_command: Callable[[AsyncSession, ChatContext, dict, str], Awaitable[bool]] | None = None
+validate_command: Callable[[AsyncSession, ChatContext, dict, str], Awaitable[CommandCheck]] | None = None
 
 
 async def _eligible(session, card):
@@ -99,42 +140,79 @@ async def _candidate(session, previous, entry):
                 and card.conversation_id == previous.conversation_id and card.context_id == entry["context_id"]):
             return card
         return None
-    # Before queues covered every kind, appointments were embedded in the preceding card.
-    payload = entry.get("proposal")
-    if (isinstance(payload, dict) and payload.get("kind") == "calendar"
-            and isinstance(payload.get("calendar"), dict) and payload["calendar"].get("action") == "create"
-            and isinstance(payload.get("reason"), str)):
+    if payload := _legacy_payload(entry):
         return ChatMessage(conversation_id=previous.conversation_id, context_id=entry["context_id"],
             role="proposal", content=payload["reason"], proposal_json=json.dumps(payload))
     return None
 
 
-async def _publish_next(session: AsyncSession, previous: ChatMessage, extras: dict) -> ChatMessage | None:
-    followups = extras.pop("calendar_followups")
+def _legacy_payload(entry):
+    # Before queues covered every kind, appointments were embedded in the preceding card.
+    if not isinstance(entry, dict) or "id" in entry or not isinstance(entry.get("context_id"), str):
+        return None
+    payload = entry.get("proposal")
+    if (isinstance(payload, dict) and payload.get("kind") == "calendar"
+            and isinstance(payload.get("calendar"), dict) and payload["calendar"].get("action") == "create"
+            and isinstance(payload.get("reason"), str)):
+        return payload
+    return None
+
+
+def embedded_count(extras: dict) -> int:
+    entries = extras.get("calendar_followups")
+    return sum(bool(_legacy_payload(entry)) for entry in entries) if isinstance(entries, list) else 0
+
+
+async def release(session: AsyncSession, previous: ChatMessage | None, *,
+                  checked: tuple[str, str, bool] | None = None) -> DeferredCheck | None:
+    """Advance with local checks under the lock, pausing for any required provider read."""
+    if previous is None or previous.proposal_status not in SETTLED:
+        return None
+    extras = _metadata(previous.extras_json)
+    followups = extras.get("calendar_followups")
+    if not isinstance(followups, list) or extras.get("calendar_sequence_closed"):
+        return None
     position = extras.get("queue_position", 1)
     if not isinstance(position, int) or position < 1:
         position = 1
-    skipped = 0
-    for offset, entry in enumerate(followups, 1):
+    skipped = extras.get("skipped_proposals", 0)
+    if not isinstance(skipped, int) or skipped < 0:
+        skipped = 0
+    # Autoflush is off. The preceding command's writes must be visible to local checks.
+    if followups:
+        await session.flush()
+        # Older calendar follow-ups could take the pending slot beside an unknown
+        # card. Preserve that decision and resume its predecessor's queue afterwards.
+        if await session.scalar(select(ChatMessage.id).where(
+            ChatMessage.conversation_id == previous.conversation_id,
+            ChatMessage.proposal_status == "pending",
+        )):
+            return None
+    for offset, entry in enumerate(followups):
         card = None
         try:
             async with session.begin_nested():
                 card = await _candidate(session, previous, entry)
-                eligible = card and await _eligible(session, card)
+                eligible = await _eligible(session, card) if card else False
+            if callable(eligible):
+                if checked is None or checked[:2] != (card.id, card.proposal_json):
+                    extras["calendar_followups"] = followups[offset:]
+                    previous.extras_json = json.dumps(extras)
+                    return DeferredCheck(card.id, card.proposal_json, eligible)
+                eligible = checked[2]
             if eligible:
-                remaining = followups[offset:]
                 card.proposal_status = "pending"
-                card.extras_json = json.dumps({"calendar_followups": remaining, "queue_position": position + offset})
+                card.extras_json = json.dumps({
+                    "calendar_followups": followups[offset + 1:], "queue_position": position + skipped + 1,
+                })
                 session.add(card)
                 extras["next_calendar_proposal_id"] = card.id
-                return card
+                break
         except Exception as error:
-            # A bad command or a failed provider lookup cannot undo the previous
-            # decision. Log only the class and report the omission on that card.
+            # A damaged local command cannot undo the previous decision.
             logging.getLogger(__name__).warning("proposal_queue=skipped error=%s", type(error).__name__)
         if card:
             card.proposal_status = "skipped"
-            # A skipped preference has no owner decision. Keep it reviewable.
             if _metadata(card.proposal_json).get("kind") == "preference":
                 await session.execute(update(PreferenceCandidate).where(
                     PreferenceCandidate.proposal_id == card.id, PreferenceCandidate.status == "pending",
@@ -142,23 +220,34 @@ async def _publish_next(session: AsyncSession, previous: ChatMessage, extras: di
         skipped += 1
         extras["skipped_proposals"] = skipped
     extras["calendar_followups"] = []
+    extras["calendar_sequence_closed"] = True
+    previous.extras_json = json.dumps(extras)
     return None
 
 
-async def release(session: AsyncSession, card: ChatMessage | None) -> None:
-    """Advance once, in the settlement transaction. An unknown write still needs its check."""
-    if card is None or not card.extras_json or card.proposal_status not in {"cancelled", "done", "partial", "failed"}:
-        return
-    extras = _metadata(card.extras_json)
-    if not isinstance(extras.get("calendar_followups"), list) or extras.get("calendar_sequence_closed"):
-        return
-    extras["calendar_sequence_closed"] = True
-    if extras["calendar_followups"]:
-        # Autoflush is off. A just-deleted folder or changed rule must already
-        # be visible to the checks in this transaction.
-        await session.flush()
-        await _publish_next(session, card, extras)
-    card.extras_json = json.dumps(extras)
+async def publish_after_commit(previous: ChatMessage) -> ChatMessage:
+    """Resume a settled queue. The provider result only applies to the exact card checked."""
+    checked = None
+    while waiting(previous):
+        async with get_session_maker().begin() as session:
+            await user_preference.lock(session)
+            current = await session.get(ChatMessage, previous.id, with_for_update=True)
+            if current is None:
+                break
+            deferred = await release(session, current, checked=checked)
+        previous = current
+        if deferred is None:
+            break
+        try:
+            async with asyncio.timeout(5):
+                eligible = await deferred.run()
+        except Exception as error:
+            # Verification was inconclusive. The owner can still decide, and
+            # confirmation runs its own checks before making any change.
+            logging.getLogger(__name__).warning("proposal_queue=check_deferred error=%s", type(error).__name__)
+            eligible = True
+        checked = (deferred.card_id, deferred.payload, eligible)
+    return previous
 
 
 async def append(first_id: str, *, conversation_id: str, context_id: str | None, payload: dict) -> ChatMessage | None:
@@ -181,7 +270,9 @@ async def append(first_id: str, *, conversation_id: str, context_id: str | None,
             if not isinstance(card_id, str):
                 raise SequenceReplaced
         closed = extras.get("calendar_sequence_closed")
-        if not isinstance(extras.get("calendar_followups"), list) or (not closed and card.proposal_status not in {"pending", "running", "unknown"}):
+        if not isinstance(extras.get("calendar_followups"), list):
+            raise SequenceReplaced
+        if not closed and card.proposal_status not in ACTIVE and not waiting(card):
             raise SequenceReplaced
         target = payload["calendar"]
         if not await can_offer(session, conversation_id, context_id, target["source_id"], target["connection_ref"]):
@@ -189,8 +280,7 @@ async def append(first_id: str, *, conversation_id: str, context_id: str | None,
         following = ChatMessage(conversation_id=conversation_id, context_id=context_id, role="proposal",
                                 content=payload["reason"], proposal_json=json.dumps(payload))
         if closed:
-            if await session.scalar(select(ChatMessage.id).where(ChatMessage.conversation_id == conversation_id,
-                    ChatMessage.proposal_status == "pending")):
+            if await open_head(session, conversation_id):
                 raise SequenceReplaced
             following.proposal_status = "pending"
             following.extras_json = sequence_extras()

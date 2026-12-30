@@ -299,6 +299,20 @@ def test_find_newsletters_falls_back_to_older_mail_without_header(monkeypatch):
     assert _methods(monkeypatch, row) == [('link', 'https://example.test/old')]
 
 
+def test_queue_read_can_distinguish_unverified_older_route_from_missing_sender(monkeypatch):
+    address = 'news@example.test'
+    older = (('<https://example.test/leave>', 'List-Unsubscribe=One-Click'),)
+    row = NewsletterRow('a', address, '', 3, 1, None, '', '', '[]', older, (('older-mail', 'one', 'INBOX'),))
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=[row]))
+    monkeypatch.setattr(mail_message, 'get_message', AsyncMock(return_value=SimpleNamespace(id='older-mail')))
+    monkeypatch.setattr(newsletters.mail_account, 'list_accounts', AsyncMock(return_value=[]))
+    monkeypatch.setattr(newsletters, '_check_original_one_click', AsyncMock(return_value=(None, True)))
+
+    assert run(newsletters.sender_by_id(f'a|{address}', chat_only=True)) is None
+    deferred = run(newsletters.sender_by_id(f'a|{address}', chat_only=True, keep_unverified=True))
+    assert (deferred.method, deferred.error_code) == ('none', 'unsubscribe_unverified')
+
+
 def test_find_newsletters_falls_back_past_unusable_value(monkeypatch):
     older = (('<https://user@example.test/u>', ''), ('<mailto:leave@list.example.test>', ''))
     row = NewsletterRow('a', 'news@beispiel-shop.test', '', 3, 1, None, '<https://user@example.test/u>', '', '[]', older)

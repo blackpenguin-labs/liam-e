@@ -1822,6 +1822,11 @@
             "title": "Created At",
             "type": "string"
           },
+          "discarded_proposals": {
+            "default": 0,
+            "title": "Discarded Proposals",
+            "type": "integer"
+          },
           "extras": {
             "$ref": "#/components/schemas/ChatExtrasOut"
           },

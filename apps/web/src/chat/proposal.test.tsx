@@ -67,6 +67,15 @@ test('a replacement is distinct from an owner cancellation and has no confirmati
   expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
 })
 
+test.each([0, 1, 2])('a new proposal reports %i discarded waiting cards', async discarded_proposals => {
+  setup({ ...message(), discarded_proposals })
+  expect(await screen.findByRole('button', { name: 'Abbrechen' })).toBeTruthy()
+  const notice = screen.queryByText(/wartender Vorschlag verworfen|wartende Vorschläge verworfen/)
+  expect(notice?.textContent ?? null).toBe(
+    discarded_proposals === 0 ? null : discarded_proposals === 1 ? '1 wartender Vorschlag verworfen.' : '2 wartende Vorschläge verworfen.',
+  )
+})
+
 test('a lost confirmation response locks the card until history reports the result', async () => {
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
   let finishHistory!: (rows: ChatMessageOut[]) => void

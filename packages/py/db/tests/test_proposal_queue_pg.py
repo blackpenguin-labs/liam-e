@@ -136,6 +136,7 @@ def test_provider_settlement_waits_for_a_known_result_and_never_resurrects_a_rep
         assert (await chat_message.open_proposal(ctx.conversation_id)).id == second.id
         assert await chat_message.claim_proposal(second.id)
         replacement = await proposals.create_proposal(ctx.conversation_id, proposals.proposal_view(first), context_id="later")
+        assert to_message_out(replacement).discarded_proposals == 1
         await proposals.cancel(replacement.id)
         await chat_message.set_proposal(second.id, proposal_json=second.proposal_json, proposal_status=ending)
         assert not await chat_message.open_proposal(ctx.conversation_id)
@@ -160,26 +161,136 @@ def test_interrupted_claim_publishes_next_card_on_the_same_history_read(pg_db, m
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("operation", ["send", "save_draft"])
-def test_unavailable_provider_does_not_block_draft_or_reopen_it_after_replacement(pg_db, monkeypatch, operation):
+async def provider_folder(ctx):
+    from api.mail.provider_destinations import ProviderDestination
+
+    return (await agent_tools._proposal(ctx, proposals.Proposal(kind="provider_destination", reason="", items=[],
+        provider_destination=ProviderDestination(account_id=ctx.account_ids[0], kind="folder", name="New")))).proposal_message
+
+
+@pytest.mark.parametrize("concurrent", ["replace", "revoke", "resume"])
+def test_slow_provider_check_releases_lock_and_rechecks_queue(pg_db, monkeypatch, concurrent):
+    from api.mail import provider_destinations
+    from api.routers.api.v1.chat import history
+
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        folder = await provider_folder(ctx)
+        successor = await task(ctx)
+        checking, release = asyncio.Event(), asyncio.Event()
+
+        async def names(account):
+            assert account.id == ctx.account_ids[0]
+            checking.set()
+            await release.wait()
+            return []
+
+        monkeypatch.setattr(provider_destinations, "existing_names", names)
+        settlement = asyncio.create_task(proposals.confirm(first.id, selected_ids=[]))
+        try:
+            async with asyncio.timeout(2):
+                await checking.wait()
+                assert [row.name for row in await mail_rule.list_rules()] == ["One"]
+                assert (await chat_message.get_message(first.id)).proposal_status == "done"
+                assert not await chat_message.claim_proposal(folder.id)
+                if concurrent == "replace":
+                    _, context, _ = await chat_context.resolve(conversation_id=ctx.conversation_id,
+                        title="", model=None, revision_id=None, account_id=None, app_prompt_version="test",
+                        task_source="all")
+                    replacement = await proposals.create_proposal(ctx.conversation_id, proposals.proposal_view(first),
+                                                                  context_id=context.id)
+                    assert to_message_out(replacement).discarded_proposals == 2
+                elif concurrent == "revoke":
+                    await chat_settings.update(2, [])
+                else:
+                    settlement.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await settlement
+        finally:
+            release.set()
+            if not settlement.cancelled():
+                await settlement
+
+        if concurrent == "replace":
+            assert (await chat_message.open_proposal(ctx.conversation_id)).id == replacement.id
+            for card in (folder, successor):
+                assert (await chat_message.get_message(card.id)).proposal_status == "superseded"
+            await proposals.cancel(replacement.id)
+            assert not await chat_message.open_proposal(ctx.conversation_id)
+        elif concurrent == "revoke":
+            assert to_message_out(settlement.result()).skipped_proposals == 2
+            assert not await chat_message.open_proposal(ctx.conversation_id)
+        else:
+            for _ in range(2):
+                visible = await history.history(ctx.conversation_id)
+                assert [row.id for row in visible if row.proposal_status == "pending"] == [folder.id]
+    asyncio.run(run())
+
+
+def test_temporary_provider_error_keeps_card_and_confirmation_checks_again(pg_db, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from api.mail import provider_destinations, quotes
+    from api.mail import provider_destinations
+
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        folder = await provider_folder(ctx)
+        successor = await task(ctx)
+        names = AsyncMock(side_effect=[TimeoutError(), ["New"]])
+        create = AsyncMock()
+        monkeypatch.setattr(provider_destinations, "existing_names", names)
+        monkeypatch.setattr(provider_destinations, "create_destination", create)
+
+        assert to_message_out(await proposals.cancel(first.id)).skipped_proposals == 0
+        pending = to_message_out(await chat_message.open_proposal(ctx.conversation_id))
+        assert (pending.id, pending.queue_position, pending.queue_total) == (folder.id, 2, 3)
+        checked = to_message_out(await proposals.confirm(folder.id, selected_ids=[]))
+        assert checked.proposal_status == "failed"
+        assert [item.code for item in checked.proposal.result.failed] == ["destination_exists"]
+        assert names.await_count == 2
+        create.assert_not_awaited()
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == successor.id
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("count", [None, 3])
+def test_queued_folder_delete_distinguishes_unavailable_count_from_mail_present(pg_db, monkeypatch, count):
+    from unittest.mock import AsyncMock
+
+    from api.mail import action_backends, provider_destinations
+
+    async def run():
+        ctx = await turn()
+        first = await rule(ctx, "One")
+        destination = provider_destinations.ProviderDestination(
+            account_id=ctx.account_ids[0], kind="folder", name="Example", action="delete", id="Example")
+        card = (await agent_tools._proposal(ctx, proposals.Proposal(
+            kind="provider_destination_delete", reason="", items=[], provider_destination=destination))).proposal_message
+        successor = await task(ctx)
+        monkeypatch.setattr(provider_destinations, "resolve", AsyncMock(return_value=destination))
+        monkeypatch.setattr(action_backends.ImapBackend, "mailbox_message_count", AsyncMock(return_value=count))
+        result = to_message_out(await proposals.cancel(first.id))
+        assert result.skipped_proposals == int(count is not None)
+        assert (await chat_message.open_proposal(ctx.conversation_id)).id == (card.id if count is None else successor.id)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("operation", ["send", "save_draft"])
+def test_unavailable_provider_does_not_reopen_draft_after_replacement(pg_db, monkeypatch, operation):
+    from api.mail import quotes
     from db.accessors import mail_draft_attachment
 
     async def run():
         ctx = await turn()
         first = await rule(ctx, "One")
         account, = ctx.account_ids
-        read = AsyncMock(side_effect=TimeoutError)
-        monkeypatch.setattr(provider_destinations, "existing_names", read)
-        await agent_tools._proposal(ctx, proposals.Proposal(kind="provider_destination", reason="", items=[],
-            provider_destination=provider_destinations.ProviderDestination(account_id=account, kind="folder", name="New")))
         draft = (await agent_tools._proposal(ctx, proposals.Proposal(kind="send", reason="", items=[],
             draft=proposals.SendDraft(account_id=account, mode="new", to=["test@example.org"], cc=[],
                                       subject="Test", body="Test", quote="", reply_to_message_id=None)))).proposal_message
-        assert to_message_out(await proposals.cancel(first.id)).skipped_proposals == 1
-        read.assert_awaited_once()
+        await proposals.cancel(first.id)
         assert (await chat_message.open_proposal(ctx.conversation_id)).id == draft.id
         await mail_draft_attachment.add(proposal_id=draft.id, name="Note.txt", content_type="text/plain", content=b"Note")
         await task(ctx)
@@ -262,8 +373,8 @@ def test_preference_and_filing_keep_separate_decisions(pg_db, stale):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_queued_unsubscribe_keeps_its_selection_and_rechecks_each_route(pg_db, monkeypatch, changed):
+@pytest.mark.parametrize("change", ["unchanged", "new_route", "unverified"])
+def test_queued_unsubscribe_keeps_its_selection_and_rechecks_each_route(pg_db, monkeypatch, change):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -277,10 +388,12 @@ def test_queued_unsubscribe_keeps_its_selection_and_rechecks_each_route(pg_db, m
         first = await rule(ctx, "One")
         senders = {f"{account}|{name}@example.org": SimpleNamespace(
             address=f"{name}@example.org", display_name=name, total=1, unread=0, last_read_at=None,
-            method="link", link=f"https://example.org/{name}") for name in ("news", "events")}
+            method="link", link=f"https://example.org/{name}", error_code=None) for name in ("news", "events")}
 
-        async def resolve(sender_id, *, chat_only):
+        async def resolve(sender_id, *, chat_only, keep_unverified=False):
             assert chat_only
+            if senders[sender_id].error_code:
+                assert keep_unverified
             return senders[sender_id]
 
         monkeypatch.setattr(newsletters, "sender_by_id", resolve)
@@ -293,11 +406,14 @@ def test_queued_unsubscribe_keeps_its_selection_and_rechecks_each_route(pg_db, m
         assert [item.id for item in proposals.proposal_view(card).items] == list(senders)
         archive = (await agent_tools._proposal(ctx, proposals.Proposal(kind="archive", reason="", items=[
             proposals.ProposalItem(id=mail.id, kind="mail", title="Example", subtitle="")]))).proposal_message
-        if changed:
+        if change == "new_route":
             senders[key].link = "https://example.org/changed"
+        elif change == "unverified":
+            senders[key].method = "none"
+            senders[key].error_code = "unsubscribe_unverified"
         result = await proposals.cancel(first.id)
-        assert to_message_out(result).skipped_proposals == int(changed)
-        if not changed:
+        assert to_message_out(result).skipped_proposals == int(change == "new_route")
+        if change != "new_route":
             assert (await chat_message.open_proposal(ctx.conversation_id)).id == card.id
             await proposals.cancel(card.id)
         assert (await chat_message.open_proposal(ctx.conversation_id)).id == archive.id

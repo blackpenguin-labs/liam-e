@@ -192,6 +192,12 @@ async def finish_proposal_in_session(
     return message
 
 
+async def commit_and_publish(session: AsyncSession, message: ChatMessage) -> ChatMessage:
+    """Commit settlement before any provider reads needed by the next card."""
+    await session.commit()
+    return await calendar_proposal_queue.publish_after_commit(message)
+
+
 async def cancel_proposal(message_id: str) -> ChatMessage | None:
     """Cancel only a pending proposal; never interrupt an executing confirmation.
 
@@ -207,11 +213,11 @@ async def cancel_proposal(message_id: str) -> ChatMessage | None:
             .returning(ChatMessage)
         )
         message = result.scalar_one_or_none()
-        if message is not None:
-            await mail_draft_attachment.delete_for_proposal_in_session(session, message_id)
+        if message is None:
+            return None
+        await mail_draft_attachment.delete_for_proposal_in_session(session, message_id)
         await calendar_proposal_queue.release(session, message)
-        await session.commit()
-        return message
+        return await commit_and_publish(session, message)
 
 
 async def set_proposal_in_session(
@@ -242,9 +248,10 @@ async def set_proposal(
         message = await set_proposal_in_session(
             session, message_id, proposal_json=proposal_json, proposal_status=proposal_status, expected_statuses=expected_statuses,
         )
+        if message is None:
+            return None
         await calendar_proposal_queue.release(session, message)
-        await session.commit()
-        return message
+        return await commit_and_publish(session, message)
 
 
 async def pending_send_card_in_session(session: AsyncSession, proposal_id: str) -> ChatMessage | None:
@@ -277,30 +284,39 @@ async def _cancel_open_proposals(
     for candidate in candidates:
         # Leave the candidate available for a later review.
         await preference_candidate.detach(session, candidate)
+    # Keep any running or unknown receipt. A settled card may also still have
+    # a tail waiting for a provider check when the new turn takes the slot.
+    outstanding = (await session.scalars(select(ChatMessage).where(
+        ChatMessage.conversation_id == conversation_id,
+        ChatMessage.proposal_status.in_(("queued", "running", "unknown")) | calendar_proposal_queue.waiting_clause(),
+    ).with_for_update())).all()
     result = await session.execute(
         update(ChatMessage).where(ChatMessage.conversation_id == conversation_id, ChatMessage.proposal_status == "pending")
         .values(proposal_status="cancelled").returning(ChatMessage)
     )
     cancelled = result.scalars().all()
-    # A provider may still be writing when a later turn takes the slot. Keep its
-    # receipt, but never let its tail resurface after the newer card has closed.
-    outstanding = (await session.scalars(select(ChatMessage).where(
-        ChatMessage.conversation_id == conversation_id,
-        ChatMessage.proposal_status.in_(("queued", "running", "unknown")),
-    ).with_for_update())).all()
+    cancelled_ids = {card.id for card in cancelled}
+    discarded = 0
     for card in [*cancelled, *outstanding]:
+        already_settled = card.proposal_status in calendar_proposal_queue.SETTLED and card.id not in cancelled_ids
+        if already_settled and not calendar_proposal_queue.waiting(card):
+            continue
         extras = _json_object(card.extras_json)
+        discarded += calendar_proposal_queue.embedded_count(extras)
         if card.proposal_status == "queued":
             card.proposal_status = "superseded"
-        if replacement is not None:
+            discarded += 1
+        if replacement is not None and not already_settled:
             extras["replacement"] = {"context_id": replacement.context_id}
         if "calendar_followups" in extras:
             extras.pop("calendar_followups")
             extras["calendar_sequence_closed"] = True
         card.extras_json = json.dumps(extras)
+    if replacement is not None and discarded:
+        replacement.extras_json = json.dumps({**_json_object(replacement.extras_json), "discarded_proposals": discarded})
     # A replaced card is cancelled here; its browser uploads go with it in the same transaction.
-    if cancelled:
-        await mail_draft_attachment.delete_for_proposals_in_session(session, [card.id for card in cancelled])
+    if cancelled_ids:
+        await mail_draft_attachment.delete_for_proposals_in_session(session, cancelled_ids)
     return len(cancelled)
 
 
@@ -314,10 +330,7 @@ async def enqueue_in_turn(session: AsyncSession, card: ChatMessage) -> bool:
     """The same lock serializes replacement, publication and claims, including across replicas."""
     if not card.context_id:
         return False
-    head = await session.scalar(select(ChatMessage).where(
-        ChatMessage.conversation_id == card.conversation_id, ChatMessage.role == "proposal",
-        ChatMessage.proposal_status.in_(("pending", "running", "unknown")),
-    ).order_by(ChatMessage.created_at.desc()).limit(1).with_for_update())
+    head = await calendar_proposal_queue.open_head(session, card.conversation_id)
     if not head:
         return False
     # A calendar clarification can continue an earlier context's sequence.
@@ -383,6 +396,13 @@ def queue_progress(message: ChatMessage) -> tuple[int | None, int | None, int]:
             and isinstance(position, int) and position > 0 and position + len(following) > 1):
         return position, position + len(following), skipped
     return None, None, skipped
+
+
+def discarded_proposals(message: ChatMessage) -> int:
+    if message.role != "proposal":
+        return 0
+    count = _json_object(message.extras_json).get("discarded_proposals")
+    return count if type(count) is int and count > 0 else 0
 
 
 def proposal_replacement(message: ChatMessage) -> dict | None:
@@ -459,4 +479,5 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
         if settled is not None and kind == "send":
             await mail_draft_attachment.delete_for_proposal_in_session(session, settled.id)
         await calendar_proposal_queue.release(session, settled)
-        return settled or await session.get(ChatMessage, message.id) or message
+        current = settled or await session.get(ChatMessage, message.id) or message
+    return await calendar_proposal_queue.publish_after_commit(current)

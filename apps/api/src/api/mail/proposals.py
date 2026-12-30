@@ -820,7 +820,7 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
 
 
 def same_unsubscribe_route(item: ProposalItem, sender: newsletters.NewsletterSender) -> bool:
-    """Publication and confirmation both require the exact verified message and route."""
+    """Match the exact verified message and route bound to the card."""
     return (sender.method == item.method and sender.link == item.target
             and getattr(sender, "message_id", None) == item.message_id
             and newsletters.route_usable(sender.method, sender.link))
@@ -1048,8 +1048,7 @@ async def _confirm_task(message: ChatMessage, edit: task_proposals.TaskCreateCom
             raise refuse(422, 'task_invalid', 'Die Aufgabe konnte nicht geändert werden. Prüfe ihre Angaben.') from None
         proposal.result = ProposalResult(done=1, task_series_id=series_id)
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await message_access.commit_and_publish(session, updated)
 
 
 async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, standing: bool = False) -> ChatMessage:
@@ -1078,8 +1077,7 @@ async def _confirm_filing(message: ChatMessage, selected_ids: list[str], *, stan
             raise refuse(409, "folder_not_found", "Der Ordner oder das Label ist nicht mehr verfügbar.") from None
         proposal.result = ProposalResult(done=len(selected))
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await message_access.commit_and_publish(session, updated)
 
 
 async def _assign_filing(command: FilingCommand, ids: list[str], *, session, permitted: list[str]) -> MailFolder | None:
@@ -1123,8 +1121,7 @@ async def _confirm_destination_rename(message: ChatMessage, *, standing: bool = 
             raise refuse(409, "folder_exists", "Diesen Namen gibt es schon.") from None
         proposal.result = ProposalResult(done=1)
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await message_access.commit_and_publish(session, updated)
 
 
 async def _confirm_destination_delete(message: ChatMessage, *, standing: bool = False) -> ChatMessage:
@@ -1152,8 +1149,7 @@ async def _confirm_destination_delete(message: ChatMessage, *, standing: bool = 
         proposal.result = ProposalResult(done=1, unassigned=report.unassigned,
                                          disabled_rules=[rule.name for rule in report.rules])
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await message_access.commit_and_publish(session, updated)
 
 
 async def _confirm_rule(message: ChatMessage) -> ChatMessage:
@@ -1223,8 +1219,7 @@ async def _confirm_rule(message: ChatMessage) -> ChatMessage:
             raise refuse(409, "rule_invalid", "Die Regel ist nicht mehr gültig.") from None
         proposal.result = ProposalResult(done=1, rule_id=rule_id)
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await message_access.commit_and_publish(session, updated)
 
 
 async def _confirm_routine(message: ChatMessage) -> ChatMessage:
@@ -1296,8 +1291,7 @@ async def _confirm_routine(message: ChatMessage) -> ChatMessage:
             raise refuse(404, "routine_not_found", "Die Routine ist nicht mehr da.") from None
         proposal.result = ProposalResult(done=1, routine_id=routine_id)
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await message_access.commit_and_publish(session, updated)
 
 
 async def _confirm_provider_destination(message: ChatMessage, proposal: Proposal, *, standing: bool = False) -> ChatMessage:
@@ -1457,8 +1451,7 @@ async def _confirm_skill(message: ChatMessage, edit: SkillEdit | None) -> ChatMe
         )
         proposal.result = ProposalResult(done=1, skill_id=row.id)
         updated = await message_access.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await message_access.commit_and_publish(session, updated)
 
 
 async def _google_task_card(message: ChatMessage, proposal: Proposal, *, check: bool = False, standing: bool = False) -> ChatMessage:
