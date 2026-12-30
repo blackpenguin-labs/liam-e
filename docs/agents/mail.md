@@ -217,6 +217,8 @@ mail between the last check and EXPUNGE.
 Confirming a mail card or search reuses one signed-in IMAP session per account across its
 messages and search batches. Each new session loads the current credentials and checks the
 host. Each mail still checks its source and keeps its own result and undo ID where applicable.
+If a connection drops during a read-only preflight, that mail gets one reconnect to repeat
+the failed check. A second preflight drop fails the mail before any provider write.
 If a connection drops during a write or its readback, the card records that mail as unconfirmed
 and continues with the remaining mails. The next mail for that account opens a fresh session.
 Permanent deletion uses its checked recovery below if a write may have run. Sessions close when

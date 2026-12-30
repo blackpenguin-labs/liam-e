@@ -868,7 +868,7 @@ async def _reuse_imap_action_connections():
     connections = action_backends.ImapActionConnections()
     with connections.activate():
         try:
-            yield
+            yield connections
         finally:
             await _uninterrupted(connections.close())
 
@@ -1869,7 +1869,10 @@ async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list
         result.failed.extend(ItemProblem(id=id, code="interrupted", outcome="unconfirmed" if id == current_id else None)
                              for id in ids[result.progress.processed:])
 
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, _reuse_imap_action_connections():
+    async with (
+        _Ending(proposal_id, proposal.kind, settle, lost) as ending,
+        _reuse_imap_action_connections() as connections,
+    ):
         try:
             if filters is not None and current:
                 ids = await mail_access.proposal_search_ids(filters)
@@ -1889,6 +1892,7 @@ async def _run_batches(claimed: ChatMessage, proposal: Proposal, permitted: list
         async def apply(id: str, result: ProposalResult, mail_targets: set[str]) -> None:
             assert search is not None
             item = ProposalItem(id=id, kind="mail", title="", subtitle="", source_folder=search.folder)
+            connections.begin_mail()
             await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
             result.progress.processed += 1
             result.progress.current_id = None
@@ -2106,7 +2110,10 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
             result.failed.append(ItemProblem(id="draft", code="send_unconfirmed"))
 
     # The card must not stay claimed, nor a result be lost, when the stop arrives a second time.
-    async with _Ending(proposal_id, proposal.kind, settle, lost) as ending, _reuse_imap_action_connections():
+    async with (
+        _Ending(proposal_id, proposal.kind, settle, lost) as ending,
+        _reuse_imap_action_connections() as connections,
+    ):
         items = _select_items(proposal, selected)
         if proposal.kind == "send":
             assert proposal.draft is not None
@@ -2129,6 +2136,7 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
             async def apply(item: ProposalItem, *, first: bool) -> None:
                 progress.current_id = item.id
                 await _checkpoint(claimed, result, initial=proposal.model_dump_json() if first else None)
+                connections.begin_mail()
                 await _apply(item, proposal, result, mail_targets, label_lists, folder_lists, claimed=claimed)
                 # A delivered unsubscribe has already advanced before its archive work.
                 if progress.current_id is not None:

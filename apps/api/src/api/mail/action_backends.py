@@ -842,6 +842,10 @@ _IMAP_CONNECTION_ERRORS = (imaplib.IMAP4.abort, OSError)
 _imap_action_connections: ContextVar["ImapActionConnections | None"] = ContextVar("imap_action_connections", default=None)
 
 
+class _ImapPreflightDisconnected(Exception):
+    """The action connection dropped before a write and can be reopened once."""
+
+
 def _imap_connection_lost(error: Exception) -> bool:
     # Role discovery and write handling can wrap a connection error in a domain error.
     return isinstance(error, _IMAP_CONNECTION_ERRORS) or isinstance(error.__cause__, _IMAP_CONNECTION_ERRORS)
@@ -852,6 +856,10 @@ class ImapActionConnections:
 
     def __init__(self) -> None:
         self.sessions: dict[str, tuple[AbstractContextManager[imaplib.IMAP4], imaplib.IMAP4]] = {}
+        self.preflight_retry_available = False
+
+    def begin_mail(self) -> None:
+        self.preflight_retry_available = True
 
     @contextmanager
     def activate(self):
@@ -902,17 +910,19 @@ class ImapBackend:
             dropped = _imap_connection_lost(error)
             raise
         finally:
-            try:
-                if dropped:
-                    connection.shutdown()
-                else:
+            if not dropped:
+                try:
                     connection.logout()
-            except (imaplib.IMAP4.error, OSError):
-                if not dropped:
-                    with suppress(imaplib.IMAP4.error, OSError):
-                        connection.shutdown()
+                except Exception:
+                    dropped = True
+            if dropped:
+                # Cleanup must preserve the outcome of the command that lost its connection.
+                with suppress(Exception):
+                    connection.shutdown()
 
-    async def _with_action_connection[T](self, work: Callable[[imaplib.IMAP4], T], *, fresh: bool = False) -> T:
+    async def _with_action_connection[T](
+        self, work: Callable[[imaplib.IMAP4], T], *, fresh: bool = False, retry_preflight: bool = False,
+    ) -> T:
         connections = _imap_action_connections.get()
         account_id = self.account.id
         if fresh and connections is not None and account_id in connections.sessions:
@@ -933,9 +943,18 @@ class ImapBackend:
             except Exception as error:
                 if _imap_connection_lost(error):
                     connections.close_account(account_id, error)
+                    # The write paths wrap transport failures in their own outcome or
+                    # recovery errors. Role discovery can wrap a preflight drop as unsupported.
+                    if (retry_preflight and connections.preflight_retry_available
+                            and isinstance(error, (*_IMAP_CONNECTION_ERRORS, ActionUnsupportedError))):
+                        connections.preflight_retry_available = False
+                        raise _ImapPreflightDisconnected() from error
                 raise
 
-        return await asyncio.to_thread(run)
+        try:
+            return await asyncio.to_thread(run)
+        except _ImapPreflightDisconnected:
+            return await self._with_action_connection(work)
 
     async def is_flagged(self, message: MailMessage) -> bool:
         if not imap_locatable(message):
@@ -943,7 +962,9 @@ class ImapBackend:
         expected = message.imap_uidvalidity
         if message.folder == "INBOX" and expected is None:
             expected = await message_access.legacy_imap_uidvalidity(message)
-        return await self._with_action_connection(partial(self._read_flagged, message=message, expected=expected))
+        return await self._with_action_connection(
+            partial(self._read_flagged, message=message, expected=expected), retry_preflight=True,
+        )
 
     def _read_flagged(self, connection, message: MailMessage, expected: str | None) -> bool:
         listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
@@ -961,7 +982,7 @@ class ImapBackend:
     ) -> list[ProviderFolder]:
         return await self._with_action_connection(partial(
             self._list_folders, all_keys=all_keys, mutable_only=mutable_only, protected_ids=protected_ids,
-        ))
+        ), retry_preflight=True)
 
     async def indexed_folder_aliases(self, wire: str) -> list[str]:
         """All app keys that resolve to this mailbox on the ordinary LIST used to index mail."""
@@ -1163,7 +1184,9 @@ class ImapBackend:
         if not imap_locatable(message):
             raise ActionUnsupportedError()
         try:
-            await self._with_action_connection(partial(self._delete_permanently, message=message))
+            await self._with_action_connection(
+                partial(self._delete_permanently, message=message), retry_preflight=True,
+            )
         except _ImapDeleteNeedsCheck as check:
             try:
                 await self._with_action_connection(check.recover, fresh=True)
@@ -1271,7 +1294,7 @@ class ImapBackend:
         return await self._with_action_connection(partial(
             self._change, message=message, folder=folder, is_read=is_read, expected=expected,
             is_flagged=is_flagged, named=named,
-        ))
+        ), retry_preflight=True)
 
     def _change(self, connection, message: MailMessage, folder: str, is_read: bool | None,
                 expected: str | None, is_flagged: bool | None = None, named: bool = False) -> dict:

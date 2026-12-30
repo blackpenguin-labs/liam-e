@@ -17,8 +17,11 @@ pytestmark = pytest.mark.anyio
 
 
 class ActionServer(FakeImapServer):
-    def __init__(self, *, drop_uid=None):
+    def __init__(self, *, drop_uid=None, drop_on=None, drop_on_occurrence=1, fail_shutdown=False):
         self.drop_uid = drop_uid
+        self.drop_on = drop_on
+        self.drop_on_occurrence = drop_on_occurrence
+        self.fail_shutdown = fail_shutdown
         self.moves = []
         self.flags = {}
         self.expunged = set()
@@ -31,6 +34,12 @@ class ActionServer(FakeImapServer):
         super()._serve_connection(connection)
 
     def _respond(self, tag, name, argument):
+        command = f"{name} {argument}".rstrip()
+        if self.authed and self.drop_on == command:
+            self.drop_on_occurrence -= 1
+            if self.drop_on_occurrence == 0:
+                self.drop_on = None
+                return [b"* BYE connection lost"]
         if name == "UID":
             command, uid, *rest = argument.split()
             if command == "MOVE":
@@ -64,6 +73,13 @@ class ActionServer(FakeImapServer):
         return [command.split()[1] for command in self.rests() if command.startswith("LOGIN ")]
 
 
+class ShutdownFailingConnection(imaplib.IMAP4):
+    def shutdown(self):
+        super().shutdown()
+        if self.state != "LOGOUT":
+            raise RuntimeError("IMAP shutdown failed after closing the socket")
+
+
 @pytest.fixture
 def imap_servers(monkeypatch):
     servers = []
@@ -72,7 +88,8 @@ def imap_servers(monkeypatch):
     password = AsyncMock(return_value="")
     def connect(host, port):
         server = servers[min(open_imap.call_count, len(servers)) - 1]
-        return imaplib.IMAP4("127.0.0.1", server.port, timeout=2)
+        connection = ShutdownFailingConnection if server.fail_shutdown else imaplib.IMAP4
+        return connection("127.0.0.1", server.port, timeout=2)
 
     open_imap = Mock(side_effect=connect)
     monkeypatch.setattr(transport, "open_imap", open_imap)
@@ -80,8 +97,8 @@ def imap_servers(monkeypatch):
     monkeypatch.setattr(service, "load_credentials", credentials)
     monkeypatch.setattr(service, "imap_password", password)
 
-    def start(*, drop_uid=None):
-        server = ActionServer(drop_uid=drop_uid)
+    def start(**options):
+        server = ActionServer(**options)
         servers.append(server)
         return server
 
@@ -144,9 +161,12 @@ async def test_confirmation_reuses_one_login_across_all_mails(
     password.assert_awaited_once()
 
 
-async def test_dropped_move_is_unconfirmed_and_the_next_mail_reconnects(store, fake_store, imap_servers):  # noqa: F811
+@pytest.mark.parametrize("fail_shutdown", [False, True])
+async def test_dropped_move_is_unconfirmed_and_the_next_mail_reconnects(
+    store, fake_store, imap_servers, fail_shutdown,  # noqa: F811
+):
     start, credentials, host_check, password = imap_servers
-    server = start(drop_uid="2")
+    server = start(drop_uid="2", fail_shutdown=fail_shutdown)
     account = await imap_account(fake_store)
     messages = [inbox(fake_store, account, uid) for uid in range(1, 5)]
     card = await archive_card(messages)
@@ -172,6 +192,55 @@ async def test_dropped_move_is_unconfirmed_and_the_next_mail_reconnects(store, f
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(card.id, selected_ids=[m.id for m in messages])
     assert server.moves == ["1", "2", "3", "4"]
+
+
+@pytest.mark.parametrize("search", [False, True])
+async def test_preflight_drop_on_a_reused_connection_retries_the_current_mail(
+    store, fake_store, search_index, imap_servers, search,  # noqa: F811
+):
+    start, credentials, host_check, password = imap_servers
+    server = start(drop_on='LIST "" "*"', drop_on_occurrence=2)
+    account = await imap_account(fake_store)
+    messages = [inbox(fake_store, account, uid) for uid in range(1, 4)]
+    card = await archive_card(messages, search=search)
+
+    confirmed = await proposals.confirm(card.id, selected_ids=[] if search else [m.id for m in messages],
+                                        acknowledge="search" if search else None)
+
+    result = proposals.proposal_view(confirmed).result
+    assert confirmed.proposal_status == "done"
+    assert result.progress.processed == result.done == len(set(result.undo_action_ids)) == 3
+    assert server.moves == ["1", "2", "3"]
+    assert [line.split()[0] for line in server.rests() if line.startswith(("LOGIN ", "UID MOVE "))] == [
+        "LOGIN", "UID", "LOGIN", "UID", "UID",
+    ]
+    assert server.logins() == [account.email_address] * 2 and server.rests().count("LOGOUT") == 1
+    assert credentials.await_count == host_check.await_count == password.await_count == 2
+
+
+async def test_only_one_preflight_reconnect_per_mail_across_folder_checks(
+    store, fake_store, imap_servers,  # noqa: F811
+):
+    start, credentials, host_check, password = imap_servers
+    first = start(drop_on='LIST "" "*"')
+    second = start(drop_on='SELECT "INBOX"')
+    third = start()
+    account = await imap_account(fake_store)
+    messages = [inbox(fake_store, account, uid) for uid in range(1, 3)]
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="move", reason="Mail action", items=items_for(messages),
+        provider_folders={account.id: ProviderFolder(id="Project", name="Project")},
+    ))
+
+    confirmed = await proposals.confirm(card.id, selected_ids=[m.id for m in messages])
+
+    result = proposals.proposal_view(confirmed).result
+    assert confirmed.proposal_status == "partial" and result.done == len(result.undo_action_ids) == 1
+    assert [(p.id, p.code, p.outcome) for p in result.failed] == [(messages[0].id, "action_failed", None)]
+    assert not first.moves and not second.moves and third.moves == ["2"]
+    assert all(server.logins() == [account.email_address] for server in (first, second, third))
+    assert third.rests().count("LOGOUT") == 1
+    assert credentials.await_count == host_check.await_count == password.await_count == 3
 
 
 async def test_interleaved_accounts_at_the_same_host_have_separate_connections(
@@ -231,12 +300,15 @@ async def test_each_mail_is_checked_against_the_current_uidvalidity(store, fake_
     assert server.rests().count('SELECT "INBOX"') == 2
 
 
-@pytest.mark.parametrize("kind", ["move", "mark_read", "flag", "empty_trash"])
+@pytest.mark.parametrize("kind,drop_on", [
+    ("move", None), ("mark_read", None), ("flag", None), ("empty_trash", None),
+    ("flag", "UID FETCH 1 (FLAGS)"), ("empty_trash", "CAPABILITY"),
+])
 async def test_confirmation_reuses_the_session_for_preflight_and_writes(
-    store, fake_store, imap_servers, kind,  # noqa: F811
+    store, fake_store, imap_servers, kind, drop_on,  # noqa: F811
 ):
     start, *_ = imap_servers
-    server = start()
+    server = start(drop_on=drop_on)
     account = await imap_account(fake_store)
     messages = [inbox(fake_store, account, uid) for uid in range(1, 3)]
     if kind == "empty_trash":
@@ -254,7 +326,8 @@ async def test_confirmation_reuses_the_session_for_preflight_and_writes(
     result = proposals.proposal_view(confirmed).result
     assert confirmed.proposal_status == "done" and result.done == 2
     assert len(result.undo_action_ids) == (0 if kind == "empty_trash" else 2)
-    assert server.logins() == [account.email_address] and server.rests().count("LOGOUT") == 1
+    assert server.logins() == [account.email_address] * (2 if drop_on else 1)
+    assert server.rests().count("LOGOUT") == 1
     if kind == "move":
         assert server.moves == ["1", "2"]
     elif kind == "empty_trash":
@@ -262,6 +335,28 @@ async def test_confirmation_reuses_the_session_for_preflight_and_writes(
     else:
         flag = r"\Flagged" if kind == "flag" else r"\Seen"
         assert server.flags == {"1": {flag}, "2": {flag}}
+
+
+async def test_drop_during_flag_readback_does_not_repeat_the_write(store, fake_store, imap_servers):  # noqa: F811
+    start, *_ = imap_servers
+    server = start(drop_on="UID FETCH 1 (FLAGS)", drop_on_occurrence=2)
+    account = await imap_account(fake_store)
+    messages = [inbox(fake_store, account, uid) for uid in range(1, 3)]
+    card = await proposals.create_proposal("chat", proposals.Proposal(
+        kind="flag", reason="Mail action", items=items_for(messages),
+    ))
+
+    confirmed = await proposals.confirm(card.id, selected_ids=[m.id for m in messages])
+
+    result = proposals.proposal_view(confirmed).result
+    assert confirmed.proposal_status == "partial" and result.done == len(result.undo_action_ids) == 1
+    assert [(p.id, p.code, p.outcome) for p in result.failed] == [
+        (messages[0].id, "interrupted", "unconfirmed"),
+    ]
+    assert not fake_store.messages[messages[0].id].is_flagged
+    assert server.flags == {"1": {r"\Flagged"}, "2": {r"\Flagged"}}
+    assert server.destructive() == [r"UID STORE 1 +FLAGS (\Flagged)", r"UID STORE 2 +FLAGS (\Flagged)"]
+    assert server.logins() == [account.email_address] * 2 and server.rests().count("LOGOUT") == 1
 
 
 async def test_stopping_a_standing_confirmation_closes_the_session_after_the_in_flight_mail(
