@@ -384,7 +384,8 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
             "List newsletter senders in chat scope with sender_id, address, display name, total and unread mail, "
             "last read time and unsubscribe method (one_click, mailto, link or none) for inbox senders and past requests. "
             "outcome is the last attempt. still_sending means mail arrived after the grace period. "
-            "To unsubscribe, pass sender_id values to propose_action with kind unsubscribe; link means the owner opens "
+            "For selected senders, pass sender_id values to propose_action with kind unsubscribe. For all newsletters, "
+            "call propose_action with kind unsubscribe and all_senders true directly. A link means the owner opens "
             "the unsubscribe page from the card, none means there is no usable route, so point to the newsletter itself. "
             "Lists at most 20 senders; more_senders counts further newsletters, unchecked_senders further senders that may be newsletters but were not checked. A listed sender with method none may not be checked yet. Pass sender (part of a name or "
             "address) to find one that is not listed. "
@@ -398,8 +399,11 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         kind="propose",
         status_code="preparing_proposal",
         description=(
-            "Propose a mail action for confirmation. For unsubscribe, pass all requested sender_ids in one call "
-            "(up to 50 senders on the card). skipped_senders lists omitted senders with the reason. "
+            "Propose a mail action for confirmation. When the owner asks to unsubscribe from all newsletters, "
+            "call once with kind unsubscribe and all_senders true. Omit sender_ids and skip find_newsletters. "
+            "The server answers and prepares cards of up to 50 usable senders each, with counts and any incomplete checks. "
+            "For specific senders, pass their sender_ids in one call (up to 50 senders on the card). "
+            "skipped_senders lists omitted senders with the reason. "
             "A result with status replaced or cancelled has no card to confirm. "
             "Use message_ids for selected mail "
             "or search for every current match. A search uses the inbox by default, can be limited to one account, "
@@ -420,6 +424,7 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
                 "message_ids": _A,
                 "search": _MAIL_SEARCH,
                 "sender_ids": _A,
+                "all_senders": {"type": "boolean", "description": "Set to true only for an unsubscribe request covering all newsletters in chat scope."},
                 "destination": _S,
                 "add_labels": _A,
                 "remove_labels": _A,

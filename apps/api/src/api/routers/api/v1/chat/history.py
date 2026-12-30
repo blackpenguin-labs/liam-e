@@ -23,14 +23,14 @@ router = APIRouter()
 
 # Proposal fields an agent caller may read in a card. Every other field is covered by a browser-only
 # read (skill drafts, provider folders, labels and destinations, filing, preferences, rules, routines,
-# Google Tasks) and is reset for an agent caller. A new ``Proposal`` field must be listed in one of the
+# Google Tasks, bulk unsubscribe progress) and is reset for an agent caller. A new ``Proposal`` field must be listed in one of the
 # two sets; ``test_chat_history_agent_view`` fails until it is.
 AGENT_READABLE_PROPOSAL_FIELDS = frozenset({
     "kind", "reason", "items", "draft", "task", "calendar", "excluded_accounts", "irreversible",
     "standing_approval", "result",
 })
 BROWSER_ONLY_PROPOSAL_FIELDS = frozenset({
-    "search", "google_task", "preference", "filing", "rule", "routine", "skill", "provider_changes",
+    "search", "unsubscribe_page", "google_task", "preference", "filing", "rule", "routine", "skill", "provider_changes",
     "provider_folders", "provider_destination", "destination_rename", "destination_delete",
 })
 # Kinds whose whole card is browser-only data: the conversation is refused, as for rules and routines.

@@ -416,12 +416,17 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         saved = True
         return row
 
-    async def finish():
+    async def finish(final_answer: str | None = None):
         """Save the answer and report what belongs to it, ending with ``done``."""
+        nonlocal all_text
         if not await live():
             if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
             yield ErrorEvent(code='context_revoked')
             return
+        if final_answer:
+            delta = ('\n\n' if all_text and not all_text[-1].isspace() else '') + final_answer
+            all_text += delta
+            yield DeltaEvent(text=delta)
         answer = await save(False)
         await conversation_access.touch_conversation(conversation)
         if mails:
@@ -684,6 +689,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 # an empty list too (DeepSeek through OpenRouter requires it).
                 sent_round['reasoning_details'] = reasoning_details
             messages.append(sent_round)
+            final_answer = None
             for call in payload:
                 if not await live():
                     if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
@@ -725,6 +731,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             return
                         content = outcome.content
                         transient = outcome.transient
+                        final_answer = outcome.final_answer or final_answer
                         for id in outcome.mails:
                             if id not in mails and len(mails) < 10: mails.append(id)
                         for ref in outcome.calendars:
@@ -732,7 +739,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                         if name == 'suggest_followups': suggestions = outcome.suggestions
                         if outcome.proposal_message:
                             card = outcome.proposal_message
-                            marked_card = card.id if mark and not unattended else None
+                            marked_card = card.id if mark and not unattended and not outcome.final_answer else None
                             proposal_statuses[card.id] = _proposal_status(card)
                             if card.proposal_status != 'queued':
                                 ctx.latest_proposal_id = card.id
@@ -754,8 +761,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 stored_content = json.dumps({'error': 'transient_result_expired'}) if transient else content
                 await message_access.add_message(conversation_id=conversation.id, role='tool', context_id=snapshot.id, tool_name=name, tool_payload_json=json.dumps({'tool_call_id':persisted_ids.get(call['id'], call['id'])}), content=stored_content)
                 messages.append({'role':'tool', 'name':name, 'tool_call_id':call['id'], 'content':content})
-            if _closes_answer(round_text, payload):
-                async with aclosing(finish()) as closing_events:
+            if final_answer or _closes_answer(round_text, payload):
+                async with aclosing(finish(final_answer)) as closing_events:
                     async for event in closing_events:
                         yield event
                 return

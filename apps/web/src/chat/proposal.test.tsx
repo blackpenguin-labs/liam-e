@@ -394,6 +394,26 @@ test('confirmation submits selected ids and replaces the card in history', async
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ['message'] })
 })
 
+test('a bulk unsubscribe card shows its share and sends only the selected senders', async () => {
+  const initial = message()
+  initial.proposal!.reason = ''
+  initial.proposal!.unsubscribe_page = { offset: 0, total: 120, unchecked: 1 }
+  initial.proposal!.items = Array.from({ length: 50 }, (_, index) => ({
+    id: `sender-${index}`, kind: 'sender', title: `Sample ${index + 1}`, subtitle: '1 Mail', method: 'mailto',
+  }))
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: message('done', { done: 49 }) } as never)
+  setup(initial)
+  expect(await screen.findByText('50 von 120 Absendern. Bei 1 Absender ist die Prüfung noch offen.')).toBeTruthy()
+  expect(screen.getAllByRole('checkbox')).toHaveLength(50)
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox', { name: /Sample 50/ }))
+  fireEvent.click(screen.getByRole('button', { name: '49 abbestellen und archivieren' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({
+    path: { proposal_id: 'p' }, body: { selected_ids: initial.proposal!.items.slice(0, 49).map(item => item.id),
+      body: undefined }, throwOnError: true,
+  }))
+})
+
 test('selection survives a card remount and confirmation', async () => {
   const initial = message()
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: message('done', { done: 1 }) })) as never)

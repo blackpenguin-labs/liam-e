@@ -825,7 +825,13 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const hasLinks = proposal.kind === 'unsubscribe' && items.some(item => item.method === 'link')
     const confirmLabel = hasLinks ? () => list.manualConfirm : folders.size ? list.folderMoveConfirm : list.confirm[proposal.kind]
     const excluded = proposal.excluded_accounts ?? []
-    const reason = [proposal.reason, hasLinks && list.manualHint, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
+    const page = proposal.unsubscribe_page
+    const details = [proposal.reason, hasLinks && list.manualHint, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
+    const reason = page ? [
+      list.unsubscribePage(page.offset, items.length, page.total),
+      page.unchecked ? list.unsubscribeUnchecked(page.unchecked) : '',
+      details,
+    ].filter(Boolean).join(' ') : details
     if (proposal.search) return <>
       <SearchConfirmation proposal={proposal} title={title(proposal.search.match_count)} reason={reason} busy={busy} {...searchActions} />
       {error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>

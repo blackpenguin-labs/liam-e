@@ -1176,6 +1176,19 @@ def test_report_lists_and_verifies_only_the_first_senders(monkeypatch):
     assert fetched == [] and [(s.method, s.link) for s, _ in again] == [(s.method, s.link) for s, _ in rows]
 
 
+def test_bulk_candidates_keep_checking_local_routes_after_the_original_budget(monkeypatch, verdict_store):
+    addresses, fetched = _listing(monkeypatch, 5)
+    monkeypatch.setattr(newsletters, 'CHAT_FETCH_LIMIT', 2)
+    rows = mail_message.newsletter_senders.return_value
+    rows.append(NewsletterRow('a', 'local@example.org', 'Local', 1, 0, None, '<mailto:leave@example.org>', '', '[]'))
+
+    senders, unchecked = run(newsletters.unsubscribe_candidates(['a']))
+    assert len(fetched) == 2 and unchecked == 3
+    assert {s.address for s in senders} == {*fetched, 'local@example.org'}
+    assert all(s.method == 'one_click' and s.message_id == s.address
+               for s in senders if s.address in addresses)
+
+
 def _precheck_candidates(monkeypatch, addresses):
     async def newest_unsubscribe_mails(account_id, *, after_sender, limit):
         page = [address for address in addresses if address > after_sender][:limit]

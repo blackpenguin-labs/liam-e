@@ -299,6 +299,14 @@ with usable routes. The tool reports missing senders, unusable routes, overflow 
 refused because the card closed. Chat history displays these omissions, including on stopped
 answers, and only names addresses resolved by the server.
 
+For an explicit request to unsubscribe from all newsletters (#777), `propose_action` takes
+`all_senders: true` in place of IDs. The server scans the scoped inbox, uses the display
+verification budget for originals, and prepares one selectable card per 50 usable routes from
+that snapshot. The pages enter the confirmation queue together. Counts describe the snapshot
+and report how many senders could not be checked. The server writes the answer and omits the
+card when the scan finds no usable routes. Each page keeps its own selection. The queue checks
+the grant before publishing each page, and confirmation checks each selected route again.
+
 ## Progress on confirmation cards
 
 The browser polls history every three seconds while a confirmation is outstanding or a card is
@@ -321,7 +329,7 @@ when its result appears, also on a page opened after the interruption.
 
 One conversation has at most one pending card. The first proposal of a turn takes that slot.
 Later proposals from the same turn wait in tool order, each with its own ID, payload and context.
-Only repeated unsubscribe calls share a selection. The model sees each tool result with the
+Only repeated unsubscribe calls with explicit sender IDs share a selection. The model sees each tool result with the
 current status on replay, including `queued`, `skipped` and `replaced`. Nonempty model rounds
 get a paragraph break in both the stream and the stored answer when they would otherwise run
 together.

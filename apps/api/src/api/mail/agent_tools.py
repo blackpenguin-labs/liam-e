@@ -427,7 +427,8 @@ async def _account_statuses(account_ids: list[str]) -> list[dict]:
     return statuses
 
 
-async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
+async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None,
+                    followups: tuple[proposals.Proposal, ...] = ()):
     from db.accessors import calendar_proposal_queue
 
     if ctx.unattended and not proposals.routine_may_propose(proposal):
@@ -457,6 +458,9 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id,
                                               extras_json=calendar_proposal_queue.sequence_extras())
         ctx.calendar_sequence_id = json.loads(row.extras_json or "{}").get("queued_behind", row.id)
+    elif followups:
+        row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id,
+                                              followups=followups)
     else:
         row = await proposals.create_proposal(ctx.conversation_id, proposal, context_id=ctx.context_id)
     # A kind the owner approved once for all runs through the confirm path right away; any other
@@ -487,7 +491,63 @@ async def _proposal(ctx, proposal, *, pending_card: ChatMessage | None = None):
 UNSUBSCRIBE_ITEM_LIMIT = 50
 
 
+def _unsubscribe_item(sender_id: str, sender: newsletters.NewsletterSender, locale: Locale) -> proposals.ProposalItem:
+    return proposals.ProposalItem(
+        id=sender_id, kind='sender', title=sender.display_name,
+        subtitle=unsubscribe_subtitle(sender.total, sender.address, sender.method, sender.link, locale=locale),
+        count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method,
+        target=sender.link, message_id=getattr(sender, 'message_id', None))
+
+
+async def _propose_all_unsubscribes(ctx: TurnContext) -> ToolOutcome:
+    if ctx.unsubscribe_proposal_id:
+        return result({'error': 'unsubscribe_already_proposed'})
+    if ctx.continuation:
+        return result({'error': 'explicit_request_required'})
+
+    senders, unchecked = await newsletters.unsubscribe_candidates(ctx.account_ids)
+    items = list({sender.sender_id: _unsubscribe_item(sender.sender_id, sender, ctx.locale) for sender in senders}.values())
+    total = len(items)
+    first_count = min(total, UNSUBSCRIBE_ITEM_LIMIT)
+    de = ctx.locale == 'de'
+    if not items:
+        outcome = result({'status': 'no_usable_routes', 'total': 0, 'unchecked': unchecked})
+        answer = ('Ich habe keine Newsletter mit einem nutzbaren Abmeldeweg gefunden.' if de
+                  else 'I found no newsletters with a usable unsubscribe method.')
+    else:
+        first, *rest = [
+            proposals.Proposal(
+                kind='unsubscribe', reason='', items=items[offset:offset + UNSUBSCRIBE_ITEM_LIMIT],
+                unsubscribe_page=proposals.UnsubscribePage(offset=offset, total=total, unchecked=unchecked))
+            for offset in range(0, total, UNSUBSCRIBE_ITEM_LIMIT)]
+        outcome = await _proposal(ctx, first, followups=tuple(rest))
+        if outcome.proposal_message is None:
+            return outcome
+        card = outcome.proposal_message
+        ctx.unsubscribe_proposal_id = card.id
+        payload = json.loads(outcome.content)
+        payload.update(count=first_count, total=total, unchecked=unchecked)
+        outcome.content = json.dumps(payload, ensure_ascii=False)
+        if card.proposal_status == 'queued':
+            answer = (f'Die nächste Newsletter-Karte enthält {first_count} von {total} Absendern.' if de
+                      else f'The next newsletter card contains {first_count} of {total} senders.')
+        else:
+            answer = (f'Auf der Karte kannst du {first_count} von {total} Absendern zum Abbestellen auswählen.' if de
+                      else f'You can select {first_count} of {total} senders on the card.')
+        if rest:
+            answer += (' Weitere Karten folgen, sobald du die jeweilige Karte bestätigst oder abbrichst.' if de
+                       else ' More cards follow as you confirm or cancel each card.')
+    if unchecked:
+        sender_count = '1 Absender' if unchecked == 1 else f'{unchecked} Absendern'
+        answer += (f' Bei {sender_count} ist die Prüfung noch offen.' if de
+                   else f' I couldn’t check {unchecked} {"sender" if unchecked == 1 else "senders"}.')
+    outcome.final_answer = answer
+    return outcome
+
+
 async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome:
+    if arguments.get('all_senders') is True:
+        return await _propose_all_unsubscribes(ctx)
     sender_ids = dict.fromkeys(arguments['sender_ids'])
     if any(len(parts := sender_id.split('|', 1)) != 2 or not all(parts) or parts[0] not in ctx.account_ids
            for sender_id in sender_ids):
@@ -496,6 +556,8 @@ async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome
     previous = await chat_message.get_message(ctx.unsubscribe_proposal_id) if ctx.unsubscribe_proposal_id else None
     pending = previous is not None and previous.proposal_status in ('pending', 'queued')
     card = proposals.proposal_view(previous) if pending else None
+    if card and card.unsubscribe_page:
+        return result({'error': 'unsubscribe_already_proposed'})
     items = {item.id: item for item in card.items} if card else {}
     added: dict[str, str] = {}
     skipped: dict[str, SkippedUnsubscribeOut] = {}
@@ -513,11 +575,7 @@ async def _propose_unsubscribe(arguments: dict, ctx: TurnContext) -> ToolOutcome
         if not newsletters.route_usable(sender.method, sender.link):
             skipped[sender_id] = SkippedUnsubscribeOut(address=address, reason='no_usable_route')
             continue
-        subtitle = unsubscribe_subtitle(sender.total, sender.address, sender.method, sender.link, locale=ctx.locale)
-        items[sender_id] = proposals.ProposalItem(
-            id=sender_id, kind='sender', title=sender.display_name, subtitle=subtitle,
-            count=sender.total, unread=sender.unread, last_read_at=sender.last_read_at, method=sender.method,
-            target=sender.link, message_id=getattr(sender, 'message_id', None))
+        items[sender_id] = _unsubscribe_item(sender_id, sender, ctx.locale)
         added[sender_id] = address
 
     if ctx.unsubscribe_proposal_id and card is None:
@@ -587,6 +645,9 @@ def _valid_action(arguments: dict) -> bool:
     by_search = 'search' in arguments
     if by_search and kind not in proposals.MAIL_ACTION_FOLDERS:
         return False
+    if kind == 'unsubscribe' and 'all_senders' in arguments:
+        return (arguments.keys() <= {'kind', 'reason', 'all_senders'} and arguments['all_senders'] is True
+                and isinstance(arguments.get('reason', ''), str))
     target = 'search' if by_search else 'sender_ids' if kind == 'unsubscribe' else 'message_ids'
     allowed = {'kind', 'reason', target}
     if kind == 'move':
