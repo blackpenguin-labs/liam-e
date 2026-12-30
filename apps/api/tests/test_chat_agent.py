@@ -46,12 +46,14 @@ async def store(fake_store, monkeypatch):
             return await get_message(id)
         yield NS(get=get_request)
     monkeypatch.setattr(chat_message, 'get_session_maker', lambda: NS(begin=error_transaction))
-    async def replace_card(card):
+    async def replace_card(card, *, followups=()):
         from db.accessors import calendar_proposal_queue
         for r in rows:
             if (r.conversation_id == card.conversation_id and r.proposal_status == 'pending'
                     and card.context_id and card.context_id == r.context_id):
                 calendar_proposal_queue.enqueue(NS(add=rows.append), r, card)
+                for following in followups:
+                    calendar_proposal_queue.enqueue(NS(add=rows.append), r, following)
                 return card
         for r in rows:
             if r.conversation_id == card.conversation_id and r.proposal_status == 'queued':
@@ -61,6 +63,8 @@ async def store(fake_store, monkeypatch):
                 r.extras_json = json.dumps({**json.loads(r.extras_json or '{}'),
                                             'replacement': {'context_id': card.context_id}})
         rows.append(card)
+        for following in followups:
+            calendar_proposal_queue.enqueue(NS(add=rows.append), card, following)
         return card
     async def set_proposal(id, *, proposal_json, proposal_status, expected_statuses=None, expected_claimed_at=None):
         card = await get_message(id)
@@ -627,7 +631,7 @@ async def test_shortened_history_keeps_read_errors_thread_and_search_continuatio
 
 
 async def test_budget_shortens_old_results_then_drops_whole_turns_across_rounds(store, recorder, monkeypatch):
-    budget = 27000
+    budget = 27700
     monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
     conversation = await store.create()
     old, recent, current = [store.snapshot(name) for name in ('old', 'recent', 'current')]
@@ -2460,6 +2464,60 @@ async def test_sender_authorization_uses_the_same_verified_result_as_the_cards(s
     assert json.loads(outcome.content) != {'error': 'sender_not_found'}
     assert proposal_view(outcome.proposal_message).items[0].id == sender_id
     lookup.assert_awaited_once()  # verified once, reused for the card
+
+
+async def test_bulk_unsubscribe_answers_with_one_visible_card_and_queues_the_rest(store, monkeypatch):
+    from db.accessors.mail_message import NewsletterRow
+
+    account = store.account.id
+    valid = [NewsletterRow(account, f'news{i:03d}@example.org', f'News {i}', 1, 0, None,
+                           '<mailto:leave@example.org>', '', '[]') for i in range(120)]
+    invalid = [
+        NewsletterRow(account, 'missing@example.org', 'Missing', 1, 0, None, '<mailto:invalid>', '', '[]'),
+        NewsletterRow(account, 'unchecked@example.org', 'Unchecked', 1, 0, None,
+                      '<https://example.org/leave>', 'List-Unsubscribe=One-Click', '[]'),
+        NewsletterRow('outside', 'outside@example.org', 'Outside', 1, 0, None,
+                      '<mailto:leave@example.org>', '', '[]'),
+    ]
+    rows = AsyncMock(return_value=valid[:21] + invalid + valid[21:])
+    monkeypatch.setattr(mail_message, 'newsletter_senders', rows)
+    monkeypatch.setattr(mail_message, 'newest_inbox_from_sender', AsyncMock(return_value=None))
+    monkeypatch.setattr(newsletters, 'newsletter_report', AsyncMock(side_effect=AssertionError))
+    unsubscribe = AsyncMock()
+    monkeypatch.setattr(newsletters, 'unsubscribe', unsubscribe)
+    call = {'kind': 'unsubscribe', 'all_senders': True, 'reason': 'Unsubscribe from all newsletters'}
+    events, _ = await run(store, monkeypatch, [[chunk('propose_action', call), chunk('propose_action', call, 'call2', 1)]],
+                          resolved_locale='en')
+    assert events[-1].event == 'done'
+    assert '50 of 120' in store.rows[-1].content
+    assert 'I couldn’t check 1 sender.' in store.rows[-1].content
+    assert 'news000@example.org' not in store.rows[-1].content
+    cards = [row for row in store.rows if row.role == 'proposal']
+    assert [row.proposal_status for row in cards] == ['pending', 'queued', 'queued']
+    visible, = [e.message for e in events if e.event == 'proposal']
+    assert visible.id == cards[0].id and visible.queue_total == 3
+    pages = [agent.to_message_out(row).proposal for row in cards]
+    assert [len(page.items) for page in pages] == [50, 50, 20]
+    assert [page.unsubscribe_page.offset for page in pages] == [0, 50, 100]
+    assert all(page.unsubscribe_page.total == 120 and page.unsubscribe_page.unchecked == 1 for page in pages)
+    assert [item.id for page in pages for item in page.items] == [f'{account}|{row.sender_address}' for row in valid]
+    rows.assert_awaited_once_with(account_ids=[account], chat_only=True, sender_address=None)
+    unsubscribe.assert_not_awaited()
+    assert not store.mail.attempts and not store.mail.actions
+
+
+async def test_bulk_unsubscribe_without_usable_routes_answers_without_storing_a_card(store, monkeypatch):
+    from db.accessors.mail_message import NewsletterRow
+
+    monkeypatch.setattr(mail_message, 'newsletter_senders', AsyncMock(return_value=[
+        NewsletterRow(store.account.id, 'news@example.org', 'News', 1, 0, None, '<mailto:invalid>', '', '[]'),
+    ]))
+    events, _ = await run(store, monkeypatch, [[chunk('propose_action', {'kind': 'unsubscribe', 'all_senders': True, 'reason': ''})]],
+                          resolved_locale='de')
+    assert events[-1].event == 'done'
+    assert 'keine Newsletter mit einem nutzbaren Abmeldeweg' in store.rows[-1].content
+    assert not any(row.role == 'proposal' for row in store.rows)
+    assert not store.mail.attempts and not store.mail.actions
 
 
 @pytest.mark.parametrize('days,grace,expected', [(None, 7, False), (7, 7, False), (8, 7, True), (2, 1, True)])

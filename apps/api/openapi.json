@@ -7837,6 +7837,16 @@
               }
             ],
             "title": "Task"
+          },
+          "unsubscribe_page": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnsubscribePage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -14866,6 +14876,32 @@
           "failed"
         ],
         "title": "UndoOut",
+        "type": "object"
+      },
+      "UnsubscribePage": {
+        "properties": {
+          "offset": {
+            "minimum": 0.0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "total": {
+            "exclusiveMinimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          },
+          "unchecked": {
+            "minimum": 0.0,
+            "title": "Unchecked",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "offset",
+          "total",
+          "unchecked"
+        ],
+        "title": "UnsubscribePage",
         "type": "object"
       },
       "UploadLimitOut": {

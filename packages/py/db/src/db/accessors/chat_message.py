@@ -413,36 +413,41 @@ async def cancel_open_proposals(conversation_id: str) -> int:
         return await _cancel_open_proposals(session, conversation_id)
 
 
-async def enqueue_in_turn(session: AsyncSession, card: ChatMessage) -> bool:
+async def enqueue_in_turn(session: AsyncSession, card: ChatMessage) -> ChatMessage | None:
     """The same lock serializes replacement, publication and claims, including across replicas."""
     if not card.context_id:
-        return False
+        return None
     head = await calendar_proposal_queue.open_head(session, card.conversation_id)
     if not head:
-        return False
+        return None
     # A calendar clarification can continue an earlier context's sequence.
     followups = _json_object(head.extras_json).get("calendar_followups")
     if head.context_id != card.context_id and not any(
         isinstance(entry, dict) and entry.get("context_id") == card.context_id
         for entry in (followups if isinstance(followups, list) else [])
     ):
-        return False
+        return None
     calendar_proposal_queue.enqueue(session, head, card)
-    return True
+    return head
 
 
 async def replace_with_calendar_proposal(card: ChatMessage, source_id: str, connection_ref: str) -> ChatMessage:
     return await replace_with_proposal(card, calendar_target=(source_id, connection_ref))
 
 
-async def replace_with_proposal(card: ChatMessage, *, calendar_target: tuple[str, str] | None = None) -> ChatMessage:
+async def replace_with_proposal(card: ChatMessage, *, calendar_target: tuple[str, str] | None = None,
+                                followups: tuple[ChatMessage, ...] = ()) -> ChatMessage:
     async with get_session_maker().begin() as session:
         await user_preference.lock(session)
         if calendar_target and not await calendar_proposal_queue.can_offer(session, card.conversation_id, card.context_id, *calendar_target):
             raise calendar_proposal_queue.TargetUnavailable
-        if not await enqueue_in_turn(session, card):
+        head = await enqueue_in_turn(session, card)
+        if head is None:
             await _cancel_open_proposals(session, card.conversation_id, replacement=card)
             session.add(card)
+            head = card
+        for following in followups:
+            calendar_proposal_queue.enqueue(session, head, following)
         return card
 
 
