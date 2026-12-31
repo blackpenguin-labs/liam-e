@@ -128,6 +128,8 @@ def fit_request(request: dict, turns: dict[str, list[int]], live_start: int | No
                 # Preserve search coverage and account availability along with page cursors.
                 short.update({key: payload[key] for key in ('account_ids', 'account_statuses',
                              'mail_scope_empty', 'inbox_has_other_mails', 'missing_insight_count') if key in payload})
+            if len(short) == 1:
+                short['omitted'] = True
             shorten(i, short)
             if excess <= 0:
                 break
