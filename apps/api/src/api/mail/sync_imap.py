@@ -15,11 +15,11 @@ from typing import Any
 
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import HTML_IDENTITY_VERSION, PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import HTML_IDENTITY_VERSION, IMPORTED_FOLDERS, PROVIDER_FOLDER, MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.provider_folders import imap_history_folders
+from api.mail.provider_folders import imap_history_folders, imap_import_mailbox
 from api.mail.sync_types import FolderPage, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
 
 logger = logging.getLogger(__name__)
@@ -521,9 +521,23 @@ def _inventory(connection) -> tuple[set[str], list[str]]:
     return imap_history_folders(_listing_with_roles(connection))
 
 
+def _history_mailbox(connection, folder: str) -> str | None:
+    from api.mail.action_backends import ActionUnsupportedError, _folder, _listing_with_roles
+
+    if folder == "INBOX":
+        return folder
+    listing = _listing_with_roles(connection)
+    if folder in IMPORTED_FOLDERS:
+        return imap_import_mailbox(listing, IMPORTED_FOLDERS[folder])
+    try:
+        return _folder(folder, listing)
+    except ActionUnsupportedError:
+        return None
+
+
 def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: str,
              known_inbox: frozenset[int] = frozenset(), cancelled: Event | None = None) -> HistoryPage:
-    from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
+    from api.mail.action_backends import _ok, _quoted, _uidvalidity
 
     def check_cancelled():
         if cancelled is not None and cancelled.is_set():
@@ -531,15 +545,14 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
 
     check_cancelled()
     named = request.folder.startswith(PROVIDER_FOLDER)
+    imported = request.folder in IMPORTED_FOLDERS
     if named:
         if request.folder not in _inventory(connection)[1]:
             return HistoryPage()
         mailbox = request.folder.removeprefix(PROVIDER_FOLDER)
     else:
-        listing = _ok(connection.list('""', '"*"')) if request.folder != "INBOX" else []
-        try:
-            mailbox = _folder(request.folder, listing)
-        except ActionUnsupportedError:
+        mailbox = _history_mailbox(connection, request.folder)
+        if mailbox is None:
             return HistoryPage()
     check_cancelled()
     counts = _ok(connection.select(_quoted(mailbox), readonly=True))
@@ -576,7 +589,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
     # SINCE compares calendar days without time zones. Check the precise INTERNALDATE
     # below. UIDNEXT bounds the other end, including arrivals since the round started.
     criteria = ["UID", f"{low}:{high}", "UNDELETED"]
-    if named:
+    if named or imported:
         criteria.append("UNDRAFT")
     if request.since is not None:
         since = datetime.fromtimestamp(request.since, UTC) - timedelta(days=1)
@@ -613,7 +626,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
             flags = flags_match[1].lower().split() if flags_match else []
             if delivered is None:
                 raise ValueError("Missing IMAP history delivery time")
-            if b"\\deleted" in flags or (named and b"\\draft" in flags) or (request.since is not None and delivered.timestamp() < request.since):
+            if b"\\deleted" in flags or ((named or imported) and b"\\draft" in flags) or (request.since is not None and delivered.timestamp() < request.since):
                 continue
             row = parse_rfc822(part[1], max_body_chars=request.max_body_chars)
             row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",
@@ -705,7 +718,7 @@ def _gone(connection, folder: str, uids: list[str]) -> set[str]:
     a log line counts those items, and the next check asks again. A refused range read fails
     the check.
     """
-    from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
+    from api.mail.action_backends import _ok, _quoted, _uidvalidity
 
     if folder.startswith(PROVIDER_FOLDER):
         names, keys = _inventory(connection)
@@ -715,9 +728,8 @@ def _gone(connection, folder: str, uids: list[str]) -> set[str]:
         if folder not in keys:
             return set()
     else:
-        try:
-            mailbox = _folder(folder, _ok(connection.list('""', '"*"')))
-        except ActionUnsupportedError:
+        mailbox = _history_mailbox(connection, folder)
+        if mailbox is None:
             return set()  # Without a recognized mailbox nothing is proven.
     _ok(connection.select(_quoted(mailbox), readonly=True))
     prefix = _uidvalidity(connection) + ":"

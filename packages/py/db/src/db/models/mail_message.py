@@ -42,6 +42,12 @@ from db.models._common import new_id, utc_datetime_column, utcnow
 
 IMAP_RETIRED = "IMAP_RETIRED"
 PROVIDER_FOLDER = "PROVIDER:"
+# These are separate index identities. Only the owner's list and reader project them
+# onto the public spam/trash views. Local trash keeps its actions and chat scope.
+IMPORTED_FOLDERS = {"IMPORTED_SPAM": "SPAM", "IMPORTED_TRASH": "TRASH"}
+# A local spam action still has its own receipt for Undo.
+READ_ONLY_FOLDERS = ("SPAM", *IMPORTED_FOLDERS)
+
 # One shared byte limit for a named folder key (PROVIDER_FOLDER plus the Graph folder ID or IMAP
 # wire name). ``folder`` is indexed (uq_mail_message_account_folder_uid and
 # ix_mail_message_folder_date), and Postgres refuses a B-tree index row above roughly 2704 bytes

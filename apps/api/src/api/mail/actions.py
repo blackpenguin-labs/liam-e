@@ -14,7 +14,7 @@ from db.accessors import mail_message as message_access
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount, gmail_studio
 from fastapi import HTTPException
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, folder_key_within_limit, stored_provider_destination_name
+from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, READ_ONLY_FOLDERS, MailMessage, folder_key_within_limit, stored_provider_destination_name
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
@@ -162,7 +162,7 @@ async def apply_delete(message_id: str) -> None:
     """
     from api.mail import action_backends
 
-    message = await message_access.get_message(message_id)
+    message = await message_access.get_message(message_id, local_spam=True)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     account = await account_access.get_account(message.account_id)
@@ -202,7 +202,7 @@ def _log_action_failure(account: MailAccount, kind: ActionKind, code: str) -> No
 
 
 async def apply_action(message_id: str, kind: ActionKind) -> MailAction:
-    message = await message_access.get_message(message_id)
+    message = await message_access.get_message(message_id, local_spam=True)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     account = await account_access.get_account(message.account_id)
@@ -229,7 +229,7 @@ def unaddressable(message: MailMessage, account: MailAccount | None) -> bool:
     action without COPYUID. It never held an ID of the archive mailbox, and every action finds
     its mail by Message-ID as before (`action_backends._message_uid`), never by the reference.
     """
-    if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
+    if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT", *READ_ONLY_FOLDERS}:
         return True
     by_message_id = account is not None and account.provider == providers.IMAP and message.folder == "ARCHIVE"
     return message.provider_uid.startswith(message_access.SEEN_IN_ARCHIVE) and not by_message_id
@@ -547,7 +547,7 @@ async def undo_actions(action_ids: list[str], *, now: datetime) -> UndoResult:
 async def _undo_action(action: MailAction, account: MailAccount | None, result: UndoResult, now: datetime) -> None:
     from api.mail import action_backends
 
-    message = await message_access.get_message(action.message_id)
+    message = await message_access.get_message(action.message_id, local_spam=True)
     if action.undone_at is not None or message is None:
         result.skipped.append(action.id)
         return

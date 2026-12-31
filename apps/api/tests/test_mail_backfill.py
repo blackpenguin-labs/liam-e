@@ -21,6 +21,9 @@ from support.fake_imap import FakeIMAP
 
 pytestmark = pytest.mark.anyio
 STAMP = datetime(2026, 12, 1, 12, tzinfo=UTC)
+IMPORTS = ["IMPORTED_SPAM", "IMPORTED_TRASH"]
+CHECKED = ["SENT", "ARCHIVE", *IMPORTS]
+GRAPH_PAGES = ["SENT", "ARCHIVE", "folders:", *IMPORTS]
 PAGE = HistoryRequest("SENT", int(STAMP.timestamp()) - 60, int(STAMP.timestamp()) + 60, 2, 100)
 
 
@@ -66,6 +69,7 @@ async def test_gmail_follows_token_at_equal_dates_and_checks_live_labels(monkeyp
 
 @pytest.mark.parametrize(("folder", "path", "field"), [
     ("SENT", "sentitems", "sentDateTime"), ("ARCHIVE", "archive", "receivedDateTime"),
+    ("IMPORTED_SPAM", "junkemail", "receivedDateTime"), ("IMPORTED_TRASH", "deleteditems", "receivedDateTime"),
 ])
 async def test_graph_uses_opaque_successor_and_rejects_foreign_links(monkeypatch, folder, path, field):
     link = f"{providers.GRAPH_API}/me/mailFolders/{path}/messages?$skip=2"
@@ -94,7 +98,7 @@ async def test_graph_uses_opaque_successor_and_rejects_foreign_links(monkeypatch
 
 class Mailbox(FakeIMAP):
     def list(self, *args):
-        return "OK", [b'(\\Sent) "/" "Out"', b'(\\Archive) "/" "Old"']
+        return "OK", [b'(\\Sent) "/" "Out"', b'(\\Archive) "/" "Old"', b'(\\Junk) "/" "Bad"', b'(\\Trash) "/" "Removed"']
 
     def response(self, name):
         return (name, [b"6"]) if name == "UIDNEXT" else super().response(name)
@@ -107,7 +111,8 @@ class Mailbox(FakeIMAP):
         return status, data
 
 
-@pytest.mark.parametrize(("folder", "mailbox"), [("INBOX", "INBOX"), ("ARCHIVE", "Old"), ("SENT", "Out")])
+@pytest.mark.parametrize(("folder", "mailbox"), [("INBOX", "INBOX"), ("ARCHIVE", "Old"), ("SENT", "Out"),
+                                                    ("IMPORTED_SPAM", "Bad"), ("IMPORTED_TRASH", "Removed")])
 async def test_imap_descends_below_committed_high_uid_and_checks_generation(folder, mailbox):
     server = Mailbox(range(1, 6), flags={4: r"\Deleted"})
     request = replace(PAGE, folder=folder)
@@ -160,9 +165,9 @@ async def test_quota_defers_the_same_page_without_expiring_sign_in(monkeypatch, 
     assert defer.await_args.args[1] >= start + timedelta(seconds=900 if status else 300)
     pending = json.loads(defer.await_args.kwargs["cursor"])["pages"]
     assert list(pending) == {
-        "microsoft": ["ARCHIVE", "folders:", "SENT"],
-        "imap": ["SENT", "ARCHIVE", "folders:", "INBOX"],
-        "google": ["SENT", "ARCHIVE", "INBOX"],
+        "microsoft": ["ARCHIVE", "folders:", *IMPORTS, "SENT"],
+        "imap": [*GRAPH_PAGES, "INBOX"],
+        "google": [*CHECKED, "INBOX"],
     }[provider]
     assert state.cursor == "7:5" and state.status == "ok" and not state.sign_in_expired and not state.backfill_cursor
     failed.assert_not_awaited()
@@ -685,12 +690,12 @@ async def test_failing_step_backs_off_while_the_others_go_on_and_shows_in_the_ac
     while len(waits) < 4:
         tried = len(calls)
         await backfill.run_page(owner)
-        if len(calls) == tried or calls[tried] == "ARCHIVE":
+        if len(calls) == tried or calls[tried] != "SENT":
             # Its own page went through; the worker is due again after the page delay.
             clock[0] = state.backfill_after
             continue
         waits.append(json.loads(state.backfill_cursor)["retry"]["SENT"] - int(clock[0].timestamp()))
-        others.append(calls.count("ARCHIVE"))
+        others.append(len(calls) - calls.count("SENT"))
         shown = account_status(owner, state, None)
         assert (shown.state, shown.error_code) == (("error", "unreachable") if len(waits) >= backfill.VISIBLE_FAILURES else ("ok", ""))
         # The account's import pauses five minutes. The failed page itself waits longer each time.
@@ -759,7 +764,7 @@ async def test_listing_whose_continuation_keeps_expiring_backs_off_and_shows_in_
                 continue
             if calls[tried] == ("SENT", "second"):
                 return others
-            others += calls[tried][0] == "ARCHIVE"
+            others += calls[tried][0] != "SENT"
             clock[0] = state.backfill_after
 
     waits, others = [], []
@@ -1371,7 +1376,7 @@ async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_reco
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
     owner = account("microsoft")
     first = backfill.Progress.resume("", owner, STAMP)
-    assert list(first.pages) == ["SENT", "ARCHIVE", "folders:"] and not first.checks
+    assert list(first.pages) == GRAPH_PAGES and not first.checks
     stamp = int(STAMP.timestamp())
     first.pages = {"SENT": "page"}
     for _ in range(2):
@@ -1383,7 +1388,7 @@ async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_reco
     # Then the next round loads the other folder, and the stuck listing keeps its window and place.
     later = STAMP + timedelta(minutes=5)
     second = backfill.Progress.resume(first.encode(), owner, later)
-    assert second.pages == {"ARCHIVE": "", "folders:": "", "SENT": "page"} and second.window("SENT") == (first.since, first.until)
+    assert second.pages == {**dict.fromkeys(GRAPH_PAGES[1:], ""), "SENT": "page"} and second.window("SENT") == (first.since, first.until)
     assert second.window("ARCHIVE") == (first.until - 1, int(later.timestamp())) and second.failures == {"SENT": 2}
     second.advance("SENT", HistoryPage(), catch_up=True)
     # Its own window ended at the first round, so it lists the time since then before it is done.
@@ -1394,10 +1399,10 @@ async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_reco
     # account lists the whole span again as well.
     second.pages.clear()
     third = backfill.Progress.resume(second.encode(), owner, STAMP + backfill.CHECK_INTERVAL)
-    assert third.steps() == ["SENT", "ARCHIVE", "folders:", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
+    assert third.steps() == [*GRAPH_PAGES, *("check:" + key for key in CHECKED), *("sweep:" + key for key in CHECKED)]
     third.checked_rows("SENT", [("a", "1", "")], 2)
     third.checked_rows("ARCHIVE", [("a", "1", ""), ("b", "2", "")], 2)
-    assert third.checks == {"ARCHIVE": "b"}
+    assert third.checks == {"ARCHIVE": "b", **dict.fromkeys(IMPORTS, "")}
     # A stored checkpoint from before these fields still loads.
     old = json.dumps({"days": 30, "since": 1, "until": 2, "pages": {"SENT": "x"}, "watermarks": {}, "next_watermarks": {}})
     assert backfill.Progress.resume(old, owner, STAMP).pages == {"SENT": "x"}
@@ -1419,20 +1424,21 @@ async def test_graph_lists_the_whole_span_again_once_a_day_beside_its_rounds(mon
     later = STAMP + day
     stamp, span = int(later.timestamp()), int((later - timedelta(days=30)).timestamp())
     swept = backfill.Progress.resume(soon.encode(), owner, later)
-    assert swept.sweeps == {"SENT": "", "ARCHIVE": ""} and swept.sweep_window == [span, stamp] and swept.swept == stamp
+    assert swept.sweeps == dict.fromkeys(CHECKED, "") and swept.sweep_window == [span, stamp] and swept.swept == stamp
     assert swept.window("ARCHIVE") == (soon.until - 1, stamp)
-    assert swept.steps() == ["SENT", "ARCHIVE", "folders:", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
+    assert swept.steps() == [*GRAPH_PAGES, *("check:" + key for key in CHECKED), *("sweep:" + key for key in CHECKED)]
     # Behind the pages, the sweep and the check of loaded mail take turns.
     swept.pages.clear()
     assert [swept.next_step(stamp) for _ in range(4)] == ["check:SENT", "sweep:SENT", "check:ARCHIVE", "sweep:ARCHIVE"]
-    swept.swept_page("SENT", HistoryPage())
+    for folder in ["SENT", *IMPORTS]:
+        swept.swept_page(folder, HistoryPage())
     swept.swept_page("ARCHIVE", HistoryPage(cursor="next"))
     with pytest.raises(ValueError, match="Repeated"):
         swept.swept_page("ARCHIVE", HistoryPage(cursor="next"))
     # A sweep that is still listing does not hold back the next round, which lists the time
     # since this one. The sweep keeps its window and position, and no second one begins beside it.
     carried = backfill.Progress.resume(swept.encode(), owner, later + timedelta(minutes=5))
-    assert carried.pages == {"SENT": "", "ARCHIVE": "", "folders:": ""} and carried.window("ARCHIVE") == (stamp - 1, stamp + 300)
+    assert carried.pages == dict.fromkeys(GRAPH_PAGES, "") and carried.window("ARCHIVE") == (stamp - 1, stamp + 300)
     assert carried.sweeps == {"ARCHIVE": "next"} and carried.sweep_window == [span, stamp] and carried.swept == stamp
     # A refused continuation restarts that listing in the sweep's window and waits like a failed step.
     carried.pages.clear()
@@ -1447,15 +1453,15 @@ async def test_graph_lists_the_whole_span_again_once_a_day_beside_its_rounds(mon
     kept.pages.clear()
     assert not backfill.Progress.resume(kept.encode(), owner, later + day - timedelta(minutes=1)).sweeps
     again = backfill.Progress.resume(kept.encode(), owner, later + day)
-    assert again.sweeps == {"SENT": "", "ARCHIVE": ""} and again.sweep_window == [span + 86400, stamp + 86400]
+    assert again.sweeps == dict.fromkeys(CHECKED, "") and again.sweep_window == [span + 86400, stamp + 86400]
     # A checkpoint from before sweeps existed is swept in its next round.
     old = json.dumps({"days": 30, "since": 1, "until": 2, "pages": {}, "started": 1})
-    assert list(backfill.Progress.resume(old, owner, STAMP).sweeps) == ["SENT", "ARCHIVE"]
-    # Providers that follow a mail by its ID, or list by UID, need no sweep.
+    assert list(backfill.Progress.resume(old, owner, STAMP).sweeps) == CHECKED
+    # Gmail needs a sweep for old mail moved into spam or trash after a history gap.
     for other in (account("google"), account("imap", "imap_password")):
         start = backfill.Progress.resume("", other, STAMP)
         start.pages.clear()
-        assert not backfill.Progress.resume(start.encode(), other, later).sweeps
+        assert list(backfill.Progress.resume(start.encode(), other, later).sweeps) == (IMPORTS if other.provider == "google" else [])
 
 
 async def test_fresh_pages_of_every_round_leave_the_sweep_and_the_check_their_turn(monkeypatch):
@@ -1476,7 +1482,7 @@ async def test_fresh_pages_of_every_round_leave_the_sweep_and_the_check_their_tu
                 progress.advance(step, HistoryPage())
             saved = progress.encode()
     # Every second turn belongs to a step behind the pages, and the pages keep the other one.
-    assert ran == ["SENT", "check:SENT", "ARCHIVE", "sweep:SENT", "folders:", "check:ARCHIVE", "SENT", "sweep:ARCHIVE"]
+    assert ran == ["SENT", "check:SENT", "ARCHIVE", "sweep:SENT", "folders:", "check:ARCHIVE", "IMPORTED_SPAM", "sweep:ARCHIVE"]
     # A step behind the pages that waits for its retry leaves its turn to a page.
     stamp = int(STAMP.timestamp())
     waiting = backfill.Progress(30, None, stamp, {"SENT": ""}, checks={"SENT": ""}, page_ran=True)
@@ -1488,7 +1494,7 @@ async def test_fresh_pages_of_every_round_leave_the_sweep_and_the_check_their_tu
 
 @pytest.mark.parametrize(("provider", "turns"), [
     ("microsoft", ["check:SENT", "SENT", "sweep:SENT", "SENT", "check:ARCHIVE", "SENT", "sweep:ARCHIVE", "SENT"]),
-    ("google", ["check:SENT", "SENT", "check:ARCHIVE", "SENT", "check:SENT", "SENT", "check:ARCHIVE", "SENT"]),
+    ("google", ["check:SENT", "SENT", "sweep:IMPORTED_SPAM", "SENT", "check:ARCHIVE", "SENT", "sweep:IMPORTED_TRASH", "SENT"]),
 ])
 async def test_check_and_sweep_that_are_due_are_queued_before_a_long_listing_continues(monkeypatch, provider, turns):
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
@@ -1517,11 +1523,11 @@ async def test_check_and_sweep_that_are_due_are_queued_before_a_long_listing_con
     assert ran == turns
     stamp, span = int(due.timestamp()), int((due - timedelta(days=30)).timestamp())
     # The pass began when it was due, once: no second one begins beside it.
-    assert progress.checked == stamp and list(progress.checks) == ["SENT", "ARCHIVE"]
+    assert progress.checked == stamp and set(progress.checks) == set(CHECKED)
     if provider == "microsoft":
         assert progress.swept == stamp and progress.sweep_window == [span, stamp]
     else:
-        assert not progress.sweeps
+        assert list(progress.sweeps) == IMPORTS
     # A listing whose continuation keeps expiring starts over each time and gets no further:
     # the next pass is queued all the same once the last one has ended and a day has passed.
     progress.checks.clear()
@@ -2367,7 +2373,7 @@ async def test_account_span_replaces_the_default_and_resets_only_a_different_win
     current.pages.clear()
     follow_up = backfill.Progress.resume(current.encode(), owner, STAMP + timedelta(minutes=5))
     assert follow_up.since == current.until - 1
-    assert list(follow_up.pages) == ["SENT", "ARCHIVE"]
+    assert list(follow_up.pages) == CHECKED
 
 
 @pytest.mark.parametrize("checkpoint", ["saved", "legacy", "missing", "missing_before_delta"])
@@ -2480,7 +2486,7 @@ async def test_widening_a_later_gmail_round_leaves_a_delivery_for_delta(monkeypa
     http(monkeypatch, respond)
     assert (await sync._sync_account(owner)).status == "ok"
     assert backfill.Progress.load(fake_store.states[owner.id].backfill_cursor).window("INBOX")[1] == int(STAMP.timestamp())
-    for _ in range(3):
+    for _ in range(3 + len(IMPORTS)):
         await backfill.run_page(owner)
         now += backfill.PAGE_DELAY
     assert set(fake_store.messages) == ({"gap"} if rebuild else set())
@@ -2796,3 +2802,82 @@ async def test_unreadable_named_folder_yields_to_its_sibling_and_keeps_retry_sta
     assert saved.failures == {"PROVIDER:Closed": 1}
     assert saved.pages == {"PROVIDER:Closed": ""}
     assert [row["folder"] for row in stored.await_args.args[2]] == ["PROVIDER:Open"]
+
+
+@pytest.mark.parametrize(("folder", "label"), [("IMPORTED_SPAM", "SPAM"), ("IMPORTED_TRASH", "TRASH")])
+async def test_gmail_import_checks_current_folder_excludes_drafts_and_detects_purge(monkeypatch, folder, label):
+    monkeypatch.setattr(sync_gmail.mail_message, "known_uids", AsyncMock(return_value={}))
+
+    def respond(request):
+        assert request.method == "GET"
+        uid = request.url.path.split("/")[-1]
+        if uid == "messages":
+            assert request.url.params["includeSpamTrash"] == "true"
+            assert f"in:{label.lower()}" in request.url.params["q"].split()
+            return httpx.Response(200, json={"messages": [{"id": "keep"}, {"id": "draft"}]})
+        if uid == "gone":
+            return httpx.Response(404)
+        if uid == "unknown":
+            return httpx.Response(400)
+        if uid == "partial":
+            return httpx.Response(200, json={"id": uid})
+        labels = ["INBOX"] if uid == "restored" else [label, "DRAFT" if uid == "draft" else "INBOX"]
+        return httpx.Response(200, json={"id": uid, "labelIds": labels, "internalDate": int(STAMP.timestamp()) * 1000})
+
+    http(monkeypatch, respond)
+    owner = account("google")
+    page = await sync_gmail.fetch_history(owner, replace(PAGE, folder=folder))
+    assert [(row["folder"], row["provider_uid"]) for row in page.rows] == [(folder, "keep")]
+    assert await sync_gmail.gone_from(owner, folder, ["keep", "gone", "unknown", "partial", "restored"]) == {"gone", "restored"}
+
+
+@pytest.mark.parametrize(("folder", "alias"), [("IMPORTED_SPAM", "junkemail"), ("IMPORTED_TRASH", "deleteditems")])
+async def test_graph_and_imap_check_only_the_selected_mailbox(monkeypatch, folder, alias):
+    def respond(request):
+        assert request.method == "GET" and f"/mailFolders/{alias}/messages/" in request.url.path
+        uid = request.url.path.split("/")[-1]
+        return httpx.Response({"keep": 200, "gone": 404, "unknown": 400}[uid], json={"id": uid})
+
+    http(monkeypatch, respond)
+    assert await sync_graph.gone_from(account("microsoft"), folder, ["keep", "gone", "unknown"]) == {"gone"}
+    server = Mailbox([1, 2, 4], flags={2: r"\Draft"})
+    page = sync_imap._history(server, replace(PAGE, folder=folder), "7:5", "")
+    assert [row["provider_uid"] for row in page.rows] == ["7:4"]
+    assert sync_imap._gone(server, folder, ["7:1", "7:3", "7:4"]) == {"7:3"}
+
+
+def test_imap_archive_name_does_not_override_junk_role():
+    class Server(Mailbox):
+        def list(self, *args):
+            return "OK", [b'(\\Junk) "/" "Archive"']
+
+    server = Server([1])
+    assert not sync_imap._history(server, replace(PAGE, folder="ARCHIVE"), "7:1", "").rows
+    assert sync_imap._history(server, replace(PAGE, folder="IMPORTED_SPAM"), "7:1", "").rows
+
+
+def test_imap_import_recognizes_roles_and_fallback_names():
+    mailbox = sync_imap.imap_import_mailbox
+    listing = [b'() "." "INBOX.Spam"', b'() "." "Deleted Messages"']
+    assert mailbox(listing, "SPAM") == "INBOX.Spam"
+    assert mailbox(listing, "TRASH") == "Deleted Messages"
+    assert mailbox([*listing, b'(\\Spam) "." "Bad"'], "SPAM") == "Bad"
+    assert mailbox([b'(\\Drafts) "." "Spam"'], "SPAM") is None
+    assert mailbox([b'(\\Trash \\Noselect) "." "Gone"'], "TRASH") is None
+
+
+def test_new_folders_start_with_the_whole_span_on_upgrade_and_skip_studio(monkeypatch):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    for provider in ("microsoft", "google", "imap"):
+        owner = account(provider, "imap_password" if provider == "imap" else "oauth2")
+        before = int((STAMP - timedelta(hours=1)).timestamp())
+        previous = json.dumps({"days": 30, "since": before - 60, "until": before, "pages": {}})
+        state = backfill.Progress.resume(previous, owner, STAMP)
+        for folder in IMPORTS:
+            assert state.window(folder) == (int((STAMP - timedelta(days=30)).timestamp()), int(STAMP.timestamp()))
+    studio = account("gmail", "mistral_connector")
+    state = backfill.Progress.resume("", studio, STAMP)
+    assert list(state.pages) == ["SENT", "ARCHIVE"]
+    state.pages.clear()
+    assert not any("IMPORTED_" in step for step in backfill.Progress.resume(
+        state.encode(), studio, STAMP + backfill.CHECK_INTERVAL).steps())

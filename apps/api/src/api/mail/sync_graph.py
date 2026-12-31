@@ -12,7 +12,7 @@ from urllib.parse import quote, unquote, urlsplit
 import httpx
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import HTML_IDENTITY_VERSION, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
+from db.models.mail_message import HTML_IDENTITY_VERSION, IMPORTED_FOLDERS, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
 from api.mail import provider_folders, service
 from api.mail.providers import GRAPH_API
@@ -328,7 +328,8 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
             'is_read': bool(message.get('isRead')), 'is_flagged': (message.get('flag') or {}).get('flagStatus', '').lower() == 'flagged', 'labels_json': '[]'})
 
 
-_HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive"}
+_HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive",
+                    **{key: provider_folders.GRAPH_FOLDERS[role] for key, role in IMPORTED_FOLDERS.items()}}
 
 
 def _history_folder(key: str) -> str:
@@ -467,7 +468,7 @@ async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: M
     (``400``), is left out with a reason in ``skipped``, and the next one is read (`one_mail`).
     """
     uids = [item["id"] for item in items if not item.get("isDraft") and "@removed" not in item]
-    if folder.startswith(PROVIDER_FOLDER):
+    if folder.startswith(PROVIDER_FOLDER) or folder in IMPORTED_FOLDERS:
         held = await message_access.known_uids(account.id, folder, candidates=uids)
     else:
         held = await message_access.held_uids(account.id, uids)
@@ -543,7 +544,7 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
                     item["receivedDateTime"] = item["sentDateTime"]
                 row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
                 if request.contains(row["internal_date"]):
-                    if request.folder == "ARCHIVE" or request.folder.startswith(PROVIDER_FOLDER):
+                    if request.folder in ("ARCHIVE", *IMPORTED_FOLDERS) or request.folder.startswith(PROVIDER_FOLDER):
                         # The live poll may already have seen this mail leave the inbox.
                         row[message_access.EARLIER_TEXTS] = earlier_texts(item, max_body_chars=request.max_body_chars)
                     page.rows.append(row)

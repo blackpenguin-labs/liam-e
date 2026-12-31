@@ -1304,7 +1304,7 @@ async def test_a_stored_mail_whose_refresh_is_refused_stays_in_the_folder_it_was
     monkeypatch.setattr(sync.backfill.env, "mail_backfill_days", 0)
     moves = []
 
-    async def reconcile(session, account_id, inbox, archived, *, verified, restored, trashed):
+    async def reconcile(session, account_id, inbox, archived, *, verified, restored, trashed, spam=None):
         """As the accessor: a stored row whose id is in the inbox again moves back there."""
         moves.append(set(inbox))
         for row in fake_store.messages.values():
@@ -1828,7 +1828,7 @@ async def test_gmail_label_history_uses_minimal_reads_for_stored_mail(monkeypatc
         return as_sent(gmail_message(uid))
 
     # Stub folder reconciliation, then run the production label-writing accessor on those rows.
-    async def reconcile(session, account_id, inbox, moved, *, verified, restored, trashed):
+    async def reconcile(session, account_id, inbox, moved, *, verified, restored, trashed, spam=None):
         assert account_id == "a" and restored == {"back"} and moved == {"unlisted", "deleted"}
         kept.folder = "ARCHIVE"
         fake_store.messages["archived"].folder = "INBOX"

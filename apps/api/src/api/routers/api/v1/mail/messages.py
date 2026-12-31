@@ -16,7 +16,7 @@ from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
 from db.models.mail_account import MailAccount
 from db.models.mail_insight import MailInsight
-from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
+from db.models.mail_message import IMAP_RETIRED, IMPORTED_FOLDERS, PROVIDER_FOLDER, READ_ONLY_FOLDERS, MailMessage
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import ValidationError
 
@@ -33,7 +33,7 @@ from api.routers.api.v1.mail.schemas import BulkMessageActionIn, BulkMessageActi
 logger = logging.getLogger(__name__)
 router = APIRouter()
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "SENT", "TRASH"})
+BUILTIN_FOLDERS = frozenset({"INBOX", "ARCHIVE", "SENT", "SPAM", "TRASH"})
 
 
 def valid_folder(folder: str) -> bool:
@@ -83,7 +83,8 @@ async def account_display() -> tuple[dict[str, MailAccount], dict[str, int]]:
 def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight | None,
               filing: filing_access.Filing | None, *, account: MailAccount | None) -> MessageListItemOut:
     return MessageListItemOut(
-        id=message.id, account_id=message.account_id, folder=message.folder,
+        id=message.id, account_id=message.account_id, folder=IMPORTED_FOLDERS.get(message.folder, message.folder),
+        imported_read_only=message.folder in READ_ONLY_FOLDERS,
         provider_actions_read_only=actions.unaddressable(message, account),
         color_index=colors.get(message.account_id, 0), subject=message.subject,
         sender_name=sender_name(message.sender), sender_address=message.sender_address,
@@ -112,27 +113,28 @@ async def list_messages(
 ) -> MessagePageOut:
     """List messages with filters and an opaque cursor for the next page.
 
-    ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider
+    ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, SPAM, TRASH) or the key of a named provider
     folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
-    exactly one ``account_id`` because folder keys are only unique per account. Sent mail
-    and named folder filters are browser-only.
+    exactly one ``account_id`` because folder keys are only unique per account. Sent, spam and named folder filters are
+    browser-only. Only the browser trash list includes mail trashed outside the app.
     """
     if not valid_folder(folder):
         raise refuse(422, "folder_invalid", "Dieser Ordner ist ungültig.")
-    if (folder == "SENT" or folder.startswith(PROVIDER_FOLDER)) and agent_caller(request):
+    if (folder in ("SENT", "SPAM") or folder.startswith(PROVIDER_FOLDER)) and agent_caller(request):
         raise agent_operation_refused()
     if folder.startswith(PROVIDER_FOLDER) and len(account_id) != 1:
         raise refuse(422, "folder_account_required", "Für einen Anbieter-Ordner wird genau ein Konto benötigt.")
     before = decode_cursor(cursor) if cursor else None
     messages = await message_access.list_page(
-        folder=folder, account_ids=account_id or None, unread_only=unread,
+        folder=folder, account_ids=account_id or None, owner_view=not agent_caller(request), unread_only=unread,
         important_only=important, with_attachments=attachments, query=q,
         before=before, limit=limit,
         hide_filed=folder == "INBOX" and app_folder_id is None and app_label_id is None,
         app_folder_id=app_folder_id, app_label_id=app_label_id,
     )
-    insights = await insight_access.get_for_messages([message.id for message in messages])
-    filings = await filing_access.for_messages([message.id for message in messages])
+    ids = [message.id for message in messages if message.folder not in READ_ONLY_FOLDERS]
+    insights = await insight_access.get_for_messages(ids)
+    filings = await filing_access.for_messages(ids)
     accounts, colors = await account_display()
     return MessagePageOut(
         items=[list_item(message, colors, insights.get(message.id), filings.get(message.id), account=accounts.get(message.account_id))
@@ -181,7 +183,7 @@ async def bulk_message_action(body: BulkMessageActionIn) -> BulkMessageActionOut
                 return BulkMessageActionResult(message_id=message_id, status="failed")
             result = BulkMessageActionResult(message_id=message_id, status="done", action_id=action.id)
             try:
-                message = await message_access.get_message(message_id)
+                message = await message_access.get_message(message_id, local_spam=True)
                 if message is not None:
                     insights = await insight_access.get_for_messages([message.id])
                     filing = await filing_access.for_messages([message.id])
@@ -234,7 +236,7 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
         }) from None
     except actions.ActionFailedError:
         raise refuse(502, "provider_failed", "Der Anbieter hat die Änderung nicht bestätigt. Prüfe die Mail nach dem nächsten Abruf.") from None
-    message = await message_access.get_message(message_id)
+    message = await message_access.get_message(message_id, local_spam=True)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     insights = await insight_access.get_for_messages([message.id])
@@ -248,7 +250,7 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
 async def _read_message(message_id: str, request: Request | None, *, preview: bool = False) -> MailMessage | None:
     if preview and not (request and agent_caller(request)):
         # Bind the browser's reply revision to HTML without returning it in the detail.
-        message = await message_access.get_message(message_id, include_html=True)
+        message = await message_access.get_message(message_id, include_html=True, owner_view=True)
     else:
         message = await message_access.get_message(message_id)
     if request is not None and agent_caller(request) and message is not None and message.folder == "SENT":
@@ -398,19 +400,20 @@ async def get_message(message_id: str, request: Request = None) -> MessageDetail
         message = await mail_reference_snapshot.read(message_id)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
-    insights = {} if local_reference else await insight_access.get_for_messages([message.id])
-    filing = {} if local_reference else await filing_access.for_messages([message.id])
+    restricted = local_reference or message.folder in READ_ONLY_FOLDERS
+    insights = {} if restricted else await insight_access.get_for_messages([message.id])
+    filing = {} if restricted else await filing_access.for_messages([message.id])
     accounts, colors = await account_display()
     account = accounts.get(message.account_id)
     item = list_item(message, colors, insights.get(message.id), filing.get(message.id), account=account)
     return MessageDetailOut(
-        **{**item.model_dump(), "folder": folder_category(message.folder)},
+        **{**item.model_dump(), "folder": folder_category(item.folder)},
         to=json.loads(message.recipients_json), cc=json.loads(message.cc_json),
-        body_text=message.body_text, attachments=json.loads(message.attachments_json),
+        body_text=message.body_text, attachments=[] if item.imported_read_only else json.loads(message.attachments_json),
         thread_id=message.thread_id, can_unsubscribe=await _chat_can_unsubscribe(message, local_reference),
-        can_show_original=not local_reference and original.available(account, message), local_reference_only=local_reference,
-        reply=None if local_reference or (request and agent_caller(request)) else replies.preview(message, account),
-        chat_reference=not local_reference and not message.unverified_connector,
+        can_show_original=not restricted and original.available(account, message), local_reference_only=local_reference,
+        reply=None if restricted or (request and agent_caller(request)) else replies.preview(message, account),
+        chat_reference=not restricted and not message.unverified_connector,
     )
 
 

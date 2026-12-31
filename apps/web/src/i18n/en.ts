@@ -1572,7 +1572,7 @@ export const en = {
   },
   assistant: { name: 'liam-e' },
   inbox: {
-    folders: { SENT: 'Sent', ARCHIVE: 'Archive', TRASH: 'Trash' },
+    folders: { SENT: 'Sent', ARCHIVE: 'Archive', SPAM: 'Spam', TRASH: 'Trash' },
     startSelection: 'Select', selectTip: 'Select emails to act on them together', endSelection: 'End selection', endSelectionTip: 'Ends selection and leaves your emails as they are', selectAll: 'Select all',
     selectionCount: n => plural(n, { zero: 'Nothing selected', one: '# selected', other: '# selected' }), selectMail: subject => 'Select: ' + subjectText(subject), selectLimit: 'You can select up to 100 emails at a time.',
     bulkTips: { archive: 'Archives the selected emails (E)', mark_read: 'Marks the selected emails as read (U)', mark_unread: 'Marks the selected emails as unread (U)', trash: 'Moves the selected emails to trash (Delete)', spam: 'Marks the selected emails as spam' },
@@ -1663,6 +1663,7 @@ export const en = {
     gmailActionsPaused: 'Mail actions are paused for this account.',
     gmailActionsPending: 'Available once the connection is verified.',
     studioGmailActionsUnavailable: 'Mail actions become available for this Gmail account after the connection is verified.',
+    importedReadOnly: 'You can read this email as plain text only. Chat has no access to it.',
     localReference: 'Saved local copy. Its connection to the current mailbox could not be verified.',
     originalTitle: 'Original email', originalLoading: 'Fetching original …', originalHeaders: 'Headers', originalSource: 'Source',
     originalTruncated: 'This email is large, so you’re seeing the beginning of its source.', originalEmpty: 'The provider returned no source for this email.',

@@ -145,16 +145,17 @@ def test_parallel_batch_rechecks_pending_and_preserves_a_summary_write(pg_db, mo
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("change", ["text", "trash", "removed", "classified"])
+@pytest.mark.parametrize("change", ["text", "TRASH", "IMPORTED_SPAM", "IMPORTED_TRASH", "removed", "classified"])
 def test_background_write_rechecks_live_mail(pg_db, change):
     async def run():
         account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="mail@example.org")
         message = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1", body_text="Original")
         if change == "text":
             await mail_message.set_body(message.id, body_version=1, body_text="Updated")
-        elif change == "trash":
+        elif change in ("TRASH", "IMPORTED_SPAM", "IMPORTED_TRASH"):
             async with get_session_maker().begin() as session:
-                (await session.get(MailMessage, message.id)).folder = "TRASH"
+                (await session.get(MailMessage, message.id)).folder = change
+            assert await mail_classification.pending_message(message.id, exclude_account_ids=[]) is None
         elif change == "removed":
             await mail_message.delete_for_account(account.id)
         else:

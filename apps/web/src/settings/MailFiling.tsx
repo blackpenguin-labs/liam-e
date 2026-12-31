@@ -164,6 +164,7 @@ function RuleSettingsForm() {
   const sourceLoaded = useRef<string | undefined>(undefined)
   const [sourceReadyId, setSourceReadyId] = useState<string>()
   const source = useQuery({ ...messageQuery(sourceMessageId ?? ''), enabled: Boolean(sourceMessageId && sourceActive), retry: false })
+  const readOnlySource = source.data?.local_reference_only || source.data?.imported_read_only
   const [editing, setEditing] = useState<MailRule>(), [applying, setApplying] = useState<MailRule>(), [deleting, setDeleting] = useState<MailRule>()
   const [showRuns, setShowRuns] = useState<string>(), [matched, setMatched] = useState<{ matched: number; already_filed: number }>()
   const [queued, setQueued] = useState<ApplyOut>()
@@ -189,7 +190,7 @@ function RuleSettingsForm() {
   const executing = useRef(false)
   useEffect(() => {
     if (!sourceActive || !sourceMessageId || sourceLoaded.current === sourceMessageId) return
-    if (source.isError || source.data?.local_reference_only) {
+    if (source.isError || readOnlySource) {
       sourceLoaded.current = sourceMessageId
       setSourceReadyId(sourceMessageId)
       setSourceLoadFailed(true); setSourceActive(false); onSourceUsed()
@@ -201,7 +202,7 @@ function RuleSettingsForm() {
     if (editing || draftTouched.current) return
     const address = source.data.sender_address.trim(), domain = address.includes('@') ? address.slice(address.lastIndexOf('@') + 1) : ''
     setDraft({ name: (source.data.sender_name || address).slice(0, 120), is_active: true, account_id: source.data.account_id, sender_address: [address], sender_domain: [domain], subject_contains: [source.data.subject.slice(0, 200)] })
-  }, [sourceActive, sourceMessageId, source.data, source.isError, editing, onSourceUsed])
+  }, [sourceActive, sourceMessageId, source.data, readOnlySource, source.isError, editing, onSourceUsed])
   const sourceInitializing = Boolean(sourceActive && sourceMessageId && !source.isError && sourceReadyId !== sourceMessageId)
   const runs = useQuery({ queryKey: ['mail-rule-runs', showRuns], enabled: Boolean(showRuns), refetchInterval: showRuns ? 3000 : false, queryFn: () => unwrap(mailRuleRunsList({ path: { rule_id: showRuns! }, throwOnError: true })) })
   const applyPreview = useQuery({
@@ -235,7 +236,7 @@ function RuleSettingsForm() {
     if (executing.current || sourceInitializing || (editorBlocked && (action === 'save' || action === 'preview'))) return
     if ((action === 'save' || action === 'preview') && invalidConditions) return
     if (action === 'save' && !hasAction(draft)) return
-    if (action === 'save' && sourceActive && !editing && (!source.data || source.data.local_reference_only || sourceMissing || !sourceAccountAvailable)) return
+    if (action === 'save' && sourceActive && !editing && (!source.data || readOnlySource || sourceMissing || !sourceAccountAvailable)) return
     executing.current = true; setBusy(true); setError(false); setInactiveError(false)
     if (action === 'preview' || action === 'apply') { setQueued(undefined); setApplyConflict(false) }
     try {
@@ -245,7 +246,7 @@ function RuleSettingsForm() {
       }
       if (action === 'save') {
         if (editing?.id && editing.version) await unwrap(mailRuleUpdate({ path: { rule_id: editing.id }, body: { ...prepared, expected_version: editing.version }, throwOnError: true }))
-        else if (sourceActive && sourceMessageId && source.data && !source.data.local_reference_only) await unwrap(mailRuleCreateFromMessage({ body: { ...prepared, source_message_id: sourceMessageId, source_account_id: source.data.account_id }, throwOnError: true }))
+        else if (sourceActive && sourceMessageId && source.data && !readOnlySource) await unwrap(mailRuleCreateFromMessage({ body: { ...prepared, source_message_id: sourceMessageId, source_account_id: source.data.account_id }, throwOnError: true }))
         else if (!sourceActive) await unwrap(mailRuleCreate({ body: prepared, throwOnError: true }))
         else throw new Error('Source unavailable')
         discard(); refresh(); toList()
@@ -298,7 +299,7 @@ function RuleSettingsForm() {
   }, [view.kind, viewRuleId])
   const dirty = editorOpen && (editing ? comparable(draft) !== comparable(ruleDraft(editing)) : comparable(draft) !== comparable(emptyDraft()))
   const sourceAccountAvailable = Boolean(source.data && accounts.data?.some(account => account.id === source.data?.account_id))
-  const saveBlocked = Boolean(sourceActive && !editing && (!source.data || source.data.local_reference_only || sourceMissing || !sourceAccountAvailable))
+  const saveBlocked = Boolean(sourceActive && !editing && (!source.data || readOnlySource || sourceMissing || !sourceAccountAvailable))
   useSettingsSlice('mail-rule-form', { dirty, hideBar: true, canSave: Boolean(!editorBlocked && draft.name.trim() && !invalidConditions && hasAction(draft) && !saveBlocked), busy, save: () => execute('save'), discard })
   const rows = sortDestinations(destinations.data ?? [], locale)
   const selectedAccount = (accounts.data ?? []).find(account => account.id === draft.account_id)
@@ -385,7 +386,7 @@ function RuleSettingsForm() {
         {sourceActive && !editing && <p>{t.sourceRuleHint}</p>}
         {sourceInitializing && <p role="status">{t.loading}</p>}
         {sourceLoadFailed && <Notice tone="info">{t.sourceLoadManual}</Notice>}
-        {sourceActive && !editing && (sourceMissing || source.error instanceof MessageNotFoundError || source.data?.local_reference_only) && <Notice tone="danger">{t.sourceGone}</Notice>}
+        {sourceActive && !editing && (sourceMissing || source.error instanceof MessageNotFoundError || readOnlySource) && <Notice tone="danger">{t.sourceGone}</Notice>}
         {sourceActive && !editing && source.isError && !(source.error instanceof MessageNotFoundError) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void source.refetch() } }}>{t.error}</Notice>}
         {sourceActive && !editing && source.data && accounts.isSuccess && !sourceAccountAvailable && <Notice tone="danger">{t.sourceAccountGone}</Notice>}
         {editorNotice && <div ref={editorNoticeRef} className="le-filing-notice" tabIndex={-1} role="group" aria-labelledby={editorNoticeId}>

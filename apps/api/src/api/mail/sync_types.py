@@ -15,6 +15,7 @@ from html.parser import HTMLParser
 from typing import Any
 
 import httpx
+from db.models.mail_message import IMPORTED_FOLDERS
 
 from api.mail import connector_throttle
 from api.mail.headers import sender_address
@@ -39,6 +40,7 @@ class SyncChanges:
     restored_members: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     confirmed_inbox: set[str] = field(default_factory=set)
     trashed: set[str] = field(default_factory=set)
+    spam: set[str] = field(default_factory=set)
     # Set where a provider answer is parsed: an entry was left out because its message or thread ID
     # cannot be put into a request or bound in a query (`usable_id`). The left-out entry may have
     # named any stored mail, so such a page only adds or updates the mail it could use
@@ -66,6 +68,7 @@ class SyncChanges:
         self.moved_out = []
         self.deleted = set()
         self.trashed = set()
+        self.spam = set()
         self.imap_hidden = {}
         self.imap_new_hidden = []
         self.imap_retired = {}
@@ -74,10 +77,13 @@ class SyncChanges:
         self.moved_out.append(uid)
         if isinstance(labels, list) and "TRASH" in labels:
             self.trashed.add(uid)
+        elif isinstance(labels, list) and "SPAM" in labels:
+            self.spam.add(uid)
 
     def observe_current_labels(self, uid: str, labels: list[str] | None, row: dict | None) -> None:
         """A point read supersedes the folder and flags from a search or history page."""
         self.trashed.discard(uid)
+        self.spam.discard(uid)
         if labels is not None and inbox_labels(labels):
             self.confirmed_inbox.add(uid)
             self.read_updates[uid] = "UNREAD" not in labels
@@ -91,7 +97,7 @@ class SyncChanges:
 
 
 def inbox_labels(labels) -> bool:
-    return "INBOX" in labels and "TRASH" not in labels
+    return "INBOX" in labels and "TRASH" not in labels and "SPAM" not in labels
 
 
 @dataclass
@@ -535,8 +541,8 @@ class HistoryRequest:
     limit: int
     max_body_chars: int
     cursor: str = ""
-    # Graph only: the window was listed before. The listing asks for IDs and dates, and the
-    # page holds only the mail the index does not hold yet (`backfill.SWEEP_INTERVAL`).
+    # The window was listed before. Graph can request only IDs and dates on this pass.
+    # Gmail always lists IDs before fetching missing messages.
     sweep: bool = False
 
     @contextmanager
@@ -553,14 +559,24 @@ class HistoryRequest:
                     and (self.since is None or self.since <= date.timestamp()))
 
     def gmail_query(self) -> str:
-        scope = {"INBOX": "in:inbox", "SENT": "in:sent", "ARCHIVE": "-in:inbox -in:sent"}[self.folder]
         after = f" after:{self.since - 1}" if self.since is not None else ""
+        if self.folder in IMPORTED_FOLDERS:
+            return f"in:{IMPORTED_FOLDERS[self.folder].lower()} -in:drafts -in:chats{after} before:{self.until}"
+        scope = {"INBOX": "in:inbox", "SENT": "in:sent", "ARCHIVE": "-in:inbox -in:sent"}[self.folder]
         return f"{scope} -in:drafts -in:chats -in:spam -in:trash{after} before:{self.until}"
 
     def matches_labels(self, labels: list[str]) -> bool:
-        if {"TRASH", "SPAM", "DRAFT", "CHAT"}.intersection(labels):
-            return False
-        return self.folder == ("INBOX" if "INBOX" in labels else "SENT" if "SENT" in labels else "ARCHIVE")
+        return gmail_folder(labels) == self.folder
+
+
+def gmail_folder(labels: list[str]) -> str | None:
+    if {"DRAFT", "CHAT"}.intersection(labels):
+        return None
+    if "TRASH" in labels:
+        return "IMPORTED_TRASH"
+    if "SPAM" in labels:
+        return "IMPORTED_SPAM"
+    return "INBOX" if "INBOX" in labels else "SENT" if "SENT" in labels else "ARCHIVE"
 
 
 @dataclass
