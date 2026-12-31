@@ -21,6 +21,10 @@ MAX_SOURCE_BYTES = 262_144
 MAX_EXACT_BYTES = 1_048_576
 
 
+class ImapOriginalMissing(RuntimeError):
+    """The selected mailbox returned no data for the requested UID."""
+
+
 def available(account, message) -> bool:
     return bool(account and not is_seed_account(account.id) and account.auth_type != connectors.CONNECTOR
                 and (account.provider in (providers.GOOGLE, providers.MICROSOFT)
@@ -47,9 +51,12 @@ def _imap_fetch(account, message, host, port, password, max_bytes, expected=None
         if not uid.isdigit():
             raise ActionUnsupportedError()
         data = _ok(connection.uid("FETCH", uid, f"(RFC822.SIZE BODY.PEEK[]<0.{max_bytes}>)"))
+        # imaplib returns [None] for a successful UID FETCH without an untagged FETCH response.
+        if data in ([], [None]):
+            raise ImapOriginalMissing("Missing IMAP message")
         body = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
         if body is None:
-            raise RuntimeError("Missing IMAP message")
+            raise RuntimeError("Incomplete IMAP message")
         # Servers may report the size before or after the body literal, so look at everything but the literal.
         parts = [item[0] if isinstance(item, tuple) else item for item in data]
         size = re.search(rb'RFC822\.SIZE\s+(\d+)', b" ".join(part for part in parts if isinstance(part, bytes)), re.I)

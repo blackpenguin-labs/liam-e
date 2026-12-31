@@ -1,6 +1,7 @@
 """Connector capability boundaries."""
 
 import ast
+import logging
 from pathlib import Path
 
 import pytest
@@ -219,8 +220,13 @@ async def test_named_legacy_account_keeps_its_index_when_identity_is_unprovable(
 async def test_connector_write_rejects_unflagged_permission_diagnostic(monkeypatch, caplog, tool, target_key):
     import httpx
 
+    caplog.set_level(logging.INFO, logger='httpx')
     requests = []
-    reply = {'content': [{'type': 'text', 'text': 'Request had insufficient authentication scopes. Permission denied. Synthetic private detail.'}]}
+    reply = {'content': [{'type': 'text', 'text': (
+        'Request had insufficient authentication scopes. Permission denied. '
+        'Recipient: reader@example.test. Subject: Sample newsletter. '
+        'List-Unsubscribe: <https://example.test/leave>.'
+    )}]}
 
     def respond(request):
         requests.append(request)
@@ -233,8 +239,33 @@ async def test_connector_write_rejects_unflagged_permission_diagnostic(monkeypat
     with pytest.raises(ValueError, match='^provider_permission_missing$'):
         await connectors._call_tool('gmail', tool, {target_key: 'selected', 'labelIds': ['UNREAD']})
     assert [request.url.path for request in requests] == [f'/v1/connectors/gmail/tools/{tool}/call']
-    assert 'provider_permission_missing' in caplog.text
-    assert 'Synthetic private detail' not in caplog.text
+    diagnostics = [record.getMessage() for record in caplog.records if record.name == connectors.__name__]
+    assert diagnostics == ['connector_tool_call_failed provider=connector code=provider_permission_missing']
+
+
+@pytest.mark.anyio
+async def test_connector_label_confirmation_logs_each_unsuccessful_read(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    thread_id = 'sample-thread'
+    message_id = 'sample-message'
+    read = AsyncMock(return_value={
+        'id': thread_id, 'messages': [{'id': message_id, 'labelIds': ['INBOX', 'sample-label']}],
+    })
+    monkeypatch.setattr(connectors, 'call_read_tool_json', read)
+    monkeypatch.setattr(connectors, 'sleep', AsyncMock())
+
+    with pytest.raises(connectors.LabelChangeUnconfirmed) as failure:
+        await connectors._confirm_label_change('gmail', thread_id, message_id, set(), {'INBOX'}, point_only=True)
+
+    assert failure.value.labels == ['INBOX', 'sample-label']
+    assert read.await_count == 3
+    diagnostics = [record.getMessage() for record in caplog.records if record.name == connectors.__name__]
+    assert diagnostics == [
+        f'connector_label_change_unconfirmed provider=connector format=MINIMAL attempt={attempt} '
+        'labels_present=True required_met=True forbidden_absent=False'
+        for attempt in (1, 2, 3)
+    ]
 
 
 @pytest.mark.anyio

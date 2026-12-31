@@ -168,7 +168,7 @@ async def _call_tool(
             write_result.confirm(tool, arguments, data)
     except write_result.WriteRefused as error:
         if not isinstance(error, write_result.WriteUnconfirmed):
-            logger.warning("%s", error.code)
+            logger.warning("connector_tool_call_failed provider=connector code=%s", error.code)
         raise
     return "\n".join(write_result.text_parts(data))
 
@@ -482,7 +482,8 @@ async def _confirm_label_change(
 
     for attempt, (fmt, checks) in enumerate(observations, 1):
         logger.warning(
-            "Connector label change not confirmed format=%s attempt=%d labels_present=%s required_met=%s forbidden_absent=%s",
+            "connector_label_change_unconfirmed provider=connector format=%s attempt=%d "
+            "labels_present=%s required_met=%s forbidden_absent=%s",
             fmt, attempt, *checks,
         )
     raise LabelChangeUnconfirmed(latest_point)

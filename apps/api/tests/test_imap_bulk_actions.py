@@ -2,13 +2,14 @@
 
 import asyncio
 import imaplib
+import logging
 import socket
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from db.models.mail_message import MailMessage
 
-from api.mail import proposals, service, transport
+from api.mail import newsletters, proposals, service, transport
 from api.mail.provider_folders import ProviderFolder
 from test_chat_proposals import search_index, store  # noqa: F401
 from test_mail_delete import FakeImapServer
@@ -62,6 +63,8 @@ class ActionServer(FakeImapServer):
                 (flags.add if operation == "+FLAGS" else flags.discard)(flag.strip("()"))
                 return [f"{tag} OK stored".encode()]
             if command == "FETCH":
+                if uid in self.moves and "BODY.PEEK" in argument:
+                    return [f"{tag} OK fetched".encode()]
                 flags = " ".join(sorted(self.flags.get(uid, set())))
                 return [f"* 1 FETCH (UID {uid} FLAGS ({flags}))".encode(), f"{tag} OK fetched".encode()]
             if command == "EXPUNGE":
@@ -135,6 +138,83 @@ async def archive_card(messages, *, search=False):
 
 async def imap_account(fake_store, address="mailbox@example.test"):
     return await fake_store.create_account(provider="imap", auth_type="imap_password", email_address=address)
+
+
+async def test_precheck_skips_an_original_moved_by_an_unsubscribe_card(
+    store, fake_store, imap_servers, monkeypatch, caplog,  # noqa: F811
+):
+    start, *_ = imap_servers
+    archive_server, read_server = start(), start()
+    read_server.moves = archive_server.moves  # Both IMAP sessions see the same mailbox.
+    account = await imap_account(fake_store)
+    message = inbox(fake_store, account, 1)
+    message.sender_address = "weekly@example.org"
+    message.list_unsubscribe = "<https://example.org/leave>"
+    message.list_unsubscribe_post = "List-Unsubscribe=One-Click"
+    sender_id = f"{account.id}|{message.sender_address}"
+    target = "mailto:leave@example.org"
+    sender = newsletters.NewsletterSender(
+        sender_id, account.id, message.sender_address, "Weekly", 1, 0, None, "mailto", target,
+    )
+    monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
+    send = AsyncMock()
+    post = AsyncMock()
+    verify = Mock()
+    put_verdict = AsyncMock()
+    monkeypatch.setattr(newsletters.send, "send_message", send)
+    monkeypatch.setattr(newsletters.netguard, "safe_https_post", post)
+    monkeypatch.setattr(newsletters.dkimcheck, "check_one_click", verify)
+    monkeypatch.setattr(newsletters.verdicts, "put", put_verdict)
+    monkeypatch.setattr(newsletters.mail_message, "message_ids_from_sender", AsyncMock(return_value=[message.id]))
+    candidate = message.model_copy()
+    monkeypatch.setattr(newsletters.mail_message, "newest_unsubscribe_mails", AsyncMock(return_value=[candidate]))
+    monkeypatch.setattr(newsletters, "PRECHECK_INTERVAL", 0)
+    listed, moved = asyncio.Event(), asyncio.Event()
+
+    async def get_verdict(*key):
+        listed.set()
+        await moved.wait()
+        return None
+
+    monkeypatch.setattr(newsletters.verdicts, "get", get_verdict)
+    item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
+    card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
+    apply_action = newsletters.actions.apply_action
+
+    async def archive_and_wait(message_id, kind):
+        action = await apply_action(message_id, kind)
+        assert card.proposal_status == "running"
+        assert archive_server.moves == ["1"]
+        moved.set()
+        await asyncio.wait_for(precheck, timeout=5)
+        return action
+
+    monkeypatch.setattr(newsletters.actions, "apply_action", archive_and_wait)
+
+    with caplog.at_level(logging.DEBUG, logger=newsletters.logger.name):
+        async with asyncio.TaskGroup() as group:
+            precheck = group.create_task(newsletters.precheck_sender_originals(account.id, may_fetch=lambda: True))
+            await asyncio.wait_for(listed.wait(), timeout=5)
+            confirmed = await proposals.confirm(card.id, selected_ids=[sender_id])
+            assert confirmed.proposal_status == "done"
+
+    assert precheck.result() == ""
+    result = proposals.proposal_view(confirmed).result
+    assert result.done == len(result.undo_action_ids) == 1
+    assert any(line.startswith("UID MOVE 1 ") for line in archive_server.rests())
+    assert any(line.startswith("UID FETCH 1 (RFC822.SIZE BODY.PEEK") for line in read_server.rests())
+    assert [record.getMessage() for record in caplog.records if record.name == newsletters.logger.name] == [
+        "unsubscribe_original_fetch_skipped provider=imap error=ImapOriginalMissing",
+    ]
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    verify.assert_not_called()
+    put_verdict.assert_not_awaited()
+    send.assert_awaited_once()  # The confirmed card is the only sender.
+    post.assert_not_awaited()
+
+    caplog.clear()
+    assert await newsletters._check_original_one_click(account, candidate, candidate.sender_address) == (None, True)
+    assert caplog.messages == ["unsubscribe_original_fetch_failed provider=imap error=ImapOriginalMissing"]
 
 
 @pytest.mark.parametrize("search", [False, True])

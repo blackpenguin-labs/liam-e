@@ -1159,6 +1159,7 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
     result = proposals.proposal_view(card).result
     if failed:
         assert attempt.outcome == "failed" and result.failed[0].code == "unsubscribe_send_failed"
+        assert "unsubscribe_mailto_send_failed provider=connector error=OSError" in caplog.messages
         assert address not in caplog.text and target not in caplog.text
         archive.assert_not_awaited()
         return
@@ -1278,7 +1279,7 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
 
 @pytest.mark.parametrize("failure", ["route", "message", "unconfirmed", "receipt", "lost_receipt_reply", "unwritable_receipt"])
 async def test_unsubscribe_distinguishes_preflight_failure_and_confirmed_delivery(
-        store, fake_store, monkeypatch, failure):
+        store, fake_store, monkeypatch, caplog, failure):
     newsletters = proposals.newsletters
     address = "weekly@example.org"
     sender_id = f"{store.id}|{address}"
@@ -1331,6 +1332,15 @@ async def test_unsubscribe_distinguishes_preflight_failure_and_confirmed_deliver
         assert writes == [(attempt.id, "done")] * 2
         send.assert_awaited_once()
         archive.assert_awaited_once()
+    warnings = {
+        "route": ["unsubscribe_card_resolve_failed"],
+        "message": ["unsubscribe_preflight_failed"],
+        "unconfirmed": ["unsubscribe_card_dispatch_unconfirmed"],
+        "receipt": ["unsubscribe_receipt_failed"],
+        "lost_receipt_reply": ["unsubscribe_receipt_failed", "unsubscribe_receipt_retry_failed"],
+        "unwritable_receipt": ["unsubscribe_receipt_failed", "unsubscribe_receipt_retry_failed"],
+    }[failure]
+    assert caplog.messages == [f"{step} provider=connector error=OSError" for step in warnings]
     post.assert_not_awaited()
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(card.id, selected_ids=[sender_id])
