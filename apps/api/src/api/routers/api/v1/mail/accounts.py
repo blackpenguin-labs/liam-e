@@ -3,6 +3,7 @@
 Credentials are stored encrypted (``api.mail.crypto``) and never returned by any endpoint.
 """
 
+import asyncio
 import imaplib
 import logging
 from urllib.parse import urlencode
@@ -120,14 +121,26 @@ async def list_provider_folders(account_id: str, for_move: bool = False) -> list
         backend = action_backends.folder_backend(account)
     except actions.ActionUnsupportedError:
         raise action_capabilities.unsupported() from None
+    folders, _ = await discover_provider_folders(account_id, account.provider, backend, for_move=for_move)
+    return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in folders]
+
+
+async def discover_provider_folders(
+    account_id: str, provider: str, backend: action_backends.GraphBackend | action_backends.ImapBackend, *,
+    for_move: bool = False, timeout: float | None = None,
+) -> tuple[list[provider_folders.ProviderFolder], bool]:
+    """Include indexed fallbacks and report whether the live inventory is complete."""
+    partial = False
     try:
-        folders = await backend.list_folders(all_keys=not for_move, browsing=not for_move)
-    except HTTPException:
-        raise
+        async with asyncio.timeout(timeout):
+            folders = await backend.list_folders(all_keys=not for_move, browsing=not for_move)
     except Exception as error:
+        if isinstance(error, HTTPException) and timeout is None:
+            raise
         # Live discovery failed (timeout or provider error): fall back to the stored keys, so the
         # folders that hold indexed mail stay in the answer and that mail stays reachable.
         logger.warning("Provider folder listing failed: %s", type(error).__name__)
+        partial = True
         folders = []
     excluded = {folder.key for folder in folders if folder.sent_or_drafts and not for_move}
     named = [folder for folder in folders if folder.special is None and folder.key not in excluded
@@ -136,7 +149,7 @@ async def list_provider_folders(account_id: str, for_move: bool = False) -> list
     # The byte limit guards new moves and discovery, not reading: merge in the stored keys the
     # live list no longer offers, so a folder that already holds indexed mail stays selectable.
     stored = await message_access.stored_provider_folders(account_id)
-    if account.provider == providers.MICROSOFT:
+    if provider == providers.MICROSOFT:
         # Graph keys are opaque. A name from an earlier listing or move may have been renamed.
         names = {folder.key: folder.name for folder in folders if folder.special is None}
     else:
@@ -149,10 +162,12 @@ async def list_provider_folders(account_id: str, for_move: bool = False) -> list
                     excluded.add(key)
         names = {key: provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):])
                  for key in stored if key not in excluded}
-    return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in named] + [
-        NamedProviderFolderOut(key=key, name=names.get(key, ""))
+    fallback = [
+        provider_folders.ProviderFolder(id=key[len(PROVIDER_FOLDER):], name=names.get(key, ""))
         for key in stored if key not in listed and key not in excluded
     ]
+    live = {folder.key for folder in folders}
+    return named + fallback, partial or any(folder.key not in live for folder in fallback)
 
 
 class NamedProviderLabelOut(BaseModel):

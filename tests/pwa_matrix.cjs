@@ -106,6 +106,7 @@ function startNitro(serverEntry, port) {
 function createSyntheticApiHandler() {
   const now = "2026-11-21T09:00:00Z";
   let syncHold = null;
+  let navigationFixture = false;
   const handler = (req, res) => {
     const u = new URL(req.url, "http://127.0.0.1");
     const p = u.pathname;
@@ -132,8 +133,8 @@ function createSyntheticApiHandler() {
           id: IDS.account1,
           display_name: "Privat",
           email_address: "privat@example.org",
-          provider: "imap",
-          connection: "imap",
+          provider: navigationFixture ? "google" : "imap",
+          connection: navigationFixture ? "oauth" : "imap",
           state: "ok",
           error_code: "",
           last_sync_at: now,
@@ -177,6 +178,20 @@ function createSyntheticApiHandler() {
       return json(200, { gmail_connector: false, google_oauth: false, microsoft_oauth: false, outlook_connector: false, imap_presets: [] });
     }
     if (p === "/api/v1/mail/connectors") return json(200, []);
+    if (p === "/api/v1/mail/folders" && navigationFixture) {
+      return json(200, [{ id: "app-projects", name: "Ablage", kind: "folder" }]);
+    }
+    if (p === "/api/v1/mail/navigation") {
+      return json(200, { accounts: { [IDS.account1]: {} }, app: navigationFixture ? { "app-projects": 1 } : {} });
+    }
+    if (p === `/api/v1/mail/navigation/${IDS.account1}`) {
+      const nodes = navigationFixture ? [
+        { id: "Label_1", target: "Label_1", name: "Projekte", path: "Projekte", kind: "label", unread: 1 },
+        { id: "Label_2", target: "Label_2", parent_id: "Label_1", name: "Frühling", path: "Projekte/Frühling", kind: "label", unread: 1 },
+        { id: "Label_3", target: "Label_3", parent_id: "Label_1", name: "Sommer", path: "Projekte/Sommer", kind: "label", unread: 0 },
+      ] : [];
+      return json(200, { status: "ready", nodes, unread: nodes.length ? 1 : 0 });
+    }
     if (p === "/api/v1/mail/messages") {
       return json(200, {
         items: [{
@@ -448,6 +463,7 @@ function createSyntheticApiHandler() {
     });
     return { arrived, release: () => answer?.() };
   };
+  handler.setNavigationFixture = enabled => { navigationFixture = enabled; };
   return handler;
 }
 
@@ -755,6 +771,73 @@ async function run() {
     const menuRect = await page.locator(".le-menu").boundingBox();
     assert.ok(menuRect && menuRect.x >= 0 && menuRect.y >= 0 && menuRect.x + menuRect.width <= 320 && menuRect.y + menuRect.height <= 568);
     pass("5 Portrait, compact, keyboard-open & landscape viewports + menu bounds");
+
+    // Folder links and disclosure buttons are independently operable at both layouts.
+    apiHandler.setNavigationFixture(true);
+    for (const mobile of [false, true]) {
+      const navContext = await browser.newContext({
+        locale: "de-DE", hasTouch: mobile, isMobile: mobile, serviceWorkers: "block",
+        viewport: { width: mobile ? 390 : 1280, height: 844 },
+      });
+      try {
+        const navPage = await navContext.newPage();
+        for (const theme of ["light", "dark"]) {
+          await navPage.goto(`${origin}/mail`, { waitUntil: "networkidle" });
+          await navPage.evaluate(mode => localStorage.setItem("liam-e-theme", mode), theme);
+          await navPage.reload({ waitUntil: "networkidle" });
+          assert.equal(await navPage.locator("html").getAttribute("data-theme"), theme);
+          if (mobile) await navPage.getByRole("button", { name: "Menü öffnen" }).tap();
+          await navPage.getByRole("link", { name: "Ablage 1 ungelesen" }).waitFor();
+          const account = navPage.getByRole("group", { name: "Privat" });
+          const parent = account.getByRole("link", { name: /^Projekte 1 ungelesen/ });
+          const expand = account.getByRole("button", { name: "Projekte aufklappen" });
+          const child = account.getByRole("link", { name: "Frühling 1 ungelesen" });
+          assert.equal(await expand.getAttribute("aria-expanded"), "false");
+          assert.equal(await child.isVisible(), false);
+          const initial = navPage.url();
+          if (mobile) {
+            const box = await expand.boundingBox();
+            assert.ok(box && box.width >= 44 && box.height >= 44);
+            await expand.tap();
+          } else {
+            await expand.focus();
+            await expand.press("Enter");
+            assert.equal(await account.getByRole("button", { name: "Projekte zuklappen" })
+              .evaluate(button => button.matches(":focus-visible")), true);
+          }
+          await child.waitFor();
+          assert.equal(await expand.count(), 0);
+          assert.equal(navPage.url(), initial);
+          assert.ok(await account.getByRole("link", { name: "Sommer nichts ungelesen" }).isVisible());
+          assert.equal(await navPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+          if (mobile) {
+            if (process.env.PWA_MATRIX_SCREENSHOTS) {
+              fs.mkdirSync(process.env.PWA_MATRIX_SCREENSHOTS, { recursive: true });
+              await navPage.getByRole("dialog", { name: "Menü" }).screenshot({
+                path: path.join(process.env.PWA_MATRIX_SCREENSHOTS, `mail-navigation-${theme}.png`),
+              });
+            }
+            await child.tap();
+          } else {
+            await child.focus();
+            await child.press("Enter");
+          }
+          await navPage.waitForFunction(() => new URL(location.href).searchParams.get("provider_label") === "Label_2");
+          if (mobile) await navPage.getByRole("button", { name: "Menü öffnen" }).tap();
+          assert.equal(await child.getAttribute("aria-current"), "page");
+          assert.equal(await parent.getAttribute("aria-current"), null);
+          const collapse = account.getByRole("button", { name: "Projekte zuklappen" });
+          if (mobile) await collapse.tap();
+          else await collapse.press("Space");
+          await child.waitFor({ state: "hidden" });
+          assert.equal(new URL(navPage.url()).searchParams.get("provider_label"), "Label_2");
+        }
+      } finally {
+        await navContext.close();
+      }
+    }
+    apiHandler.setNavigationFixture(false);
+    pass("Mail navigation tree on desktop and at 390 px, light and dark");
 
     // 5b. Notice links with a coarse pointer (#373): the 44 px hit area must not move the drawn
     // label, must take taps over its whole height, and the "Letzte Aktionen" menu must not cover

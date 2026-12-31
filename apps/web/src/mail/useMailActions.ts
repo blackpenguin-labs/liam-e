@@ -31,6 +31,7 @@ const rateLimit = z.object({ detail: z.object({ retryable: z.literal(true) }) })
 const partialFolder = z.object({ detail: z.object({ folder: z.enum(['INBOX', 'TRASH', 'ARCHIVE', 'SPAM']), reconciled: z.boolean().optional() }) })
 const inFolder = ({ key }: Change, folder: string) => {
   const filters = key[1]
+  if (filters && typeof filters === 'object' && 'provider_label_id' in filters) return folder === 'INBOX' || folder === 'ARCHIVE'
   const listedFolder = filters && typeof filters === 'object' && 'folder' in filters ? filters.folder : 'INBOX'
   return (listedFolder ?? 'INBOX') === folder
 }
@@ -57,8 +58,14 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
   const queues = useRef(new Map<string, Promise<unknown>>())
   const [, setQueueVersion] = useState(0)
   const reconcile = useRef(false)
+  const refreshNavigation = useRef(false)
   const settle = () => {
-    if (--pending.current === 0 && reconcile.current) {
+    if (--pending.current !== 0) return
+    if (refreshNavigation.current) {
+      refreshNavigation.current = false
+      void client.invalidateQueries({ queryKey: ['mail-navigation'] })
+    }
+    if (reconcile.current) {
       reconcile.current = false
       void client.invalidateQueries({ queryKey: ['messages'] })
     }
@@ -187,6 +194,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         resume: onAdmitted => { void run(id, kind, { subject, onAdmitted }) },
       }
       update(id, kind)
+      refreshNavigation.current = true
       const result = await mailMessageAction({ path: { message_id: id }, body: { kind } })
       const code = errorCode(result.error)
       if (code === 'provider_permission_missing') {
@@ -243,8 +251,11 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         } else if (!options?.silent) notify(result.response?.status === 502 && code === 'provider_failed' ? texts.errors.provider_failed : texts.errors.action_uncertain)
         return changes.length > 0
       } else {
-        // A list filtered to important mail has to drop or add the row.
-        if (removal || flag) reconcile.current = true
+        // Filtered lists can gain or lose the row, including a Gmail label after archiving.
+        if (removal || flag || client.getQueryCache().findAll({ queryKey: ['messages'] }).some(({ queryKey }) => {
+          const filters = queryKey[1]
+          return filters && typeof filters === 'object' && 'unread' in filters && filters.unread === true
+        })) reconcile.current = true
         if (!options?.silent) {
           const text = breakpoint === 'mobile' ? texts.inbox.doneShort[kind] : texts.inbox.done[kind](result.data.message.subject)
           setNotice(null)
@@ -295,6 +306,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         }
         const subjects = savedSubjects ?? new Map(ids.map(id => [id, subjectFor(id, changes)]))
         for (const id of ids) update(id, kind)
+        refreshNavigation.current = true
         const result = await mailMessagesBulkAction({ body: { message_ids: ids, kind } })
         const code = errorCode(result.error)
         if (code === 'provider_action_unsupported' || code === 'provider_permission_missing') {
@@ -443,6 +455,7 @@ export function useMailActions({ clock = systemClock }: { clock?: Clock } = {}) 
         if (timedOut && manualRetry) notifyUndoRetry(selected, group, texts.inbox.undoTimeout)
         else notify(timedOut ? texts.inbox.undoTimeout : texts.inbox.undoUncertain)
       } finally {
+        refreshNavigation.current = true
         if (timeout !== undefined) clock.clearTimeout(timeout)
         publish(timedOut
           ? entriesRef.current.map(entry => entry.actionId === selected.actionId ? { ...entry, pending: false, deadline: clock.now() + 10_000 } : entry)
