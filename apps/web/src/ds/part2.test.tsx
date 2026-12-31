@@ -50,6 +50,14 @@ test('confirm checkbox alignment and coarse mail reference targets', async () =>
   expect(name?.querySelector('strong')?.textContent).toBe('a')
 })
 
+test('confirmation rows allow long titles, details and attachment names to wrap', async () => {
+  const css = await Bun.file(new URL('../styles/ds.css', import.meta.url)).text()
+  const labelRule = css.match(/\.le-confirm-item label \{([^}]+)\}/u)?.[1]
+  expect(labelRule).toContain('min-width: 0')
+  expect(labelRule).toContain('overflow-wrap: anywhere')
+  expect(css.match(/\.le-confirm-item-name \{([^}]+)\}/u)?.[1]).toContain('min-width: 0')
+})
+
 test('the "more" button of a row names the subject for screen readers, its tooltip says only what it does', () => {
   const subject = Array(20).fill('Sehr langer Betreff').join(' ')
   render(<MailRow mail={{ ...mail, subject }} selected={false} coarse onOpen={() => {}} onArchive={() => {}} onToggleRead={() => {}} onTrash={() => {}} />)
