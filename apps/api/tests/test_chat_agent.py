@@ -760,16 +760,55 @@ async def test_short_history_replays_verbatim_and_last_round_counts_only_offered
             {'role': 'assistant', 'content': 'Found one'}]
 
 
-async def test_current_tool_result_cannot_be_shortened_to_force_another_round(store, recorder, monkeypatch):
-    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', 26000)
-    mail = MailMessage(account_id=store.account.id, provider_uid='large', body_text='界' * 8000)
-    store.mail.messages[mail.id] = mail
-    recorder.rounds.append([NS(content='Partial'), chunk('get_message', {'message_id': mail.id}).data.choices[0].delta])
-    events = [e async for e in agent.run_turn_events(conversation_id=None, text='Read it')]
-    assert events[-1].code == 'context_too_large'
-    assert len(recorder.requests) == recorder.prepare.await_count == 1
-    assert store.rows[-1].stopped and store.rows[-1].content == 'Partial'
-    assert json.loads(store.rows[-2].content)['untrusted_mail']['body_text'] == mail.body_text
+async def test_repeated_mail_reads_fit_the_default_budget(store, monkeypatch):
+    from env.chat_context import Env
+
+    monkeypatch.delenv('MAIL_CHAT_CONTEXT_TOKENS', raising=False)
+    budget = Env()
+    monkeypatch.setattr(chat_budget, 'env', budget)
+    mails = full_thread(store, monkeypatch, '会議の予定')[:3]
+    for mail in mails:
+        mail.body_text = mail.body_text[:6500]
+    store.mail.messages.update({m.id: m for m in mails})
+    streams = [[chunk('get_message', {'message_id': m.id}, f'read-{i}')] for i, m in enumerate(mails)]
+    events, fake = await run(store, monkeypatch, [*streams, ['Done']])
+
+    assert events[-1].event == 'done'
+    assert store.rows[-1].content == 'Done'
+    for request in fake.requests:
+        assert_budget_and_pairs(request, budget.mail_chat_context_tokens)
+    results = [json.loads(m['content']) for m in fake.requests[-1]['messages'] if m['role'] == 'tool']
+    assert [r['untrusted_mail']['id'] for r in results] == [m.id for m in mails]
+    assert results[0]['shortened'] and 'body_text' not in results[0]['untrusted_mail']
+    assert results[-1]['untrusted_mail']['body_text'] == mails[-1].body_text
+    stored = [json.loads(m.content)['untrusted_mail']['body_text'] for m in store.rows if m.role == 'tool']
+    assert stored == [m.body_text for m in mails]
+
+
+def test_live_result_omission_preserves_pairing_errors_and_proposals(monkeypatch):
+    results = [
+        {'untrusted_mails': [{'id': 'mail', 'subject': 'Planning ' * 1000}],
+         'has_more': True, 'next_cursor': 'page-two'},
+        {'error': 'message_not_found'},
+        {'proposal_id': 'card', 'status': 'pending', 'requires_confirmation': True},
+    ]
+    names = ['search_messages', 'get_message', 'propose_action']
+    calls = [{'id': name, 'type': 'function', 'function': {'name': name, 'arguments': '{}'}} for name in names]
+    messages = [
+        {'role': 'system', 'content': 'Help with mail.'},
+        {'role': 'user', 'content': 'Check mail.'},
+        {'role': 'assistant', 'content': '', 'tool_calls': calls},
+        *[{'role': 'tool', 'tool_call_id': name, 'name': name, 'content': json.dumps(result)}
+          for name, result in zip(names, results, strict=True)],
+    ]
+    budget = 3000
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
+    request = {'messages': messages.copy()}
+    assert chat_budget.fit_request(request, {}, live_start=2)
+    assert_budget_and_pairs(request, budget)
+    assert json.loads(request['messages'][3]['content']) == {'shortened': True, 'omitted': True}
+    assert request['messages'][4:] == messages[4:]
+    assert request['messages'][:3] == messages[:3]
 
 
 async def test_trimmed_request_still_checks_revocation_after_prepare(store, recorder, monkeypatch):

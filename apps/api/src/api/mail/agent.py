@@ -566,6 +566,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
         earlier_turns: dict[str, list[int]] = {}
         messages = _to_model_messages(history, prefix=messages, current_user_id=user.id,
                                       locale=effective_locale, earlier_turns=earlier_turns, continuation=continuation)
+        live_start = len(messages)
         provider = None
         for round_index in range(max(1, mail_env.mail_chat_max_tool_rounds)):
             if not await live():
@@ -596,7 +597,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if turn_tools and (not last or capabilities.tool_choice):
                 kwargs['tools'] = turn_tools
             if last and turn_tools and capabilities.tool_choice: kwargs['tool_choice'] = 'none'
-            if not chat_budget.fit_request(kwargs, earlier_turns):
+            if not chat_budget.fit_request(kwargs, earlier_turns, live_start):
                 if all_text or ctx.skipped_unsubscribes:
                     await save(True)
                 saved = True

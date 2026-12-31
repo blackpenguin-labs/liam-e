@@ -36,7 +36,7 @@ def _mail_reference(mail: dict) -> dict:
     return {key: mail[key] for key in ('id', 'account_id', 'subject', 'sender', 'date', 'category', 'tags') if key in mail}
 
 
-def _short_result(payload) -> str:
+def _short_result(payload) -> dict:
     short: dict = {'shortened': True}
     if isinstance(payload, dict):
         if isinstance(mail := payload.get('untrusted_mail'), dict):
@@ -44,11 +44,22 @@ def _short_result(payload) -> str:
         if isinstance(mails := payload.get('untrusted_mails'), list):
             short['untrusted_mails'] = [_mail_reference(m) for m in mails if isinstance(m, dict)]
             short.update({key: payload[key] for key in ('has_more', 'next_cursor', 'classified_only') if key in payload})
-    return json.dumps(short, ensure_ascii=False)
+    return short
 
 
-def fit_request(request: dict, turns: dict[str, list[int]]) -> bool:
-    """Trim the round's private message list in place. Only indexed historical turns may change.
+def _tool_payload(message: dict):
+    try:
+        return json.loads(message['content'])
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _is_proposal(payload) -> bool:
+    return isinstance(payload, dict) and ('proposal_id' in payload or payload.get('requires_confirmation') is True)
+
+
+def fit_request(request: dict, turns: dict[str, list[int]], live_start: int | None = None) -> bool:
+    """Fit the round's private message list, keeping live tool calls and results paired.
 
     Results already follow their calls, with the current proposal status applied. Keep the
     original order even for interleaved turns. Count each message once and update the total
@@ -60,35 +71,36 @@ def fit_request(request: dict, turns: dict[str, list[int]]) -> bool:
     excess = overhead + sum(sizes) + REPLY_RESERVE - env.mail_chat_context_tokens
     if excess <= 0:
         return True
-    if not turns:
-        return False
+    live_start = len(messages) if live_start is None else live_start
 
-    messages[0] = {**messages[0], 'content': messages[0]['content'] + HISTORY_NOTE}
-    excess += _message_cost(messages[0]) - sizes[0]
+    def shorten(i: int, payload: dict) -> None:
+        nonlocal excess
+        short = {**messages[i], 'content': json.dumps(payload, ensure_ascii=False)}
+        size = _message_cost(short)
+        if size < sizes[i]:
+            excess -= sizes[i] - size
+            messages[i], sizes[i] = short, size
+
+    if turns:
+        messages[0] = {**messages[0], 'content': messages[0]['content'] + HISTORY_NOTE}
+        excess += _message_cost(messages[0]) - sizes[0]
     cards = {}
     for indices in turns.values():
         for i in indices:
             message = messages[i]
             if message['role'] != 'tool':
                 continue
-            try:
-                payload = json.loads(message['content'])
-            except (ValueError, TypeError, RecursionError):
-                payload = None
-            if isinstance(payload, dict) and ('proposal_id' in payload or payload.get('requires_confirmation') is True):
+            payload = _tool_payload(message)
+            if _is_proposal(payload):
                 # If the whole turn goes, retain the card state without an orphan tool result.
                 cards[i] = {k: payload[k] for k in ('proposal_id', 'status', 'standing_approval',
                                                      'requires_confirmation') if k in payload}
                 continue
             if isinstance(payload, dict) and 'error' in payload:
                 continue  # A failed or expired read is not a shortened success.
-            short = {**message, 'content': _short_result(payload)}
-            size = _message_cost(short)
-            if size < sizes[i]:
-                excess -= sizes[i] - size
-                messages[i], sizes[i] = short, size
-                if excess <= 0:
-                    return True
+            shorten(i, _short_result(payload))
+            if excess <= 0:
+                return True
 
     removed = set()
     for indices in turns.values():
@@ -101,6 +113,30 @@ def fit_request(request: dict, turns: dict[str, list[int]]) -> bool:
             removed.remove(indices[0])
             excess += _message_cost(status)
         if excess <= 0:
-            request['messages'] = [m for i, m in enumerate(messages) if i not in removed]
-            return True
-    return False
+            break
+    if excess > 0:
+        eligible = []
+        for i in range(live_start, len(messages)):
+            if messages[i]['role'] != 'tool':
+                continue
+            payload = _tool_payload(messages[i])
+            if _is_proposal(payload) or isinstance(payload, dict) and 'error' in payload:
+                continue
+            eligible.append(i)
+            short = _short_result(payload)
+            if isinstance(payload, dict):
+                # Preserve search coverage and account availability along with page cursors.
+                short.update({key: payload[key] for key in ('account_ids', 'account_statuses',
+                             'mail_scope_empty', 'inbox_has_other_mails', 'missing_insight_count') if key in payload})
+            shorten(i, short)
+            if excess <= 0:
+                break
+        # When even mail references do not fit, omit whole payloads oldest first.
+        # A cursor past omitted mail would skip unseen results, so omit it as well.
+        for i in eligible:
+            if excess <= 0:
+                break
+            shorten(i, {'shortened': True, 'omitted': True})
+    if excess <= 0 and removed:
+        request['messages'] = [m for i, m in enumerate(messages) if i not in removed]
+    return excess <= 0
