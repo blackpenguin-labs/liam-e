@@ -131,6 +131,26 @@ def test_counted_folder_suggestions_skip_domains_with_a_saved_address_folder(cli
     assert not any(rule["target"]["kind"] == "folder" for rule in rules)
 
 
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"sender_domain": ["*.example.org"], "folder_id": "folder"},
+     {"sender@news.example.org", "billing@example.org", "example.org"}),
+    ({"sender_address": ["*@news.example.org"], "label_ids": ["label"]},
+     {"billing@example.org", "news.example.org", "example.org"}),
+    ({"sender_address": ["billing@*"], "folder_id": "folder"},
+     {"sender@news.example.org", "billing@example.org", "news.example.org"}),
+    ({"sender_address": ["*@*"], "folder_id": "folder"},
+     {"sender@news.example.org", "billing@example.org", "news.example.org", "example.org"}),
+])
+def test_counted_suggestions_respect_stored_sender_patterns(client, index, fields, expected):
+    mail_rule.list_rules.return_value = [MailRule(name="Existing", **fields)]
+    mail_message.setup_mail_stats.return_value = mail_message.SetupMailStats(
+        [("sender@news.example.org", 3), ("billing@example.org", 2)],
+        [("news.example.org", 3), ("example.org", 2)], [], 0,
+    )
+    rules = client.get(PATH, params={"analyse": "true"}).json()["rules"]
+    assert {rule["value"] for rule in rules} == expected
+
+
 @pytest.fixture
 def topic_provider(index, monkeypatch):
     monkeypatch.setattr(chat_settings, "granted_scope", AsyncMock(return_value=(4, ["granted"])))
@@ -151,13 +171,14 @@ def topic_provider(index, monkeypatch):
     return provider
 
 
-def test_topics_resolve_sender_numbers_and_current_filing_state(client, topic_provider):
+@pytest.mark.parametrize("covered_address", ["SHOP@EXAMPLE.ORG", "SHOP@*"])
+def test_topics_resolve_sender_numbers_and_current_filing_state(client, topic_provider, covered_address):
     mail_filing.list_destinations.side_effect = [
         [MailFolder(id="old", kind="label", name="Receipts")],
         [MailFolder(id="trip", kind="folder", name="TRAVEL")],
     ]
     mail_rule.list_rules.return_value = [
-        MailRule(name="Already covered", sender_address=["SHOP@EXAMPLE.ORG", "other@example.net"], folder_id="old"),
+        MailRule(name="Already covered", sender_address=[covered_address, "other@example.net"], folder_id="old"),
     ]
     topic_provider.complete.return_value = json.dumps({"topics": [
         {"name": "Travel", "kind": "folder", "reason": "Trip bookings", "senders": [1, 2, 1, 3, 900]},
