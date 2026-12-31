@@ -64,11 +64,12 @@ presets. The shared paths for [mail actions](../apps/api/src/api/mail/action_bac
 The [Studio probes of 13.11.2026](superpowers/probes/2026-11-13-studio-proben.md) document
 individual measurements in a test app. They apply to the state at that time.
 
-The sync adapters retrieve the inbox. The setting `MAIL_SYNC_FOLDERS` does not currently extend
-their retrieval scope. The web UI lists the inbox. The list API can additionally query archive
-and trash from the local index. Spam is a mail action and a stored state without its own list
-filter. Reconciliation of actions performed directly at the provider is limited depending on
-the adapter. The Gmail connector lacks unsubscribe headers.
+The live sync retrieves the inbox. `MAIL_SYNC_FOLDERS` is unused. The account's
+[historical import](agents/worker-and-sync.md#historical-mail) covers sent and archived mail
+and, for Outlook with own OAuth and for IMAP, named provider folders and their subfolders.
+The mail view and the owner's chat search the local index. Provider moves can take until the
+next check and, on Outlook, the next full scan of the selected span to appear.
+The Gmail connector lacks unsubscribe headers.
 Automatic unsubscription requires the one-click headers or a supported `mailto:` link and a
 confirmed proposal card.
 [List API](../apps/api/src/api/routers/api/v1/mail/messages.py),

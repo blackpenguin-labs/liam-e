@@ -12,11 +12,11 @@ from urllib.parse import quote, unquote, urlsplit
 import httpx
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
+from db.models.mail_message import HTML_IDENTITY_VERSION, PROVIDER_FOLDER, MailMessage, folder_key_within_limit
 
-from api.mail import service
+from api.mail import provider_folders, service
 from api.mail.providers import GRAPH_API
-from api.mail.sync_types import HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
+from api.mail.sync_types import FolderPage, HistoryCursorExpired, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, addresses, attachments, body_text, html_body, common, one_mail, reread_http, storable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +331,63 @@ def parse_message(message: dict[str, Any], *, folder: str, max_body_chars: int) 
 _HISTORY_FOLDERS = {"SENT": "sentitems", "ARCHIVE": "archive"}
 
 
+def _history_folder(key: str) -> str:
+    if key.startswith(PROVIDER_FOLDER):
+        uid = key.removeprefix(PROVIDER_FOLDER)
+        if uid in ("", ".", ".."):
+            raise ValueError("Invalid Graph folder")
+        return quote(uid, safe="")
+    return _HISTORY_FOLDERS[key]
+
+
+async def history_folders(account: MailAccount, parent: str, cursor: str, systems: dict[str, str]) -> FolderPage:
+    """One collection per turn. A refused child listing can retry independently of its siblings."""
+    def valid(link: str) -> bool:
+        return _safe_delta_url(link) and provider_folders.graph_folder_page_matches(link, parent or None)
+
+    if cursor and not valid(cursor):
+        raise ValueError("Invalid Graph folder continuation")
+    token = await service.valid_access_token(account, await service.load_credentials(account))
+    async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API, headers={"Authorization": f"Bearer {token}"},
+                                 limits=httpx.Limits(max_connections=4)) as client:
+        if not parent and not cursor:
+            aliases = [*provider_folders.GRAPH_FOLDERS.values(),
+                       *(name for name in provider_folders._GRAPH_OTHER_SYSTEM_FOLDERS if name != "msgfolderroot")]
+            resolved, _ = await provider_folders.graph_system_folders(client, aliases)
+            systems = {uid: alias for alias, (uid, _) in resolved.items() if uid}
+        url = "/me/mailFolders"
+        if parent:
+            url += f"/{quote(parent, safe='')}/childFolders"
+        params = {"$top": "100", "$select": "id,childFolderCount,isHidden"}
+        response = await client.get(cursor or url, params=None if cursor else params)
+        if cursor and response.status_code in (400, 410):
+            raise HistoryCursorExpired
+        if parent and response.status_code == 404:
+            return FolderPage(systems=systems)
+        response.raise_for_status()
+        data = response.json()
+    if response.status_code != 200 or not isinstance(data["value"], list):
+        raise ValueError("Incomplete Graph folder listing")
+    page = FolderPage(systems=systems)
+    if "@odata.nextLink" in data:
+        page.cursor = data["@odata.nextLink"]
+        if not page.cursor or not valid(page.cursor):
+            raise ValueError("Invalid Graph folder continuation")
+    for item in data["value"]:
+        uid, count = item["id"], item["childFolderCount"]
+        if not isinstance(uid, str) or uid in ("", ".", "..") or "\x00" in uid or type(count) is not int or count < 0:
+            raise ValueError("Invalid Graph folder")
+        if (item.get("isHidden") or item.get("@odata.type") == "#microsoft.graph.mailSearchFolder"
+                or systems.get(uid) in {"deleteditems", "junkemail", "drafts", "searchfolders", "recoverableitemsdeletions"}):
+            continue
+        if count:
+            page.children.append(uid)
+        key = PROVIDER_FOLDER + uid
+        if uid not in systems and folder_key_within_limit(key):
+            page.keys.append(key)
+    return page
+
+
 def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, str]:
     """The whole text of a mail as each extraction before ``BODY_VERSION`` stored it, by version.
 
@@ -344,7 +401,7 @@ def earlier_texts(message: dict[str, Any], *, max_body_chars: int) -> dict[int, 
 
 
 async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
-    """Which of these loaded archive or sent mails Graph no longer has in that folder.
+    """Which of these indexed mails Graph no longer has in that folder.
 
     One ``$select=id`` read per mail, four at a time. Graph renumbers a mail that moves, so a
     ``404`` in the folder means deleted or moved away. A mail whose question fails for a reason
@@ -360,7 +417,7 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
         async def check(uid: str) -> None:
             with one_mail(unanswered):
                 async with limit:
-                    response = await client.get(f"/me/mailFolders/{_HISTORY_FOLDERS[folder]}/messages/{quote(uid, safe='')}",
+                    response = await client.get(f"/me/mailFolders/{_history_folder(folder)}/messages/{quote(uid, safe='')}",
                                                 params={"$select": "id"}, follow_redirects=False)
                 if response.status_code == 404:
                     gone.add(uid)
@@ -410,13 +467,17 @@ async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: M
     (``400``), is left out with a reason in ``skipped``, and the next one is read (`one_mail`).
     """
     uids = [item["id"] for item in items if not item.get("isDraft") and "@removed" not in item]
-    held = await message_access.held_uids(account.id, uids)
+    if folder.startswith(PROVIDER_FOLDER):
+        held = await message_access.known_uids(account.id, folder, candidates=uids)
+    else:
+        held = await message_access.held_uids(account.id, uids)
+    path = _history_folder(folder)
     found = []
     for uid in uids:
         if uid in held:
             continue
         with one_mail(skipped):
-            response = await client.get(f"/me/mailFolders/{folder}/messages/{quote(uid, safe='')}", params=_HISTORY_CONTENT,
+            response = await client.get(f"/me/mailFolders/{path}/messages/{quote(uid, safe='')}", params=_HISTORY_CONTENT,
                                         headers=headers, follow_redirects=False)
             if response.status_code == 404:
                 continue
@@ -429,18 +490,22 @@ async def _unheld(client: httpx.AsyncClient, headers: dict[str, str], account: M
 
 
 async def fetch_history(account: MailAccount, request: HistoryRequest) -> HistoryPage:
-    """The inbox already has a paged delta. Read the other two well-known folders by date.
+    """The inbox already has a paged delta. Read the other folders by date.
 
     A move into a folder leaves a mail's date as it was, so a listing of the time since the
     last round never meets it. A sweep (``request.sweep``) lists the whole span again, IDs and
     dates only, and reads the content of the mail the index does not hold yet.
     """
-    folder = _HISTORY_FOLDERS[request.folder]
+    folder = _history_folder(request.folder)
     url = f"/me/mailFolders/{folder}/messages"
     date_field = "sentDateTime" if request.folder == "SENT" else "receivedDateTime"
 
     def stamp(seconds: int) -> str:
         return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def valid(link: str) -> bool:
+        return _safe_delta_url(link) and (not request.folder.startswith(PROVIDER_FOLDER)
+            or provider_folders.graph_folder_page_matches(link, request.folder.removeprefix(PROVIDER_FOLDER), messages=True))
 
     lower = f"{date_field} ge {stamp(request.since)} and " if request.since is not None else ""
     params = {
@@ -448,7 +513,7 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         "$filter": f"{lower}{date_field} lt {stamp(request.until)}",
         **({"$select": f"id,isDraft,{date_field}"} if request.sweep else _HISTORY_CONTENT),
     }
-    if request.cursor and not _safe_delta_url(request.cursor):
+    if request.cursor and not valid(request.cursor):
         raise ValueError("Invalid Graph history link")
     token = await service.valid_access_token(account, await service.load_credentials(account))
     headers = {"Authorization": f"Bearer {token}"}
@@ -456,18 +521,18 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
         with request.listing():
             response = await client.get(request.cursor or url, params=None if request.cursor else params,
                                         headers=headers, follow_redirects=False)
-            if response.status_code == 404 and not request.cursor:
+            if response.status_code == 404 and (not request.cursor or request.folder.startswith(PROVIDER_FOLDER)):
                 return HistoryPage()  # A mailbox can have no archive.
             response.raise_for_status()
         listing = response.json()
         if len(listing["value"]) > request.limit:
             raise ValueError("Oversized Graph history page")
         page = HistoryPage(cursor=listing.get("@odata.nextLink", ""))
-        if page.cursor and not _safe_delta_url(page.cursor):
+        if page.cursor and not valid(page.cursor):
             raise ValueError("Invalid Graph history link")
         items = _listed(listing["value"])
         if request.sweep:
-            items = await _unheld(client, headers, account, folder, items, page.skipped)
+            items = await _unheld(client, headers, account, request.folder, items, page.skipped)
         for item in items:
             # A mail that cannot be parsed, for example for the ID of one of its attachments,
             # only leaves itself out.
@@ -478,8 +543,8 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
                     item["receivedDateTime"] = item["sentDateTime"]
                 row = parse_message(item, folder=request.folder, max_body_chars=request.max_body_chars)
                 if request.contains(row["internal_date"]):
-                    if request.folder == "ARCHIVE":
-                        # Only an archive copy is compared with a stored row.
+                    if request.folder == "ARCHIVE" or request.folder.startswith(PROVIDER_FOLDER):
+                        # The live poll may already have seen this mail leave the inbox.
                         row[message_access.EARLIER_TEXTS] = earlier_texts(item, max_body_chars=request.max_body_chars)
                     page.rows.append(row)
         return page
