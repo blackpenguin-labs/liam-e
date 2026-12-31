@@ -515,6 +515,16 @@ def one_mail(skipped: list[str], *, connector: bool = False):
         skipped.append(type(error).__name__ + status)
 
 
+@dataclass
+class FolderPage:
+    """One IMAP inventory or one Graph collection page, independent of message pages."""
+
+    keys: list[str] = field(default_factory=list)
+    children: list[str] = field(default_factory=list)
+    cursor: str = ""
+    systems: dict[str, str] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class HistoryRequest:
     """One bounded page of a fixed [since, until) window, in Unix seconds."""
