@@ -237,6 +237,9 @@ def test_outlook_browse_folders_omit_localized_sent_and_drafts(client, fake_stor
 def test_imap_browse_folders_omit_localized_sent_and_drafts(client, fake_store, monkeypatch):
     row = MailAccount(provider="imap", auth_type="imap_password", email_address="w@example.test")
     fake_store.accounts[row.id] = row
+    fake_store.messages["custom"] = MailMessage(
+        id="custom", account_id=row.id, provider_uid="1", folder="PROVIDER:Sent",
+    )
     plain = [b'() "/" "Enviados"', b'() "/" "Borradores"', b'() "/" "Sent"']
     roles = [rb'(\Sent) "/" "Enviados"', rb'(\Drafts) "/" "Borradores"', plain[-1]]
     connection = Mock()
@@ -256,6 +259,60 @@ def test_imap_browse_folders_omit_localized_sent_and_drafts(client, fake_store, 
     connection._simple_command.assert_called_once_with("LIST", '""', '"*"', "RETURN", "(SPECIAL-USE)")
     assert {item["key"] for item in client.get(url, params={"for_move": "true"}).json()} == {
         "PROVIDER:Enviados", "PROVIDER:Borradores", "PROVIDER:Sent",
+    }
+
+
+@pytest.mark.parametrize(("role_lookup", "plain_available"), [
+    ("capability-fails", False),
+    ("capability-disconnects", False),
+    ("special-use-fails", False),
+    ("special-use-fails", True),
+    ("flagless", True),
+])
+def test_imap_browse_falls_back_to_known_sent_and_drafts_names(
+    client, fake_store, monkeypatch, role_lookup, plain_available,
+):
+    row = MailAccount(provider="imap", auth_type="imap_password", email_address="w@example.test")
+    fake_store.accounts[row.id] = row
+    folders = ["Envoy&AOk-s", "Borradores", "INBOX.Entw&APw-rfe", "Projects/Enviados"]
+    for index, name in enumerate(folders, start=1):
+        uid = str(index)
+        fake_store.messages[uid] = MailMessage(
+            id=uid, account_id=row.id, provider_uid=uid, folder="PROVIDER:" + name,
+        )
+
+    connection = Mock()
+    connection.capability.return_value = ("NO", []) if role_lookup == "capability-fails" else (
+        "OK", [b"IMAP4rev1 SPECIAL-USE"] if role_lookup == "special-use-fails" else [b"IMAP4rev1"],
+    )
+    if role_lookup == "capability-disconnects":
+        connection.capability.side_effect = OSError()
+    connection._simple_command.return_value = ("BAD", [])
+    connection._untagged_response.return_value = ("BAD", [])
+    live_folders = ["Borradores", "Projects/Enviados", "Posta inviata", "Bozze", "Projects/2026"]
+    plain_list = ("OK", [f'() "/" "{name}"'.encode("ascii") for name in live_folders])
+    connection.list.return_value = plain_list if plain_available else ("NO", [])
+
+    async def connected(self, callback, **_):
+        return callback(connection)
+
+    monkeypatch.setattr(action_backends.ImapBackend, "_with_action_connection", connected)
+    url = f"{BASE}/{row.id}/provider-folders"
+    expected = [{"key": "PROVIDER:Projects/Enviados", "name": "Projects/Enviados"}]
+    if plain_available:
+        expected.append({"key": "PROVIDER:Projects/2026", "name": "Projects/2026"})
+    for _ in range(2):
+        response = client.get(url)
+        assert response.status_code == 200
+        assert response.json() == expected
+    if role_lookup == "capability-disconnects":
+        connection.list.assert_not_called()
+
+    connection.list.return_value = plain_list
+    move_choices = client.get(url, params={"for_move": "true"})
+    assert move_choices.status_code == 200
+    assert {item["key"] for item in move_choices.json()} == {
+        "PROVIDER:" + name for name in set(folders + live_folders)
     }
 
 

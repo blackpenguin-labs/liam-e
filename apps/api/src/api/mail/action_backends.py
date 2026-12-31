@@ -21,7 +21,10 @@ from api.mail.actions import (
     FLAG_ACTIONS, FOLDER_ACTION_DESTINATIONS, FOLDER_ACTION_SOURCES, ActionDeleteUnconfirmedError, ActionKind, ActionUnsupportedError, ActionUpdateUnconfirmedError, DestinationExistsError, FolderNotEmptyError, write_connector_labels,
 )
 from api.mail.seed_ids import is_seed_account
-from api.mail.provider_folders import GRAPH_FOLDERS, FolderProtectedError, ProviderFolder, graph_folders, imap_display_name, imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_wire_name
+from api.mail.provider_folders import (
+    GRAPH_FOLDERS, FolderProtectedError, ProviderFolder, graph_folders, imap_display_name,
+    imap_hierarchy_delimiter, imap_listing_entries, imap_mailboxes, imap_sent_or_drafts_role, imap_wire_name,
+)
 
 
 _GMAIL_FOLDER_UNDO_ACTIONS: dict[tuple[ActionKind, str], ActionKind] = {
@@ -1022,7 +1025,17 @@ class ImapBackend:
         self, connection, all_keys: bool, mutable_only: bool, protected_ids: set[str] | None,
         browsing: bool = False,
     ) -> list[ProviderFolder]:
-        listing = _listing_with_roles(connection) if mutable_only or browsing else _ok(connection.list('""', '"*"'))
+        if mutable_only:
+            listing = _listing_with_roles(connection)
+        elif browsing:
+            try:
+                listing = _listing_with_roles(connection)
+            except ActionUnsupportedError as error:
+                if _imap_connection_lost(error):
+                    raise
+                listing = _ok(connection.list('""', '"*"'))
+        else:
+            listing = _ok(connection.list('""', '"*"'))
         special = {}
         if not mutable_only:
             for key in ("ARCHIVE", "TRASH", "SPAM"):
@@ -1031,14 +1044,11 @@ class ImapBackend:
         mailboxes = imap_mailboxes(listing, mutable_only=mutable_only, protected_ids=protected_ids)
         sent_or_drafts = set()
         if browsing:
-            for role, flag in (("SENT", r"\sent"), ("DRAFTS", r"\drafts")):
+            for flag in (r"\sent", r"\drafts"):
                 assigned = {name for flags, name in mailboxes if flag in flags}
-                if assigned:
-                    sent_or_drafts.update(assigned)
-                else:
-                    # Use the same fallback as indexing sent mail and saving drafts.
-                    with suppress(ActionUnsupportedError):
-                        sent_or_drafts.add(_folder(role, listing))
+                sent_or_drafts.update(assigned or {
+                    name for _, name in mailboxes if imap_sent_or_drafts_role(name) == flag
+                })
         folders = [ProviderFolder(id=name, name=imap_display_name(name),
                                   special="INBOX" if name.upper() == "INBOX" else special.get(name),
                                   sent_or_drafts=name in sent_or_drafts)
@@ -1046,7 +1056,7 @@ class ImapBackend:
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
         # indexed, so moves refuse it and discovery does not offer it. The display name has no
         # limit here — a rule shortens a longer name when it stores it. ``all_keys`` lifts the
-        # key limit for callers that need the complete live inventory (the duplicate check).
+        # key limit for callers that need the complete live inventory, including browse mode.
         if all_keys:
             return folders
         return [folder for folder in folders if folder_key_within_limit(folder.key)]
