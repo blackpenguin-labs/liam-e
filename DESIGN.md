@@ -596,7 +596,8 @@ Quoted German labels in this section are UI text.
 - At all breakpoints a deadline appears as a badge in `warm-soft` below the snippet, on `mobile`
   beside the account tag.
 - The opened mail's „Weitere Aktionen“ menu contains „Weiterleiten“, „Newsletter abbestellen“,
-  „Als Spam markieren“ and „Original anzeigen“. The first two propose their action in chat (§9.2):
+  „Als Spam markieren“ and „Original anzeigen“. The first two are hidden for sent mail and propose
+  their action in chat when available (§9.2):
   „Weiterleiten“ asks for a draft and the assistant asks for the recipient there; „Newsletter
   abbestellen“ is disabled with a notice where the mail names no unsubscribe method. „Als Spam
   markieren“ is an individual action (§9.2): the mail immediately disappears from the list and the
@@ -967,8 +968,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   asks before discarding them. A refusal keeps both for editing. An unconfirmed send keeps
   the text for copying and directs the owner to check sent mail without offering another send.
 - Local reference copies, sample accounts and messages without a usable recipient offer no direct
-  reply. „Antwort entwerfen“ still creates a draft in chat for confirmation (§9.2) and „Im Chat
-  fragen“ opens chat with the mail as context. Both need chat access.
+  reply. „Antwort entwerfen“ creates a draft in chat for confirmation (§9.2) and is hidden for
+  sent mail. „Im Chat fragen“ opens chat with the mail as context. Both need chat access.
 - Mail body appears as text (§9.3), attachments as chips with name and size. Where the original
   mail can be fetched, a chip is a button: a PDF opens in a new tab, an image in a dialog, every
   other file is downloaded.
