@@ -607,7 +607,10 @@ test.each([
   ['provider_permission_missing', 'Für diese Aktion fehlt liam-e die Berechtigung. Melde das Konto erneut an; wie das geht, steht in der Betriebsanleitung. Pausierte Mail-Aktionen kannst du danach unter Konten wieder erlauben.'],
   ['send_unconfirmed', 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.'],
   ['account_gone', 'Die Mail wurde nicht gesendet, weil das Konto nicht mehr verbunden ist.'],
-  ...['unsubscribe_rejected', 'unsubscribe_blocked', 'unsubscribe_unreachable', 'unsubscribe_invalid', 'unsubscribe_send_failed', 'unsubscribe_unverified'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),
+  ['unsubscribe_rejected', 'Der Absender hat die Abmeldung abgelehnt. Öffne die Abmeldeseite im Newsletter.'],
+  ['unsubscribe_blocked', 'liam-e hat die Abmeldeadresse aus Sicherheitsgründen blockiert. Ein DNS-Filter kann das auslösen.'],
+  ['unsubscribe_unreachable', 'Die Abmeldeadresse ist gerade nicht erreichbar. Versuch es später noch mal.'],
+  ...['unsubscribe_invalid', 'unsubscribe_send_failed', 'unsubscribe_unverified'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),
   ['proposal_not_pending', 'Dieser Vorschlag ist schon erledigt oder abgebrochen.'],
   ['selection_empty', 'Wähle mindestens einen Eintrag aus.'],
   ['action_failed', 'Das hat nicht geklappt. Versuch es gleich noch mal.'],
@@ -709,6 +712,18 @@ test('a recovered card without progress shows the interruption once', async () =
 test('partial unsubscribe separates gone, changed and other failures', async () => {
   setup(message('partial', { done: 1, failed: [{ id: 'a', code: 'item_gone' }, { id: 'b', code: 'item_changed' }, { id: 'c', code: 'action_failed' }] }))
   expect(await screen.findByText('1 Abmeldung angefragt. 1 Absender ist nicht mehr da. 1 Absender hat seinen Abmeldeweg geändert. 1 ließ sich nicht abbestellen.')).toBeTruthy()
+})
+
+test.each(['failed', 'partial'])('a %s unsubscribe card shows each distinct reason', async status => {
+  setup(message(status, { done: status === 'partial' ? 1 : 0, failed: [
+    { id: 'a', code: 'unsubscribe_rejected' },
+    { id: 'b', code: 'unsubscribe_blocked' },
+    { id: 'c', code: 'unsubscribe_blocked' },
+    { id: 'd', code: 'unsubscribe_unreachable' },
+  ] }))
+  expect(await screen.findByText(de.proposalErrors.unsubscribe_rejected)).toBeTruthy()
+  expect(screen.getByText(de.proposalErrors.unsubscribe_blocked)).toBeTruthy()
+  expect(screen.getByText(de.proposalErrors.unsubscribe_unreachable)).toBeTruthy()
 })
 
 test.each([0, 1])('an archive with %i completed mail shows how many throttled mails stayed unchanged', async (done) => {

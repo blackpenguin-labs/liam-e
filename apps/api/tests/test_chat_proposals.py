@@ -3,6 +3,7 @@
 import asyncio
 import json
 import smtplib
+import socket
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -1193,6 +1194,8 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
 
 
 @pytest.mark.parametrize("reply,code,receipt", [
+    pytest.param(socket.gaierror, "unsubscribe_unreachable", "failed", id="dns-lookup-failed"),
+    pytest.param("0.0.0.0", "unsubscribe_blocked", "failed", id="dns-non-public"),
     (httpcore.ConnectError, "unsubscribe_unreachable", "failed"),
     (httpcore.ConnectTimeout, "unsubscribe_unreachable", "failed"),
     (httpcore.ReadTimeout, "interrupted", "pending"),
@@ -1204,11 +1207,12 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
     (503, "interrupted", "pending"),
     (599, "interrupted", "pending"),
 ])
-async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, monkeypatch, reply, code, receipt):
+async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, monkeypatch, caplog, reply, code, receipt):
     newsletters = proposals.newsletters
     address = "weekly@example.org"
     sender_id = f"{store.id}|{address}"
-    target = "https://example.org/leave"
+    host = "unsubscribe.example.net"
+    target = f"https://{host}/leave"
     message = MailMessage(id="carrying-mail", account_id=store.id, provider_uid="newsletter")
     fake_store.messages[message.id] = message
     sender = newsletters.NewsletterSender(
@@ -1217,7 +1221,12 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
     proof = newsletters.dkimcheck.OneClickProof(target, "List-Unsubscribe=One-Click")
     monkeypatch.setattr(newsletters, "_verified_one_click", AsyncMock(return_value=(proof, None)))
-    monkeypatch.setattr(newsletters.netguard, "resolve_public", AsyncMock(return_value=["8.8.8.8"]))
+    ip = reply if isinstance(reply, str) else "8.8.8.8"
+    resolve = AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))])
+    if reply is socket.gaierror:
+        resolve.side_effect = socket.gaierror(socket.EAI_AGAIN, target)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    caplog.set_level("DEBUG")
     archive = AsyncMock()
     monkeypatch.setattr(newsletters, "archive_sender", archive)
 
@@ -1225,7 +1234,10 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     stream.start_tls.return_value = stream
     stream.get_extra_info.return_value = None
     dial = AsyncMock(return_value=stream)
-    if isinstance(reply, int):
+    dns_refused = reply is socket.gaierror or isinstance(reply, str)
+    if dns_refused:
+        dial.side_effect = AssertionError("A refused DNS result must not reach the network")
+    elif isinstance(reply, int):
         stream.read.return_value = f"HTTP/1.1 {reply} Test\r\nContent-Length: 0\r\n\r\n".encode()
     elif reply in (httpcore.ConnectError, httpcore.ConnectTimeout):
         dial.side_effect = reply()
@@ -1243,6 +1255,11 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     assert result.done == 0 and not result.manual and not result.undo_action_ids
     problem, = result.failed
     assert (problem.code, problem.outcome) == (code, "unconfirmed" if receipt == "pending" else None)
+    persisted_result = json.loads(stored.proposal_json)["result"]
+    assert persisted_result["failed"] == [problem.model_dump()]
+    for destination in (target, host, ip):
+        assert destination not in caplog.text
+        assert destination not in json.dumps(persisted_result)
     attempt, = fake_store.attempts.values()
     assert attempt.outcome == receipt
     if dial.side_effect:
@@ -1252,7 +1269,11 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     archive.assert_not_awaited()
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(card.id, selected_ids=[sender_id])
-    dial.assert_awaited_once()
+    resolve.assert_awaited_once_with(host, None, type=socket.SOCK_STREAM)
+    if dns_refused:
+        dial.assert_not_awaited()
+    else:
+        dial.assert_awaited_once()
 
 
 @pytest.mark.parametrize("failure", ["route", "message", "unconfirmed", "receipt", "lost_receipt_reply", "unwritable_receipt"])
