@@ -272,6 +272,39 @@ same command to stop future passes. Existing classifications stay in the index.
 - **Calendars** come in as ICS subscriptions, or from Google through your own sign-in (#259). Studio
   connectors (Gmail, Outlook and Google Calendar through Mistral) do not exist when self-hosted.
 
+### Classification concurrency
+
+The API reads `MAIL_CLASSIFICATION_CONCURRENCY` at startup. It accepts `1` (default), `2` and
+`4` (maximum). With the mail worker and classification enabled, first measure the current model
+route at `1`. After rollout approval, start production at `2`. Consider `4` only after measuring
+capacity on the configured local model and getting approval for the increase.
+
+On the self-hosted server, use the account that manages the stack. From the repository root, add
+the setting below to the `api` service in a local `compose.override.yaml`.
+
+```yaml
+services:
+  api:
+    environment:
+      MAIL_CLASSIFICATION_CONCURRENCY: "2"
+```
+
+Run this command to apply the override to the API service.
+
+```bash
+docker compose --env-file deploy/selfhost/.env -f compose.selfhost.yaml -f compose.override.yaml up --build --detach --wait api
+```
+
+To roll back to serial classification, set the value in the override to `"1"` and run the same
+command. Existing classifications stay in the index.
+
+Compare equal time windows using aggregate pending counts, new classification rows per minute,
+peak concurrent requests at the model server, request duration and timeout or error counts by
+status. Summary queue wait and completion latency show whether the model has capacity for both
+workloads. Inserts can come from summaries too, so count them as overall classification progress.
+Use counts, durations and fixed error codes in reports. Keep message identifiers, headers, bodies
+and model payloads out of logs and reports.
+
 ## 5. Connect Google Calendar (optional)
 
 Google Calendar uses the same Google OAuth client as Gmail (`MAIL_OAUTH_GOOGLE_CLIENT_ID` and its

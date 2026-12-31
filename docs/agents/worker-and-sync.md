@@ -38,27 +38,53 @@ account joins it, so after the pause it drains what piled up: one batch per run,
 later (`INSIGHT_FOLLOW_UP`, to stay clear of rate limits), as long as a run read a full batch and stored
 at least one summary. A run that stores nothing ends the drain, so mail that keeps failing cannot hold
 the job in a loop; an access error during the drain sends the job back to wait for the pause. A job that
-never paused keeps one batch per run. Any answer from the model clears the pause, including an on-demand summary, which
-is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
-errors and timeouts do not pause; the batch continues with the next mail.
+never paused keeps one batch per run. An answer to a request started after the most recent access
+error clears the pause. On-demand summaries can make that request during the pause. A background
+summary already in flight can still be stored, and the next request checks the pause again. Jobs
+already waiting keep their scheduled time. Rate limits, server errors and timeouts leave the access
+pause alone, and the summary batch continues with the next mail.
 
 With `MAIL_CLASSIFICATION_ENABLED=true` (default off), the summary lane also classifies indexed
 inbox and archive mail in active accounts, including read and backfilled mail. It skips sample
-accounts, unverified connector rows and mail without text. Each pass selects up to 20
-unclassified messages, newest first, with at least 30 seconds between passes. Due or running
-sync and summary jobs take precedence before each model request, including retries. The
-classification asks the configured insight model for category and tags with
-`MAIL_INSIGHT_MAX_TOKENS` and retries once without the limit if the provider returns HTTP 400.
+accounts, unverified connector rows and mail without text. Each pass selects up to 20 distinct
+unclassified messages, newest first, with at least 30 seconds between passes.
+`MAIL_CLASSIFICATION_CONCURRENCY` accepts `1` (the default), `2` or `4` (the hard maximum).
+The single batch refills each slot as it finishes and checks each selected row again before
+classifying it. Due or running sync and summary jobs take precedence before each model request,
+including retries, format fallback and probes. A batch that observes a higher-priority job stops
+dispatching requests for that pass. The summary worker keeps polling while classification requests
+are in flight, so it can claim a summary even while those requests finish. During shutdown started
+requests can finish within the worker's existing grace period. Forced cancellation joins all
+classification tasks before database disposal. Classification asks the configured insight model
+for category and tags with `MAIL_INSIGHT_MAX_TOKENS` and retries once without the limit if the
+provider returns HTTP 400.
 It writes only `mail_classification`, keeping the first answer and discarding a result if the
 message changed while it was being classified. It shares the model access pause with summaries.
 After a final HTTP 400, 413, 422 or 5xx, the worker asks the same model to classify a short
 synthetic mail with the same request options. A usable answer counts the original refusal as
 one attempt and the batch continues. The probe contains no mailbox data and stores nothing.
 If the probe fails or the worker must yield before sending it, the pass ends without charging
-an attempt. Other model service failures also end the pass without charging an attempt.
+an attempt. Other model service failures also stop new requests for the pass without charging
+an attempt to the affected mail. Already-started requests can finish and save guarded results.
 Unusable answers to mail requests still count. After three counted attempts the worker skips
 that mail on later passes. Failures are logged without message details. A worker restart resets
-the retry counts and the access pause.
+the retry counts and the access pause. The [operator guide](../self-hosting.md#classification-concurrency)
+covers rollout, rollback and aggregate measurements.
+
+The [synthetic worker test](../../apps/api/tests/test_mail_classification_job.py) ran the same
+20 mails through `summary_loop` at each cap. The test uses in-memory storage and a provider stub
+with request delays of 10–40 ms. Timing covers one pass and excludes the 30-second quiet interval.
+
+| Cap | Elapsed | Mail/s | Peak active requests | Errors |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.510 s | 39.2 | 1 | 0 |
+| 2 | 0.269 s | 74.2 | 2 | 0 |
+| 4 | 0.150 s | 133.0 | 4 | 0 |
+
+These measurements verify worker concurrency with the stub. Actual model capacity and end-to-end
+backfill throughput require separate measurement. The priority test holds a classification
+request open and verifies that the worker claims and starts a queued summary before that request
+completes, with no further classification dispatch in the pass.
 
 Routine runs (#304) use their own queue (`routine_run`) and loop beside the two mail job lanes
 ([routines.md](routines.md#the-lane)).
