@@ -27,14 +27,14 @@ BERLIN = ZoneInfo("Europe/Berlin")
 # job-driven insights pause in this process: the wait starts at five minutes, doubles per
 # consecutive access error and never exceeds an hour, so summaries resume soon after access is back.
 # That job, and every insight job that meets the pause, goes back into the queue until the pause ends
-# (InsightsPaused) without using up its retries. Any answer from the model clears the pause, from a
-# job or from an on-demand insight, which is never paused. A restart forgets it, like the body re-read
-# backoff in api.mail.sync. ACCESS_ERROR_STATUSES and status_code live in api.mail.chat_client, which
-# chat turns share.
+# (InsightsPaused) without using up its retries. An answer to a request started after the last
+# access error clears the pause. On-demand insights are never paused. A restart forgets the pause,
+# like the body re-read backoff in api.mail.sync. Chat turns also use the shared access status codes.
 ACCESS_PAUSE = timedelta(minutes=5)
 ACCESS_PAUSE_MAX = timedelta(hours=1)
 # Consecutive access errors and when job-driven insights may call the model again.
 _access_pause: dict[str, tuple[int, datetime]] = {}
+_access_revision = 0
 
 
 def failure_codes(error: BaseException) -> tuple[str, str]:
@@ -56,6 +56,8 @@ def access_paused(now: datetime | None = None) -> bool:
 
 
 def _note_access_error(now: datetime) -> timedelta:
+    global _access_revision
+    _access_revision += 1
     failures = _access_pause.get("model", (0, now))[0] + 1
     wait = min(ACCESS_PAUSE * 2 ** min(failures - 1, 5), ACCESS_PAUSE_MAX)
     _access_pause["model"] = (failures, now + wait)
@@ -72,8 +74,13 @@ def note_model_access_error() -> None:
                    wait // timedelta(minutes=1))
 
 
-def note_model_answer() -> None:
-    if _access_pause:
+def model_access_revision() -> int:
+    """Capture the access state just before dispatching a request."""
+    return _access_revision
+
+
+def note_model_answer(access_revision: int) -> None:
+    if _access_pause and access_revision == _access_revision:
         logger.info("Insight and classification jobs resume: the model answered")
         _clear_access_pause()
 
@@ -266,9 +273,11 @@ class MessageNotFound(LookupError):
     """The requested message does not exist."""
 
 
-async def _always() -> bool:
-    """No chat grant binds an insight the owner's browser asked for."""
-    return True
+def _require_unpaused() -> None:
+    until = access_pause_until()
+    if until is not None and until > datetime.now(UTC):
+        logger.info("Insight job deferred: model access is paused")
+        raise InsightsPaused(until)
 
 
 def escape_delimiters(text: str) -> str:
@@ -280,7 +289,10 @@ def mail_prompt_data(message: MailMessage) -> str:
             f"Datum: {message.internal_date}\nText:\n{escape_delimiters(message.body_text[:8000])}\n</mail>")
 
 
-async def compute_insight(message: MailMessage, *, today: date, locale: Locale = DEFAULT_LOCALE, context_id: str | None = None) -> MailInsight:
+async def compute_insight(
+    message: MailMessage, *, today: date, locale: Locale = DEFAULT_LOCALE,
+    context_id: str | None = None, background: bool = False,
+) -> MailInsight:
     if is_seed_account(message.account_id):
         # Sample mail never costs model calls; only insights seeded up front are served.
         raise InsightError("Sample accounts have no generated insights")
@@ -316,6 +328,14 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
     user = mail_prompt_data(message)
     model = insight_model()
     limit: int | None = insight_env.mail_insight_max_tokens
+
+    async def may_request() -> bool:
+        if context_id is not None and not await chat_context.is_live(context_id):
+            return False
+        if background:
+            _require_unpaused()
+        return True
+
     # Two generations may try for a valid answer; the one-time retry without a token limit after a
     # 400 is not one of them (#278). So at most three model calls, each after its own grant check; the
     # JSON-format fallback may send a call's request twice, which makes at most six sends.
@@ -327,8 +347,9 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
             await provider.prepare()
         except Exception as error:
             raise InsightError("Model call failed") from error
-        if context_id is not None and not await chat_context.is_live(context_id):
+        if not await may_request():
             raise InsightContextRevoked
+        access_revision = model_access_revision()
         try:
             content = await provider.complete(
                 model=model,
@@ -337,8 +358,10 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 json_schema=INSIGHT_SCHEMA,
                 max_tokens=limit,
                 # A provider that sends the mail a second time (JSON-format fallback) asks first.
-                resend_allowed=(lambda: chat_context.is_live(context_id)) if context_id is not None else _always,
+                resend_allowed=may_request,
             )
+        except InsightsPaused:
+            raise
         except Exception as error:
             if status_code(error) == 400 and limit is not None:
                 # vLLM refuses a reservation that does not fit the model's remaining context. The
@@ -349,7 +372,7 @@ async def compute_insight(message: MailMessage, *, today: date, locale: Locale =
                 note_model_access_error()
                 raise InsightModelAccess("Model access was refused") from error
             raise InsightError("Model call failed") from error
-        note_model_answer()
+        note_model_answer(access_revision)
         generations += 1
         try:
             payload = InsightPayload.model_validate_json(content)
@@ -420,18 +443,15 @@ class Filled(NamedTuple):
 
 async def fill_missing(*, limit: int, days: int, locale: Locale = DEFAULT_LOCALE,
                        account_id: str | None = None, verified_ids: list[str] | None = None) -> Filled:
-    until = access_pause_until()
-    if until is not None and until > datetime.now(UTC):
-        # A recent access error: this batch would only repeat the refusal, so the job waits for the
-        # pause to end and then reads its batch as usual.
-        logger.info("Insight job deferred: model access is paused")
-        raise InsightsPaused(until)
+    _require_unpaused()
     messages = await mail_message.unread_without_insight(since=datetime.now(UTC) - timedelta(days=days), limit=limit,
         exclude_account_ids=SEED_ACCOUNT_IDS, account_id=account_id, verified_ids=verified_ids)
     count = 0
     for message in messages:
         try:
-            await compute_insight(message, today=datetime.now(BERLIN).date(), locale=locale)
+            await compute_insight(message, today=datetime.now(BERLIN).date(), locale=locale, background=True)
+        except InsightsPaused:
+            raise
         except InsightModelAccess as error:
             # The rest of the batch would only repeat the refusal; the job resumes it after the pause.
             logger.warning("Insight failed: %s status=%s", *failure_codes(error))

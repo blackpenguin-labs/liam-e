@@ -83,6 +83,68 @@ def test_background_batches_drain_read_and_backfilled_mail(pg_db, monkeypatch):
     asyncio.run(run())
 
 
+def test_parallel_batch_rechecks_pending_and_preserves_a_summary_write(pg_db, monkeypatch):
+    async def run():
+        account = await mail_account.create_account(
+            provider="imap", auth_type="imap_password", email_address="mail@example.org",
+        )
+        indexed = {
+            name: await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid=name,
+                                                   subject=name, body_text="Original")
+            for name in ("before-dispatch", "during-request", "changed-body")
+        }
+        summary = dict(points=["Summary"], deadline=None, needs_reply=False, followups=[], model="synthetic",
+                       summarized="Original", category="travel")
+        pending_ids = mail_classification.pending_ids
+
+        async def list_pending(**kwargs):
+            ids = await pending_ids(**kwargs)
+            # This mail was selected for the batch, but a summary classifies it before dispatch.
+            await mail_insight.store_if_missing(indexed["before-dispatch"].id, **summary)
+            return ids
+
+        requested = set()
+        both_started = asyncio.Event()
+        updated = asyncio.Event()
+
+        async def complete(*, messages: list[dict], **_):
+            subject = messages[1]["content"].splitlines()[1].removeprefix("Betreff: ")
+            assert subject in ("during-request", "changed-body") and subject not in requested
+            requested.add(subject)
+            if len(requested) == 2:
+                both_started.set()
+            await both_started.wait()
+            if subject == "during-request":
+                await mail_insight.store_if_missing(indexed["during-request"].id, **summary)
+                await mail_message.set_body(indexed["changed-body"].id, body_version=1, body_text="Updated")
+                updated.set()
+            await updated.wait()
+            return '{"category":"work","tags":[]}'
+
+        provider = SimpleNamespace(prepare=AsyncMock(), complete=AsyncMock(side_effect=complete))
+        monkeypatch.setattr(classification, "chat_provider", lambda *_: provider)
+        monkeypatch.setattr(classification.classification_env, "mail_classification_enabled", True)
+        monkeypatch.setattr(classification.concurrency_env, "mail_classification_concurrency", "2")
+        monkeypatch.setattr(mail_classification, "pending_ids", list_pending)
+        batch, stop = classification.ClassificationBatch(), asyncio.Event()
+
+        await asyncio.wait_for(batch.run(stop), timeout=5)
+
+        assert requested == {"during-request", "changed-body"}
+        for name in ("before-dispatch", "during-request"):
+            assert (await _classification(indexed[name].id)).category == "travel"
+        assert await _classification(indexed["changed-body"].id) is None
+
+        provider.complete.reset_mock(side_effect=True)
+        provider.complete.return_value = '{"category":"work","tags":[]}'
+        await batch.run(stop)
+        assert "Updated" in provider.complete.await_args.kwargs["messages"][1]["content"]
+        provider.complete.assert_awaited_once()
+        assert (await _classification(indexed["changed-body"].id)).category == "work"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("change", ["text", "trash", "removed", "classified"])
 def test_background_write_rechecks_live_mail(pg_db, change):
     async def run():
