@@ -811,6 +811,29 @@ def test_live_result_omission_preserves_pairing_errors_and_proposals(monkeypatch
     assert request['messages'][:3] == messages[:3]
 
 
+def test_oversized_live_non_mail_result_is_marked_omitted(monkeypatch):
+    results = {
+        'get_insights': {'untrusted_insights': [{'message_id': 'mail', 'points': ['Planning ' * 1000]}]},
+        'list_folders': {'untrusted_folders': [{'id': 'folder', 'name': 'Projects', 'kind': 'folder'}]},
+    }
+    calls = [{'id': name, 'type': 'function', 'function': {'name': name, 'arguments': '{}'}} for name in results]
+    messages = [
+        {'role': 'system', 'content': 'Help with mail.'},
+        {'role': 'user', 'content': 'Check insights and folders.'},
+        {'role': 'assistant', 'content': '', 'tool_calls': calls},
+        *[{'role': 'tool', 'tool_call_id': name, 'name': name, 'content': json.dumps(result)}
+          for name, result in results.items()],
+    ]
+    budget = 3000
+    monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
+    request = {'messages': messages.copy()}
+    assert chat_budget.fit_request(request, {}, live_start=2)
+    assert_budget_and_pairs(request, budget)
+    assert json.loads(request['messages'][3]['content']) == {'shortened': True, 'omitted': True}
+    assert request['messages'][:3] == messages[:3]
+    assert request['messages'][4] == messages[4]
+
+
 async def test_trimmed_request_still_checks_revocation_after_prepare(store, recorder, monkeypatch):
     conversation = await store.create()
     old = store.snapshot('old-turn')
