@@ -3036,3 +3036,25 @@ def test_continuation_marker_is_limited_to_proposal_tools_outside_routine_runs()
         functions = [entry['function'] for entry in tools_for_context(ctx)]
         marked = {fn['name'] for fn in functions if 'continue_after_confirmation' in fn['parameters']['properties']}
         assert marked == (set() if unattended else proposing)
+
+
+LEAKED_CALL = '<tool_call> <function=suggest_followups> <parameter=followups> [] </tool_call>'
+
+
+async def test_a_tool_call_written_as_text_is_neither_streamed_nor_stored(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [['Antwort\n<tool_', LEAKED_CALL[6:]]])
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort\n'
+    assert [r.content for r in store.rows if r.role == 'assistant'] == ['Antwort\n']
+    assert events[-1].event == 'done'
+
+
+async def test_an_answer_that_is_only_a_written_tool_call_fails_the_turn(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [[LEAKED_CALL]])
+    assert (events[-1].event, events[-1].code) == ('error', 'model_unavailable')
+
+
+async def test_the_last_round_says_that_no_tool_can_be_called(store, monkeypatch):
+    monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 2)
+    events, fake = await run(store, monkeypatch, [[chunk('search_messages', {})], ['Antwort']])
+    first, last = (request['messages'][0]['content'] for request in fake.requests)
+    assert agent.NO_TOOLS_NOTE not in first and agent.NO_TOOLS_NOTE in last
