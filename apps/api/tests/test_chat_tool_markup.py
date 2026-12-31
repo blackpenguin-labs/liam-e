@@ -42,3 +42,31 @@ def test_text_after_a_leaked_call_stays():
 ])
 def test_ordinary_text_is_left_alone(text):
     assert feed(*text) == (text, False)
+
+
+@pytest.mark.parametrize('text', [
+    '~~~\n<tool_call><function=search_messages></tool_call>\n~~~\n',
+    '````\n```\n<tool_call><function=search_messages></tool_call>\n````\n',
+    'Write `<tool_call><function=search_messages></tool_call>` like this.',
+    'Write ``<tool_call><function=search_messages>`` like this.',
+    '<tool_call>{"arguments": {}, "name": "rm_rf"}</tool_call>',
+    '<tool_call>{"note": 1}</tool_call>',
+])
+def test_quoted_and_foreign_markup_is_left_alone(text):
+    assert feed(*text) == (text, False)
+
+
+@pytest.mark.parametrize('leak', [
+    '<tool_call>{"arguments": {}, "name": "search_messages"}</tool_call>',
+    '<tool_call>{"name": "search_messages", "arguments": {"query": "</tool_call> } \\" {"}}</tool_call>',
+    '<tool_call>' + ' ' * 500 + '<function=search_messages></tool_call>',
+    '<tool_call>{"name": "search_messages", "arguments": {',
+], ids=['name-last', 'closing-tag-in-argument', 'much-space', 'cut-off-json'])
+@pytest.mark.parametrize('size', [1, 201, 10000])
+def test_every_shape_is_removed_however_the_stream_is_cut(leak, size):
+    text = f'Done. {leak}'
+    assert feed(*(text[i:i + size] for i in range(0, len(text), size))) == ('Done. ', True)
+
+
+def test_a_backtick_of_an_earlier_paragraph_does_not_protect_a_leak():
+    assert feed('A stray ` here.\n\n', LEAK) == ('A stray ` here.\n\n', True)

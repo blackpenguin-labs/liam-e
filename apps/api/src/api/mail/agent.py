@@ -401,9 +401,11 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     mails, suggestions, calendars = [], [], []
     saved = False
     ctx = None
+    held = None  # releases the text the current round's markup filter holds
 
     async def save(stopped):
         if saved: return None
+        if held: held()
         extras = ChatExtrasOut(
             newsletters=ctx.newsletter_views if ctx and not stopped else [],
             mails=mails,
@@ -636,6 +638,12 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 all_text += separator + content
                 return DeltaEvent(text=separator + content)
 
+            def release_held() -> str:
+                """What the filter still holds, added to the answer: a round that ends early keeps it."""
+                content = markup.flush()
+                return answer_delta(content).text if content else ''
+
+            held = release_held
             try:
                 async with aclosing(_model_deltas(provider, kwargs)) as deltas:
                     delta_count = 0
@@ -662,8 +670,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 merge_tool_call_fragments(calls, calls_by_index, tool_calls)
                             except ChatProviderResponseError as error:
                                 raise _ModelCallFailed() from error
-                    if content := markup.flush():
-                        yield answer_delta(content)
+                    if tail := release_held():
+                        yield DeltaEvent(text=tail)
                     try:
                         check_merged_round(calls, calls_by_index)
                         keep_valid_followup_steps(calls)
@@ -675,6 +683,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 # Class and status only: the error text may quote the provider's answer.
                 status = status_code(error)
                 logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
+                if tail := release_held():
+                    yield DeltaEvent(text=tail)
                 if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 saved = True
                 access = 'model_access' if provider_name() == 'mistral' else 'model_server_access'
@@ -685,7 +695,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     voice_metrics.model_ms += (time.monotonic() - model_started) * 1000
                     voice_metrics.model_started = None
             if not calls:
-                if markup.dropped and not all_text.strip() and not (mails or calendars or ctx.latest_proposal_id):
+                if markup.dropped and not all_text.strip() and not (mails or calendars or suggestions or ctx.latest_proposal_id
+                                                                    or ctx.newsletter_views or ctx.skipped_unsubscribes):
                     # Nothing but the written call: an empty answer is a failure, not a result.
                     saved = True
                     yield ErrorEvent(code='model_unavailable')
