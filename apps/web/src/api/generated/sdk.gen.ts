@@ -848,10 +848,10 @@ export const mailFolderUpdate = <ThrowOnError extends boolean = false>(options: 
  *
  * List messages with filters and an opaque cursor for the next page.
  *
- * ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider
+ * ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, SPAM, TRASH) or the key of a named provider
  * folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
- * exactly one ``account_id`` because folder keys are only unique per account. Sent mail
- * and named folder filters are browser-only.
+ * exactly one ``account_id`` because folder keys are only unique per account. Sent, spam and named folder filters are
+ * browser-only. Only the browser trash list includes mail trashed outside the app.
  */
 export const mailMessagesList = <ThrowOnError extends boolean = false>(options?: Options<MailMessagesListData, ThrowOnError>): RequestResult<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError> => (options?.client ?? client).get<MailMessagesListResponses, MailMessagesListErrors, ThrowOnError>({ url: '/api/v1/mail/messages', ...options });
 

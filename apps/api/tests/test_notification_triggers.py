@@ -607,7 +607,7 @@ async def _imap_poll(world, monkeypatch, rows, *, account_id=ACCOUNT, cursor=Non
         row.is_read, row.internal_date = bool(fields.get("is_read")), fields.get("internal_date")
         return row
 
-    async def reconcile_label_folders(session, account_id, inbox, archived, *, verified, restored, trashed):
+    async def reconcile_label_folders(session, account_id, inbox, archived, *, verified, restored, trashed, spam=None):
         """As the accessor: a stored row whose UID is in the inbox again moves back there."""
         for row in store.messages.values():
             if row.account_id == account_id and row.provider_uid in inbox and row.folder == "ARCHIVE":

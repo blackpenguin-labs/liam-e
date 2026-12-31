@@ -6,7 +6,7 @@ const MAIL_SEARCH_MAX_LENGTH = 500
 export const limitMailSearch = (value: string): string =>
   Array.from(value).slice(0, MAIL_SEARCH_MAX_LENGTH).join('')
 
-export const builtInMailFolders = ['SENT', 'ARCHIVE', 'TRASH'] as const
+export const builtInMailFolders = ['SENT', 'ARCHIVE', 'SPAM', 'TRASH'] as const
 export type BuiltInMailFolder = typeof builtInMailFolders[number]
 
 export const inboxSearchSchema = z.object({
