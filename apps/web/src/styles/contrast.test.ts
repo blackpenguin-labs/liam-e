@@ -78,5 +78,5 @@ test('palette swatches use the filled colour token in both themes', () => {
 
 test('disabled secondary buttons use the contrast-checked neutral tokens even on hover', () => {
   const styles = readFileSync(new URL('./ds.css', import.meta.url), 'utf8')
-  expect(styles).toMatch(/\.le-btn--secondary:disabled,\s*\.le-btn--secondary:disabled:hover\s*\{[^}]*background:\s*var\(--line-strong\);[^}]*border-color:\s*var\(--line-strong\);[^}]*color:\s*var\(--ink\)/u)
+  expect(styles).toMatch(/\.le-btn--secondary:is\(:disabled, \[aria-disabled="true"\]\):hover\s*\{[^}]*background:\s*var\(--line-strong\);[^}]*border-color:\s*var\(--line-strong\);[^}]*color:\s*var\(--ink\)/u)
 })
