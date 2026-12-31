@@ -3,10 +3,12 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from db.models.mail_message import MailMessage
 
-from api.llm.base import ChatProviderHTTPError
+from api.llm.base import ChatCompletionTruncated, ChatProviderHTTPError, LLMConfigurationError
+from api.llm.mistral import MistralChatProvider
 from api.mail import classification, insights, jobs
 
 
@@ -90,13 +92,90 @@ async def test_access_error_pauses_batch_and_preserves_attempts(worker, status):
     assert not insights.access_paused()
 
 
-async def test_bad_reply_exhausts_retries_and_does_not_block_other_mail(worker, monkeypatch, caplog):
+@pytest.mark.parametrize(("stage", "error"), [
+    ("complete", httpx.ConnectError("connection failed")),
+    ("complete", httpx.ReadTimeout("request timed out")),
+    ("complete", ChatProviderHTTPError(503)),
+    ("complete", ChatProviderHTTPError(429)),
+    ("prepare", LLMConfigurationError("model configuration unavailable")),
+])
+async def test_service_outage_pauses_each_pass_without_spending_attempts(worker, stage, error):
+    unavailable = getattr(worker.provider, stage)
+    unavailable.side_effect = error
+    passes = classification.MAX_ATTEMPTS + 1
+    for _ in range(passes):
+        await worker.batch.run(worker.stop)
+
+    assert unavailable.await_count == passes
+    assert worker.batch.failures == worker.stored == {}
+
+    unavailable.side_effect = None
+    await worker.batch.run(worker.stop)
+    assert list(worker.stored) == ["newer", "older", "oldest"]
+
+
+async def test_classification_retries_once_without_summary_token_limit(worker, monkeypatch):
+    monkeypatch.setattr(insights.insight_env, "mail_insight_max_tokens", 321)
+    answer = worker.provider.complete.return_value
+    worker.provider.complete.side_effect = [ChatProviderHTTPError(400), answer, answer, answer]
+    await worker.batch.run(worker.stop)
+    assert [call.kwargs["max_tokens"] for call in worker.provider.complete.await_args_list] == [321, None, 321, 321]
+    assert worker.batch.failures == {}
+    assert list(worker.stored) == ["newer", "older", "oldest"]
+
+
+async def test_persistent_request_refusal_pauses_after_one_unlimited_retry(worker):
+    worker.provider.complete.side_effect = ChatProviderHTTPError(400)
+    await worker.batch.run(worker.stop)
+    assert [call.kwargs["max_tokens"] for call in worker.provider.complete.await_args_list] == [
+        insights.insight_env.mail_insight_max_tokens, None,
+    ]
+    assert worker.batch.failures == worker.stored == {}
+
+
+async def test_classification_rechecks_yield_before_resending_mail(worker):
+    async def refuse_request(*, resend_allowed, **_):
+        classification.mail_job.classification_should_yield.return_value = True
+        assert not await resend_allowed()
+        raise ChatProviderHTTPError(400)
+
+    worker.provider.complete.side_effect = refuse_request
+    await worker.batch.run(worker.stop)
+    worker.provider.complete.assert_awaited_once()
+    assert worker.batch.failures == worker.stored == {}
+
+
+async def test_mistral_completion_without_choices_spends_attempt(worker, monkeypatch):
+    choice = SimpleNamespace(
+        finish_reason="stop", message=SimpleNamespace(content=worker.provider.complete.return_value),
+    )
+    complete = AsyncMock(side_effect=[
+        SimpleNamespace(choices=[]),
+        SimpleNamespace(choices=[choice]),
+        SimpleNamespace(choices=[choice]),
+    ])
+    provider = MistralChatProvider(SimpleNamespace(chat=SimpleNamespace(complete_async=complete)))
+    monkeypatch.setattr(classification, "chat_provider", lambda *_: provider)
+
+    await worker.batch.run(worker.stop)
+    assert worker.batch.failures == {"newer": 1}
+    assert list(worker.stored) == ["older", "oldest"]
+
+
+@pytest.mark.parametrize("bad_reply", [
+    '{"category":"invented category","tags":[]}',
+    "invalid JSON",
+    ChatCompletionTruncated("Completion finished unsuccessfully"),
+])
+async def test_bad_reply_exhausts_retries_and_does_not_block_other_mail(worker, monkeypatch, caplog, bad_reply):
     monkeypatch.setattr(classification, "BATCH_LIMIT", 2)
 
     async def complete(*, messages, json_schema, **_):
         assert set(json_schema["schema"]["properties"]) == {"category", "tags"}
         if "newer body" in messages[1]["content"]:
-            return '{"category":"invented category","tags":[]}'
+            if isinstance(bad_reply, Exception):
+                raise bad_reply
+            return bad_reply
         return '{"category":"invoice","tags":["tax","tax","invented tag"]}'
 
     worker.provider.complete.side_effect = complete
@@ -109,3 +188,4 @@ async def test_bad_reply_exhausts_retries_and_does_not_block_other_mail(worker, 
     assert worker.provider.complete.await_count == classification.MAX_ATTEMPTS + 2
     assert "attempt=3/3" in caplog.text
     assert "newer body" not in caplog.text and "invented category" not in caplog.text
+    assert "invalid JSON" not in caplog.text
