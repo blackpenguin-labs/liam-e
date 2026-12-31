@@ -9,15 +9,16 @@ from urllib.parse import quote, unquote
 
 import httpx
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from api.mail import providers
 
 GRAPH_FOLDERS = {"INBOX": "inbox", "ARCHIVE": "archive", "TRASH": "deleteditems", "SPAM": "junkemail"}
+_GRAPH_NON_BROWSABLE = ("sentitems", "drafts")
 # These well-known folders have ordinary PROVIDER: keys for reading and moving mail.
 _GRAPH_OTHER_SYSTEM_FOLDERS = (
-    "clutter", "conflicts", "conversationhistory", "drafts", "localfailures", "msgfolderroot",
-    "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders", "sentitems", "serverfailures", "syncissues",
+    "clutter", "conflicts", "conversationhistory", "localfailures", "msgfolderroot",
+    "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders", "serverfailures", "syncissues",
 )
 
 _IMAP_SPECIAL_USE = {
@@ -52,6 +53,8 @@ class ProviderFolder(BaseModel):
     id: str
     name: str
     special: Literal["INBOX", "ARCHIVE", "TRASH", "SPAM"] | None = None
+
+    sent_or_drafts: bool = Field(default=False, exclude=True)
 
     @property
     def key(self) -> str:
@@ -117,7 +120,7 @@ async def graph_system_folders(
 async def graph_folders(
     headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False,
     siblings_of: str | None = None, delete_target: tuple[str, str] | None = None,
-    protected_folders: list[ProviderFolder] | None = None,
+    protected_folders: list[ProviderFolder] | None = None, browsing: bool = False,
 ) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
@@ -144,13 +147,16 @@ async def graph_folders(
         mutable_only = all_keys = True
     async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
                                  limits=httpx.Limits(max_connections=4)) as client:
-        # Only rename/delete need the extra lookups. A system folder can have user-created children.
+        # A system folder can have user-created children, so identify roles by ID.
         aliases = list(GRAPH_FOLDERS.values())
+        if browsing or mutable_only:
+            aliases.extend(_GRAPH_NON_BROWSABLE)
         if mutable_only:
             aliases.extend(_GRAPH_OTHER_SYSTEM_FOLDERS)
         systems, root_count = await graph_system_folders(client, aliases, hierarchy=mutable_only)
         by_alias = {alias: uid for alias, (uid, _) in systems.items()}
         special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
+        non_browsable = {by_alias.get(alias) for alias in _GRAPH_NON_BROWSABLE}
         pending = deque([("/me/mailFolders", "", None, False, root_count)])
         folders = {}
         parents: dict[str, str | None] = {}
@@ -186,7 +192,7 @@ async def graph_folders(
                     if is_hidden:
                         hidden.add(uid)
                     folder = ProviderFolder(id=uid, name=path if siblings_of is None else item["displayName"],
-                                            special=special.get(uid))
+                                            special=special.get(uid), sent_or_drafts=uid in non_browsable)
                     if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # such a key and discovery hides the folder — but its children may still

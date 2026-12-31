@@ -1358,8 +1358,8 @@ async def test_archive_row_that_only_remembers_its_copy_takes_no_provider_action
     imap = account("imap", "imap_password")
     legacy = MailMessage(account_id=imap.id, folder="ARCHIVE", provider_uid=mail_message.SEEN_IN_ARCHIVE + "7:91",
                          rfc_message_id="<kept@example.test>")
-    assert not actions._unaddressable(legacy, imap)
-    assert actions._unaddressable(MailMessage(account_id=imap.id, folder=IMAP_RETIRED, provider_uid=legacy.provider_uid), imap)
+    assert not actions.unaddressable(legacy, imap)
+    assert actions.unaddressable(MailMessage(account_id=imap.id, folder=IMAP_RETIRED, provider_uid=legacy.provider_uid), imap)
     server = FakeIMAP([44])
     assert action_backends._message_uid(server, legacy) == "44"
     assert server.commands == [("search", None, "HEADER", "Message-ID", '"<kept@example.test>"')]

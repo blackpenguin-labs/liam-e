@@ -14,6 +14,7 @@ from db.accessors import mail_insight as insight_access
 from db.accessors import mail_filing as filing_access
 from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
+from db.models.mail_account import MailAccount
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
@@ -74,9 +75,16 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
         raise refuse(422, "cursor_invalid", "Diese Seite konnte nicht geladen werden. Öffne den Posteingang noch einmal.") from error
 
 
-def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight | None, filing: filing_access.Filing | None = None) -> MessageListItemOut:
+async def account_display() -> tuple[dict[str, MailAccount], dict[str, int]]:
+    accounts = await account_access.list_accounts()
+    return {account.id: account for account in accounts}, color_indexes(accounts)
+
+
+def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight | None,
+              filing: filing_access.Filing | None, *, account: MailAccount | None) -> MessageListItemOut:
     return MessageListItemOut(
         id=message.id, account_id=message.account_id, folder=message.folder,
+        provider_actions_read_only=actions.unaddressable(message, account),
         color_index=colors.get(message.account_id, 0), subject=message.subject,
         sender_name=sender_name(message.sender), sender_address=message.sender_address,
         snippet=message.snippet, internal_date=message.internal_date,
@@ -125,9 +133,10 @@ async def list_messages(
     )
     insights = await insight_access.get_for_messages([message.id for message in messages])
     filings = await filing_access.for_messages([message.id for message in messages])
-    colors = color_indexes(await account_access.list_accounts())
+    accounts, colors = await account_display()
     return MessagePageOut(
-        items=[list_item(message, colors, insights.get(message.id), filings.get(message.id)) for message in messages],
+        items=[list_item(message, colors, insights.get(message.id), filings.get(message.id), account=accounts.get(message.account_id))
+               for message in messages],
         next_cursor=encode_cursor(messages[-1]) if len(messages) == limit else None,
     )
 
@@ -144,16 +153,10 @@ router.add_api_route(
 async def bulk_message_action(body: BulkMessageActionIn) -> BulkMessageActionOut:
     """Apply actions independently, with bounded provider concurrency."""
     semaphore = asyncio.Semaphore(4)
-    accounts: asyncio.Future | None = None
-
-    async def colors() -> dict:
-        # One account read per request, shared by all rows; a failure only drops the display rows.
-        nonlocal accounts
-        if accounts is None:
-            accounts = asyncio.ensure_future(account_access.list_accounts())
-        return color_indexes(await accounts)
+    display: asyncio.Task | None = None
 
     async def apply(message_id: str) -> BulkMessageActionResult:
+        nonlocal display
         async with semaphore:
             try:
                 action = await actions.apply_action(message_id, body.kind)
@@ -182,7 +185,12 @@ async def bulk_message_action(body: BulkMessageActionIn) -> BulkMessageActionOut
                 if message is not None:
                     insights = await insight_access.get_for_messages([message.id])
                     filing = await filing_access.for_messages([message.id])
-                    result.message = list_item(message, await colors(), insights.get(message.id), filing.get(message.id))
+                    # One account read per request. A failure only drops the display rows.
+                    if display is None:
+                        display = asyncio.create_task(account_display())
+                    accounts, colors = await display
+                    result.message = list_item(message, colors, insights.get(message.id), filing.get(message.id),
+                                               account=accounts.get(message.account_id))
             except Exception as error:
                 logger.warning("Bulk action display failed: %s", type(error).__name__)
             return result
@@ -230,9 +238,11 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     insights = await insight_access.get_for_messages([message.id])
-    colors = color_indexes(await account_access.list_accounts())
+    accounts, colors = await account_display()
     filing = await filing_access.for_messages([message.id])
-    return MessageActionOut(action_id=action.id, message=list_item(message, colors, insights.get(message.id), filing.get(message.id)))
+    item = list_item(message, colors, insights.get(message.id), filing.get(message.id),
+                     account=accounts.get(message.account_id))
+    return MessageActionOut(action_id=action.id, message=item)
 
 
 async def _read_message(message_id: str, request: Request | None, *, preview: bool = False) -> MailMessage | None:
@@ -390,10 +400,9 @@ async def get_message(message_id: str, request: Request = None) -> MessageDetail
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     insights = {} if local_reference else await insight_access.get_for_messages([message.id])
     filing = {} if local_reference else await filing_access.for_messages([message.id])
-    accounts = await account_access.list_accounts()
-    colors = color_indexes(accounts)
-    account = next((account for account in accounts if account.id == message.account_id), None)
-    item = list_item(message, colors, insights.get(message.id), filing.get(message.id))
+    accounts, colors = await account_display()
+    account = accounts.get(message.account_id)
+    item = list_item(message, colors, insights.get(message.id), filing.get(message.id), account=account)
     return MessageDetailOut(
         **{**item.model_dump(), "folder": folder_category(message.folder)},
         to=json.loads(message.recipients_json), cc=json.loads(message.cc_json),

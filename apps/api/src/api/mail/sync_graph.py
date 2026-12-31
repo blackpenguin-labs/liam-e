@@ -351,7 +351,7 @@ async def history_folders(account: MailAccount, parent: str, cursor: str, system
     async with httpx.AsyncClient(timeout=30, base_url=GRAPH_API, headers={"Authorization": f"Bearer {token}"},
                                  limits=httpx.Limits(max_connections=4)) as client:
         if not parent and not cursor:
-            aliases = [*provider_folders.GRAPH_FOLDERS.values(),
+            aliases = [*provider_folders.GRAPH_FOLDERS.values(), *provider_folders._GRAPH_NON_BROWSABLE,
                        *(name for name in provider_folders._GRAPH_OTHER_SYSTEM_FOLDERS if name != "msgfolderroot")]
             resolved, _ = await provider_folders.graph_system_folders(client, aliases)
             systems = {uid: alias for alias, (uid, _) in resolved.items() if uid}

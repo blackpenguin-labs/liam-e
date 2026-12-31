@@ -101,6 +101,9 @@ test('in a settings area the phone header goes back to the settings list', async
 // "Posteingang".
 test.each([
   ['/mail', 'Posteingang'],
+  ['/mail?folder=SENT', 'Gesendet'],
+  ['/mail?folder=ARCHIVE', 'Archiv'],
+  ['/mail?folder=TRASH', 'Papierkorb'],
   // The account filter serializes as a JSON array in the URL, like a browser reload sees it.
   [`/mail?account=${encodeURIComponent('["a"]')}&provider_folder=${encodeURIComponent('PROVIDER:child')}`, 'April'],
   [`/mail?provider_folder=${encodeURIComponent('PROVIDER:child')}`, 'Posteingang'],

@@ -4,11 +4,11 @@ import { providerFoldersQuery, summaryQuery } from '../api/queries'
 import type { MailFolder, NamedProviderFolderOut } from '../api/generated/types.gen'
 import { foldersQuery } from '../settings/mailQueries'
 import { useI18n } from '../i18n/I18n'
-import type { InboxSearch } from './filters'
+import type { BuiltInMailFolder, InboxSearch } from './filters'
 
 // The texts the shared inbox heading needs; both the desktop list and the phone header render it.
 export type HeadingTexts = {
-  inbox: { title: string }
+  inbox: { title: string; folders: Record<BuiltInMailFolder, string> }
   mailFiling: { folder: string; label: string }
 }
 
@@ -33,6 +33,7 @@ export function providerFolderGroups(accounts: AccountLike[], folderData: (Named
 // Folder keys are only unique per account: the selection matches account and key together, so two
 // accounts with the same mailbox name are not confused.
 export function findSelectedProviderFolder(groups: ProviderFolderGroup[], search: InboxSearch): { group: ProviderFolderGroup; folder: NamedProviderFolderOut } | undefined {
+  if (search.folder) return undefined
   const group = groups.find(candidate => candidate.accountId === search.account?.[0] && candidate.folders.some(folder => folder.key === search.provider_folder))
   const folder = group?.folders.find(candidate => candidate.key === search.provider_folder)
   return group && folder ? { group, folder } : undefined
@@ -42,9 +43,9 @@ export function destinationName(row: { kind: string; name: string }, texts: Head
   return `${row.kind === 'folder' ? texts.mailFiling.folder : texts.mailFiling.label}: ${row.name}`
 }
 
-// One heading for the desktop list and the phone header: the selected named provider folder,
-// else the selected app-side destination, else the inbox title.
+// The desktop list and the phone header both name the selected folder or app destination.
 export function inboxHeading(search: InboxSearch, groups: ProviderFolderGroup[], destinations: MailFolder[] | undefined, texts: HeadingTexts): string {
+  if (search.folder) return texts.inbox.folders[search.folder]
   const selected = findSelectedProviderFolder(groups, search)
   if (selected) return selected.folder.name
   const destination = destinations?.find(row => row.id === (search.app_folder ?? search.app_label))

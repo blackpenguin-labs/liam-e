@@ -167,14 +167,18 @@ For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per g
 The browser reads the same live list per account through `mail_account_provider_folders_list`
 (browser-only, named folders only) and filters the message list by the folder key
 (`mail_messages_list` accepts `PROVIDER:` keys next to the built-in folders), so mail moved into
-a named folder stays reachable without the chat. An account without folder support answers
+a named folder stays reachable without the chat. Browse mode omits the provider's sent and drafts
+folders, identified by Graph well-known IDs or IMAP special-use roles (with the existing IMAP
+role lookup fallback for servers without flags). The rule editor requests `for_move=true`, which
+keeps its existing destination list. An account without folder support answers
 409 `provider_action_unsupported` and shows no folder list. Because folder keys are only unique
 per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
 `folder_account_required`), and the named-folder filter stays browser-only: agent callers of
 `mail_messages_list` are refused for `PROVIDER:` keys and `SENT` with 403 `agent_operation_refused`.
 The same refusal protects sent mail by ID, including original and insight reads. The owner's
-chat can search sent mail explicitly within the chat grant. In the reader, sent mail has no
-provider actions and opening it leaves its read status alone. Folder keys share one byte limit
+chat can search sent mail explicitly within the chat grant. The browser lists the indexed sent,
+archive and trash folders for all accounts or a selected account. Sent mail is read-only at the
+provider and opening it leaves its read status alone. Folder keys share one byte limit
 (`MAX_FOLDER_KEY_BYTES`, 2048, UTF-8 encoded): `mail_message.folder` is indexed and Postgres
 refuses a B-tree index row above roughly 2704 bytes, so a key must stay safely below that, and
 2048 is well above 1024 characters. The limit applies to new moves and to discovery, not to
