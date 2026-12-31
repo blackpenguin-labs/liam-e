@@ -638,9 +638,9 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 all_text += separator + content
                 return DeltaEvent(text=separator + content)
 
-            def release_held() -> str:
+            def release_held(*, strip: bool = True) -> str:
                 """What the filter still holds, added to the answer: a round that ends early keeps it."""
-                content = markup.flush()
+                content = markup.flush(strip=strip)
                 return answer_delta(content).text if content else ''
 
             held = release_held
@@ -671,7 +671,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 merge_tool_call_fragments(calls, calls_by_index, tool_calls)
                             except ChatProviderResponseError as error:
                                 raise _ModelCallFailed() from error
-                    if tail := release_held():
+                    if tail := release_held(strip=not calls):
                         yield DeltaEvent(text=tail)
                     try:
                         check_merged_round(calls, calls_by_index)

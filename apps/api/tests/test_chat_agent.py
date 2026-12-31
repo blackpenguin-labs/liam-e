@@ -3079,3 +3079,9 @@ async def test_revocation_keeps_a_prefix_the_filter_still_held(store, monkeypatc
     events, fake = await run(store, monkeypatch, [['<', 'x']])
     assert events[-1].code == 'context_revoked'
     assert [r.content for r in store.rows if r.role == 'assistant'] == ['<']
+
+
+async def test_a_round_with_a_real_tool_call_keeps_its_text(store, monkeypatch):
+    example = '```\n<tool_call><function=search_messages></tool_call>'
+    events, fake = await run(store, monkeypatch, [[example, chunk('search_messages', {})], ['\n```']])
+    assert ''.join(e.text for e in events if e.event == 'delta').startswith(example)
