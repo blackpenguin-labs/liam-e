@@ -58,12 +58,12 @@ export const accountsQuery = () => queryOptions({ queryKey: ['accounts'], queryF
 // support answers 409 (or 404 once gone), and the mail view then shows no folder list for it.
 // A failed live read still returns the folders that hold indexed mail, and the next stale
 // refetch tries the live list again.
-export const providerFoldersQuery = (accountId: string) => queryOptions({
-  queryKey: ['provider-folders', accountId],
+export const providerFoldersQuery = (accountId: string, forMove = false) => queryOptions({
+  queryKey: forMove ? ['provider-folders', accountId, 'move'] : ['provider-folders', accountId],
   staleTime: 5 * 60_000,
   retry: 1,
   queryFn: async () => {
-    const result = await mailAccountProviderFoldersList({ path: { account_id: accountId } })
+    const result = await mailAccountProviderFoldersList({ path: { account_id: accountId }, ...(forMove && { query: { for_move: true } }) })
     return result.response?.ok ? (result.data ?? []) : []
   },
 })

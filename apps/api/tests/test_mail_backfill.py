@@ -1347,8 +1347,8 @@ async def test_archive_row_that_only_remembers_its_copy_takes_no_provider_action
     imap = account("imap", "imap_password")
     legacy = MailMessage(account_id=imap.id, folder="ARCHIVE", provider_uid=mail_message.SEEN_IN_ARCHIVE + "7:91",
                          rfc_message_id="<kept@example.test>")
-    assert not actions._unaddressable(legacy, imap)
-    assert actions._unaddressable(MailMessage(account_id=imap.id, folder=IMAP_RETIRED, provider_uid=legacy.provider_uid), imap)
+    assert not actions.unaddressable(legacy, imap)
+    assert actions.unaddressable(MailMessage(account_id=imap.id, folder=IMAP_RETIRED, provider_uid=legacy.provider_uid), imap)
     server = FakeIMAP([44])
     assert action_backends._message_uid(server, legacy) == "44"
     assert server.commands == [("search", None, "HEADER", "Message-ID", '"<kept@example.test>"')]
@@ -1724,11 +1724,13 @@ async def test_graph_history_page_goes_on_after_a_mail_it_cannot_parse(monkeypat
 async def test_page_that_left_mail_out_is_stored_and_reports_each_one_without_its_content(monkeypatch, caplog):
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
     owner = account("microsoft")
-    progress = backfill.Progress.resume("", owner, datetime.now(UTC))
+    now = datetime.now(UTC)
+    progress = backfill.Progress.resume("", owner, now)
     progress.pages = {"ARCHIVE": ""}
     state = MailSyncState(account_id=owner.id, status="ok", cursor="delta", backfill_cursor=progress.encode())
     files = [{"id": f"hidden{HALF}", "name": "hidden.pdf"}]
-    listed = [GRAPH_MAIL | {"id": "AAMkAGI2_broken=", "subject": "Hidden", "attachments": files}, GRAPH_MAIL | {"id": GRAPH_ID}]
+    mail = GRAPH_MAIL | {"receivedDateTime": (now - timedelta(minutes=1)).isoformat()}
+    listed = [mail | {"id": "AAMkAGI2_broken=", "subject": "Hidden", "attachments": files}, mail | {"id": GRAPH_ID}]
     link = f"{providers.GRAPH_API}/me/mailFolders/archive/messages?$skip=2"
     http(monkeypatch, lambda req: httpx.Response(200, content=json.dumps({"value": listed, "@odata.nextLink": link}),
                                                  headers={"Content-Type": "application/json"}))

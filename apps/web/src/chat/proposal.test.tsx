@@ -1892,12 +1892,14 @@ test.each([
   const key = [inventory, 'a']
   const sibling = [inventory, 'b']
   const otherInventory = [kind === 'folder' ? 'provider-labels' : 'provider-folders', 'a']
-  for (const queryKey of [key, sibling, otherInventory]) client.setQueryData(queryKey, [])
+  const moveFolders = ['provider-folders', 'a', 'move']
+  for (const queryKey of [key, sibling, otherInventory, moveFolders]) client.setQueryData(queryKey, [])
   fireEvent.click(await screen.findByRole('button', { name: button }))
   await waitFor(() => expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])?.[0]?.proposal_status).toBe(status))
   expect(client.getQueryState(key)?.isInvalidated).toBe(status === 'done')
   expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
   expect(client.getQueryState(otherInventory)?.isInvalidated).toBe(false)
+  expect(client.getQueryState(moveFolders)?.isInvalidated).toBe(kind === 'folder' && status === 'done')
 })
 
 test('a folder creation that settles in history refreshes its account picker', async () => {

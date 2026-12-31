@@ -198,6 +198,67 @@ def test_provider_folders_list_named_folders_only(client, fake_store, monkeypatc
     assert r.json() == [{'key': 'PROVIDER:child', 'name': 'Invoices/April'}]
 
 
+def test_outlook_browse_folders_omit_localized_sent_and_drafts(client, fake_store, monkeypatch):
+    row = provider_account(fake_store)
+    fake_store.messages["legacy"] = MailMessage(
+        id="legacy", account_id=row.id, provider_uid="1", folder="PROVIDER:sent-id",
+    )
+
+    def handle(request):
+        path = request.url.path
+        if path.endswith("/mailFolders"):
+            return httpx.Response(200, json={"value": [
+                {"id": "sent-id", "displayName": "Envoyés", "childFolderCount": 1},
+                {"id": "draft-id", "displayName": "Brouillons"},
+                {"id": "custom-id", "displayName": "Sent Items"},
+            ]})
+        if path.endswith("/sent-id/childFolders"):
+            return httpx.Response(200, json={"value": [{"id": "child-id", "displayName": "Projects"}]})
+        alias = path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json={"id": {"sentitems": "sent-id", "drafts": "draft-id"}.get(alias, alias)})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient",
+                        lambda **options: real_client(transport=httpx.MockTransport(handle), **options))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    url = f"{BASE}/{row.id}/provider-folders"
+
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.json() == [
+        {"key": "PROVIDER:custom-id", "name": "Sent Items"},
+        {"key": "PROVIDER:child-id", "name": "Envoyés/Projects"},
+    ]
+    assert {item["key"] for item in client.get(url, params={"for_move": "true"}).json()} == {
+        "PROVIDER:sent-id", "PROVIDER:draft-id", "PROVIDER:custom-id", "PROVIDER:child-id",
+    }
+
+
+def test_imap_browse_folders_omit_localized_sent_and_drafts(client, fake_store, monkeypatch):
+    row = MailAccount(provider="imap", auth_type="imap_password", email_address="w@example.test")
+    fake_store.accounts[row.id] = row
+    plain = [b'() "/" "Enviados"', b'() "/" "Borradores"', b'() "/" "Sent"']
+    roles = [rb'(\Sent) "/" "Enviados"', rb'(\Drafts) "/" "Borradores"', plain[-1]]
+    connection = Mock()
+    connection.capability.return_value = ("OK", [b"IMAP4rev1 SPECIAL-USE"])
+    connection._simple_command.return_value = ("OK", [])
+    connection._untagged_response.return_value = ("OK", roles)
+    connection.list.return_value = ("OK", plain)
+
+    async def connected(self, callback, **_):
+        return callback(connection)
+
+    monkeypatch.setattr(action_backends.ImapBackend, "_with_action_connection", connected)
+    url = f"{BASE}/{row.id}/provider-folders"
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.json() == [{"key": "PROVIDER:Sent", "name": "Sent"}]
+    connection._simple_command.assert_called_once_with("LIST", '""', '"*"', "RETURN", "(SPECIAL-USE)")
+    assert {item["key"] for item in client.get(url, params={"for_move": "true"}).json()} == {
+        "PROVIDER:Enviados", "PROVIDER:Borradores", "PROVIDER:Sent",
+    }
+
+
 def test_provider_folders_list_only_keys_the_index_can_store(client, fake_store, monkeypatch):
     # One shared byte limit (MAX_FOLDER_KEY_BYTES), safely below the Postgres B-tree row limit
     # for the indexes on mail_message.folder: discovery offers a key just below it and hides a

@@ -87,10 +87,16 @@ test('a failed load is not reported as no folders', async () => {
   expect(await screen.findByText('Nicht alle Ordner konnten geladen werden.')).toBeTruthy()
   expect(screen.queryByText('Keine Ordner')).toBeNull()
 })
-test('says so when there is no folder', async () => {
-  setup({ path: '/mail', folders: [] })
+test('the built-in folders remain available without app or provider folders', async () => {
+  const { router } = setup({ path: '/mail?account=%5B%22a%22%5D', folders: [] })
   spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({ data: [], response: { ok: true } } as never)
-  expect(await screen.findByText('Keine Ordner')).toBeTruthy()
+  for (const [name, folder] of [['Gesendet', 'SENT'], ['Archiv', 'ARCHIVE'], ['Papierkorb', 'TRASH']] as const) {
+    const link = await screen.findByRole('link', { name })
+    fireEvent.click(link)
+    await waitFor(() => expect(router.state.location.search).toEqual({ folder, account: ['a'] }))
+    await waitFor(() => expect(link.getAttribute('aria-current')).toBe('page'))
+  }
+  expect(screen.getByRole('link', { name: /Posteingang/ }).textContent).toBe('Posteingang3')
 })
 test('the tablet toolbar has neither toggle nor list', async () => {
   setup({ path: '/mail', collapsed: true })

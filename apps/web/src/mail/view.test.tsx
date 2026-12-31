@@ -985,16 +985,27 @@ test('the reader offers no archive, trash or spam for mail in a named provider f
   expect(action).not.toHaveBeenCalled()
 })
 
+test.each([['archive', true], ['trash', false]] as const)('the reader offers the supported folder actions for %s', async (folder, canTrash) => {
+  const { action } = setup({ mobile: true, folder })
+  await screen.findByRole('heading', { name: 'Termin' })
+  expect(screen.queryByRole('button', { name: de.controls.archive })).toBeNull()
+  expect(Boolean(screen.queryByRole('button', { name: de.controls.trash }))).toBe(canTrash)
+  expect(screen.getByRole('button', { name: de.controls.markUnread })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
+  expect(Boolean(within(await screen.findByRole('menu')).queryByRole('menuitem', { name: de.mail.spam }))).toBe(canTrash)
+  expect(action).not.toHaveBeenCalled()
+})
+
 test('opening unread sent mail keeps it readable without provider actions', async () => {
   const { action } = setup({ mobile: true, unread: true, folder: 'sent' })
   await screen.findByRole('heading', { name: 'Termin' })
   await settle()
-  for (const name of [de.controls.archive, de.controls.trash, de.controls.markRead, de.controls.markUnread]) {
+  for (const name of [de.controls.archive, de.controls.trash, de.controls.markRead, de.controls.markUnread, de.mail.draftReply, de.mail.reply]) {
     expect(screen.queryByRole('button', { name })).toBeNull()
   }
   fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
   const menu = await screen.findByRole('menu')
-  for (const name of [de.mail.spam, de.mail.flag, de.mail.unflag]) {
+  for (const name of [de.mail.spam, de.mail.flag, de.mail.unflag, de.mail.forward, de.mail.unsubscribe]) {
     expect(within(menu).queryByRole('menuitem', { name })).toBeNull()
   }
   expect(within(menu).getByRole('menuitem', { name: de.mail.original })).toBeTruthy()

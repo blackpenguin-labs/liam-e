@@ -507,8 +507,8 @@ Quoted German labels in this section are UI text.
 
 - `desktop`: sidebar (`sidebar-width`) and main surface float side by side.
 - Inbox folders (`desktop`, `wide` and the drawer): a toggle (`chevron-right`/`chevron-down`,
-  „Ordner anzeigen“) beside „Posteingang“ unfolds the folders below it, first liam-e's app folders,
-  then each account's provider folders under the account name; labels are not listed. The list is
+  „Ordner anzeigen“) beside „Posteingang“ unfolds „Gesendet“, „Archiv“ and „Papierkorb“,
+  followed by liam-e's app folders and each account's provider folders under the account name. The list is
   open in the mail view and closed elsewhere, where the
   navigation asks nothing; a toggle holds until the mail view is entered or left. The current folder carries
   `accent-soft`. In the sidebar a long list scrolls by itself. The tablet toolbar has no list.
@@ -542,7 +542,9 @@ Quoted German labels in this section are UI text.
   `desktop` „Zuordnen“ (`folder`) for the current row comes first. The bar stays on one line, and a
   long folder name ends with „…“.
   Subjects in rows end with „…“ on one line. Below are filter chips: account
-  (menu with „Alle Konten“), „Ungelesen“, „Wichtig“ and „Mit Anhang“. When accounts have named
+  (menu with „Alle Konten“), „Ordner und Labels“, „Ungelesen“, „Wichtig“ and „Mit Anhang“.
+  The folder menu offers „Posteingang“, „Gesendet“, „Archiv“ and „Papierkorb“ for the current account
+  selection. When accounts have named
   folders at the provider, a further chip menu „Anbieter-Ordner“ lists them grouped by account; a
   choice filters the list to that folder of that account, and „Posteingang“ in that menu returns
   to the inbox. The folder list reloads on the inbox fetch and after a confirmed move, so a
@@ -556,10 +558,12 @@ Quoted German labels in this section are UI text.
   list and the reader offer no
   archive, trash or spam (the provider refuses them there); read status, star and „Rückgängig“
   stay. The top bar's heading and the `mobile` header title are one shared heading: the selected
-  named folder (matched by account and key together) or the selected folder/label, else
+  built-in folder, named folder (matched by account and key together), or app folder/label, else
   „Posteingang“. On `mobile` the header
   carries that title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,
   search and fetch.
+  Opening sent mail leaves its read status alone. Rows, multi-selection and readers only offer
+  provider mutations supported in the indexed folder.
   Search opens a field „In allen Konten suchen …“. The list groups by day: „Heute“, „Gestern“,
   „Diese Woche“ (from Monday) and „Älter“.
 - Selection mode replaces the top bar on `desktop` and `tablet`, the status-and-buttons row on

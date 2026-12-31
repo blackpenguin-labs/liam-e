@@ -692,8 +692,10 @@ export const mailAccountUpdate = <ThrowOnError extends boolean = false>(options:
  *
  * Read the account's folders live from the provider and return the named ones (#361).
  *
- * Special folders (inbox, archive, trash, spam) keep their built-in keys and are not listed;
- * the web's built-in views cover them. A key above the shared byte limit
+ * Inbox, archive, trash and spam keep their built-in keys and are not listed here.
+ * The browse list also omits provider folders with the sent or drafts role. Set
+ * ``for_move`` to keep those named destinations available when configuring moves.
+ * A key above the shared byte limit
  * (MAX_FOLDER_KEY_BYTES) cannot be indexed by a new move, so live discovery does not offer
  * it — but a folder that already holds indexed mail under such a key stays listed, so the
  * web keeps it selectable and the mail in it reachable; new moves to it remain refused.

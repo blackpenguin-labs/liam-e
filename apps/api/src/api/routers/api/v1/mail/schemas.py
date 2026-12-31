@@ -20,6 +20,7 @@ class MessageListItemOut(BaseModel):
     id: str
     account_id: str
     folder: str = Field(description="The indexed folder key: a built-in folder or PROVIDER: plus the Graph folder ID or IMAP wire name (#361). List items reach only browser callers for named folders, because the list filter refuses PROVIDER: keys to agent callers.")
+    provider_actions_read_only: bool = Field(default=False, description="Whether provider mutations are unavailable for this indexed message.")
     color_index: int
     subject: str
     sender_name: str

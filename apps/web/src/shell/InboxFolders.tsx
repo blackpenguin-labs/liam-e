@@ -6,6 +6,7 @@ import type { AccountSummaryOut } from '../api/generated/types.gen'
 import { Icon, IconButton } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { sortDestinations } from '../mail/filingOrder'
+import { builtInMailFolders } from '../mail/filters'
 import { providerFolderGroups } from '../mail/heading'
 import { foldersQuery } from '../settings/mailQueries'
 
@@ -42,6 +43,7 @@ export function InboxFolders({ accounts, children }: { accounts: AccountSummaryO
 
 function FolderList({ id, accounts }: { id: string; accounts: AccountSummaryOut[] }) {
   const { texts, locale } = useI18n()
+  const account = useLocation({ select: location => location.search.account as string[] | undefined })
   const app = useQuery(foldersQuery())
   // An account whose provider cannot move mail has no folders to list.
   const movable = accounts.filter(account => account.action_capabilities?.move !== false)
@@ -52,6 +54,7 @@ function FolderList({ id, accounts }: { id: string; accounts: AccountSummaryOut[
   const failed = app.isError || provider.some(query => query.isError)
   const row = (name: string) => <><Icon name="folder" size="sm" /><span className="le-nav-sub-name">{name}</span></>
   return <div id={id} className="le-nav-folders">
+    {builtInMailFolders.map(folder => <Link key={folder} to="/mail" search={{ folder, account }} className="le-nav-item le-nav-sub">{row(texts.inbox.folders[folder])}</Link>)}
     {folders.map(folder => <Link key={folder.id} to="/mail" search={{ app_folder: folder.id }} className="le-nav-item le-nav-sub">{row(folder.name)}</Link>)}
     {groups.map(group => <div key={group.accountId} role="group" aria-label={group.accountLabel}>
       <div className="le-side-label" aria-hidden="true">{group.accountLabel}</div>
@@ -59,6 +62,6 @@ function FolderList({ id, accounts }: { id: string; accounts: AccountSummaryOut[
     </div>)}
     {loading ? <p className="le-muted le-nav-empty" role="status">{texts.shell.foldersLoading}</p>
       : failed ? <p className="le-muted le-nav-empty" role="status">{texts.shell.foldersError}</p>
-      : !folders.length && !groups.length && <p className="le-muted le-nav-empty">{texts.shell.noFolders}</p>}
+      : null}
   </div>
 }
