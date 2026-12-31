@@ -95,7 +95,6 @@ async def test_access_error_pauses_batch_and_preserves_attempts(worker, status):
 @pytest.mark.parametrize(("stage", "error"), [
     ("complete", httpx.ConnectError("connection failed")),
     ("complete", httpx.ReadTimeout("request timed out")),
-    ("complete", ChatProviderHTTPError(503)),
     ("complete", ChatProviderHTTPError(429)),
     ("prepare", LLMConfigurationError("model configuration unavailable")),
 ])
@@ -124,24 +123,69 @@ async def test_classification_retries_once_without_summary_token_limit(worker, m
     assert list(worker.stored) == ["newer", "older", "oldest"]
 
 
-async def test_persistent_request_refusal_pauses_after_one_unlimited_retry(worker):
-    worker.provider.complete.side_effect = ChatProviderHTTPError(400)
-    await worker.batch.run(worker.stop)
-    assert [call.kwargs["max_tokens"] for call in worker.provider.complete.await_args_list] == [
-        insights.insight_env.mail_insight_max_tokens, None,
-    ]
+@pytest.mark.parametrize("status", [400, 413, 422, 500, 503])
+async def test_persistent_request_refusal_eventually_skips_only_that_mail(worker, monkeypatch, caplog, status):
+    monkeypatch.setattr(classification, "BATCH_LIMIT", 1)
+    refused_limits = []
+    probe_limits = []
+
+    async def complete(*, messages, max_tokens, **_):
+        if "newer body" in messages[1]["content"]:
+            refused_limits.append(max_tokens)
+            raise ChatProviderHTTPError(status)
+        if "Meeting notes" in messages[1]["content"]:
+            probe_limits.append(max_tokens)
+        return worker.provider.complete.return_value
+
+    worker.provider.complete.side_effect = complete
+    for attempt in range(1, classification.MAX_ATTEMPTS + 1):
+        await worker.batch.run(worker.stop)
+        assert worker.batch.failures == {"newer": attempt}
+        assert worker.stored == {}
+    for _ in range(3):
+        await worker.batch.run(worker.stop)
+
+    limit = insights.insight_env.mail_insight_max_tokens
+    assert refused_limits == ([limit, None] if status == 400 else [limit]) * classification.MAX_ATTEMPTS
+    assert probe_limits == [None if status == 400 else limit] * classification.MAX_ATTEMPTS
+    assert list(worker.stored) == ["older", "oldest"]
+    assert f"status={status} attempt=3/3" in caplog.text
+    assert "newer body" not in caplog.text
+
+
+@pytest.mark.parametrize(("status", "requests_per_pass"), [(400, 3), (422, 2), (503, 2)])
+async def test_model_wide_http_refusal_spends_no_attempts(worker, status, requests_per_pass):
+    worker.provider.complete.side_effect = ChatProviderHTTPError(status)
+    passes = classification.MAX_ATTEMPTS + 1
+    for _ in range(passes):
+        await worker.batch.run(worker.stop)
+
+    assert worker.provider.complete.await_count == passes * requests_per_pass
     assert worker.batch.failures == worker.stored == {}
 
+    worker.provider.complete.side_effect = None
+    await worker.batch.run(worker.stop)
+    assert list(worker.stored) == ["newer", "older", "oldest"]
 
-async def test_classification_rechecks_yield_before_resending_mail(worker):
+
+@pytest.mark.parametrize("status", [400, 422])
+async def test_classification_rechecks_yield_before_retry_or_probe(worker, status):
     async def refuse_request(*, resend_allowed, **_):
         classification.mail_job.classification_should_yield.return_value = True
         assert not await resend_allowed()
-        raise ChatProviderHTTPError(400)
+        raise ChatProviderHTTPError(status)
 
     worker.provider.complete.side_effect = refuse_request
     await worker.batch.run(worker.stop)
     worker.provider.complete.assert_awaited_once()
+    assert worker.batch.failures == worker.stored == {}
+
+
+@pytest.mark.parametrize("answer", ["invalid JSON", ChatCompletionTruncated("Completion finished unsuccessfully")])
+async def test_unusable_probe_does_not_spend_a_mail_attempt(worker, answer):
+    worker.provider.complete.side_effect = [ChatProviderHTTPError(500), answer]
+    await worker.batch.run(worker.stop)
+    assert worker.provider.complete.await_count == 2
     assert worker.batch.failures == worker.stored == {}
 
 

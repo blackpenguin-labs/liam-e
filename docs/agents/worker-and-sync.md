@@ -51,9 +51,14 @@ classification asks the configured insight model for category and tags with
 `MAIL_INSIGHT_MAX_TOKENS` and retries once without the limit if the provider returns HTTP 400.
 It writes only `mail_classification`, keeping the first answer and discarding a result if the
 message changed while it was being classified. It shares the model access pause with summaries.
-Other model service failures end the current pass, leaving the mail eligible for the next one.
-Only unusable answers count toward the three attempts per mail. Failures are logged without
-message details. A worker restart resets the retry counts and the access pause.
+After a final HTTP 400, 413, 422 or 5xx, the worker asks the same model to classify a short
+synthetic mail with the same request options. A usable answer counts the original refusal as
+one attempt and the batch continues. The probe contains no mailbox data and stores nothing.
+If the probe fails or the worker must yield before sending it, the pass ends without charging
+an attempt. Other model service failures also end the pass without charging an attempt.
+Unusable answers to mail requests still count. After three counted attempts the worker skips
+that mail on later passes. Failures are logged without message details. A worker restart resets
+the retry counts and the access pause.
 
 Routine runs (#304) use their own queue (`routine_run`) and loop beside the two mail job lanes
 ([routines.md](routines.md#the-lane)).
