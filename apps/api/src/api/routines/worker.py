@@ -45,6 +45,7 @@ from datetime import UTC, datetime, timedelta
 
 from db.accessors import chat_conversation, routine, routine_run
 from db.accessors.notification import Entry
+from db.models.chat_message import ChatMessage
 from db.models.routine import Routine
 from db.models.routine_run import RoutineRun
 from env.mail import env as mail_env
@@ -134,26 +135,25 @@ async def _turn(row: Routine, run: RoutineRun, attempt: _Attempt) -> None:
     from api.mail.chat_events import DoneEvent, ErrorEvent
     from api.mail.context_resolver import resolve_context
 
+    request = ChatMessage(conversation_id="", role="user", content=row.prompt)
     try:
         resolved = await resolve_context(
             text=row.prompt, title=row.name, skill_id=row.skill_id, calendar_source_ids=row.calendar_source_ids,
             calendar_timezone=row.timezone, task_source=row.task_source, task_source_account_id=row.task_source_account_id,
-            routine=(row.id, run.id, row.account_ids))
+            routine=(row.id, run.id, row.account_ids), routine_request=(run.attempts, request))
+    except routine_run.ClaimLost:
+        attempt.code = "interrupted"
+        return
     except HTTPException as refusal:
         # The fixed code of the refusal a chat request would get; its text stays behind.
         detail = refusal.detail
         attempt.code = str(detail.get("code") or "internal") if isinstance(detail, dict) else "internal"
         return
     attempt.conversation_id = resolved[0].id
-    if not await routine_run.set_conversation(run.id, run.attempts, resolved[0].id):
-        # The claim was swept or the routine deleted meanwhile: this attempt owns nothing any more.
-        await chat_conversation.delete_routine_conversation(resolved[0].id)
-        attempt.conversation_id, attempt.code = None, "interrupted"
-        return
     # The same row as for the context above: the calendars the turn reads and the ceiling for what
     # it learns about other calendars come from one version of the routine.
     events = run_turn_events(conversation_id=None, text=row.prompt, calendar_timezone=row.timezone, resolved_context=resolved,
-                             routine_row=row)
+                             routine_row=row, routine_request=request)
     async with aclosing(events) as stream:
         async for event in stream:
             if isinstance(event, DoneEvent):

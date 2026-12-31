@@ -70,7 +70,11 @@ async def record_turn_error(message_id: str, code: str) -> None:
     async with get_session_maker().begin() as session:
         row = await session.get(ChatMessage, message_id, with_for_update=True)
         if row is not None and row.role in ("user", "continuation"):
-            row.extras_json = json.dumps({**_json_object(row.extras_json), "turn_error": code})
+            set_turn_error(row, code)
+
+
+def set_turn_error(row: ChatMessage, code: str) -> None:
+    row.extras_json = json.dumps({**_json_object(row.extras_json), "turn_error": code})
 
 
 async def start_continuation(card: ChatMessage, *, answer_id: str, context_id: str) -> ChatMessage | None:

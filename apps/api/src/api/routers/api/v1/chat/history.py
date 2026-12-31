@@ -3,7 +3,7 @@
 import json
 from typing import Annotated
 
-from db.accessors import calendar_proposal_queue
+from db.accessors import calendar_proposal_queue, routine_run
 from db.accessors import chat_conversation as conversation_access
 from db.accessors import chat_message as message_access
 from db.accessors import chat_context as context_access
@@ -86,7 +86,8 @@ async def history(
     external = request is not None and agent_caller(request)
     # A routine conversation holds the routine's stored prompt, its name and its scopes, and
     # routines are browser-only (#304). It stays so after the owner continued it.
-    if external and getattr(conversation, "routine_id", None) is not None:
+    routine_conversation = getattr(conversation, "routine_id", None) is not None
+    if external and routine_conversation:
         raise agent_operation_refused()
     rows = await message_access.list_messages(conversation_id)
     # Assistant replies can quote the private inventory even when tool rows are hidden.
@@ -130,7 +131,7 @@ async def history(
             messages, contexts = await authorized_messages(rows)
     replaced = await context_access.replaced_feed_contexts(contexts)
     offer = None
-    if not external and getattr(conversation, "routine_id", None) is None:
+    if not external and not routine_conversation:
         offer = continuations.offer(rows, contexts)
     result = []
     for message in messages:
@@ -144,6 +145,13 @@ async def history(
                 output.content = output.proposal.reason
         context = contexts.get(message.context_id)
         if context:
+            # Older workers stored the failure only on the run. Match its original request
+            # even if the owner has since continued the conversation.
+            run_id = getattr(context, "routine_run_id", None)
+            if routine_conversation and run_id and message.role == "user" and output.extras.turn_error is None:
+                run = await routine_run.get(run_id)
+                if run and run.conversation_id == conversation_id and run.status == "failed":
+                    output.extras.turn_error = run.error_code
             output.context = ContextOut.model_validate(context, from_attributes=True)
             output.context.calendar_sources_replaced = context.id in replaced
             if offer and message.id == offer.card.id and context.id not in replaced:
