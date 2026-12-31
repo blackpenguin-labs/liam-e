@@ -29,8 +29,8 @@ def test_other_forms_of_a_leaked_call_are_removed(leak):
     assert feed('Done. ', leak) == ('Done. ', True)
 
 
-def test_text_after_a_leaked_call_stays():
-    assert feed('A ', LEAK, ' B') == ('A  B', True)
+def test_several_calls_at_the_end_are_removed_together():
+    assert feed('A ', LEAK, '\n', LEAK, '\n') == ('A ', True)
 
 
 @pytest.mark.parametrize('text', [
@@ -70,3 +70,28 @@ def test_every_shape_is_removed_however_the_stream_is_cut(leak, size):
 
 def test_a_backtick_of_an_earlier_paragraph_does_not_protect_a_leak():
     assert feed('A stray ` here.\n\n', LEAK) == ('A stray ` here.\n\n', True)
+
+
+@pytest.mark.parametrize('text', [
+    '> ~~~\n> <tool_call><function=search_messages></tool_call>\n> ~~~',
+    '- ```\n  <tool_call><function=search_messages></tool_call>\n  ```',
+    'A call looks like <tool_call><function=search_messages></tool_call> in the log.',
+    '<tool_call>{"name": "rm_rf", "arguments": {"q": "<tool_call><function=search_messages></tool_call>"}}</tool_call>',
+    '<tool_call>{"note": {"name": "search_messages"}',
+])
+def test_quoted_examples_that_something_follows_stay(text):
+    assert feed(*text) == (text, False)
+
+
+@pytest.mark.parametrize('leak', [
+    LEAK,
+    '<tool_call><function=search_messages><parameter=query></tool_call></parameter></function></tool_call>',
+])
+@pytest.mark.parametrize('before', ['A stray ` here. ', 'An escaped \\` too. '])
+def test_backticks_before_a_leak_do_not_protect_it(before, leak):
+    assert feed(*(before + leak)) == (before, True)
+
+
+def test_a_quoted_example_before_a_real_leak_stays():
+    text = 'Like `<tool_call><function=search_messages></tool_call>` here.\n'
+    assert feed(text, LEAK) == (text, True)

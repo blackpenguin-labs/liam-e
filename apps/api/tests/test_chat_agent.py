@@ -3070,3 +3070,12 @@ async def test_a_failed_stream_keeps_text_the_filter_still_held(store, monkeypat
     events, fake = await run(store, monkeypatch, [['Vergleich: a <', RuntimeError('broken')]])
     assert events[-1].event == 'error'
     assert [r.content for r in store.rows if r.role == 'assistant'] == ['Vergleich: a <']
+
+
+async def test_revocation_keeps_a_prefix_the_filter_still_held(store, monkeypatch):
+    monkeypatch.setattr(agent, 'REVOCATION_DELTA_INTERVAL', 2)
+    live = AsyncMock(side_effect=lambda id: live.await_count < 3)
+    monkeypatch.setattr(agent.chat_context, 'is_live', live)
+    events, fake = await run(store, monkeypatch, [['<', 'x']])
+    assert events[-1].code == 'context_revoked'
+    assert [r.content for r in store.rows if r.role == 'assistant'] == ['<']

@@ -650,6 +650,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     async for delta in deltas:
                         delta_count += 1
                         if delta_count % REVOCATION_DELTA_INTERVAL == 0 and not await live():
+                            release_held()
                             if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
