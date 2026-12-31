@@ -1176,17 +1176,31 @@ test('the editor notice scrolls without animation when the owner prefers reduced
   } finally { window.matchMedia = matchMedia }
 })
 
-test('negative case: a generic save error leaves the focus and scroll position alone', async () => {
-  deletedRuleSetup({ detail: { code: 'rule_invalid' } })
+for (const stage of ['save', 'preview'] as const) test(`negative case: a generic ${stage} error leaves the focus and scroll position alone`, async () => {
+  const failure = { detail: { code: 'rule_invalid' } }
+  const { update, preview } = deletedRuleSetup(failure)
+  const request = stage === 'save' ? update : preview
+  const pending = Promise.withResolvers<never>()
+  request.mockImplementationOnce(() => pending.promise)
   const scrolls = trackScrolls()
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   renderRules(client)
   await openRule()
-  const save = screen.getByRole('button', { name: 'Speichern' })
-  act(() => save.focus())
-  fireEvent.click(save)
+  const button = screen.getByRole('button', { name: stage === 'save' ? 'Speichern' : 'Vorschau' })
+  act(() => button.focus())
+  fireEvent.click(button)
+  // Let jsdom run its focus fixup while the request is still pending.
+  await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()))
+  const pendingFocus = document.activeElement
+  const pendingDisabled = button.getAttribute('aria-disabled')
+  fireEvent.click(button)
+  pending.reject(failure)
   expect(await screen.findByText(genericRuleError)).toBeTruthy()
-  expect(document.activeElement).toBe(save)
+  expect(document.activeElement).toBe(button)
+  expect(pendingFocus).toBe(button)
+  expect(pendingDisabled).toBe('true')
+  expect(button.getAttribute('aria-disabled')).toBeNull()
+  expect(request).toHaveBeenCalledTimes(1)
   expect(screen.queryByRole('group', { name: ruleMissingText })).toBeNull()
   expect(scrolls).toEqual([])
 })

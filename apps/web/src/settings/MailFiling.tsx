@@ -420,8 +420,9 @@ function RuleSettingsForm() {
         })}</div>
         <TextField type="number" label={t.priority} value={draft.position ?? 0} onChange={event => update({ position: Number(event.target.value) })} />
         </fieldset>
-        <div className="le-prompt-actions"><Button type="submit" variant="primary" aria-describedby={!hasAction(draft) ? targetHintId : undefined} disabled={busy || sourceInitializing || editorBlocked || invalidConditions || !draft.name.trim() || !hasAction(draft) || saveBlocked}>{editing ? t.save : t.addRule}</Button>
-        <Button type="button" variant="secondary" disabled={busy || sourceInitializing || editorBlocked || invalidConditions || !draft.name.trim()} onClick={() => { void execute('preview') }}>{t.preview}</Button>
+        {/* Keep focus on Save or Preview during the request. The executing guard blocks repeat actions. */}
+        <div className="le-prompt-actions"><Button type="submit" variant="primary" aria-disabled={busy || undefined} aria-describedby={!hasAction(draft) ? targetHintId : undefined} disabled={sourceInitializing || editorBlocked || invalidConditions || !draft.name.trim() || !hasAction(draft) || saveBlocked}>{editing ? t.save : t.addRule}</Button>
+        <Button type="button" variant="secondary" aria-disabled={busy || undefined} disabled={sourceInitializing || editorBlocked || invalidConditions || !draft.name.trim()} onClick={() => { void execute('preview') }}>{t.preview}</Button>
         <Button type="button" variant="ghost" disabled={busy} onClick={cancel}>{t.cancel}</Button></div>
         {!hasCondition && <p className="le-hint">{t.conditionRequired}</p>}
         {!hasAction(draft) && <p id={targetHintId} className="le-hint">{editing ? t.ruleTargetRequiredEdit : t.ruleTargetRequired}</p>}
