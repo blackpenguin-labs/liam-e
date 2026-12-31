@@ -140,7 +140,15 @@ async def list_provider_folders(account_id: str, for_move: bool = False) -> list
         # Graph keys are opaque. A name from an earlier listing or move may have been renamed.
         names = {folder.key: folder.name for folder in folders if folder.special is None}
     else:
-        names = {key: provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):]) for key in stored}
+        if not for_move:
+            live_ids = {folder.id for folder in folders}
+            excluded.update(PROVIDER_FOLDER + folder.id for folder in folders if folder.sent_or_drafts)
+            for key in stored:
+                wire = key.removeprefix(PROVIDER_FOLDER)
+                if wire not in live_ids and provider_folders.imap_sent_or_drafts_role(wire):
+                    excluded.add(key)
+        names = {key: provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):])
+                 for key in stored if key not in excluded}
     return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in named] + [
         NamedProviderFolderOut(key=key, name=names.get(key, ""))
         for key in stored if key not in listed and key not in excluded

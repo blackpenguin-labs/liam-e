@@ -26,6 +26,14 @@ _IMAP_SPECIAL_USE = {
     # Older servers may use XLIST attributes.
     r"\inbox", r"\allmail", r"\spam", r"\starred",
 }
+_IMAP_SENT_NAMES = {
+    "sent", "sent items", "sent mail", "sent messages", "gesendet", "gesendete elemente",
+    "gesendete nachrichten", "gesendete e-mails", "gesendete mails", "gesendete objekte",
+    "envoyés", "enviados", "posta inviata",
+}
+_IMAP_DRAFTS_NAMES = {
+    "draft", "drafts", "entwurf", "entwürfe", "entwuerfe", "brouillons", "borradores", "bozze",
+}
 _IMAP_TRASH_NAMES = {
     "trash", "deleted", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
     "gelöschte nachrichten", "gelöschte e-mails", "gelöschte objekte",
@@ -37,20 +45,18 @@ _IMAP_SPAM_NAMES = {
     "indésirables", "correo no deseado", "posta indesiderata",
 }
 _IMAP_EXCLUDED_TREES = {
-    *_IMAP_TRASH_NAMES, *_IMAP_SPAM_NAMES,
-    "draft", "drafts", "entwurf", "entwürfe", "entwuerfe", "brouillons", "borradores", "bozze",
+    *_IMAP_DRAFTS_NAMES, *_IMAP_TRASH_NAMES, *_IMAP_SPAM_NAMES,
 }
 _IMAP_SYSTEM_NAMES = {
     *_IMAP_EXCLUDED_TREES,
     "posteingang", "archive", "archives", "archiv", "outbox", "postausgang",
-    "sent", "sent items", "sent mail", "sent messages", "gesendet", "gesendete elemente",
-    "gesendete nachrichten", "gesendete e-mails", "gesendete mails", "gesendete objekte",
+    *_IMAP_SENT_NAMES,
     "all", "all mail", "all messages", "alle nachrichten", "alle e-mails", "alle mails",
     "flagged", "starred", "markiert", "mit stern markiert", "gekennzeichnet", "important", "wichtig",
     # Common French, Spanish and Italian mailbox names.
-    "boîte de réception", "envoyés",
-    "bandeja de entrada", "enviados", "archivo",
-    "posta in arrivo", "posta inviata", "archivio",
+    "boîte de réception",
+    "bandeja de entrada", "archivo",
+    "posta in arrivo", "archivio",
 }
 
 
@@ -134,8 +140,9 @@ async def graph_folders(
     folders of such a folder are still traversed and listed when their own keys fit. A display
     path of any length stays listed; the name a rule stores is shortened to the shared name
     bound on save, so no folder is hidden because of its name. ``all_keys`` lifts the key
-    limit for callers that need the complete live inventory (e.g. the duplicate check when
-    creating a destination), not for the choices offered for moving or viewing.
+    limit for callers that need the complete live inventory. This includes the duplicate
+    check when creating a destination and the browser's ``list_provider_folders`` browse
+    mode, which uses live roles and names when merging with indexed folder keys.
 
     ``siblings_of`` selects that folder and its siblings and returns their display names.
 
@@ -572,6 +579,22 @@ def imap_display_name(wire: str) -> str:
         return base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"+,", validate=True).decode("utf-16-be")
 
     return re.sub(r"&([A-Za-z0-9+,]*)-", decode, wire)
+
+
+def imap_sent_or_drafts_role(wire: str) -> str | None:
+    """Recognize conventional names for browsing when no role is available."""
+    try:
+        name = imap_display_name(wire).casefold()
+    except ValueError:
+        return None
+    # Stored keys carry no hierarchy delimiter. Recognize common system namespace paths
+    # and keep matching exact so a custom subtree can contain a folder called Sent.
+    name = re.sub(r"^(?:inbox|\[gmail\]|\[google mail\])[./]", "", name, count=1)
+    if name in _IMAP_SENT_NAMES:
+        return r"\sent"
+    if name in _IMAP_DRAFTS_NAMES:
+        return r"\drafts"
+    return None
 
 
 def imap_wire_name(display: str) -> str:

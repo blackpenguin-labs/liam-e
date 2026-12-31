@@ -168,8 +168,9 @@ The browser reads the same live list per account through `mail_account_provider_
 (browser-only, named folders only) and filters the message list by the folder key
 (`mail_messages_list` accepts `PROVIDER:` keys next to the built-in folders), so mail moved into
 a named folder stays reachable without the chat. Browse mode omits the provider's sent and drafts
-folders, identified by Graph well-known IDs or IMAP special-use roles (with the existing IMAP
-role lookup fallback for servers without flags). The rule editor requests `for_move=true`, which
+folders, identified by Graph well-known IDs or IMAP special-use roles. If IMAP rejects the role
+lookup, browse mode tries a plain LIST. It uses known localized mailbox names for missing roles
+and for stored IMAP keys absent from the live list. The rule editor requests `for_move=true`, which
 keeps its existing destination list. An account without folder support answers
 409 `provider_action_unsupported` and shows no folder list. Because folder keys are only unique
 per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
@@ -191,7 +192,7 @@ filterable, however long an IMAP wire name is. The browser-only folder endpoint 
 live list with the stored keys that already hold indexed mail, so a folder whose key exceeds
 the limit stays selectable in the web (new moves to it remain refused) while discovery keeps
 not offering it. When live discovery fails for an account that supports folders (timeout or
-provider error), the answer still lists the folders that hold indexed mail, so that mail stays
+provider error), the answer still lists ordinary folders that hold indexed mail, so that mail stays
 reachable from the picker. An account without folder support keeps its 409. When Outlook's
 live list has no name for an indexed key, the endpoint returns an empty name and the browser
 gives it a numbered fallback. IMAP keys carry the mailbox name, which the app decodes for display.
