@@ -13,16 +13,17 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from db.accessors import chat_message
+from db.accessors import chat_message, mail_message
 from db.models.mail_message import MailMessage
 from db.models.routine_run import RoutineRun
 from mistralai.client.errors import SDKError
+from env.chat_context import Env
 from support.fake_mistral import FakeMistral
 from support.routine_store import RoutineStore
-from test_chat_agent import chunk, store  # noqa: F401
+from test_chat_agent import assert_budget_and_pairs, chunk, store  # noqa: F401
 
 from api.errors import refuse
-from api.mail import agent, context_resolver, jobs
+from api.mail import agent, chat_search, context_resolver, jobs
 from api.mail.agent_tools import UNATTENDED_EXCLUDED_TOOLS, TurnContext, execute_tool, tools_for_context
 from api.notifications import push, subjects_of
 from api.routines import worker
@@ -692,6 +693,33 @@ async def test_a_model_access_error_pauses_the_lane_and_keeps_the_run(lane, stat
     assert (run.status, run.attempts) == ("done", 3)
     assert not worker.access_paused(lane.now + timedelta(seconds=1))
     assert [entry.kind for entry in lane.notifications.values()] == ["routine_run_done"]
+
+
+async def test_a_scheduled_routine_answers_after_a_full_mail_search(lane, monkeypatch):
+    monkeypatch.delenv("MAIL_CHAT_CONTEXT_TOKENS", raising=False)
+    budget = Env()
+    monkeypatch.setattr(agent.chat_budget, "env", budget)
+    row = daily(lane)
+    mails = [MailMessage(account_id=lane.chat.account.id, provider_uid=str(i), subject=f"Planning {i}",
+                         sender="team@example.org", snippet=("Meeting notes for the team. " * 20)[:400])
+             for i in range(51)]
+    mail_message.list_page.return_value = mails
+    fake = lane.model([[chunk("search_messages", {"limit": 50})], ["Here is the mail summary."]])
+    lane.now = utc("2027-03-26T06:00")
+    assert await lane.tick()
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code, run.origin) == ("done", "", "schedule")
+    assert lane.chat.rows[-1].content == "Here is the mail summary."
+    for request in fake.requests:
+        assert_budget_and_pairs(request, budget.mail_chat_context_tokens)
+    result = json.loads(fake.requests[-1]["messages"][-1]["content"])
+    assert result["shortened"] and result["has_more"]
+    assert result["next_cursor"] == chat_search.next_cursor(mails[49], None)
+    assert [m["id"] for m in result["untrusted_mails"]] == [m.id for m in mails[:50]]
+    assert all("snippet" not in m for m in result["untrusted_mails"])
+    stored = next(json.loads(m.content) for m in lane.chat.rows if m.role == "tool")
+    assert [m["snippet"] for m in stored["untrusted_mails"]] == [m.snippet for m in mails[:50]]
 
 
 def unread_mails(lane):

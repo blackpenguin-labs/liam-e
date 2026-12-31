@@ -102,9 +102,20 @@ copy changes. It shortens older tool results first, keeping mail references unde
 untrusted keys and preserving `has_more` and `next_cursor` when present. Failed and expired reads
 keep their error codes. If needed, the agent then removes earlier turns by context, oldest first.
 A removed turn's card states stay as data without detached tool results. The model gets a notice about missing
-history and can reread mail when the turn offers `get_message`. The current request, its app
-instructions and all its tool exchanges stay intact. If they cannot fit, the stream ends with
-`context_too_large` (HTTP 422 on the non-streaming endpoint) before that round calls the model.
+history and can reread mail when the turn offers `get_message`.
+
+If more space is needed, the agent shortens successful tool results from the current turn,
+oldest first. Mail reads keep references under their untrusted keys. Shortened search pages retain
+their mail references, coverage information and pagination, so the model can request smaller pages
+or read individual messages. A result marked `shortened` has lost detail. If the references
+still do not fit, the result is marked `shortened` and `omitted`, and its cursor is dropped so
+the model can retry the original query with a smaller limit without skipping unseen mail.
+The model should acknowledge missing coverage if it cannot retrieve the omitted data. Tool calls
+stay paired with their results, and errors and proposal states are preserved. Stored results
+follow the same persistence rules as before fitting.
+
+If the remaining request still cannot fit, the stream ends with `context_too_large` (HTTP 422
+on the non-streaming endpoint) before that round calls the model.
 Partial text stays stopped. A routine records a failed run and leaves the worker available.
 
 ## Chat provider
