@@ -1,7 +1,7 @@
 """Contract tests for streamed chat turns."""
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, date, datetime
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
@@ -3036,3 +3036,147 @@ def test_continuation_marker_is_limited_to_proposal_tools_outside_routine_runs()
         functions = [entry['function'] for entry in tools_for_context(ctx)]
         marked = {fn['name'] for fn in functions if 'continue_after_confirmation' in fn['parameters']['properties']}
         assert marked == (set() if unattended else proposing)
+
+
+LEAKED_CALL = '<tool_call> <function=suggest_followups> <parameter=followups> [] </tool_call>'
+
+
+async def test_a_tool_call_written_as_text_is_neither_streamed_nor_stored(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [['Antwort\n<tool_', LEAKED_CALL[6:]]])
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort\n'
+    assert [r.content for r in store.rows if r.role == 'assistant'] == ['Antwort\n']
+    assert events[-1].event == 'done'
+
+
+async def test_an_answer_that_is_only_a_written_tool_call_fails_the_turn(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [[LEAKED_CALL]])
+    assert (events[-1].event, events[-1].code) == ('error', 'model_unavailable')
+
+
+async def test_the_last_round_says_that_no_tool_can_be_called(store, monkeypatch):
+    monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 2)
+    events, fake = await run(store, monkeypatch, [[chunk('search_messages', {})], ['Antwort']])
+    first, last = (request['messages'][0]['content'] for request in fake.requests)
+    assert agent.NO_TOOLS_NOTE not in first and agent.NO_TOOLS_NOTE in last
+
+
+async def test_a_written_tool_call_after_results_keeps_those_results(store, monkeypatch):
+    monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 2)
+    events, fake = await run(store, monkeypatch, [[chunk(*FOLLOW_UP)], [LEAKED_CALL]])
+    assert [e.event for e in events[-2:]] == ['suggestions', 'done']
+
+
+async def test_a_failed_stream_keeps_text_the_filter_still_held(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [['Vergleich: a <', RuntimeError('broken')]])
+    assert events[-1].event == 'error'
+    assert [r.content for r in store.rows if r.role == 'assistant'] == ['Vergleich: a <']
+
+
+async def test_revocation_keeps_a_prefix_the_filter_still_held(store, monkeypatch):
+    monkeypatch.setattr(agent, 'REVOCATION_DELTA_INTERVAL', 2)
+    live = AsyncMock(side_effect=lambda id: live.await_count < 3)
+    monkeypatch.setattr(agent.chat_context, 'is_live', live)
+    events, fake = await run(store, monkeypatch, [['<', 'x']])
+    assert events[-1].code == 'context_revoked'
+    assert [r.content for r in store.rows if r.role == 'assistant'] == ['<']
+
+
+async def test_a_round_with_a_real_tool_call_keeps_its_text(store, monkeypatch):
+    example = '```\n<tool_call><function=search_messages></tool_call>'
+    events, fake = await run(store, monkeypatch, [[example, chunk('search_messages', {})], ['\n```']])
+    assert ''.join(e.text for e in events if e.event == 'delta').startswith(example)
+
+
+@pytest.mark.parametrize('cut', [6, 11, -7])
+async def test_a_written_call_spanning_structured_rounds_is_filtered(store, monkeypatch, cut):
+    raw = '<tool_call>' + json.dumps({'arguments': {'query': '<tool_call></tool_call>'},
+                                      'name': 'search_messages'}) + '</tool_call>'
+    execute = AsyncMock(wraps=agent.execute_tool)
+    monkeypatch.setattr(agent, 'execute_tool', execute)
+    events, fake = await run(store, monkeypatch, [
+        ['Antwort.\n' + raw[:cut], chunk('search_messages', {'query': 'structured query'})],
+        [raw[cut:]],
+    ])
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort.\n'
+    assert (await chat_message.get_message(events[-1].message_id)).content == 'Antwort.\n'
+    execute.assert_awaited_once()
+    assert execute.await_args.args[:2] == ('search_messages', {'query': 'structured query'})
+    sent_round, = [m for m in fake.requests[-1]['messages'] if m.get('tool_calls')]
+    assert sent_round['content'] == 'Antwort.\n'
+    assert [r.content for r in store.rows if r.role == 'assistant' and r.tool_payload_json] == ['']
+
+
+async def test_a_structured_followup_can_finish_without_exposing_a_written_suffix(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [['Antwort.\n', LEAKED_CALL, chunk(*FOLLOW_UP)]])
+    assert len(fake.requests) == 1
+    assert [e.event for e in events[-2:]] == ['suggestions', 'done']
+    assert ''.join(e.text for e in events if e.event == 'delta') == 'Antwort.\n'
+    assert (await chat_message.get_message(events[-1].message_id)).content == 'Antwort.\n'
+
+
+async def test_markdown_and_user_text_survive_between_model_rounds(store, monkeypatch):
+    user_text = f'Show this syntax: {LEAKED_CALL}'
+    quoted = f'Example:\n\n```\n{LEAKED_CALL}'
+    next_text = f'\n```\n\n    {LEAKED_CALL}\n\nA literal <tool_call> in prose.\n'
+    fake = FakeMistral(streams=[
+        [quoted, chunk('search_messages', {})],
+        [next_text, LEAKED_CALL],
+    ])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+    events = [event async for event in agent.run_turn_events(conversation_id=None, text=user_text)]
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == quoted + next_text
+    assert (await chat_message.get_message(events[-1].message_id)).content == quoted + next_text
+    assert [row.content for row in store.rows if row.role == 'user'] == [user_text]
+
+
+@pytest.mark.parametrize('ending', ['provider', 'revoked', 'stop'])
+async def test_interruption_cannot_store_a_partial_registered_call(store, monkeypatch, ending):
+    raw = '<tool_call>{"arguments":{"name":"unknown"},"name":"search_messages"'
+    if ending == 'revoked':
+        monkeypatch.setattr(agent, 'REVOCATION_DELTA_INTERVAL', 3)
+        live = AsyncMock(side_effect=lambda id: live.await_count < 3)
+        monkeypatch.setattr(agent.chat_context, 'is_live', live)
+    last = {
+        'provider': agent.ChatProviderResponseError('Truncated response'),
+        'revoked': '}',
+        'stop': chunk('search_messages', {}),
+    }[ending]
+    fake = FakeMistral(streams=[['Answer. ', raw, last]])
+    monkeypatch.setattr(agent, 'mistral_client', lambda: fake)
+
+    events = []
+    async with aclosing(agent.run_turn_events(conversation_id=None, text='Hallo')) as turn:
+        async for event in turn:
+            events.append(event)
+            if ending == 'stop' and event.event == 'status' and any(r.role == 'tool' for r in store.rows):
+                break
+    answer, = [r for r in store.rows if r.role == 'assistant' and not r.tool_payload_json]
+    assert answer.stopped
+    assert ''.join(e.text for e in events if e.event == 'delta') == answer.content == 'Answer. '
+    if ending != 'stop':
+        assert events[-1].code == ('model_unavailable' if ending == 'provider' else 'context_revoked')
+
+
+async def test_an_inline_example_split_across_rounds_keeps_its_markdown(store, monkeypatch):
+    example = f'Example: `{LEAKED_CALL}`'
+    cut = example.index('<tool_call>') + 6
+    events, _ = await run(store, monkeypatch, [
+        [example[:cut], chunk('search_messages', {})],
+        [example[cut:]],
+    ])
+    assert events[-1].event == 'done'
+    assert ''.join(e.text for e in events if e.event == 'delta') == example
+    assert (await chat_message.get_message(events[-1].message_id)).content == example
+
+
+async def test_an_oversized_unresolved_suffix_preserves_the_visible_prefix(store, monkeypatch):
+    monkeypatch.setattr('api.mail.tool_markup._MAX_PENDING', 100)
+    raw = '<tool_call>{"name":"search_messages","arguments":{"query":"' + 'a' * 100
+    events, _ = await run(store, monkeypatch, [['Answer. ' + raw, chunk('search_messages', {})]])
+    assert (events[-1].event, events[-1].code) == ('error', 'model_unavailable')
+    assert all(r.role != 'tool' for r in store.rows)
+    answer, = [r for r in store.rows if r.role == 'assistant']
+    assert answer.stopped and answer.content == 'Answer. '
+    assert ''.join(e.text for e in events if e.event == 'delta') == answer.content
