@@ -923,7 +923,8 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: Chat
         sender = await newsletters.sender_by_id(item.id, chat_only=True)
         account = await account_access.get_account(sender.account_id) if sender else None
     except Exception as error:
-        logger.warning("unsubscribe_preflight_failed %s", type(error).__name__)
+        logger.warning("unsubscribe_card_resolve_failed provider=%s error=%s",
+                       await newsletters.account_provider_kind(account_id), type(error).__name__)
         outcome.error_code = "unsubscribe_failed"
     if sender and account:
         # Confirmation must still name the same route and exact verified message.
@@ -933,7 +934,8 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: Chat
             try:
                 outcome = await newsletters.unsubscribe(sender, account)
             except Exception as error:
-                logger.warning("unsubscribe_unconfirmed %s", type(error).__name__)
+                logger.warning("unsubscribe_card_dispatch_unconfirmed provider=%s error=%s",
+                               actions.provider_kind(account), type(error).__name__)
                 outcome = newsletters.UnsubscribeOutcome(item.id, "unconfirmed")
     if outcome.status == "unconfirmed":
         # The request may have been accepted. Keep the receipt pending and leave the mail in place.
@@ -949,12 +951,13 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: Chat
     try:
         await attempts.finish(attempt_id, outcome.status)
     except Exception as error:
-        logger.warning("unsubscribe_receipt_failed %s", type(error).__name__)
+        provider = actions.provider_kind(account) if account else await newsletters.account_provider_kind(account_id)
+        logger.warning("unsubscribe_receipt_failed provider=%s error=%s", provider, type(error).__name__)
         try:
             # The update only takes a pending receipt, so a lost commit response is safe to retry.
             await attempts.finish(attempt_id, outcome.status)
         except Exception as retry_error:
-            logger.warning("unsubscribe_receipt_failed %s", type(retry_error).__name__)
+            logger.warning("unsubscribe_receipt_retry_failed provider=%s error=%s", provider, type(retry_error).__name__)
             if outcome.status == "manual":
                 # The manual step needs a stored receipt for its own confirmation.
                 outcome = newsletters.UnsubscribeOutcome(item.id, "failed")
@@ -971,7 +974,8 @@ async def _unsubscribe(item: ProposalItem, result: ProposalResult, claimed: Chat
     except _CheckpointError:
         raise
     except Exception as error:
-        logger.warning("unsubscribe_archive_failed %s", type(error).__name__)
+        logger.warning("unsubscribe_card_archive_failed provider=%s error=%s",
+                       actions.provider_kind(account), type(error).__name__)
 
 
 async def _complete_link(message: ChatMessage, proposal: Proposal, attempt_id: str) -> ChatMessage:
@@ -1098,11 +1102,19 @@ async def _apply(item: ProposalItem, proposal: Proposal, result: ProposalResult,
         fail("interrupted")
     except HTTPException as error:
         if error.status_code != 404:
-            logger.warning("%s", type(error).__name__)
+            if kind == "unsubscribe":
+                logger.warning("unsubscribe_card_apply_failed provider=%s error=%s",
+                               await newsletters.account_provider_kind(item.id.partition("|")[0]), type(error).__name__)
+            else:
+                logger.warning("%s", type(error).__name__)
         code = error.detail.get("code") if isinstance(error.detail, dict) else None
         fail(code if code in (action_capabilities.ERROR_CODE, write_result.PERMISSION_MISSING, "folder_key_too_long") else "item_gone" if error.status_code == 404 else "action_failed")
     except Exception as error:
-        logger.warning("%s", type(error).__name__)
+        if kind == "unsubscribe":
+            logger.warning("unsubscribe_card_apply_failed provider=%s error=%s",
+                           await newsletters.account_provider_kind(item.id.partition("|")[0]), type(error).__name__)
+        else:
+            logger.warning("%s", type(error).__name__)
         fail("action_failed")
 
 

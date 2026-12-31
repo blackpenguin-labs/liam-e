@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import logging
 from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -261,11 +260,13 @@ def test_mailto_sends_through_the_account(monkeypatch):
 
 
 @pytest.mark.parametrize("error", [newsletters.send.SendUnconfirmed, newsletters.write_result.WriteUnconfirmed])
-def test_mailto_reports_unknown_send_outcome(monkeypatch, error):
+def test_mailto_reports_unknown_send_outcome(monkeypatch, caplog, error):
     send = AsyncMock(side_effect=error())
     monkeypatch.setattr(newsletters.send, "send_message", send)
-    outcome = run(newsletters.unsubscribe(sender("mailto", "mailto:leave@example.org"), SimpleNamespace(id="a")))
+    account = SimpleNamespace(id="a", auth_type=newsletters.connectors.CONNECTOR)
+    outcome = run(newsletters.unsubscribe(sender("mailto", "mailto:leave@example.org"), account))
     assert (outcome.status, outcome.error_code) == ("unconfirmed", None)
+    assert caplog.messages == [f"unsubscribe_mailto_send_unconfirmed provider=connector error={error.__name__}"]
     send.assert_awaited_once()
 
 
@@ -275,6 +276,21 @@ def test_archive_sender_archives_all_inbox_mails_of_sender(monkeypatch):
     monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
     assert run(newsletters.archive_sender('a', SENDER_ADDRESS)) == ['x', 'y']
     assert archive.await_count == 2
+
+
+@pytest.mark.parametrize('failed_step', ['list', 'message'])
+def test_archive_sender_warning_names_the_failed_step(monkeypatch, caplog, failed_step):
+    error = RuntimeError(f'{SENDER_ADDRESS} {ONE_CLICK_URL} {ONE_CLICK_POST} Synthetic subject')
+    account = SimpleNamespace(provider='imap')
+    monkeypatch.setattr(newsletters.mail_account, 'get_account', AsyncMock(return_value=account))
+    find = AsyncMock(return_value=['1', '2'], side_effect=error if failed_step == 'list' else None)
+    archive = AsyncMock(side_effect=[error, SimpleNamespace(id='undo')])
+    monkeypatch.setattr(mail_message, 'message_ids_from_sender', find)
+    monkeypatch.setattr(newsletters.actions, 'apply_action', archive)
+
+    assert run(newsletters.archive_sender('a', SENDER_ADDRESS)) == ([] if failed_step == 'list' else ['undo'])
+    assert caplog.messages == [f'unsubscribe_archive_{failed_step}_failed provider=imap error=RuntimeError']
+    assert archive.await_count == (0 if failed_step == 'list' else 2)
 
 
 def test_find_newsletters_includes_never_opened_and_last_read(monkeypatch):
@@ -822,14 +838,16 @@ def test_unsubscribe_keeps_error_state_without_fallback_send_or_archive(monkeypa
     ids.assert_not_called()
 
 
-def test_verification_failure_logs_no_mail_values(monkeypatch, caplog):
-    _dkim_env(monkeypatch, _raw_message(), fetch_error=RuntimeError('boom'))
-    with caplog.at_level(logging.DEBUG):
-        outcome = run(newsletters.unsubscribe(sender('one_click', ONE_CLICK_URL), SimpleNamespace(id='a')))
+@pytest.mark.parametrize('failed_step', ['fetch', 'verify'])
+def test_verification_failure_logs_no_mail_values(monkeypatch, caplog, failed_step):
+    error = RuntimeError(f'{SENDER_ADDRESS} {ONE_CLICK_URL} {ONE_CLICK_POST} Synthetic subject')
+    _dkim_env(monkeypatch, _raw_message(), fetch_error=error if failed_step == 'fetch' else None)
+    monkeypatch.setattr(dkimcheck, 'check_one_click', Mock(side_effect=error))
+    account = SimpleNamespace(id='a', provider='google')
+    outcome = run(newsletters.unsubscribe(sender('one_click', ONE_CLICK_URL), account))
     assert outcome.error_code == 'unsubscribe_unverified'
-    assert 'RuntimeError' in caplog.text
-    for secret in (ONE_CLICK_URL, 'beispiel-shop.test', 'ab@beispiel-shop.test', 'Angebotstext', ONE_CLICK_POST):
-        assert secret not in caplog.text
+    assert caplog.messages == [f'unsubscribe_original_{failed_step}_failed provider=google error=RuntimeError']
+    assert caplog.records[0].exc_info is None
 
 
 # --- Review round: operational verifier failures stay errors; the stored card binds the offered
@@ -1272,6 +1290,7 @@ def test_precheck_retries_failed_and_skipped_checks_on_a_later_run(monkeypatch, 
     run(newsletters.precheck_sender_originals('a', may_fetch=lambda: True))
     failing.assert_awaited_once()
     assert verdict_store == {}
+    assert caplog.messages == ['unsubscribe_original_fetch_failed provider=google error=OSError']
     monkeypatch.setattr(newsletters.original, 'fetch_raw', fetch_raw)
     run(newsletters.precheck_sender_originals('a', may_fetch=lambda: True))
     run(newsletters.newsletter_report(['a']))

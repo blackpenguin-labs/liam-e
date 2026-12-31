@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.mail import actions, connector_write_results as write_result, connectors, dkimcheck, headers, netguard, original, providers, send
+from api.mail.actions import provider_kind
 from api.mail.seed_ids import is_seed_account
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,14 @@ PRECHECK_INTERVAL = 1.0  # seconds between background originals
 CHIP_SENDER_LIMIT = 5
 # Bump when DKIM verification or the one-click display rules change.
 VERDICT_RULE_VERSION = 1
+
+
+async def account_provider_kind(account_id: str) -> str:
+    """Resolve the kind for a warning when the account was not already loaded."""
+    try:
+        return provider_kind(await mail_account.get_account(account_id))
+    except Exception:
+        return 'unknown'
 
 
 @dataclass
@@ -182,21 +191,25 @@ def _route_for_headers(list_unsubscribe: str, list_unsubscribe_post: str, older_
     return 'none', None
 
 
-async def _check_original_one_click(account: MailAccount | None, message, sender_address: str) -> tuple[dkimcheck.OneClickProof | None, bool]:
+async def _check_original_one_click(account: MailAccount | None, message, sender_address: str, *,
+                                    precheck: bool = False) -> tuple[dkimcheck.OneClickProof | None, bool]:
     """Fetch the exact original of ``message`` read-only (the path behind ``mail_message_original``)
     and verify its one-click DKIM signature over both List-Unsubscribe headers.
 
     Returns (proof, error): error=True when the original is unavailable, cannot be fetched
     complete (only complete bytes are ever verified; a truncated or reconstructed message does
     not pass), or the verification itself errors — that state is kept, it is not a verdict on
-    the message. Never logs header values or addresses, only the error type.
+    the message. Logs contain fixed steps, provider kinds and exception types.
     """
     if account is None or message is None or not original.available(account, message):
         return None, True
     try:
         raw, truncated = await original.fetch_raw(account, message, max_bytes=original.MAX_EXACT_BYTES, exact=True)
     except Exception as error:
-        logger.warning('%s', type(error).__name__)
+        if precheck and isinstance(error, original.ImapOriginalMissing):
+            logger.debug('unsubscribe_original_fetch_skipped provider=imap error=%s', type(error).__name__)
+        else:
+            logger.warning('unsubscribe_original_fetch_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
         return None, True
     if truncated:
         return None, True
@@ -206,7 +219,7 @@ async def _check_original_one_click(account: MailAccount | None, message, sender
         return None, True
     except Exception as error:
         # Any other verifier failure is operational, not a verdict: keep the error state.
-        logger.warning('%s', type(error).__name__)
+        logger.warning('unsubscribe_original_verify_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
         return None, True
     return proof, False
 
@@ -237,7 +250,7 @@ async def _listing_one_click(account: MailAccount | None, message, sender_addres
         try:
             generation = await mail_message.legacy_imap_uidvalidity(message)
         except (SQLAlchemyError, OSError) as error:
-            logger.warning('unsubscribe_verdict_generation_failed %s', type(error).__name__)
+            logger.warning('unsubscribe_verdict_generation_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
     key = None
     if method == 'one_click' and url is not None and (account.provider != 'imap' or generation):
         fingerprint = hashlib.sha256(json.dumps((
@@ -253,7 +266,7 @@ async def _listing_one_click(account: MailAccount | None, message, sender_addres
             try:
                 kept = await verdicts.get(*key)
             except (SQLAlchemyError, OSError) as error:
-                logger.warning('unsubscribe_verdict_read_failed %s', type(error).__name__)
+                logger.warning('unsubscribe_verdict_read_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
                 if may_precheck is not None:
                     return None, True
             else:
@@ -271,13 +284,13 @@ async def _listing_one_click(account: MailAccount | None, message, sender_addres
         _active_checks.add(task)
         try:
             checked_at = datetime.now(UTC)
-            proof, error = await _check_original_one_click(account, message, sender_address)
+            proof, error = await _check_original_one_click(account, message, sender_address, precheck=may_precheck is not None)
             # A cached positive can only reproduce a URL that the index carries verbatim.
             if key is not None and not error and (proof is None or proof.url == url):
                 try:
                     await verdicts.put(*key, passed=proof is not None, checked_at=checked_at)
                 except (SQLAlchemyError, OSError) as failure:
-                    logger.warning('unsubscribe_verdict_write_failed %s', type(failure).__name__)
+                    logger.warning('unsubscribe_verdict_write_failed provider=%s error=%s', provider_kind(account), type(failure).__name__)
             return proof, error
         finally:
             _active_checks.remove(task)
@@ -651,7 +664,7 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
                 return outcome
             proof, error_code = await _verified_one_click(account, message, sender.address)
         except Exception as error:
-            logger.warning("unsubscribe_preflight_failed %s", type(error).__name__)
+            logger.warning('unsubscribe_preflight_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
             outcome.error_code = 'unsubscribe_unverified'
             return outcome
         if proof is None or proof.url != sender.link:
@@ -682,10 +695,10 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
             outcome.error_code = error.code
         except (send.SendUnconfirmed, write_result.WriteUnconfirmed) as error:
             # The provider may have accepted the send. Keep the receipt pending.
-            logger.warning("unsubscribe_unconfirmed %s", type(error).__name__)
+            logger.warning('unsubscribe_mailto_send_unconfirmed provider=%s error=%s', provider_kind(account), type(error).__name__)
             outcome.status = 'unconfirmed'
         except Exception as error:
-            logger.warning('%s', type(error).__name__)
+            logger.warning('unsubscribe_mailto_send_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
             outcome.error_code = 'unsubscribe_send_failed'
     else:
         outcome.status = 'manual'
@@ -706,16 +719,20 @@ async def archive_sender(account_id: str, address: str, archived: Callable[[str]
         messages = (await mail_message.proposal_search_ids(filters) if filters else
                     await mail_message.message_ids_from_sender(account_id, address))
     except Exception as error:
-        logger.warning('%s', type(error).__name__)
+        logger.warning('unsubscribe_archive_list_failed provider=%s error=%s',
+                       await account_provider_kind(account_id), type(error).__name__)
         return []
     ids = []
+    provider = None
     for message_id in messages:
         try:
             if filters and not await mail_message.proposal_search_ids(filters, ids=[message_id]):
                 continue
             action = await actions.apply_action(message_id, 'archive')
         except Exception as error:
-            logger.warning('%s', type(error).__name__)
+            if provider is None:
+                provider = await account_provider_kind(account_id)
+            logger.warning('unsubscribe_archive_message_failed provider=%s error=%s', provider, type(error).__name__)
             continue
         ids.append(action.id)
         if archived is not None:

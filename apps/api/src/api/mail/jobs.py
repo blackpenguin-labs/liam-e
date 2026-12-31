@@ -327,7 +327,8 @@ async def worker_loop(
             else:
                 positions.pop(account_id, None)
         except Exception as error:
-            _logger.warning("Newsletter precheck failed (%s)", type(error).__name__)
+            _logger.warning("unsubscribe_precheck_failed provider=%s error=%s",
+                            await newsletters.account_provider_kind(account_id), type(error).__name__)
 
     def start_precheck() -> None:
         nonlocal precheck, idle
