@@ -142,6 +142,80 @@ def test_chat_search_pages_all_matches_after_sender_date_and_grant_filters(pg_db
     _run(scenario)
 
 
+def test_chat_classification_search_filters_before_paging_and_preserves_scope(pg_db):
+    async def scenario():
+        from api.mail.agent_tools import TurnContext, execute_tool
+        from db.accessors import mail_account
+        from db.engine import get_session_maker
+        from db.models.mail_classification import MailClassification
+        from db.models.mail_message import MailMessage
+
+        primary, excluded = [await mail_account.create_account(
+            provider="imap", auth_type="imap_password", email_address=f"{account}@example.org",
+        ) for account in ("owner", "excluded")]
+        records = (
+            ("outside", "invoice", ["tax"], {"account_id": excluded.id}),
+            ("unverified", "invoice", ["tax"], {"unverified_connector": True}),
+            ("legacy", None, [], {}),
+            ("first", "invoice", ["receipt", "tax"], {}),
+            ("order", "order", ["tax"], {}),
+            ("second", "invoice", ["tax"], {}),
+            ("untagged", "invoice", [], {}),
+            ("sent", "invoice", ["tax"], {"folder": "SENT"}),
+            ("read", "invoice", ["tax"], {"is_read": True}),
+        )
+        ids = {}
+        async with get_session_maker().begin() as session:
+            for index, (name, category, tags, overrides) in enumerate(records):
+                fields = dict(account_id=primary.id, folder="INBOX", provider_uid=name, subject="December",
+                              sender_address="billing@example.org", internal_date=NOW - timedelta(days=index))
+                row = MailMessage(**{**fields, **overrides})
+                session.add(row)
+                ids[name] = row.id
+                if category:
+                    session.add(MailClassification(message_id=row.id, category=category, tags=tags, model="test-only"))
+
+        ctx = TurnContext("chat", None, NOW.date(), account_ids=[primary.id])
+
+        async def page(**filters):
+            return json.loads((await execute_tool("search_messages", filters, ctx)).content)
+
+        def mail_ids(result):
+            return [mail["id"] for mail in result["untrusted_mails"]]
+
+        unfiltered = await page()
+        assert mail_ids(unfiltered) == [ids[name] for name in ("legacy", "first", "order", "second", "untagged", "read")]
+        assert "classified_only" not in unfiltered
+        legacy = unfiltered["untrusted_mails"][0]
+        assert legacy["category"] is None and legacy["tags"] == []
+
+        invoices = await page(category="invoice")
+        assert invoices["classified_only"] is True
+        assert mail_ids(invoices) == [ids[name] for name in ("first", "second", "untagged", "read")]
+        assert mail_ids(await page(tag="tax")) == [ids[name] for name in ("first", "order", "second", "read")]
+        empty = await page(category="travel", tag="tax")
+        assert empty["classified_only"] and not mail_ids(empty)
+
+        filters = dict(query="December", sender_address="BILLING@example.org", unread_only=True, tag="tax", limit=1)
+        first = await page(**filters)
+        assert first["has_more"] and mail_ids(first) == [ids["first"]]
+        assert first["untrusted_mails"][0]["tags"] == ["receipt", "tax"]
+        second = await page(**filters, cursor=first["next_cursor"])
+        third = await page(**filters, cursor=second["next_cursor"])
+        assert second["classified_only"] and third["classified_only"]
+        assert mail_ids(second) == [ids["order"]] and mail_ids(third) == [ids["second"]]
+        assert not third["has_more"] and third["next_cursor"] is None
+        assert await page(**filters, cursor=second["next_cursor"]) == third
+        for changed in ({}, {"tag": "receipt"}, {"tag": "tax", "category": "invoice"}):
+            assert await page(cursor=first["next_cursor"], **changed) == {"error": "invalid_arguments"}
+        combined = await page(**filters, category="invoice")
+        assert mail_ids(combined) == [ids["first"]]
+        assert mail_ids(await page(**filters, category="invoice", cursor=combined["next_cursor"])) == [ids["second"]]
+        assert await page(**filters, account_id=excluded.id) == {"error": "account_out_of_scope"}
+
+    _run(scenario)
+
+
 def test_chat_thread_reads_only_verified_members_of_the_anchors_account(pg_db):
     async def scenario():
         from api.mail import connector_mailbox

@@ -325,6 +325,13 @@ granted accounts. For new mail with multiple eligible senders, the chat asks whi
 bound (`since_days`), and an inclusive UTC end date (`until_date`). The index applies all
 filters before the page limit. Pass `next_cursor` back as `cursor` with the same filters. It
 keeps the original lower date bound and the last row's date and ID for ties and undated mail.
+
+Use `category` and `tag` with keys from the stored classification catalogue. Both filters
+combine with the existing filters and the turn's mail scope. A cursor rejects changed, added
+or omitted classification filters. Results include `category` and `tags`, with null and an
+empty list for unclassified mail. Filtered results report `classified_only` even with no matches.
+The assistant explains that the search covers classified mail and older mail may be missing.
+
 `get_thread` takes the local ID of a verified message and reads up to ten verified messages
 with its indexed thread ID in the same granted account, oldest first. It returns up to 2,000
 body characters per message and reports whether the thread has more messages.

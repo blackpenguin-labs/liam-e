@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from db.accessors import chat_message as chat_access, dev_seed as seed_access, mail_insight
 from db.models.chat_conversation import ChatConversation
 from db.models.mail_account import MailAccount
+from db.models.mail_classification import MailClassification
 from db.models.mail_message import MailMessage
 from db.models.mail_job import MailJob
 from db.models.mail_sync_state import MailSyncState
@@ -247,7 +248,16 @@ async def seed(now: datetime | None = None) -> SeedResult:
                     payload_json=json.dumps({"account_id": by_key["familie"].id}),
                     dedupe_key=f"seed-sync-{by_key['familie'].id}", locked_at=started,
                     created_at=started, updated_at=started)]
-    await seed_access.replace_mail_data(accounts, states, messages, [insight], jobs)
+    classifications = [
+        MailClassification(message_id=seed_id("mail", key), category=category, tags=tags, model="seed")
+        for key, category, tags in [
+            ("hausverwaltung-nebenkosten", "invoice", ["payment_due"]),
+            ("paketdienst-paket-heute", "notification", ["shipping"]),
+            ("kita-elternabend", "appointment", []),
+            ("techdigest-woche", "newsletter", ["subscription"]),
+        ]
+    ]
+    await seed_access.replace_mail_data(accounts, states, messages, [insight], jobs, classifications=classifications)
     # The seeded turn contexts below bind this grant; the Studio connector account is not eligible.
     await seed_access.grant_chat_accounts([account.id for account in accounts])
     await seed_tasks(local_now.astimezone(UTC))
