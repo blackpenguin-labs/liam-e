@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from email.utils import getaddresses
 
+from api.mail.rule_patterns import matches_sender_address, matches_sender_domain
 from db.models.mail_message import MailMessage
 from db.models.mail_rule import MailRule
 
@@ -27,10 +28,10 @@ def matches(rule: MailRule, message: MailMessage) -> bool:
     if rule.newsletter and not (message.list_unsubscribe or "").strip():
         return False
     sender = message.sender_address.strip().casefold()
-    if not _accepts(rule.sender_address, rule.except_sender_address, lambda value: sender == value.strip().casefold()):
+    if not _accepts(rule.sender_address, rule.except_sender_address, lambda value: matches_sender_address(sender, value)):
         return False
     domain = sender.rpartition("@")[2]
-    if not _accepts(rule.sender_domain, rule.except_sender_domain, lambda value: domain == value.strip().lstrip("@").casefold()):
+    if not _accepts(rule.sender_domain, rule.except_sender_domain, lambda value: matches_sender_domain(domain, value)):
         return False
     if rule.subject_contains or rule.except_subject_contains:
         subject = message.subject.casefold()

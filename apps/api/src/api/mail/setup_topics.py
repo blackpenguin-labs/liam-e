@@ -130,8 +130,8 @@ def _topics(
                 continue
             address = sender.address.casefold()
             domain = address.rsplit("@", 1)[-1]
-            if (("sender_address", address, topic.kind) not in coverage
-                    and ("sender_domain", domain, topic.kind) not in coverage):
+            if (not setup.covered_by_rule(coverage, "sender_address", address, topic.kind)
+                    and not setup.covered_by_rule(coverage, "sender_domain", domain, topic.kind)):
                 matching.append(sender)
         matching = matching[:_MAX_RULE_ADDRESSES]
         if not matching:

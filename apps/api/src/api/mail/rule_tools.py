@@ -172,6 +172,11 @@ async def prepare(arguments: dict, account_ids: list[str]) -> RuleCommand:
     command = RuleCommand.model_validate(dict(fields, action=action, previous=previous), strict=True)
     if command.account_id not in scope:
         raise RuleRefused("account_out_of_scope")
+    if command.action in ("create", "update"):
+        try:
+            command.validate_sender_patterns()
+        except ValueError:
+            raise RuleRefused("rule_invalid") from None
     if command.action in ("create", "update") and (command.provider_folder or command.provider_label_id):
         # A provider destination belongs to one account; re-scoping the rule to another account
         # while keeping the stored destination key is refused, no matter which fields were

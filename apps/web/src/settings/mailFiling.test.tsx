@@ -1429,6 +1429,18 @@ test('provider destinations bind the rule to one account and follow its provider
   expect(create.mock.calls[0]?.[0]?.body).toMatchObject({ account_id: 'gm', provider_folder: null, provider_folder_name: '', provider_label_id: 'Label_1', provider_label_name: 'Work', archive: false })
 })
 
+test.each([
+  ['de', 'Absenderadresse', 'Das gilt auch für Ausnahmen.'],
+  ['en', 'Sender address', 'This also applies to exceptions.'],
+] as const)('the %s rule editor explains sender placeholders', async (locale, senderLabel, exceptionHint) => {
+  api.setConfig({ baseUrl: window.location.origin })
+  globalThis.fetch = (async () => Response.json([])) as unknown as typeof fetch
+  renderRules(new QueryClient(), '/settings/rules/new', locale === 'en' ? locale : undefined)
+  await screen.findByLabelText(senderLabel)
+  const hint = screen.getByText(text => text.includes('*@example.org') && text.includes('*.example.org'))
+  expect(hint.textContent).toContain(exceptionHint)
+})
+
 test('exceptions alone cannot be saved and preview uses the same values as creation', async () => {
   const preview = spyOn(sdk, 'mailRulesPreview').mockResolvedValue({ data: { matched: 1, already_filed: 0 } } as never)
   const create = spyOn(sdk, 'mailRuleCreate').mockResolvedValue({ data: { id: 'rule' } } as never)
@@ -1446,11 +1458,13 @@ test('exceptions alone cannot be saved and preview uses the same values as creat
   expect(create).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('switch', { name: 'Nur Newsletter' }))
   expect(save.disabled).toBe(false)
-  fireEvent.change(screen.getByLabelText('Absenderadresse'), { target: { value: 'one@example.org\ntwo@example.org\n' } })
+  fireEvent.change(screen.getByLabelText('Absenderadresse'), { target: { value: '*@example.org\ntwo@example.org\n' } })
+  fireEvent.change(screen.getByLabelText('Ausnahme – Absenderdomain'), { target: { value: '*.example.org' } })
   fireEvent.click(show)
   await waitFor(() => expect(preview).toHaveBeenCalledTimes(1))
   const body = preview.mock.calls[0]?.[0]?.body
-  expect(body).toMatchObject({ newsletter: true, sender_address: ['one@example.org', 'two@example.org'], except_subject_contains: ['Order, invoice', 'Receipt'] })
+  expect(body).toMatchObject({ newsletter: true, sender_address: ['*@example.org', 'two@example.org'],
+    except_sender_domain: ['*.example.org'], except_subject_contains: ['Order, invoice', 'Receipt'] })
   fireEvent.click(save)
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
   expect(create.mock.calls[0]?.[0]?.body).toEqual(body)
