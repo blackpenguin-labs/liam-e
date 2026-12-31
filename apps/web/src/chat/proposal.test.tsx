@@ -49,6 +49,33 @@ function setup(initial: ChatMessageOut, clock?: { now: () => number; setTimeout:
 }
 afterEach(() => { cleanup(); mock.restore() })
 
+test('a pending proposal shows its position, then reports any skipped cards on cancellation', async () => {
+  const result = { ...message('cancelled'), skipped_proposals: 1 }
+  spyOn(sdk, 'chatProposalCancel').mockResolvedValue({ data: result } as never)
+  setup({ ...message(), queue_position: 1, queue_total: 3 })
+  expect(await screen.findByText('Vorschlag 1 von 3')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }))
+  expect(await screen.findByText(de.proposal.cancelled)).toBeTruthy()
+  expect(screen.getByText(de.proposal.skippedProposals(1))).toBeTruthy()
+  expect(screen.queryByText('Vorschlag 1 von 3')).toBeNull()
+})
+
+test('a replacement is distinct from an owner cancellation and has no confirmation', async () => {
+  setup(message('replaced'))
+  expect(await screen.findByText(de.proposal.replaced)).toBeTruthy()
+  expect(screen.queryByText(de.proposal.cancelled)).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Abbrechen' })).toBeNull()
+})
+
+test.each([0, 1, 2])('a new proposal reports %i discarded waiting cards', async discarded_proposals => {
+  setup({ ...message(), discarded_proposals })
+  expect(await screen.findByRole('button', { name: 'Abbrechen' })).toBeTruthy()
+  const notice = screen.queryByText(/wartender Vorschlag verworfen|wartende Vorschläge verworfen/)
+  expect(notice?.textContent ?? null).toBe(
+    discarded_proposals === 0 ? null : discarded_proposals === 1 ? '1 wartender Vorschlag verworfen.' : '2 wartende Vorschläge verworfen.',
+  )
+})
+
 test('a lost confirmation response locks the card until history reports the result', async () => {
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockRejectedValue(new TypeError('Network error'))
   let finishHistory!: (rows: ChatMessageOut[]) => void
@@ -118,6 +145,35 @@ test('a coded confirmation refusal keeps its message and leaves the card usable'
   expect(screen.getByRole('button', { name: 'Neue Unterhaltung' })).toBeTruthy()
   expect(button.disabled).toBe(false)
   expect(loadHistory).not.toHaveBeenCalled()
+})
+
+test('a sender search counts selected emails and confirms only checked addresses', async () => {
+  const initial: ChatMessageOut = {
+    ...message(), proposal: {
+      kind: 'archive', reason: 'Ältere Berichte', items: [],
+      search: {
+        accounts: { a: 'mail@example.org' }, folder: 'INBOX', query: '', match_count: 61, unread_only: true,
+        sender_counts: { 'bulk@example.org': 60, 'news@example.org': 1 }, overview_total: 64,
+      },
+    },
+  }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: {
+    ...initial, proposal_status: 'done', proposal: { ...initial.proposal!, result: { done: 60, undo_action_ids: ['undo'] } },
+  } } as never)
+  setup(initial)
+  expect(await screen.findByRole('heading', { name: '61 Mails archivieren?' })).toBeTruthy()
+  expect(screen.getByText(/2 von 64 Absendern aus der Übersicht/)).toBeTruthy()
+  expect(screen.getByText(de.proposal.search.unread)).toBeTruthy()
+  expect(screen.getByText(de.proposal.search.protectedSenders)).toBeTruthy()
+  const bulk = screen.getByRole('checkbox', { name: /bulk@example\.org.*60 Mails/ })
+  fireEvent.click(screen.getByRole('checkbox', { name: /news@example\.org.*1 Mail/ }))
+  fireEvent.click(bulk)
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: '0 archivieren' }).disabled).toBe(true)
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(bulk)
+  fireEvent.click(screen.getByRole('button', { name: '60 archivieren' }))
+  expect(confirm.mock.calls[0]?.[0]?.body).toEqual({ selected_ids: [], acknowledge: 'search', selected_senders: ['bulk@example.org'] })
+  expect(await screen.findByRole('button', { name: 'Rückgängig' })).toBeTruthy()
 })
 
 test('a search card shows the preview, polls for progress and reports a partial result', async () => {
@@ -367,6 +423,26 @@ test('confirmation submits selected ids and replaces the card in history', async
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ['message'] })
 })
 
+test('a bulk unsubscribe card shows its share and sends only the selected senders', async () => {
+  const initial = message()
+  initial.proposal!.reason = ''
+  initial.proposal!.unsubscribe_page = { offset: 0, total: 120, unchecked: 1 }
+  initial.proposal!.items = Array.from({ length: 50 }, (_, index) => ({
+    id: `sender-${index}`, kind: 'sender', title: `Sample ${index + 1}`, subtitle: '1 Mail', method: 'mailto',
+  }))
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: message('done', { done: 49 }) } as never)
+  setup(initial)
+  expect(await screen.findByText('50 von 120 Absendern. Bei 1 Absender ist die Prüfung noch offen.')).toBeTruthy()
+  expect(screen.getAllByRole('checkbox')).toHaveLength(50)
+  expect(confirm).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('checkbox', { name: /Sample 50/ }))
+  fireEvent.click(screen.getByRole('button', { name: '49 abbestellen und archivieren' }))
+  await waitFor(() => expect(confirm).toHaveBeenCalledWith({
+    path: { proposal_id: 'p' }, body: { selected_ids: initial.proposal!.items.slice(0, 49).map(item => item.id),
+      body: undefined }, throwOnError: true,
+  }))
+})
+
 test('selection survives a card remount and confirmation', async () => {
   const initial = message()
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: message('done', { done: 1 }) })) as never)
@@ -396,7 +472,7 @@ test('edited draft survives a card remount and confirmation', async () => {
   await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Neuer Text', attachment_ids: [] }, throwOnError: true }))
 })
 
-test('running proposal refreshes history at most twenty times and clears its timer', () => {
+test('running proposal keeps refreshing after a minute and clears its timer on unmount', () => {
   let next = 0
   const timers = new Map<number, () => void>()
   const clock = { now: () => 0, setTimeout: (fn: () => void, ms: number) => { expect(ms).toBe(3000); const id = ++next; timers.set(id, fn); return id as unknown as ReturnType<typeof setTimeout> }, clearTimeout: (id: ReturnType<typeof setTimeout>) => { timers.delete(id as unknown as number) } }
@@ -405,16 +481,17 @@ test('running proposal refreshes history at most twenty times and clears its tim
   const card = (row: ChatMessageOut) => <QueryClientProvider client={client}><TestRouter><ProposalCard message={row} clock={clock} /></TestRouter></QueryClientProvider>
   const view = render(card(message('running')))
   expect(screen.getByText('Wird ausgeführt …').className).toBe('le-hint')
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 21; i++) {
     expect(timers.size).toBe(1)
     const [id, callback] = [...timers.entries()][0]!
     timers.delete(id)
     act(callback)
   }
-  expect(invalidate).toHaveBeenCalledTimes(20)
+  expect(invalidate).toHaveBeenCalledTimes(21)
   expect(invalidate).toHaveBeenCalledWith({ queryKey: ['history', 'c'] }, { cancelRefetch: false })
-  expect(timers.size).toBe(0)
+  expect(timers.size).toBe(1)
   view.unmount()
+  expect(timers.size).toBe(0)
   const second = render(card(message('running')))
   expect(timers.size).toBe(1)
   second.unmount()
@@ -530,7 +607,11 @@ test.each([
   ['provider_permission_missing', 'Für diese Aktion fehlt liam-e die Berechtigung. Melde das Konto erneut an; wie das geht, steht in der Betriebsanleitung. Pausierte Mail-Aktionen kannst du danach unter Konten wieder erlauben.'],
   ['send_unconfirmed', 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.'],
   ['account_gone', 'Die Mail wurde nicht gesendet, weil das Konto nicht mehr verbunden ist.'],
-  ...['unsubscribe_rejected', 'unsubscribe_blocked', 'unsubscribe_unreachable', 'unsubscribe_invalid', 'unsubscribe_send_failed', 'unsubscribe_unverified'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),
+  ['unsubscribe_rejected', 'Der Absender hat die Abmeldung abgelehnt. Öffne die Abmeldeseite im Newsletter.'],
+  ['unsubscribe_seed', 'Für Beispielkonten ist keine Abmeldung möglich.'],
+  ['unsubscribe_blocked', 'liam-e hat die Abmeldeadresse aus Sicherheitsgründen blockiert. Ein DNS-Filter kann das auslösen.'],
+  ['unsubscribe_unreachable', 'Die Abmeldeadresse ist gerade nicht erreichbar. Versuch es später noch mal.'],
+  ...['unsubscribe_invalid', 'unsubscribe_send_failed', 'unsubscribe_unverified'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),
   ['proposal_not_pending', 'Dieser Vorschlag ist schon erledigt oder abgebrochen.'],
   ['selection_empty', 'Wähle mindestens einen Eintrag aus.'],
   ['action_failed', 'Das hat nicht geklappt. Versuch es gleich noch mal.'],
@@ -634,6 +715,28 @@ test('partial unsubscribe separates gone, changed and other failures', async () 
   expect(await screen.findByText('1 Abmeldung angefragt. 1 Absender ist nicht mehr da. 1 Absender hat seinen Abmeldeweg geändert. 1 ließ sich nicht abbestellen.')).toBeTruthy()
 })
 
+test.each(['failed', 'partial'])('a %s unsubscribe card shows each distinct reason', async status => {
+  setup(message(status, { done: status === 'partial' ? 1 : 0, failed: [
+    { id: 'a', code: 'unsubscribe_rejected' },
+    { id: 'b', code: 'unsubscribe_blocked' },
+    { id: 'c', code: 'unsubscribe_blocked' },
+    { id: 'd', code: 'unsubscribe_unreachable' },
+  ] }))
+  expect(await screen.findByText(de.proposalErrors.unsubscribe_rejected)).toBeTruthy()
+  expect(screen.getByText(de.proposalErrors.unsubscribe_blocked)).toBeTruthy()
+  expect(screen.getByText(de.proposalErrors.unsubscribe_unreachable)).toBeTruthy()
+})
+
+test.each([0, 1])('an archive with %i completed mail shows how many throttled mails stayed unchanged', async (done) => {
+  const card = message(done ? 'partial' : 'failed', { done, failed: [
+    { id: 'a', code: 'provider_rate_limited' }, { id: 'b', code: 'provider_rate_limited' },
+  ] })
+  card.proposal = { ...card.proposal!, kind: 'archive' }
+  setup(card)
+  const text = 'Der Mailanbieter begrenzt gerade die Anfragen. 2 Mails blieben unverändert.'
+  expect(await screen.findByText(done ? `${de.proposal.results.archive(done)} ${text}` : text)).toBeTruthy()
+})
+
 test('a send draft is editable and the edited body is confirmed', async () => {
   const initial = message()
   initial.proposal = { kind: 'send', reason: 'Antwort.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Erster Text', cc: [], mode: 'new', quote: '', reply_to_message_id: null, subject: 'Hallo', to: ['anna@example.org'] } }
@@ -652,6 +755,7 @@ test('a reply-all draft shows every recipient and the quoted mail before sending
   setup(initial)
   expect(await screen.findByText('An: anna@example.org')).toBeTruthy()
   expect(screen.getByText('Kopie: ben@example.org, cara@example.org')).toBeTruthy()
+  expect(screen.getByText(/Das Zitat wird als reiner Text gesendet/)).toBeTruthy()
   const quote = screen.getByRole('blockquote', { name: 'Zitierte Mail – wird mitgesendet' })
   expect(quote.textContent).toBe('Am 3.11. um 09:00 schrieb Anna:\n> Termin am Montag?')
   expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
@@ -1008,7 +1112,7 @@ test('an uncertain Google deletion offers a read-back only', async () => {
 
 function sendMessage(attachments: NonNullable<NonNullable<ChatMessageOut['proposal']>['draft']>['attachments'], supported = true): ChatMessageOut {
   const base = message()
-  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
+  base.proposal = { kind: 'send', reason: 'Weiterleitung an anna@example.org.', irreversible: true, items: [], draft: { account_id: 'a', body: 'Hallo', cc: [], mode: 'forward', quote_format: 'source', quote: 'Zitat', reply_to_message_id: 'm', subject: 'Wg: Termin', to: ['anna@example.org'], attachments, attachments_supported: supported, draft_save_supported: true } }
   return base
 }
 
@@ -1019,16 +1123,55 @@ const forwardAttachments = [
 
 test('a forward card lists the original attachments by name and confirms only the selected ones', async () => {
   const initial = sendMessage(forwardAttachments)
+  initial.proposal!.draft!.quote_revision = 'revision'
+  const check = spyOn(sdk, 'mailMessageQuoteImages').mockResolvedValue({ data: 'omitted' } as never)
   const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => ({ data: { ...initial, proposal_status: 'done' } })) as never)
   setup(initial)
   expect(await screen.findByText('Abrechnung_2025.pdf')).toBeTruthy()
   expect(screen.getByText('Foto.png')).toBeTruthy()
+  expect(screen.getByText(de.controls.quoteFormat.source, { exact: false })).toBeTruthy()
+  expect(await screen.findByText(de.controls.quoteImages.omitted)).toBeTruthy()
+  expect(check.mock.calls[0]?.[0].query).toEqual({ revision: 'revision', proposal_id: 'p' })
   expect(screen.getByText(/212/)).toBeTruthy()
   const checkboxes = screen.getAllByRole('checkbox')
   expect(checkboxes).toHaveLength(2)
   fireEvent.click(checkboxes[1]!)
+  expect(screen.getByText(de.controls.quoteImages.excluded, { exact: false })).toBeTruthy()
+  expect(check).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
   await waitFor(() => expect(confirm).toHaveBeenCalledWith({ path: { proposal_id: 'p' }, body: { selected_ids: [], body: 'Hallo', attachment_ids: ['original-0'] }, throwOnError: true }))
+})
+
+test.each([
+  ['provider_timeout', de.proposalErrors.provider_timeout],
+  ['provider_rate_limited', de.errors.provider_rate_limited],
+  ['credentials_invalid', de.proposalErrors.credentials_invalid],
+  ['quote_read_failed', de.proposalErrors.quote_read_failed],
+])('a failed original read (%s) keeps the edited send card and selection', async (code, text) => {
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation((async () => { throw { detail: { code } } }) as never)
+  setup(sendMessage(forwardAttachments))
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Entwurf' }), { target: { value: 'Bearbeitet' } })
+  fireEvent.click(screen.getAllByRole('checkbox')[1]!)
+  fireEvent.click(screen.getByRole('button', { name: 'Senden' }))
+  expect(await screen.findByText(text)).toBeTruthy()
+  expect(screen.getByDisplayValue('Bearbeitet')).toBeTruthy()
+  expect((screen.getAllByRole('checkbox')[1] as HTMLInputElement).checked).toBe(false)
+  expect((screen.getByRole('button', { name: 'Senden' }) as HTMLButtonElement).disabled).toBe(false)
+  expect(confirm).toHaveBeenCalledTimes(1)
+})
+
+test.each([
+  ['provider_timeout', de.proposalErrors.provider_timeout],
+  ['credentials_invalid', de.errors.auth_expired],
+  ['unknown', de.controls.quoteImages.unknown],
+  ['outlook', de.controls.quoteImages.outlook],
+])('an inconclusive image preview explains the limitation (%s)', async (status, text) => {
+  const initial = sendMessage([])
+  initial.proposal!.draft!.quote_revision = 'revision'
+  spyOn(sdk, 'mailMessageQuoteImages').mockResolvedValue({ data: status } as never)
+  setup(initial)
+  expect(await screen.findByText(text)).toBeTruthy()
+  expect(screen.queryByText(de.controls.quoteImages.omitted)).toBeNull()
 })
 
 test('the send card uploads browser files and shows the returned attachment', async () => {
@@ -1117,6 +1260,9 @@ test('an upload leaves the draft text and the attachment selection editable', as
 })
 
 test.each([
+  ['quote_unavailable', 'Die ursprüngliche Mail ließ sich nicht vollständig übernehmen. Es wurde nichts gesendet. Öffne die Mail beim Anbieter.'],
+  ['quote_too_large', de.proposalErrors.quote_too_large],
+  ['message_too_large', de.proposalErrors.message_too_large],
   ['draft_save_failed', 'Der Entwurf wurde nicht gespeichert. Der Anbieter hat ihn nicht angenommen. Versuch es gleich noch mal.'],
   ['draft_credentials_invalid', 'Der Entwurf wurde nicht gespeichert, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.'],
   ['draft_account_gone', 'Der Entwurf wurde nicht gespeichert, weil das Konto nicht mehr verbunden ist.'],
@@ -1205,10 +1351,9 @@ test('an open page shows the unknown outcome once its card has been running for 
   await clock.advance(1_000)
   expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
   expect(screen.queryByText('Wird ausgeführt …')).toBeNull()
-  // The page had stopped asking: the timer read the card once more, and the stored status is as it was.
-  expect(loadHistory.mock.calls.length).toBe(reads + 1)
+  expect(loadHistory.mock.calls.length).toBeGreaterThan(reads)
   expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])![0]!.proposal_status).toBe('running')
-  expect(clock.delays()).toEqual([])
+  expect(clock.delays()).toEqual([3_000])
 })
 
 test('a timer that fires a little early still shows the unknown outcome', async () => {
@@ -1222,17 +1367,16 @@ test('a timer that fires a little early still shows the unknown outcome', async 
   expect(await screen.findByText(UNKNOWN_OUTCOME)).toBeTruthy()
 })
 
-test('a card that settled while the page no longer asked shows its result, not the unknown outcome', async () => {
+test('a running card still reaches its result on the next poll after two minutes', async () => {
   let stored = runningCard()
   const clock = steppedClock(CLAIMED)
   setup(stored, clock, async () => [stored])
   expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
   await clock.advance(2 * MINUTE)
-  // The polls ended after the first minute, so the page does not know yet.
   stored = message('done', { done: 2 })
-  expect(clock.delays()).toEqual([13 * MINUTE])
+  expect(clock.delays()).toEqual([3_000, 13 * MINUTE])
   expect(screen.getByText('Wird ausgeführt …')).toBeTruthy()
-  await clock.advance(13 * MINUTE)
+  await clock.advance(3_000)
   expect(await screen.findByText('2 Abmeldungen angefragt.')).toBeTruthy()
   expect(screen.queryByText(UNKNOWN_OUTCOME)).toBeNull()
 })
@@ -1312,7 +1456,7 @@ test('the unknown outcome shows when the 15 minutes are over, before the history
   const loadHistory = mock(() => unanswered ?? Promise.resolve([running]))
   setup(running, clock, loadHistory)
   expect(await screen.findByText('Wird ausgeführt …')).toBeTruthy()
-  // The polls of the first minute are over. From here on the history does not answer.
+  // An outstanding poll must not suppress the hint or start parallel reads.
   await clock.advance(2 * MINUTE)
   const reads = loadHistory.mock.calls.length
   unanswered = new Promise(() => {})
@@ -1748,12 +1892,14 @@ test.each([
   const key = [inventory, 'a']
   const sibling = [inventory, 'b']
   const otherInventory = [kind === 'folder' ? 'provider-labels' : 'provider-folders', 'a']
-  for (const queryKey of [key, sibling, otherInventory]) client.setQueryData(queryKey, [])
+  const moveFolders = ['provider-folders', 'a', 'move']
+  for (const queryKey of [key, sibling, otherInventory, moveFolders]) client.setQueryData(queryKey, [])
   fireEvent.click(await screen.findByRole('button', { name: button }))
   await waitFor(() => expect(client.getQueryData<ChatMessageOut[]>(['history', 'c'])?.[0]?.proposal_status).toBe(status))
   expect(client.getQueryState(key)?.isInvalidated).toBe(status === 'done')
   expect(client.getQueryState(sibling)?.isInvalidated).toBe(false)
   expect(client.getQueryState(otherInventory)?.isInvalidated).toBe(false)
+  expect(client.getQueryState(moveFolders)?.isInvalidated).toBe(kind === 'folder' && status === 'done')
 })
 
 test('a folder creation that settles in history refreshes its account picker', async () => {
@@ -2232,4 +2378,59 @@ test('an unchanged skill reads the same on both sides of a routine change', asyn
   const { before, proposed } = await sides()
   expect(before).toContain('Skill: Tagesbriefing')
   expect(proposed).toContain('Skill: Tagesbriefing')
+})
+
+test.each(['pending', 'cancelled', 'failed', 'partial', 'running', 'unknown'])('a %s card never offers Continue', status => {
+  const next = mock(() => {})
+  const card: ChatMessageOut = { ...message(status, { done: 1 }), continuation: 'available' }
+  render(<QueryClientProvider client={testClient()}><TestRouter><ProposalCard message={card} onContinue={next} /></TestRouter></QueryClientProvider>)
+  expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
+  expect(next).not.toHaveBeenCalled()
+})
+
+test('the continuation limit explains how to resume and offers no further click', () => {
+  const card: ChatMessageOut = { ...message('done', { done: 1 }), continuation: 'limit' }
+  render(<QueryClientProvider client={testClient()}><TestRouter><ProposalCard message={card} onContinue={() => {}} /></TestRouter></QueryClientProvider>)
+  expect(screen.getByText(de.errors.continuation_limit)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.proposal.continueTask })).toBeNull()
+})
+
+test.each([true, false])('listed mail progress survives a long run and offers recovered undo (reload %s)', async reload => {
+  const clock = steppedClock(CLAIMED)
+  const initial = message()
+  const at = (processed: number) => runningCard({ proposal: {
+    ...initial.proposal!, result: { done: processed, item_progress: { processed, total: 2 } },
+  } })
+  let stored = at(0)
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockImplementation(unanswered as never)
+  const undo = spyOn(sdk, 'mailActionsUndo').mockResolvedValue({ data: { expired: [], failed: [], skipped: [] } } as never)
+  setup(reload ? stored : initial, clock, async () => [stored])
+  if (!reload) {
+    fireEvent.click(await screen.findByRole('button', { name: '2 abbestellen und archivieren' }))
+    await clock.advance(3_000)
+  }
+  expect(await screen.findByText(de.proposal.search.progress(0, 2))).toBeTruthy()
+  await clock.advance(63_000)
+  stored = at(1)
+  await clock.advance(3_000)
+  expect(await screen.findByText(de.proposal.search.progress(1, 2))).toBeTruthy()
+  stored = { ...stored, proposal_status: 'partial', proposal: { ...stored.proposal!, result: {
+    ...stored.proposal!.result, failed: [{ id: 'b', code: 'interrupted', outcome: 'unconfirmed' }], undo_action_ids: ['first'],
+  } } }
+  await clock.advance(3_000)
+  expect(await screen.findByText(/Beim Abbruch waren 1 von 2 bearbeitet/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.proposal.undo }))
+  await waitFor(() => expect(undo).toHaveBeenCalledWith({ body: { action_ids: ['first'] }, throwOnError: true }))
+  expect(confirm).toHaveBeenCalledTimes(reload ? 0 : 1)
+  expect(clock.delays()).not.toContain(3_000)
+})
+
+test('opening a recovered archive directly offers undo and distinguishes an unknown mail from deletion', async () => {
+  const row = message('partial', { done: 120, item_progress: { processed: 120, total: 200 },
+    failed: [{ id: 'next', code: 'interrupted', outcome: 'unconfirmed' }], undo_action_ids: ['saved'] })
+  row.proposal!.kind = 'archive'
+  setup(row)
+  expect(await screen.findByRole('button', { name: de.proposal.undo })).toBeTruthy()
+  expect(screen.getByText(/120 von 200 bearbeitet/).textContent).toContain(de.proposal.unknownMail)
+  expect(screen.queryByText(/Löschung/)).toBeNull()
 })

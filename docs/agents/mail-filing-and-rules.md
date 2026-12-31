@@ -11,6 +11,10 @@ display order never changes rule evaluation order.
 Folder settings fetch the complete inventory through browser-only, ID-cursor pages of at most 100,
 then sort and filter it before displaying 20 rows per page. The existing complete inventory remains
 available to filing and chat; settings changes invalidate both cached reads.
+Filing records no `MailAction`. The inbox offers Undo in the browser instead:
+`apps/web/src/mail/useFilingUndo.ts` derives from the state before the change which requests bring
+it back, and a newer filing change of a mail drops its older Undo. Filing confirmed through a chat
+card has no Undo.
 Desktop inbox shortcuts use `apps/web/src/mail/inboxShortcuts.ts` as the shared definition for
 handling, hints and the visible overview. Filing-menu headers show V and L once rather than on
 every destination. V opens folders, L opens labels and ? opens the overview;
@@ -134,7 +138,10 @@ are tracked in `mail_sync_state.rules_initial_import` and commit with the sync p
 Chat proposals require
 confirmation, recheck the saved account grant and commit the card with the local mutation.
 A filing proposal can specify a folder or label by name. Confirmation reuses a case-insensitive
-match of the same kind or creates the destination, then files the selected mail in the same transaction. Rename and delete
+match of the same kind or creates the destination with the first successful assignment. For
+multiple listed IDs the claim first checks the entire selection against the saved scope. Batches
+of up to ten then recheck the mail and commit each assignment group with the card's progress.
+A single listed assignment still commits with the claim and result. Rename and delete
 proposals (`destination_rename`, `destination_delete`) name one app destination by ID; confirming a
 delete commits the unassigned-mail count and the disabled rules with the card.
 

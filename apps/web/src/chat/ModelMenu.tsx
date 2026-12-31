@@ -24,7 +24,7 @@ export function ModelMenu({ conversationId, model, onChange, disabled = false }:
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [error, setError] = useState<string>()
   const answering = state.phase === 'working' || state.phase === 'streaming'
-  const busy = saving || disabled || (answering && (!conversationId || state.conversationId === conversationId))
+  const busy = saving || !!saved?.running_user_message_id || disabled || (answering && (!conversationId || state.conversationId === conversationId))
   // An empty choice at start uses the configured default; an empty saved conversation keeps the built-in app default. A conversation still loading has no known choice.
   const selected = conversationId ? saved?.model : model ?? ''
   const defaultModel = conversationId

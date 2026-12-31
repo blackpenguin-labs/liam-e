@@ -25,6 +25,7 @@ class SyncChanges:
     upserts: list[dict[str, Any]] = field(default_factory=list)
     read_updates: dict[str, bool] = field(default_factory=dict)
     flag_updates: dict[str, bool] = field(default_factory=dict)
+    label_updates: dict[str, list[str]] = field(default_factory=dict)
     moved_out: list[str] = field(default_factory=list)
     # The part of moved_out the provider reports as gone for good.
     deleted: set[str] = field(default_factory=set)
@@ -512,6 +513,16 @@ def one_mail(skipped: list[str], *, connector: bool = False):
             raise
         status = f" {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError) else ""
         skipped.append(type(error).__name__ + status)
+
+
+@dataclass
+class FolderPage:
+    """One IMAP inventory or one Graph collection page, independent of message pages."""
+
+    keys: list[str] = field(default_factory=list)
+    children: list[str] = field(default_factory=list)
+    cursor: str = ""
+    systems: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

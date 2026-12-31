@@ -1,9 +1,11 @@
 // i18n-exempt: API error codes, query keys and CSS classes.
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
+import { summaryQuery } from '../api/queries'
 import { apiErrorMessage, errorCode } from '../api/unwrap'
 import { Button, Notice, Switch } from '../ds'
 import { useI18n } from '../i18n/I18n'
+import { writeAppBadge } from '../pwa/appBadge'
 import { useHydrated } from '../shell/useHydrated'
 import { PushRefused, pushDeviceQuery, sendTest, showPushDetails, turnOffPush, turnOnPush, type PushDevice } from './pushDevice'
 import './settings.css'
@@ -49,6 +51,13 @@ export function NotificationSettings() {
   }
 
   const device = query.data
+  // The app shell writes the badge only when the count changes, and every write without permission
+  // was refused: write it once the permission is there.
+  const showBadge = () => {
+    const count = client.getQueryData(summaryQuery().queryKey)?.unread_total
+    if (count !== undefined) writeAppBadge(count)
+  }
+
   const body = () => {
     if (!hydrated || query.isPending) return <><p role="status">{t.loading}</p><div className="le-access-placeholder" aria-hidden="true" /></>
     if (!device) return <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void query.refetch() } }}>{t.loadError}</Notice>
@@ -59,7 +68,10 @@ export function NotificationSettings() {
       <p className="le-access-status">{t.statusOff}</p>
       <div className="le-access-actions">
         {/* No await before the permission question: `turnOnPush` asks first. */}
-        <Button variant="primary" disabled={busy} onClick={() => { void run(async () => { show(await turnOnPush(device.publicKey)); return { tone: 'success', text: t.turnedOn } }) }}>{t.turnOn}</Button>
+        <Button variant="primary" disabled={busy} onClick={() => { void run(async () => {
+          show(await turnOnPush(device.publicKey, showBadge))
+          return { tone: 'success', text: t.turnedOn }
+        }) }}>{t.turnOn}</Button>
       </div>
     </>
     return <>

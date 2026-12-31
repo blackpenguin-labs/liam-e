@@ -515,6 +515,43 @@ def test_the_prompt_of_a_routine_run_is_no_source_for_a_preference(pg_db):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("swept", [False, True])
+def test_the_routine_request_tracks_its_claim_through_failure(pg_db, swept):
+    async def run():
+        from db.accessors import chat_conversation, chat_message, routine, routine_run
+        from db.models.chat_message import ChatMessage
+
+        row = await _routine()
+        await routine.run_now(row.id, now=T0)
+        claim = await routine_run.claim_next(T0)
+        marker = (row.id, claim.id, None)
+        rejected = ChatMessage(conversation_id="", role="user", content=row.prompt)
+        with pytest.raises(routine_run.ClaimLost):
+            await _resolve(routine=marker, routine_request=(claim.attempts + 1, rejected))
+        assert not await chat_conversation.list_conversations()
+
+        request = ChatMessage(conversation_id="", role="user", content=row.prompt)
+        conversation, _, _ = await _resolve(routine=marker, routine_request=(claim.attempts, request))
+        assert await routine_run.running_requests([conversation.id]) == {conversation.id: request.id}
+        followup = await chat_message.add_message(conversation_id=conversation.id, role="user", content="Follow-up")
+
+        if swept:
+            stale = await routine_run.fail_stale(T0 + timedelta(minutes=16), stale_after=timedelta(minutes=15))
+            assert [item.id for item in stale] == [claim.id]
+            code = "interrupted"
+        else:
+            code = "time_limit"
+            assert await routine_run.finish(claim.id, claim.attempts, status="failed", error_code=code, now=T0)
+
+        assert not await routine_run.finish(claim.id, claim.attempts, status="failed", error_code="internal")
+        assert await routine_run.running_requests([conversation.id]) == {}
+        messages = {message.id: message for message in await chat_message.list_messages(conversation.id)}
+        assert json.loads(messages[request.id].extras_json) == {"turn_error": code}
+        assert not messages[followup.id].extras_json
+
+    asyncio.run(run())
+
+
 def test_only_routine_conversations_are_removed_with_everything_they_hold(pg_db):
     async def run():
         from sqlalchemy import func, select

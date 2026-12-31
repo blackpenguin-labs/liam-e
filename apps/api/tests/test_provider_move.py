@@ -165,7 +165,7 @@ async def test_graph_move_binds_nested_path_and_new_uid_through_undo(store, fake
     if legacy_receipt:
         action.previous_json = json.dumps({**previous, "moved_to_name": "Invoices/April"})
     search = AsyncMock(return_value=[])
-    monkeypatch.setattr(agent_tools.mail_message, "list_page", search)
+    monkeypatch.setattr(agent_tools.mail_message, "list_chat_page", search)
     await execute_tool("search_messages", {"account_id": account.id, "provider_folder": "Invoices/April"}, ctx)
     assert search.await_args.kwargs["folder"] == mail.folder
     undo = await actions.undo_actions(result.undo_action_ids, now=datetime.now(UTC))

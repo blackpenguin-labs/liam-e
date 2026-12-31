@@ -9,27 +9,34 @@ from datetime import UTC, datetime, timedelta
 from itertools import accumulate, batched
 
 from sqlalchemy import (
-    Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
+    DateTime, Integer, SmallInteger, String, and_, any_, bindparam, case, cast, column, delete, exists, false, func, literal,
     literal_column, not_, or_, select, table, text, tuple_, update,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, distinct_on, insert
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, REGCONFIG, TSQUERY, aggregate_order_by, distinct_on, insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import mail_account, mail_reference_snapshot, mail_rule_run, mail_sync_state, notification
+from db.accessors import mail_account, mail_classification, mail_reference_snapshot, mail_rule_run, mail_sync_state, mail_unsubscribe_verdict, notification
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
+from db.models.mail_classification import MailClassification
 from db.models.mail_filing import MailFiling
 from db.models.mail_label_assignment import MailLabelAssignment
 
 from db.engine import get_session_maker
 from db.models._common import new_id
-from db.models.mail_message import HTML_IDENTITY_VERSION, IMAP_RETIRED, PROVIDER_FOLDER, SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage
+from db.models.mail_message import (
+    HTML_IDENTITY_VERSION, IMAP_RETIRED, LIST_DATE_EPOCH, LIST_DATE_SQL, LIST_FOLDER_SQL, PROVIDER_FOLDER,
+    SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage,
+)
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
 from db.models.prompt_template import OWNER_SCOPE
+
+
+IMAP_FOLDER_ALIASES = ("ARCHIVE", "TRASH", "SENT", "SPAM")
 
 
 @asynccontextmanager
@@ -141,7 +148,7 @@ async def upsert_message(
                         MailMessage.account_id == account_id,
                         MailMessage.folder == folder,
                         MailMessage.provider_uid == provider_uid,
-                    ).with_for_update()
+                    ).with_for_update().execution_options(populate_existing=True)
                 )
                 message = result.scalar_one_or_none()
                 new = message is None
@@ -150,7 +157,7 @@ async def upsert_message(
                         account_id=account_id, folder=folder, provider_uid=provider_uid
                     )
                 reverified = message.unverified_connector and not unverified_connector
-                drop_insight = drop_insight or reverified
+                drop_insight = drop_insight or reverified or (not new and message.body_text != body_text)
                 message.unverified_connector = unverified_connector
                 if imap_uidvalidity is not None:
                     message.imap_uidvalidity = imap_uidvalidity
@@ -531,18 +538,18 @@ async def setup_recent_subjects(account_ids: list[str], *, limit: int = 12, max_
 
 
 async def stored_provider_folders(
-    account_id: str, *, archive_indexed_before: datetime | None = None,
+    account_id: str, *, imap_aliases: Collection[str] = (), alias_indexed_before: datetime | None = None,
 ) -> list[str]:
     """Distinct named provider folder keys that hold indexed mail of the account, however long.
 
     The shared byte limit (MAX_FOLDER_KEY_BYTES) guards new moves and discovery, not reading: a
     key above it that was indexed before the limit stays listed, so the mail in it stays
-    reachable through the browser's folder choices. A delete receipt can also ask whether
-    its archive alias still has any rows eligible for cleanup.
+    reachable through the browser's folder choices. A delete receipt can also ask which of
+    its IMAP aliases still have rows eligible for cleanup.
     """
     folder_match = MailMessage.folder.startswith(PROVIDER_FOLDER)
-    if archive_indexed_before is not None:
-        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
+    if imap_aliases and alias_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_alias_mail(imap_aliases), MailMessage.created_at <= alias_indexed_before))
     async with get_session_maker()() as session:
         rows = await session.execute(
             select(MailMessage.folder)
@@ -559,9 +566,13 @@ async def delete_for_account(account_id: str) -> None:
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         result = await session.execute(
-            select(MailMessage).where(MailMessage.account_id == account_id)
+            select(MailMessage).where(MailMessage.account_id == account_id).order_by(MailMessage.id).with_for_update()
         )
-        for message in result.scalars().all():
+        messages = result.scalars().all()
+        removed = [message.id for message in messages]
+        await mail_classification.delete_for_messages(session, removed)
+        await mail_unsubscribe_verdict.delete_for_messages(session, removed)
+        for message in messages:
             await session.delete(message)
         await session.commit()
 
@@ -1109,6 +1120,49 @@ async def _text_matches(query: str, *, session: AsyncSession | None = None):
     return or_(*matches) if matches else false()
 
 
+def _attention():
+    return or_(MailMessage.is_flagged.is_(True), MailInsight.deadline.is_not(None), MailInsight.needs_reply.is_(True))
+
+
+async def unread_inbox_senders(account_ids: list[str], *, after: tuple[str, str] | None, limit: int) -> list[dict]:
+    """Page verified inbox groups with unread mail. Compute coverage before applying the cursor."""
+    address = func.lower(MailMessage.sender_address)
+    partition = (MailMessage.account_id, address)
+    recent = (MailMessage.is_read, MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc())
+    ranked = (select(MailMessage.account_id, address.label("address"), MailMessage.id,
+                     func.left(MailMessage.subject, 160).label("subject"), MailMessage.internal_date,
+                     MailMessage.is_read, MailMessage.is_flagged, MailInsight.deadline, MailInsight.needs_reply,
+                     MailInsight.id.is_(None).label("missing"), _attention().label("attention"),
+                     func.row_number().over(partition_by=partition, order_by=recent).label("rank"),
+                     func.row_number().over(partition_by=(*partition, _attention()), order_by=recent).label("priority_rank"))
+              .join(MailAccount, MailAccount.id == MailMessage.account_id)
+              .outerjoin(MailInsight, MailInsight.message_id == MailMessage.id)
+              .where(MailAccount.is_active.is_(True), MailMessage.account_id.in_(account_ids),
+                     MailMessage.folder == "INBOX", MailMessage.unverified_connector.is_(False)).subquery())
+    r = ranked.c
+    unread = r.is_read.is_(False)
+    top = and_(unread, r.rank <= 3)
+    groups = (select(r.account_id, r.address, func.count().label("total"),
+                     func.count().filter(unread).label("unread"),
+                     func.max(r.internal_date).filter(unread).label("newest"),
+                     func.array_agg(aggregate_order_by(r.subject, r.rank)).filter(top).label("subjects"),
+                     func.max(r.id).filter(r.rank == 1).label("newest_id"),
+                     func.count().filter(r.is_flagged).label("flagged"),
+                     func.count().filter(r.deadline.is_not(None)).label("deadlines"),
+                     func.count().filter(r.needs_reply).label("needs_reply"),
+                     func.count().filter(r.attention).label("attention"),
+                     func.array_agg(aggregate_order_by(r.id, r.rank)).filter(and_(r.attention, r.priority_rank <= 10)).label("attention_ids"),
+                     func.count().filter(and_(unread, r.missing)).label("missing_insights"))
+              .group_by(r.account_id, r.address).having(func.bool_or(unread)).subquery())
+    page = select(groups, func.count().over().label("sender_count"),
+                  func.sum(groups.c.missing_insights).over().label("missing_count")).subquery()
+    statement = select(page).order_by(page.c.account_id, page.c.address).limit(limit)
+    if after is not None:
+        statement = statement.where(tuple_(page.c.account_id, page.c.address) > after)
+    async with get_session_maker()() as session:
+        return [dict(row) for row in (await session.execute(statement)).mappings()]
+
+
 @dataclass(frozen=True)
 class ProposalSearchFilters:
     account_ids: list[str]
@@ -1118,6 +1172,9 @@ class ProposalSearchFilters:
     include_retired: bool
     is_read: bool | None = None
     is_flagged: bool | None = None
+
+    sender_addresses: tuple[str, ...] | None = None
+    created_before: datetime | None = None
 
     async def conditions(self, session: AsyncSession | None = None) -> list:
         """Every condition of the search. Resolving the text query takes one read (``_text_matches``),
@@ -1136,10 +1193,37 @@ class ProposalSearchFilters:
             yield MailMessage.folder != IMAP_RETIRED
         if self.sender_address is not None:
             yield func.lower(MailMessage.sender_address) == self.sender_address.lower()
+        if self.sender_addresses is not None:
+            address = func.lower(MailMessage.sender_address)
+            yield address.in_(self.sender_addresses)
+            # Protect the whole sender, even when the important mail itself misses the
+            # text or unread filter. An unverified row cannot influence the selection.
+            protected = (select(MailMessage.account_id, address)
+                         .outerjoin(MailInsight, MailInsight.message_id == MailMessage.id)
+                         .where(MailMessage.account_id.in_(self.account_ids), MailMessage.folder == "INBOX",
+                                MailMessage.unverified_connector.is_(False), address.in_(self.sender_addresses),
+                                _attention()).correlate(None))
+            yield tuple_(MailMessage.account_id, address).not_in(protected)
+        if self.created_before is not None:
+            yield MailMessage.created_at <= self.created_before
         if self.is_read is not None:
             yield MailMessage.is_read.is_(self.is_read)
         if self.is_flagged is not None:
             yield MailMessage.is_flagged.is_(self.is_flagged)
+
+
+async def proposal_sender_preview(filters: ProposalSearchFilters, *, limit: int) -> tuple[dict[str, int], list[MailMessage]]:
+    """One snapshot for the selectable senders, their counts and the ordinary search sample."""
+    matches = (select(MailMessage.id, func.lower(MailMessage.sender_address).label("address"))
+               .where(*await filters.conditions()).cte())
+    counts = select(matches.c.address, func.count().label("n")).group_by(matches.c.address).subquery()
+    totals = select(func.jsonb_object_agg(counts.c.address, counts.c.n)).scalar_subquery()
+    statement = (select(MailMessage, totals).join(matches, matches.c.id == MailMessage.id)
+                 .options(load_only(MailMessage.id, MailMessage.account_id, MailMessage.subject, MailMessage.sender))
+                 .order_by(MailMessage.internal_date.desc().nulls_last(), MailMessage.id.desc()).limit(limit))
+    async with get_session_maker()() as session:
+        rows = (await session.execute(statement)).all()
+    return (rows[0][1] if rows else {}), [mail for mail, _ in rows]
 
 
 async def proposal_search_preview(filters: ProposalSearchFilters, *, limit: int) -> tuple[int, list[MailMessage]]:
@@ -1165,19 +1249,18 @@ async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection
         return list((await session.scalars(statement)).all())
 
 
-async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None) -> list[MailMessage]:
-    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+async def _page_statement(*, chat_only, folder, account_ids, unread_only, important_only, query, before,
+                          limit, sender_address, date_from, date_to, include_archive=False):
+    # Keep both index expressions literal so they also match under a generic prepared plan.
+    date_key = literal_column(LIST_DATE_SQL, DateTime(timezone=True))
+    folder_key = literal_column(LIST_FOLDER_SQL, String)
+    indexed = folder_key == ("ARCHIVE" if folder == IMAP_RETIRED else folder)
     # App classifications span the locally indexed inbox and archive; trash remains separate.
-    indexed = MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED)) if folder == "INBOX" and (app_folder_id or app_label_id) else _listed_folder(folder)
+    if folder == "INBOX" and include_archive:
+        indexed = folder_key.in_(("INBOX", "ARCHIVE"))
     stmt = select(MailMessage).where(indexed)
-    filing = select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id)
-    if app_folder_id is not None:
-        stmt = stmt.where(exists(filing.where(MailFiling.folder_id == app_folder_id)))
-    elif hide_filed:
-        stmt = stmt.where(~exists(filing.where(MailFiling.folder_id.is_not(None))))
-    if app_label_id is not None:
-        stmt = stmt.where(exists(select(MailLabelAssignment.message_id).where(
-            MailLabelAssignment.message_id == MailMessage.id, MailLabelAssignment.label_id == app_label_id)))
+    if folder == IMAP_RETIRED:
+        stmt = stmt.where(MailMessage.folder == IMAP_RETIRED)
     if account_ids is not None:
         stmt = stmt.where(MailMessage.account_id.in_(account_ids))
     if chat_only:
@@ -1186,25 +1269,82 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
         stmt = stmt.where(MailMessage.is_read.is_(False))
     if important_only:
         stmt = stmt.where(_important())
-    if with_attachments:
-        stmt = stmt.where(MailMessage.has_attachments.is_(True))
+    if sender_address is not None:
+        stmt = stmt.where(func.lower(MailMessage.sender_address) == sender_address.lower())
+    if date_from is not None:
+        stmt = stmt.where(MailMessage.internal_date >= date_from)
+    if date_to is not None:
+        stmt = stmt.where(MailMessage.internal_date <= date_to)
     if before is not None:
-        stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or datetime(1970, 1, 1, tzinfo=UTC), before[1]))
+        stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or LIST_DATE_EPOCH, before[1]))
     if query:
         stmt = stmt.where(await _text_matches(query))
-    stmt = stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
+    return stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
+
+
+async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
+    stmt = await _page_statement(
+        chat_only=chat_only, folder=folder, account_ids=account_ids, unread_only=unread_only,
+        important_only=important_only, query=query, before=before, limit=limit, sender_address=sender_address,
+        date_from=date_from, date_to=date_to, include_archive=bool(app_folder_id or app_label_id),
+    )
+    filing = select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id)
+    if app_folder_id is not None:
+        stmt = stmt.where(exists(filing.where(MailFiling.folder_id == app_folder_id)))
+    elif hide_filed:
+        stmt = stmt.where(~exists(filing.where(MailFiling.folder_id.is_not(None))))
+    if app_label_id is not None:
+        stmt = stmt.where(exists(select(MailLabelAssignment.message_id).where(
+            MailLabelAssignment.message_id == MailMessage.id, MailLabelAssignment.label_id == app_label_id)))
+    if with_attachments:
+        stmt = stmt.where(MailMessage.has_attachments.is_(True))
     async with get_session_maker()() as session:
         return list((await session.execute(stmt)).scalars().all())
 
 
+async def list_chat_page(*, account_ids: list[str], folder: str, unread_only: bool, important_only: bool,
+                         query: str, before: tuple[datetime | None, str] | None, limit: int,
+                         sender_address: str | None, date_from: datetime | None, date_to: datetime | None,
+                         category: str | None, tag: str | None) -> list[tuple[MailMessage, MailClassification | None]]:
+    """Read verified mail and its classification from the same statement."""
+    stmt = await _page_statement(
+        chat_only=True, folder=folder, account_ids=account_ids, unread_only=unread_only,
+        important_only=important_only, query=query, before=before, limit=limit, sender_address=sender_address,
+        date_from=date_from, date_to=date_to,
+    )
+    stmt = stmt.add_columns(MailClassification).join(
+        MailClassification, MailClassification.message_id == MailMessage.id,
+        isouter=category is None and tag is None,
+    )
+    if category is not None:
+        stmt = stmt.where(MailClassification.category == category)
+    if tag is not None:
+        stmt = stmt.where(MailClassification.tags.contains([tag]))
+    async with get_session_maker()() as session:
+        return [(message, classification) for message, classification in await session.execute(stmt)]
+
+
+async def list_chat_thread(message_id: str, account_ids: list[str], *, limit: int) -> list[MailMessage]:
+    """Resolve a visible anchor and its account-local thread in the same read."""
+    anchor = select(MailMessage.account_id, MailMessage.thread_id).where(
+        matches_ids([message_id]), MailMessage.account_id.in_(account_ids),
+        MailMessage.unverified_connector.is_(False), MailMessage.thread_id != "",
+    ).subquery()
+    stmt = select(MailMessage).join(anchor, and_(
+        MailMessage.account_id == anchor.c.account_id, MailMessage.thread_id == anchor.c.thread_id,
+    )).where(MailMessage.unverified_connector.is_(False)).order_by(
+        MailMessage.internal_date.asc().nulls_last(), MailMessage.id.asc(),
+    ).limit(limit)
+    async with get_session_maker()() as session:
+        return list((await session.scalars(stmt)).all())
+
+
 async def count_unread(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None) -> dict[str, int]:
+    """Unread mail per account. Mail filed into an app folder is still inbox mail and counts."""
     if folder == "SENT":
         return {}
     async with get_session_maker()() as session:
         query = select(MailMessage.account_id, func.count()).where(_listed_folder(folder), MailMessage.is_read.is_(False))
-        if folder == "INBOX" and not chat_only:
-            query = query.where(~exists(select(MailFiling.message_id).where(
-                MailFiling.message_id == MailMessage.id, MailFiling.folder_id.is_not(None))))
         if account_ids is not None:
             query = query.where(MailMessage.account_id.in_(account_ids))
         if chat_only:
@@ -1234,23 +1374,41 @@ async def publish_flag(message: MailMessage, updates: dict) -> None:
         await set_state(message.id, session=session, **updates)
 
 
-def _imap_archive_mail():
+def _imap_alias_mail(aliases: Collection[str]):
     # Inbox disappearance markers belong to the local archive view and have no archive mailbox.
-    return and_(MailMessage.folder == "ARCHIVE", ~MailMessage.provider_uid.startswith("inbox:"),
-                ~MailMessage.provider_uid.startswith("retired:"))
+    return and_(MailMessage.folder.in_(set(IMAP_FOLDER_ALIASES).intersection(aliases)), or_(
+        MailMessage.folder != "ARCHIVE", and_(~MailMessage.provider_uid.startswith("inbox:"),
+                                               ~MailMessage.provider_uid.startswith("retired:")),
+    ))
 
 
 async def rename_provider_folder_key(
     account_id: str, old_key: str, new_key: str, *, session: AsyncSession | None = None,
-    include_imap_archive: bool = False,
+    imap_aliases: Collection[str] = (),
 ) -> int:
-    """Move the indexed keys for a renamed mailbox, including its archive alias when used."""
+    """Move the indexed keys for a renamed mailbox, including its IMAP aliases when used."""
     folder_match = MailMessage.folder == old_key
-    if include_imap_archive:
-        folder_match = or_(folder_match, _imap_archive_mail())
+    if imap_aliases:
+        folder_match = or_(folder_match, _imap_alias_mail(imap_aliases))
+    account_match = MailMessage.account_id == account_id
     async with _writer(session) as session:
         await mail_sync_state.fence_folder_change(session, account_id)
-        return (await session.execute(update(MailMessage).where(MailMessage.account_id == account_id, folder_match)
+        if imap_aliases:
+            candidates = or_(folder_match, MailMessage.folder == new_key)
+            collisions = select(MailMessage.provider_uid).where(account_match, candidates).group_by(
+                MailMessage.provider_uid).having(func.count() > 1)
+            copies = await session.scalars(select(MailMessage).where(
+                account_match, candidates, MailMessage.provider_uid.in_(collisions),
+            ).order_by(MailMessage.id).with_for_update())
+            # A UID collision alone cannot prove identity across keys that may once have
+            # mapped to different mailboxes. Keep the extra rows as read-only references.
+            kept = {}
+            for row in sorted(copies, key=lambda row: (row.folder != new_key, row.folder != old_key)):
+                keep = kept.setdefault(row.provider_uid, row)
+                if keep is not row:
+                    await _merge_copy(session, keep, row, verified=False)
+            await session.flush()
+        return (await session.execute(update(MailMessage).where(account_match, folder_match)
                                       .values(folder=new_key))).rowcount
 
 
@@ -1303,7 +1461,8 @@ async def count_newsletter_senders(*, chat_only: bool = False, account_ids: list
 
 
 async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] | None = None,
-                             sender_address: str | None = None) -> list[NewsletterRow]:
+                             sender_address: str | None = None,
+                             sender_keys: Collection[tuple[str, str]] | None = None) -> list[NewsletterRow]:
     partition = (MailMessage.account_id, MailMessage.sender_address)
     date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
     ranked = select(
@@ -1322,6 +1481,8 @@ async def newsletter_senders(*, chat_only: bool = False, account_ids: list[str] 
         ranked = ranked.where(MailMessage.account_id.in_(account_ids))
     if sender_address is not None:
         ranked = ranked.where(MailMessage.sender_address == sender_address)
+    if sender_keys is not None:
+        ranked = ranked.where(tuple_(*partition).in_(sender_keys))
     if chat_only:
         ranked = ranked.where(MailMessage.unverified_connector.is_(False))
     ranked = ranked.subquery()
@@ -1357,6 +1518,26 @@ async def newest_inbox_from_sender(account_id: str, sender_address: str, *, chat
         stmt = stmt.where(MailMessage.unverified_connector.is_(False))
     async with get_session_maker()() as session:
         return await session.scalar(stmt)
+
+
+async def newest_unsubscribe_mails(account_id: str, *, after_sender: str, limit: int) -> list[MailMessage]:
+    """Newest eligible inbox mail per sender, retaining only mails with both headers."""
+    date_key = func.coalesce(MailMessage.internal_date, datetime(1970, 1, 1, tzinfo=UTC))
+    newest = select(MailMessage.id).where(
+        MailMessage.account_id == account_id, MailMessage.folder == "INBOX",
+        MailMessage.sender_address > after_sender, MailMessage.unverified_connector.is_(False),
+    ).ext(distinct_on(MailMessage.sender_address)).order_by(
+        MailMessage.sender_address, date_key.desc(), MailMessage.id.desc(),
+    ).subquery()
+    stmt = select(MailMessage).join(newest, newest.c.id == MailMessage.id).where(
+        MailMessage.list_unsubscribe != "", MailMessage.list_unsubscribe_post != "",
+    ).options(load_only(
+        MailMessage.id, MailMessage.account_id, MailMessage.folder, MailMessage.provider_uid,
+        MailMessage.imap_uidvalidity, MailMessage.rfc_message_id, MailMessage.sender_address, MailMessage.list_unsubscribe,
+        MailMessage.list_unsubscribe_post,
+    )).order_by(MailMessage.sender_address).limit(limit)
+    async with get_session_maker()() as session:
+        return list((await session.scalars(stmt)).all())
 
 
 async def message_ids_from_sender(account_id: str, sender_address: str, *, folder: str = "INBOX") -> list[str]:
@@ -1463,7 +1644,9 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
         MailMessage.account_id == account_id, MailMessage.provider_uid.in_(inbox | archived),
         or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
             # A loaded sent mail follows its message to the inbox or to the trash.
-            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed))),
+            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed)),
+            # A point read can bring a stored spam mail back without fetching its body.
+            and_(MailMessage.folder == "SPAM", MailMessage.provider_uid.in_(inbox & restored))),
     ).order_by(MailMessage.id).with_for_update())).all()
     by_uid: dict[str, dict[str, MailMessage]] = {}
     for row in rows:
@@ -1492,7 +1675,9 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
             keep, duplicate = (stored, active) if keep_archive else (active, stored)
             await _merge_copy(session, keep, duplicate, verified=verified)
         else:
-            keep = next(iter(copies.values()))
+            keep = active or stored or copies["SPAM"]
+        if trash is None and (spam := copies.get("SPAM")) is not None and spam is not keep:
+            await _merge_copy(session, keep, spam, verified=verified)
         if uid in restored and target == "INBOX":
             restored_ids[uid] = keep.id
         if keep.folder != target:
@@ -1528,6 +1713,8 @@ async def _merge_copy(session, keep: MailMessage, duplicate: MailMessage, *, ver
     await session.execute(delete(MailFiling).where(MailFiling.message_id == duplicate.id))
     await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == duplicate.id))
     await session.execute(delete(MailInsight).where(MailInsight.message_id == duplicate.id))
+    await mail_classification.delete_for_messages(session, [duplicate.id])
+    await mail_unsubscribe_verdict.delete_for_messages(session, [duplicate.id])
     await session.delete(duplicate)
 
 
@@ -1819,34 +2006,38 @@ async def _drop_insight(session, message_id: str) -> bool:
     # before this delete or see the new text (mail_insight.store_if_missing, `summarized`).
     await session.flush()
     removed = await session.execute(delete(MailInsight).where(MailInsight.message_id == message_id))
+    await mail_classification.delete_for_messages(session, [message_id])
     return bool(removed.rowcount)
 
 
 async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, body_complete: bool = False, drop_insight: bool = False) -> None:
     """Store a re-read body; without text only the version moves on (the provider no longer has the mail).
-    `drop_insight` removes its insight in the same transaction.
+    Remove the insight and classification when the text changes or `drop_insight` is set.
 
     `body_complete` belongs to the text passed with it. Without text the row keeps the text of
     the extraction before, which is not the whole text of the version it now carries: the row
     then holds no proof (`_same_mail`)."""
     async with _writer(session) as session:
-        row = await get_message(message_id, session)
+        await session.flush()
+        row = (await session.execute(select(MailMessage).where(matches_ids([message_id]))
+                                     .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
         if row is None:
             return
         row.body_version = body_version
         row.body_complete = body_complete and body_text is not None and row.html_status != "available"
         if body_text is not None:
+            drop_insight = drop_insight or row.body_text != body_text
             row.body_text = body_text
         if snippet is not None:
             row.snippet = snippet
         if drop_insight:
-            await _drop_insight(session, message_id)
+            await _drop_insight(session, row.id)
 
 
 async def delete_folder(
     account_id: str, folder: str | Collection[str], *, session: AsyncSession | None = None,
     exclude_uids: Collection[str] = (), provider_deleted: bool = False, indexed_before: datetime | None = None,
-    archive_indexed_before: datetime | None = None,
+    imap_aliases: Collection[str] = (), alias_indexed_before: datetime | None = None,
 ) -> int:
     """Drop the indexed rows, atomically across all keys of a confirmed provider deletion."""
     if isinstance(folder, str):
@@ -1855,8 +2046,8 @@ async def delete_folder(
         folder_match = MailMessage.folder == any_(bindparam("folders", list(folder), type_=ARRAY(String)))
     if indexed_before is not None:
         folder_match = and_(folder_match, MailMessage.created_at <= indexed_before)
-    if archive_indexed_before is not None:
-        folder_match = or_(folder_match, and_(_imap_archive_mail(), MailMessage.created_at <= archive_indexed_before))
+    if imap_aliases and alias_indexed_before is not None:
+        folder_match = or_(folder_match, and_(_imap_alias_mail(imap_aliases), MailMessage.created_at <= alias_indexed_before))
     conditions = [MailMessage.account_id == account_id, folder_match]
     if exclude_uids:
         conditions.append(MailMessage.provider_uid.not_in(exclude_uids))
@@ -1873,8 +2064,10 @@ async def delete_folder(
         if provider_deleted:
             await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(ids)))
             await session.execute(delete(MailAction).where(MailAction.message_id.in_(ids)))
-        result = await session.execute(delete(MailMessage).where(*conditions))
-        return result.rowcount
+        removed = (await session.scalars(delete(MailMessage).where(*conditions).returning(MailMessage.id))).all()
+        await mail_classification.delete_for_messages(session, removed)
+        await mail_unsubscribe_verdict.delete_for_messages(session, removed)
+        return len(removed)
 
 
 async def find_by_rfc_message_id(account_id: str, rfc_message_id: str) -> MailMessage | None:
@@ -2190,7 +2383,9 @@ def _mail_keys(rows: Collection[Mapping]):
 
 
 async def _delete_rows(session: AsyncSession, ids: Collection[str]) -> None:
+    await mail_unsubscribe_verdict.delete_for_messages(session, ids)
     for chunk in batched(sorted(ids), 1_000):
+        await mail_classification.delete_for_messages(session, chunk)
         for model, column in ((MailInsight, MailInsight.message_id), (MailAction, MailAction.message_id),
                               (MailFiling, MailFiling.message_id), (MailLabelAssignment, MailLabelAssignment.message_id),
                               (MailMessage, MailMessage.id)):
@@ -2210,7 +2405,7 @@ def _unbound(account_id: str, archive: Collection[Mapping], *, imap: bool):
 
 
 def _outlived(account_id: str, rows: Collection[Mapping]):
-    """IMAP: rows the scan loaded under an earlier UIDVALIDITY of the sent or archive mailbox that
+    """IMAP: rows under an earlier UIDVALIDITY of the mailbox that
     ``rows`` were read from, which may be the mail of one of them (`_same_mail` decides).
 
     Their UIDs name no mail any more. Each one stays until the scan stores its mail again: a
@@ -2219,7 +2414,8 @@ def _outlived(account_id: str, rows: Collection[Mapping]):
     copies = [row for row in rows if row["folder"] != "INBOX"]
     mailboxes = sorted({(row["folder"], row["provider_uid"].partition(":")[0]) for row in copies})
     return select(MailMessage).options(undefer(MailMessage.body_html)).where(
-        MailMessage.account_id == account_id, MailMessage.backfilled.is_(True),
+        MailMessage.account_id == account_id,
+        or_(MailMessage.backfilled.is_(True), MailMessage.folder.startswith(PROVIDER_FOLDER)),
         MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
         or_(false(), *(and_(MailMessage.folder == folder,
                             ~MailMessage.provider_uid.startswith(f"{generation}:", autoescape=True))
@@ -2229,13 +2425,13 @@ def _outlived(account_id: str, rows: Collection[Mapping]):
 
 
 async def unproven_archive_uids(account_id: str, rows: Collection[Mapping], *, body_version: int) -> list[str]:
-    """Graph: the provider IDs of the archive rows that are, by content, the mail of an archive copy in ``rows``.
+    """Graph: archive IDs that may be old inbox IDs of a copy in the archive or a named folder.
 
     Such a row was archived under an ID of its own, which works only while the provider still
     has a mail under it. The caller asks the provider and passes the IDs it no longer has in the
     archive to `insert_history` as ``dead``.
     """
-    archive = [row for row in rows if row["folder"] == "ARCHIVE"]
+    archive = [row for row in rows if row["folder"] == "ARCHIVE" or row["folder"].startswith(PROVIDER_FOLDER)]
     if not archive:
         return []
     listed = {row["provider_uid"] for row in archive}
@@ -2247,7 +2443,7 @@ async def unproven_archive_uids(account_id: str, rows: Collection[Mapping], *, b
 
 async def insert_history(session: AsyncSession, account_id: str, rows: list[dict], *, imap: bool, body_version: int,
                          dead: Collection[str] = ()) -> list[str]:
-    """Fill holes only. Live sync and owner actions own changes to existing rows.
+    """Fill holes, reconciling historical copies without refreshing live flags.
 
     The caller holds the account lock. Graph can renumber on a move. IMAP IDs are
     mailbox-local, with the generation prefixed outside INBOX as for confirmed moves. ``dead``
@@ -2273,9 +2469,11 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
     # a second copy at the provider: the archive copy is stored beside it, and
     # `absorb_loaded_copies` removes it again once that row moves to the archive.
     archive = [row for row in sound if row["folder"] == "ARCHIVE"]
+    named = [row for row in sound if row["folder"].startswith(PROVIDER_FOLDER)] if imap or dead else []
     unbound: list[MailMessage] = []
-    if archive and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
-        unbound = list(await session.scalars(_unbound(account_id, archive, imap=imap)))
+    if (archive or named) and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
+        candidates = _unbound(account_id, archive + named, imap=imap).order_by(MailMessage.id).with_for_update()
+        unbound = list(await session.scalars(candidates))
     outlived = list(await session.scalars(_outlived(account_id, sound))) if imap else []
 
     uids = [row["provider_uid"] for row in sound]
@@ -2295,6 +2493,10 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
         row = {key: value for key, value in candidate.items() if key != EARLIER_TEXTS}
         identity = (row["folder"] if imap else None, row["provider_uid"])
         if copies := known.get(identity):
+            # A Graph ID that survived a move still identifies the same message.
+            if (not imap and len(copies) == 1 and row["folder"].startswith(PROVIDER_FOLDER)
+                    and copies[0].folder.startswith(PROVIDER_FOLDER)):
+                copies[0].folder = row["folder"]
             # An earlier scan could classify a Gmail delivery to oneself as sent.
             if (not imap and row["folder"] == "INBOX" and len(copies) == 1
                     and copies[0].folder == "SENT" and not copies[0].unverified_connector):
@@ -2327,6 +2529,18 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
             continue
         message.backfilled = True
         known[identity] = [message]
+        if row["folder"].startswith(PROVIDER_FOLDER):
+            # The live poll puts an inbox disappearance in the archive view until
+            # history locates it. Preserve its old reference without giving it
+            # access to the named folder's physical message or its actions.
+            marker = next((old for old in unbound
+                           if (old.folder == IMAP_RETIRED if imap else old.provider_uid in dead)
+                           and not old.provider_uid.startswith(SEEN_IN_ARCHIVE)
+                           and _same_mail(old, candidate, body_version)), None)
+            if marker is not None:
+                unbound.remove(marker)
+                await mail_reference_snapshot.preserve(session, marker)
+                await _delete_rows(session, [marker.id])
         if replaced:
             # The scan stored this mail again under the mailbox's new UIDVALIDITY. Only now the
             # row it loaded under the earlier one goes, so one row per mail remains.
@@ -2344,7 +2558,8 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
     loaded copy goes, and its ID stays readable as a read-only source. This row remembers the
     copy's provider ID (`SEEN_IN_ARCHIVE`), so the check of loaded mail still notices when the
     provider no longer has that copy. One row stands for one copy: a second identical copy in
-    the archive keeps its own row.
+    the archive keeps its own row. If only a named folder holds a matching copy,
+    its physical row stays and the inbox disappearance becomes a read-only source.
     """
     await session.flush()
     keep = await session.scalar(select(MailMessage).options(undefer(MailMessage.body_html)).where(MailMessage.id == message_id)
@@ -2357,8 +2572,10 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
     own_id = (MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID) if keep.folder == IMAP_RETIRED
               else ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
     copies = await session.scalars(select(MailMessage).options(undefer(MailMessage.body_html)).where(
-        MailMessage.account_id == keep.account_id, MailMessage.folder == "ARCHIVE", MailMessage.backfilled.is_(True),
-        MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(MailMessage.id).with_for_update())
+        MailMessage.account_id == keep.account_id, MailMessage.backfilled.is_(True),
+        or_(MailMessage.folder == "ARCHIVE", MailMessage.folder.startswith(PROVIDER_FOLDER)),
+        MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(
+            (MailMessage.folder == "ARCHIVE").desc(), MailMessage.id).with_for_update())
     for copy in copies.all():
         loaded = {"rfc_message_id": copy.rfc_message_id, "sender_address": copy.sender_address, "subject": copy.subject,
                   "internal_date": copy.internal_date, "body_text": copy.body_text, "body_complete": copy.body_complete,
@@ -2367,6 +2584,11 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
         # Both texts are stored ones: they can be compared only when one extraction produced
         # both, and they agree only when they are equal and both rows prove their text whole.
         if _rememberable(copy.provider_uid) and _same_mail(keep, loaded, copy.body_version):
+            if copy.folder.startswith(PROVIDER_FOLDER):
+                # The named copy arrived before the live poll saw the inbox removal.
+                await mail_reference_snapshot.preserve(session, keep)
+                await _delete_rows(session, [keep.id])
+                return
             reference = SEEN_IN_ARCHIVE + copy.provider_uid
             await _merge_copy(session, keep, copy, verified=False)
             await session.flush()
@@ -2391,6 +2613,10 @@ async def retire_imap_generation(session: AsyncSession, account_id: str, folder:
     """
     if not generation.isdigit():
         raise ValueError("Invalid IMAP mailbox generation")
+    if folder.startswith(PROVIDER_FOLDER):
+        # A previous generation stays in its own folder until replaced by insert_history.
+        # It never belongs to the archive view or its automatic classification queue.
+        return 0
     stale = (await session.scalars(select(MailMessage.id).where(
         MailMessage.account_id == account_id, MailMessage.folder == folder, MailMessage.backfilled.is_(False),
         MailMessage.provider_uid.regexp_match(_PHYSICAL_IMAP_UID),
@@ -2424,6 +2650,9 @@ def _checked(folder: str):
     Whether the scan loaded the remembering row itself makes no difference: it loads IMAP inbox
     mail too, and such a row remembers its archive copy like any other once it left the inbox.
     """
+    if folder.startswith(PROVIDER_FOLDER):
+        # Owner moves also record the destination Graph ID or UIDVALIDITY:UID.
+        return MailMessage.folder == folder
     loaded = and_(MailMessage.folder == folder, MailMessage.backfilled.is_(True))
     if folder != "ARCHIVE":
         return loaded
@@ -2431,17 +2660,37 @@ def _checked(folder: str):
                             MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True)))
 
 
-async def held_uids(account_id: str, uids: Collection[str]) -> set[str]:
+async def held_uids(account_id: str, uids: Collection[str], *, include_archive_refs: bool = True) -> set[str]:
     """Which of these provider IDs the index holds, in any folder: as a row's own ID or as the
     copy an archive row remembers (`SEEN_IN_ARCHIVE`). For a provider whose IDs are unique
     across its folders."""
     if not uids:
         return set()
+    candidates = [*uids, *(SEEN_IN_ARCHIVE + uid for uid in uids)] if include_archive_refs else uids
     stmt = select(MailMessage.provider_uid).where(
         MailMessage.account_id == account_id,
-        MailMessage.provider_uid.in_([*uids, *(SEEN_IN_ARCHIVE + uid for uid in uids)]))
+        MailMessage.provider_uid.in_(candidates))
     async with get_session_maker()() as session:
-        return {uid.removeprefix(SEEN_IN_ARCHIVE) for uid in (await session.scalars(stmt)).all()}
+        return {uid.removeprefix(SEEN_IN_ARCHIVE) if include_archive_refs else uid for uid in (await session.scalars(stmt)).all()}
+
+
+async def apply_gmail_labels(session: AsyncSession, account_id: str, observed: dict[str, list[str]], *, inbox_only: bool) -> None:
+    """Refresh labels and flags on existing rows after inbox/trash reconciliation."""
+    stmt = select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.provider_uid.in_(observed)).options(
+        load_only(MailMessage.provider_uid, MailMessage.folder, MailMessage.labels_json, MailMessage.is_read, MailMessage.is_flagged))
+    if inbox_only:
+        stmt = stmt.where(MailMessage.folder == "INBOX")
+    for row in (await session.scalars(stmt)).all():
+        labels = observed[row.provider_uid]
+        # A partial page may update Inbox flags, but cannot move the message out. A local trash
+        # entry only leaves trash when the normal folder reconciliation settles its return.
+        trashed = "TRASH" in labels
+        in_inbox = "INBOX" in labels and not trashed
+        if (row.folder == "TRASH") != trashed or (row.folder == "INBOX") != in_inbox:
+            continue
+        row.labels_json = json.dumps(labels)
+        row.is_read = "UNREAD" not in labels
+        row.is_flagged = "STARRED" in labels
 
 
 async def loaded_rows(account_id: str, folder: str, *, after: str, limit: int) -> list[tuple[str, str, str]]:

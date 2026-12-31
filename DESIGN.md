@@ -189,7 +189,8 @@ The first two columns contain German UI terms and alternatives.
 - **Confirmations:** question with count and object („5 Newsletter abbestellen?“), one sentence
   of justification, explicitly state irreversible consequences.
 - **Greeting:** brief and without time of day („Hallo, was kann ich für dich tun?“), followed by
-  one status line („47 ungelesene Mails in 4 Konten“). The line and the mail quick actions count only
+  one status line („47 ungelesene Mails in 4 Konten“). An unread count is every unread inbox mail,
+  including mail filed into an app folder. The line and the mail quick actions count only
   the chat's accounts; if other accounts could be added, it ends with a link to Settings → Chat
   („2 Konten nicht freigegeben“).
 - **Placeholders:** an invitation or example („Frag etwas zu deinen Mails …“), not instructions.
@@ -505,13 +506,20 @@ Quoted German labels in this section are UI text.
 ### 7.3 Shell by breakpoint
 
 - `desktop`: sidebar (`sidebar-width`) and main surface float side by side.
+- Inbox folders (`desktop`, `wide` and the drawer): a toggle (`chevron-right`/`chevron-down`,
+  „Ordner anzeigen“) beside „Posteingang“ unfolds „Gesendet“, „Archiv“ and „Papierkorb“,
+  followed by liam-e's app folders and each account's provider folders under the account name. The list is
+  open in the mail view and closed elsewhere, where the
+  navigation asks nothing; a toggle holds until the mail view is entered or left. The current folder carries
+  `accent-soft`. In the sidebar a long list scrolls by itself. The tablet toolbar has no list.
 - `tablet`: sidebar as a narrow toolbar with tooltips to its right, as wide as a navigation item
   with icon and `space-3` per side. It shows the mark without name, chat, inbox, calendar, tasks,
   „Benachrichtigungen“, accounts and „Unterhaltungen“, with „Darstellung“ below; the status line
   with sync state is omitted.
   „Unterhaltungen“ opens a drawer over the content. The unread mail count sits as a badge on the
   inbox's upper-right corner (from 1,000 „999+“); the accessible name states it
-  („Posteingang, 47 ungelesen“).
+  („Posteingang, 47 ungelesen“). The installed app's icon badge shows the same total, set whenever
+  the open app loads it.
 - „Stand“ (time of the last fetch) appears at most once per screen: in the sidebar footer on
   `desktop` and `wide`; where there is no such footer, the inbox shows it in its own header or
   status row. Chat start, accounts and calendar name a source only when something is wrong with it
@@ -534,7 +542,9 @@ Quoted German labels in this section are UI text.
   `desktop` „Zuordnen“ (`folder`) for the current row comes first. The bar stays on one line, and a
   long folder name ends with „…“.
   Subjects in rows end with „…“ on one line. Below are filter chips: account
-  (menu with „Alle Konten“), „Ungelesen“, „Wichtig“ and „Mit Anhang“. When accounts have named
+  (menu with „Alle Konten“), „Ordner und Labels“, „Ungelesen“, „Wichtig“ and „Mit Anhang“.
+  The folder menu offers „Posteingang“, „Gesendet“, „Archiv“ and „Papierkorb“ for the current account
+  selection. When accounts have named
   folders at the provider, a further chip menu „Anbieter-Ordner“ lists them grouped by account; a
   choice filters the list to that folder of that account, and „Posteingang“ in that menu returns
   to the inbox. The folder list reloads on the inbox fetch and after a confirmed move, so a
@@ -548,10 +558,12 @@ Quoted German labels in this section are UI text.
   list and the reader offer no
   archive, trash or spam (the provider refuses them there); read status, star and „Rückgängig“
   stay. The top bar's heading and the `mobile` header title are one shared heading: the selected
-  named folder (matched by account and key together) or the selected folder/label, else
+  built-in folder, named folder (matched by account and key together), or app folder/label, else
   „Posteingang“. On `mobile` the header
   carries that title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,
   search and fetch.
+  Opening sent mail leaves its read status alone. Rows, multi-selection and readers only offer
+  provider mutations supported in the indexed folder.
   Search opens a field „In allen Konten suchen …“. The list groups by day: „Heute“, „Gestern“,
   „Diese Woche“ (from Monday) and „Älter“.
 - Selection mode replaces the top bar on `desktop` and `tablet`, the status-and-buttons row on
@@ -584,11 +596,15 @@ Quoted German labels in this section are UI text.
 - At all breakpoints a deadline appears as a badge in `warm-soft` below the snippet, on `mobile`
   beside the account tag.
 - The opened mail's „Weitere Aktionen“ menu contains „Weiterleiten“, „Newsletter abbestellen“,
-  „Als Spam markieren“ and „Original anzeigen“. The first two propose their action in chat (§9.2):
+  „Als Spam markieren“ and „Original anzeigen“. The first two are hidden for sent mail and propose
+  their action in chat when available (§9.2):
   „Weiterleiten“ asks for a draft and the assistant asks for the recipient there; „Newsletter
   abbestellen“ is disabled with a notice where the mail names no unsubscribe method. „Als Spam
   markieren“ is an individual action (§9.2): the mail immediately disappears from the list and the
-  notice offers „Rückgängig“. „Original anzeigen“ opens a dialog with headers and source, read-only
+  notice offers „Rückgängig“. In the opened mail every filing tag is a chip with a × that removes that folder or label. Each
+  filing change, from a tag, the „Zuordnen“ menu, a quick action or „anlegen und zuordnen“, is
+  named in the inbox toast with „Rückgängig“ (§9.2), and a checked label in the menu says that
+  choosing it removes it. „Original anzeigen“ opens a dialog with headers and source, read-only
   and in the normal font; it fetches both from the provider only on opening and stores nothing.
   It belongs to its mail: when the mail changes, e.g. through „Zurück“ in the browser, it closes.
   For accounts that do not supply the original (connector), the entry is disabled with a notice.
@@ -791,8 +807,9 @@ Quoted German labels and examples in this section are UI text.
 
 1. The request appears on the right as a bubble in `accent`.
 2. Below, `le-working` with three dots shows what the assistant is doing („Durchsuche 4 Konten …“).
-3. Text streams in evenly (buffered, about three characters per 24 ms, never whole paragraphs at
-   once), with a pulsing `accent` dot at the end.
+3. Text streams in evenly (buffered, about three characters per 24 ms; backed-up text catches up
+   in steps of at most 60 characters, never whole paragraphs at once), with a pulsing `accent` dot
+   at the end.
 4. Mail cards and confirmation cards appear only once their content is complete. A mail card shows
    sender, account and time, followed by subject and one line of preview text in `small` and
    `ink-muted`, ending in an ellipsis.
@@ -951,8 +968,8 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   asks before discarding them. A refusal keeps both for editing. An unconfirmed send keeps
   the text for copying and directs the owner to check sent mail without offering another send.
 - Local reference copies, sample accounts and messages without a usable recipient offer no direct
-  reply. „Antwort entwerfen“ still creates a draft in chat for confirmation (§9.2) and „Im Chat
-  fragen“ opens chat with the mail as context. Both need chat access.
+  reply. „Antwort entwerfen“ creates a draft in chat for confirmation (§9.2) and is hidden for
+  sent mail. „Im Chat fragen“ opens chat with the mail as context. Both need chat access.
 - Mail body appears as text (§9.3), attachments as chips with name and size. Where the original
   mail can be fetched, a chip is a button: a PDF opens in a new tab, an image in a dialog, every
   other file is downloaded.

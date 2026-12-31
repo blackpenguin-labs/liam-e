@@ -15,9 +15,11 @@ from env.telemetry import export_enabled as telemetry_export_enabled
 from env.telemetry import is_mistral_endpoint
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from mistralai_capabilities.fastapi.hooks import FastAPIHooks
 from mistralai_capabilities.fastapi.openapi import operation_id
 from mistralai_capabilities.fastapi.routing import create_api_router
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 from starlette.types import Receive, Scope, Send
 from utils.logging import configure_logging
 from utils.telemetry import configure_telemetry, shutdown_telemetry
@@ -81,6 +83,14 @@ def create_app(*, hooks: FastAPIHooks | None = None) -> FastAPI:
         allow_origins=[http_env.cors_origin],
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
+    )
+    # Outermost, so every answer passes it. Event streams are excluded by default; the live speech
+    # audio is a byte stream too and must not be held back by a compressor.
+    app.add_middleware(
+        GZipMiddleware,
+        minimum_size=1024,
+        compresslevel=6,
+        exclude_content_types=(*DEFAULT_EXCLUDED_CONTENT_TYPES, "application/octet-stream"),
     )
     return app
 

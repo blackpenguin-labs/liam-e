@@ -15,6 +15,7 @@ from db.engine import get_session_maker, proposal_claim_lock
 from db.models._common import utcnow
 from db.models.chat_message import ChatMessage
 from db.models.chat_context import ChatContext
+from db.models.chat_conversation import ChatConversation
 from db.models.mail_account import MailAccount, ProviderActionPermissionMissing, ProviderActionUnsupported
 from db.models import mail_account as account_model
 from db.models.mail_message import MailMessage
@@ -22,6 +23,10 @@ from db.models.mail_sync_state import MailSyncState
 
 # Start this window at the first observation of a missing session, even for an old claim.
 _CLAIM_SESSION_LOSS_GRACE = timedelta(seconds=30)
+
+# These rows have never been offered. They carry the tool result identity only
+# until publication and cannot be returned as confirmation cards.
+UNPUBLISHED = frozenset({"queued", "skipped", "superseded"})
 
 
 async def add_message(
@@ -39,6 +44,9 @@ async def add_message(
     context_id: str | None = None,
 ) -> ChatMessage:
     async with get_session_maker()() as session:
+        if role == "user":
+            # Serialize a new request with a click on the preceding answer in another tab.
+            await session.get(ChatConversation, conversation_id, with_for_update=True)
         message = ChatMessage(
             conversation_id=conversation_id,
             context_id=context_id,
@@ -55,6 +63,44 @@ async def add_message(
         session.add(message)
         await session.commit()
         return message
+
+
+async def record_turn_error(message_id: str, code: str) -> None:
+    """Keep the terminal code on the request, including a continuation without answer text."""
+    async with get_session_maker().begin() as session:
+        row = await session.get(ChatMessage, message_id, with_for_update=True)
+        if row is not None and row.role in ("user", "continuation"):
+            set_turn_error(row, code)
+
+
+def set_turn_error(row: ChatMessage, code: str) -> None:
+    row.extras_json = json.dumps({**_json_object(row.extras_json), "turn_error": code})
+
+
+async def start_continuation(card: ChatMessage, *, answer_id: str, context_id: str) -> ChatMessage | None:
+    """Compare the history and result again while claiming the click. Never claim the card."""
+    async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
+        conversation = await session.get(ChatConversation, card.conversation_id, with_for_update=True)
+        if conversation is None or conversation.routine_id is not None:
+            return None
+        latest = await session.scalar(select(ChatMessage.id).where(
+            ChatMessage.conversation_id == conversation.id
+        ).order_by(ChatMessage.created_at.desc()).limit(1))
+        if latest != answer_id:
+            return None
+        source = await session.get(ChatContext, card.context_id)
+        if (source is None or source.revoked or source.routine_run_id is not None
+                or source.conversation_id != conversation.id):
+            return None
+        current = await session.get(ChatMessage, card.id, with_for_update=True)
+        if (current is None or current.context_id != source.id or current.conversation_id != conversation.id
+                or current.proposal_status != "done" or current.proposal_json != card.proposal_json):
+            return None
+        click = ChatMessage(conversation_id=conversation.id, context_id=context_id,
+                            role="continuation", continues_proposal_id=card.id)
+        session.add(click)
+        return click
 
 
 async def claim_proposal(message_id: str, *, required_accounts: Collection[str] = (),
@@ -88,21 +134,23 @@ async def claim_proposal(message_id: str, *, required_accounts: Collection[str] 
         return message
 
 
-async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, account_id: str, address: str) -> bool:
+async def claim_manual_unsubscribe(message: ChatMessage, attempt_id: str, account_id: str, address: str, completed_json: str) -> ChatMessage | None:
     """Claim the result and its exact waiting attempt together before any archive action."""
     from db.accessors import mail_unsubscribe_attempt
 
     async with get_session_maker()() as session:
         claimed = await claim_proposal_in_session(session, message.id, manual_result=message.proposal_json, operation="confirm")
         if claimed is None:
-            return False
+            return None
         context = await session.get(ChatContext, claimed.context_id)
         if account_id not in json.loads(context.account_scope_json)["account_ids"]:
             raise chat_settings.AccountNotGranted
         if not await mail_unsubscribe_attempt.complete_link(session, attempt_id, account_id, address):
-            return False
+            return None
+        # Recovery must never offer a link whose receipt was already consumed.
+        claimed.proposal_json = completed_json
         await session.commit()
-        return True
+        return claimed
 
 
 async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
@@ -110,17 +158,16 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
                                     manual_result: str | None = None, operation: str | None = None) -> ChatMessage | None:
     """Claim a local mutation without committing; UPDATE holds the row lock.
 
-    Local mutations keep claim, effect and finish in one transaction; a rollback restores pending.
-    A caller committing the claim before a provider action supplies its operation so the claim
-    records the process that owns it. Most provider actions use claim_proposal for this.
+    A local mutation that keeps claim, effect and finish in one transaction rolls back to pending.
+    Callers committing the claim before a provider action or filing batches supply the operation
+    so the claim records the owning process. Most provider actions use claim_proposal for this.
     The context predicate deliberately matches the existing claim boundary.
 
     ``standing_kind`` marks a claim made without the owner's click: it succeeds only while that
     kind still has a standing approval, read under a shared row lock in this transaction, so a
     turn-off committed before the claim leaves the card pending. The same UPDATE records
     ``standing_approval`` in the card, so a card recovered after an interrupted run keeps it.
-    A card from the turn of a routine run is never claimed that way: the owner was not there, so
-    it waits for a click whatever is approved.
+    Routine runs and continuations always leave their cards for the owner's click.
     """
     # A second owner click can consume a waiting unsubscribe link on a settled card.
     # Compare the exact result so parallel clicks cannot overwrite one another's progress.
@@ -141,7 +188,10 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
         return None
     marker: dict[str, str] = {}
     if standing_kind is not None:
-        if context.routine_run_id is not None:
+        if context.routine_run_id is not None or await session.scalar(select(ChatMessage.id).where(
+            ChatMessage.conversation_id == context.conversation_id, ChatMessage.context_id == context.id,
+            ChatMessage.role == "continuation",
+        ).limit(1)):
             return None
         if not await chat_approval.permits_in_session(session, standing_kind):
             return None
@@ -154,8 +204,10 @@ async def claim_proposal_in_session(session: AsyncSession, message_id: str, *,
             ChatMessage.id == message_id, eligible).with_for_update())).scalar_one_or_none()
         if extras is None:
             return None
+        metadata = _json_object(extras)
+        metadata.pop("item_checkpoint", None)
         marker["extras_json"] = json.dumps({
-            **_json_object(extras),
+            **metadata,
             "confirmation_process": {
                 **_claim_process.current(), "operation": operation,
                 "session_lock": await proposal_claim_lock(), "claimed_at": claimed_at.isoformat(),
@@ -183,7 +235,15 @@ async def finish_proposal_in_session(
             ChatMessage.proposal_status == "running",
         ).values(proposal_json=proposal_json, proposal_status="done").returning(ChatMessage)
     )
-    return result.scalar_one()
+    message = result.scalar_one()
+    await calendar_proposal_queue.release(session, message)
+    return message
+
+
+async def commit_and_publish(session: AsyncSession, message: ChatMessage) -> ChatMessage:
+    """Commit settlement before any provider reads needed by the next card."""
+    await session.commit()
+    return await calendar_proposal_queue.publish_after_commit(message)
 
 
 async def cancel_proposal(message_id: str) -> ChatMessage | None:
@@ -193,6 +253,7 @@ async def cancel_proposal(message_id: str) -> ChatMessage | None:
     """
     from db.accessors import mail_draft_attachment
     async with get_session_maker()() as session:
+        await user_preference.lock(session)
         result = await session.execute(
             update(ChatMessage)
             .where(ChatMessage.id == message_id, ChatMessage.proposal_status == "pending")
@@ -200,20 +261,23 @@ async def cancel_proposal(message_id: str) -> ChatMessage | None:
             .returning(ChatMessage)
         )
         message = result.scalar_one_or_none()
-        if message is not None:
-            await mail_draft_attachment.delete_for_proposal_in_session(session, message_id)
+        if message is None:
+            return None
+        await mail_draft_attachment.delete_for_proposal_in_session(session, message_id)
         await calendar_proposal_queue.release(session, message)
-        await session.commit()
-        return message
+        return await commit_and_publish(session, message)
 
 
 async def set_proposal_in_session(
     session: AsyncSession, message_id: str, *, proposal_json: str, proposal_status: str, expected_statuses: tuple[str, ...] | None = None,
+    expected_claimed_at: datetime | None = None,
 ) -> ChatMessage | None:
     """Update a card inside the caller's transaction; the caller commits."""
     statement = update(ChatMessage).where(ChatMessage.id == message_id)
     if expected_statuses is not None:
         statement = statement.where(ChatMessage.proposal_status.in_(expected_statuses))
+    if expected_claimed_at is not None:
+        statement = statement.where(ChatMessage.proposal_status == "running", ChatMessage.claimed_at == expected_claimed_at)
     result = await session.execute(
         statement.values(proposal_json=proposal_json, proposal_status=proposal_status).returning(ChatMessage)
     )
@@ -222,14 +286,63 @@ async def set_proposal_in_session(
 
 async def set_proposal(
     message_id: str, *, proposal_json: str, proposal_status: str, expected_statuses: tuple[str, ...] | None = None,
+    expected_claimed_at: datetime | None = None,
 ) -> ChatMessage | None:
     async with get_session_maker()() as session:
+        if proposal_status != "running":
+            await user_preference.lock(session)
+        if proposal_status == "pending" and expected_statuses == ("running",):
+            # A refused draft save may reopen only while no later turn has
+            # replaced it, even if the successor has already settled.
+            row = await session.get(ChatMessage, message_id, with_for_update=True)
+            if row and _json_object(row.extras_json).get("replacement"):
+                proposal_status = "cancelled"
         message = await set_proposal_in_session(
             session, message_id, proposal_json=proposal_json, proposal_status=proposal_status, expected_statuses=expected_statuses,
+            expected_claimed_at=expected_claimed_at,
         )
+        if message is None:
+            return None
+        if expected_claimed_at is not None and proposal_status != "running":
+            extras = _json_object(message.extras_json)
+            if extras.pop("item_checkpoint", None) is not None:
+                message.extras_json = json.dumps(extras)
         await calendar_proposal_queue.release(session, message)
-        await session.commit()
-        return message
+        return await commit_and_publish(session, message)
+
+
+async def checkpoint_items(message_id: str, claimed_at: datetime, result: dict, *, initial: str | None = None) -> bool:
+    """Keep the changing result on the same row without rewriting up to 10,000 mail previews.
+
+    Lock only for the merge so concurrent queue changes and process evidence survive. The
+    selection is written once. Settlement folds the latest result back into proposal_json.
+    """
+    async with get_session_maker().begin() as session:
+        owner = (ChatMessage.id == message_id, ChatMessage.role == "proposal",
+                 ChatMessage.proposal_status == "running", ChatMessage.claimed_at == claimed_at)
+        raw = await session.scalar(select(ChatMessage.extras_json).where(*owner).with_for_update())
+        if raw is None:
+            return False
+        extras = _json_object(raw)
+        # Progress is fresh evidence of life even after a lost advisory-lock session.
+        claim = extras.get("confirmation_process")
+        if isinstance(claim, dict):
+            claim.pop("session_missing_since", None)
+        extras["item_checkpoint"] = result
+        fields = {"extras_json": json.dumps(extras, ensure_ascii=False)}
+        if initial is not None:
+            fields["proposal_json"] = initial
+        await session.execute(update(ChatMessage).where(*owner).values(**fields))
+        return True
+
+
+def proposal_payload(message: ChatMessage) -> dict:
+    proposal = _json_object(message.proposal_json)
+    if message.proposal_status == "running":
+        checkpoint = _json_object(message.extras_json).get("item_checkpoint")
+        if isinstance(checkpoint, dict):
+            proposal["result"] = checkpoint
+    return proposal
 
 
 async def pending_send_card_in_session(session: AsyncSession, proposal_id: str) -> ChatMessage | None:
@@ -255,7 +368,6 @@ async def _cancel_open_proposals(
 ) -> int:
     from db.accessors import mail_draft_attachment, preference_candidate
     from db.models.preference_candidate import PreferenceCandidate
-    await user_preference.lock(session)
     candidates = (await session.execute(select(PreferenceCandidate).where(
         PreferenceCandidate.conversation_id == conversation_id,
         PreferenceCandidate.status == 'pending', PreferenceCandidate.proposal_id.is_not(None),
@@ -263,39 +375,83 @@ async def _cancel_open_proposals(
     for candidate in candidates:
         # Leave the candidate available for a later review.
         await preference_candidate.detach(session, candidate)
+    # Keep any running or unknown receipt. A settled card may also still have
+    # a tail waiting for a provider check when the new turn takes the slot.
+    outstanding = (await session.scalars(select(ChatMessage).where(
+        ChatMessage.conversation_id == conversation_id,
+        ChatMessage.proposal_status.in_(("queued", "running", "unknown")) | calendar_proposal_queue.waiting_clause(),
+    ).with_for_update())).all()
     result = await session.execute(
         update(ChatMessage).where(ChatMessage.conversation_id == conversation_id, ChatMessage.proposal_status == "pending")
         .values(proposal_status="cancelled").returning(ChatMessage)
     )
     cancelled = result.scalars().all()
-    if replacement is not None:
-        for card in cancelled:
-            card.extras_json = json.dumps({**_json_object(card.extras_json),
-                                          "replacement": {"context_id": replacement.context_id}})
+    cancelled_ids = {card.id for card in cancelled}
+    discarded = 0
+    for card in [*cancelled, *outstanding]:
+        already_settled = card.proposal_status in calendar_proposal_queue.SETTLED and card.id not in cancelled_ids
+        if already_settled and not calendar_proposal_queue.waiting(card):
+            continue
+        extras = _json_object(card.extras_json)
+        discarded += calendar_proposal_queue.embedded_count(extras)
+        if card.proposal_status == "queued":
+            card.proposal_status = "superseded"
+            discarded += 1
+        if replacement is not None and not already_settled:
+            extras["replacement"] = {"context_id": replacement.context_id}
+        if "calendar_followups" in extras:
+            extras.pop("calendar_followups")
+            extras["calendar_sequence_closed"] = True
+        card.extras_json = json.dumps(extras)
+    if replacement is not None and discarded:
+        replacement.extras_json = json.dumps({**_json_object(replacement.extras_json), "discarded_proposals": discarded})
     # A replaced card is cancelled here; its browser uploads go with it in the same transaction.
-    if cancelled:
-        await mail_draft_attachment.delete_for_proposals_in_session(session, [card.id for card in cancelled])
+    if cancelled_ids:
+        await mail_draft_attachment.delete_for_proposals_in_session(session, cancelled_ids)
     return len(cancelled)
 
 
 async def cancel_open_proposals(conversation_id: str) -> int:
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
         return await _cancel_open_proposals(session, conversation_id)
 
 
-async def replace_with_proposal(card: ChatMessage) -> ChatMessage:
-    async with get_session_maker().begin() as session:
-        await _cancel_open_proposals(session, card.conversation_id, replacement=card)
-        session.add(card)
-        return card
+async def enqueue_in_turn(session: AsyncSession, card: ChatMessage) -> ChatMessage | None:
+    """The same lock serializes replacement, publication and claims, including across replicas."""
+    if not card.context_id:
+        return None
+    head = await calendar_proposal_queue.open_head(session, card.conversation_id)
+    if not head:
+        return None
+    # A calendar clarification can continue an earlier context's sequence.
+    followups = _json_object(head.extras_json).get("calendar_followups")
+    if head.context_id != card.context_id and not any(
+        isinstance(entry, dict) and entry.get("context_id") == card.context_id
+        for entry in (followups if isinstance(followups, list) else [])
+    ):
+        return None
+    calendar_proposal_queue.enqueue(session, head, card)
+    return head
 
 
 async def replace_with_calendar_proposal(card: ChatMessage, source_id: str, connection_ref: str) -> ChatMessage:
+    return await replace_with_proposal(card, calendar_target=(source_id, connection_ref))
+
+
+async def replace_with_proposal(card: ChatMessage, *, calendar_target: tuple[str, str] | None = None,
+                                followups: tuple[ChatMessage, ...] = ()) -> ChatMessage:
     async with get_session_maker().begin() as session:
-        await _cancel_open_proposals(session, card.conversation_id, replacement=card)
-        if not await calendar_proposal_queue.can_offer(session, card.conversation_id, card.context_id, source_id, connection_ref):
+        await user_preference.lock(session)
+        if calendar_target and not await calendar_proposal_queue.can_offer(session, card.conversation_id, card.context_id, *calendar_target):
             raise calendar_proposal_queue.TargetUnavailable
-        session.add(card)
+        head = await enqueue_in_turn(session, card)
+        if head is None:
+            await _cancel_open_proposals(session, card.conversation_id, replacement=card)
+            session.add(card)
+            head = card
+        for following in followups:
+            calendar_proposal_queue.enqueue(session, head, following)
         return card
 
 
@@ -323,6 +479,28 @@ def _json_object(raw: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def queue_progress(message: ChatMessage) -> tuple[int | None, int | None, int]:
+    """Only public counters. Follow-up commands and private bindings stay in storage."""
+    if message.role != "proposal":
+        return None, None, 0
+    extras = _json_object(message.extras_json)
+    skipped = extras.get("skipped_proposals", 0)
+    skipped = skipped if isinstance(skipped, int) and skipped > 0 else 0
+    position = extras.get("queue_position", 1)
+    following = extras.get("calendar_followups", [])
+    if (message.proposal_status in ("pending", "running", "unknown") and isinstance(following, list)
+            and isinstance(position, int) and position > 0 and position + len(following) > 1):
+        return position, position + len(following), skipped
+    return None, None, skipped
+
+
+def discarded_proposals(message: ChatMessage) -> int:
+    if message.role != "proposal":
+        return 0
+    count = _json_object(message.extras_json).get("discarded_proposals")
+    return count if type(count) is int and count > 0 else 0
+
+
 def proposal_replacement(message: ChatMessage) -> dict | None:
     """An inserted successor marks a replaced card. Older cards have no recorded cause."""
     replacement = _json_object(message.extras_json).get("replacement")
@@ -340,7 +518,9 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
     # An older server may have claimed the card again without replacing the process marker.
     if not isinstance(claim, dict) or claim.get("claimed_at") != message.claimed_at.isoformat():
         return message
-    proposal = _json_object(message.proposal_json)
+    # Read a separate snapshot. Handling an uncertain session below must preserve the
+    # entire checkpoint, including the in-flight ID, throughout the grace period.
+    proposal = proposal_payload(message)
     kind = proposal.get("kind")
     if not isinstance(kind, str):
         return message
@@ -357,16 +537,20 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
         if kind == "send":
             item_id = "draft"
             code = "draft_save_unconfirmed" if claim.get("operation") == "save_draft" else "send_unconfirmed"
-        proposal["result"] = {
-            **result, "failed": [{"id": item_id, "code": code}, *result.get("failed", [])],
-        }
+        progress = result.get("item_progress") or result.get("search_progress")
+        problem = {"id": item_id, "code": code}
+        if isinstance(progress, dict) and (current := progress.pop("current_id", None)):
+            # Only this item could have reached the provider. The tail was never started.
+            problem.update(id=current, outcome="unconfirmed")
+        proposal["result"] = {**result, "failed": [problem, *result.get("failed", [])]}
         has_item_outcome = any(isinstance(item, dict) and item.get("outcome") in ("partial", "unconfirmed")
-                               for item in result.get("failed", []))
+                               for item in proposal["result"]["failed"])
         status = "partial" if (
             result.get("done") or result.get("undo_action_ids") or result.get("manual") or has_item_outcome
         ) else "failed"
 
     async with get_session_maker().begin() as session:
+        await user_preference.lock(session)
         gone = await _claim_process.is_gone(session, claim)
         if gone is False:
             return message
@@ -390,9 +574,12 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
                 return marked or await session.get(ChatMessage, message.id) or message
             if not grace_elapsed:
                 return message
+        extras.pop("item_checkpoint", None)
         settled = (await session.execute(observed.values(
-            proposal_status=status, proposal_json=json.dumps(proposal)
+            proposal_status=status, proposal_json=json.dumps(proposal), extras_json=json.dumps(extras)
         ))).scalar_one_or_none()
         if settled is not None and kind == "send":
             await mail_draft_attachment.delete_for_proposal_in_session(session, settled.id)
-        return settled or await session.get(ChatMessage, message.id) or message
+        await calendar_proposal_queue.release(session, settled)
+        current = settled or await session.get(ChatMessage, message.id) or message
+    return await calendar_proposal_queue.publish_after_commit(current)

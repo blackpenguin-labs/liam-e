@@ -1,23 +1,21 @@
-import { useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
-import { mailFolderCreateAndAssign } from '../api/generated/sdk.gen'
-import { errorCode, unwrap } from '../api/unwrap'
+import { errorCode } from '../api/unwrap'
 import { Button, Notice, TextField } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { PreferenceDialog } from '../settings/Preferences'
+import { useFilingUndo, type FilingState } from './useFilingUndo'
 
-export function CreateFilingDialog({ messageId, kind, onClose, onSuccess }: { messageId: string; kind: 'folder' | 'label'; onClose(): void; onSuccess(): void }) {
+export function CreateFilingDialog({ messageId, message, kind, onClose, onSuccess }: { messageId: string; message?: FilingState; kind: 'folder' | 'label'; onClose(): void; onSuccess?(): void }) {
   const { texts } = useI18n(), t = texts.mailFiling
-  const client = useQueryClient()
+  const filing = useFilingUndo()
   const [name, setName] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState<string>()
   const pending = useRef(false)
   const save = async () => {
     if (pending.current || !name.trim()) return
     pending.current = true; setBusy(true); setError(undefined)
     try {
-      await unwrap(mailFolderCreateAndAssign({ body: { message_id: messageId, name: name.trim(), kind }, throwOnError: true }))
-      for (const key of ['mail-folders', 'mail-quick-actions', 'messages', 'message', 'summary']) void client.invalidateQueries({ queryKey: [key] })
-      onSuccess(); onClose()
+      await filing.createAndAssign(messageId, message, name.trim(), kind)
+      onSuccess?.(); onClose()
     } catch (failure) { setError(errorCode(failure) ?? 'request_failed') } finally { pending.current = false; setBusy(false) }
   }
   return <PreferenceDialog title={kind === 'folder' ? t.createFolderForMail : t.createLabelForMail} close={() => { if (!busy) onClose() }}>

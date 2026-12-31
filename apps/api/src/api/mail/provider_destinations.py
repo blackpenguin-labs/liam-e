@@ -35,7 +35,7 @@ _EXISTING_NAME_PATTERN = r"^[^\x00-\x1f\x7f]+$"
 
 
 class FolderCleanupPending(RuntimeError):
-    """The provider deleted the folder, and index cleanup still needs to run."""
+    """The folder is absent at the provider, and index cleanup still needs to run."""
 
 
 class ProviderDestination(BaseModel):
@@ -210,18 +210,13 @@ async def rename_destination(account: MailAccount, destination: ProviderDestinat
     if isinstance(backend, action_backends.GraphBackend):
         renamed = await backend.rename_folder(folder.id, destination.new_name)
     else:
-        archive = await _indexes_as_archive(backend, folder.id)
+        aliases = await backend.indexed_folder_aliases(folder.id)
         renamed = await backend.rename_mailbox(folder.id, destination.new_name)
         await mail_message.rename_provider_folder_key(
-            account.id, PROVIDER_FOLDER + folder.id, PROVIDER_FOLDER + renamed.id, include_imap_archive=archive,
+            account.id, PROVIDER_FOLDER + folder.id, PROVIDER_FOLDER + renamed.id, imap_aliases=aliases,
         )
     return ProviderDestination(account_id=account.id, name=destination.name, kind="folder", id=renamed.id,
                                action="rename", new_name=destination.new_name)
-
-
-async def _indexes_as_archive(backend: action_backends.ImapBackend, wire: str) -> bool:
-    """Use the ordinary LIST mapping that archive actions and history use for indexing."""
-    return any(folder.id == wire and folder.special == "ARCHIVE" for folder in await backend.list_folders(all_keys=True))
 
 
 async def delete_destination(account: MailAccount, destination: ProviderDestination, *, proposal_id: str) -> None:
@@ -243,7 +238,7 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
         return
     if not destination.id:
         raise LookupError("Provider folder not found")
-    archive = False
+    aliases = []
     if isinstance(backend, action_backends.GraphBackend):
         subtree = await backend.folder_delete_subtree(destination.id, destination.name)
         if not subtree:
@@ -252,14 +247,15 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
     else:
         folder = await _resolve_folder(backend, destination)
         folder_ids = [folder.id]
-        archive = await _indexes_as_archive(backend, folder.id)
+        aliases = await backend.indexed_folder_aliases(folder.id)
 
     # Commit the validated IDs before dispatch. Recovery can run even if the request dies or
     # the local transaction fails. The job can check absence and clean the index, but never DELETE.
     now = datetime.now(timezone.utc)
     payload = {"account_id": account.id, "folder_ids": folder_ids}
-    if archive:
-        payload["archive_indexed_before"] = now.isoformat()
+    alias_cutoff = now if aliases else None
+    if aliases:
+        payload.update(imap_aliases=aliases, alias_indexed_before=now.isoformat())
     job = await mail_job.enqueue(FOLDER_DELETE_CLEANUP, payload, dedupe_key=f"{FOLDER_DELETE_CLEANUP}:{proposal_id}",
                                  run_after=now + timedelta(seconds=30))
     if job is None:
@@ -272,7 +268,7 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
     except ActionDeleteUnconfirmedError as unconfirmed:
         try:
             cleaned = await _clean_deleted_folders(account, backend, folder_ids, acknowledged=False,
-                                                   archive_indexed_before=now if archive else None)
+                                                   imap_aliases=aliases, alias_indexed_before=alias_cutoff)
         except Exception as error:
             raise unconfirmed from error
         if not cleaned:
@@ -288,7 +284,7 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
     else:
         try:
             await _clean_deleted_folders(account, backend, folder_ids, acknowledged=True, started_at=now,
-                                         archive_indexed_before=now if archive else None)
+                                         imap_aliases=aliases, alias_indexed_before=alias_cutoff)
         except Exception as error:
             raise FolderCleanupPending() from error
 
@@ -296,7 +292,7 @@ async def delete_destination(account: MailAccount, destination: ProviderDestinat
 async def _clean_deleted_folders(
     account: MailAccount, backend: action_backends.GraphBackend | action_backends.ImapBackend,
     folder_ids: list[str], *, acknowledged: bool, started_at: datetime | None = None,
-    archive_indexed_before: datetime | None = None,
+    imap_aliases: list[str], alias_indexed_before: datetime | None,
 ) -> bool:
     """Remove only the selected account's folder keys whose deletion is established."""
     root_id, *children = folder_ids
@@ -315,13 +311,16 @@ async def _clean_deleted_folders(
     # A child may have moved out of the subtree between the walk and the write.
     missing = await backend.missing_folder_ids(to_check) if to_check else set()
     keys = [PROVIDER_FOLDER + folder_id for folder_id in (root_id, *sorted(missing))]
-    await mail_message.delete_folder(account.id, keys, provider_deleted=True, archive_indexed_before=archive_indexed_before,
-                                     indexed_before=indexed_before if isinstance(backend, action_backends.ImapBackend) else None)
+    await mail_message.delete_folder(
+        account.id, keys, provider_deleted=True,
+        indexed_before=indexed_before if isinstance(backend, action_backends.ImapBackend) else None,
+        imap_aliases=imap_aliases, alias_indexed_before=alias_indexed_before,
+    )
     return True
 
 
 async def reconcile_folder_delete(
-    account_id: str, folder_ids: list[str], *, archive_indexed_before: datetime | None = None,
+    account_id: str, folder_ids: list[str], *, imap_aliases: list[str], alias_indexed_before: datetime | None,
 ) -> bool:
     """Retry index cleanup for a confirmed card, using only reads at the provider."""
     account = await mail_account.get_account(account_id)
@@ -329,13 +328,20 @@ async def reconcile_folder_delete(
         return True
     backend = action_backends.folder_backend(account)
     if not isinstance(backend, action_backends.ImapBackend):
-        archive_indexed_before = None
-    stored = set(await mail_message.stored_provider_folders(account_id, archive_indexed_before=archive_indexed_before))
-    if "ARCHIVE" not in stored and not any(PROVIDER_FOLDER + folder_id in stored for folder_id in folder_ids):
+        imap_aliases = []
+        alias_indexed_before = None
+    stored = set(await mail_message.stored_provider_folders(
+        account_id, imap_aliases=imap_aliases, alias_indexed_before=alias_indexed_before,
+    ))
+    if stored.isdisjoint(imap_aliases) and not any(PROVIDER_FOLDER + folder_id in stored for folder_id in folder_ids):
         return True
     return await _clean_deleted_folders(
-        account, backend, folder_ids, acknowledged=False, archive_indexed_before=archive_indexed_before,
+        account, backend, folder_ids, acknowledged=False, imap_aliases=imap_aliases, alias_indexed_before=alias_indexed_before,
     )
+
+
+class FolderCountUnavailable(FolderNotEmptyError):
+    """The provider did not establish the folder's contents."""
 
 
 async def check_delete_allowed(account: MailAccount, destination: ProviderDestination) -> None:
@@ -350,11 +356,15 @@ async def check_delete_allowed(account: MailAccount, destination: ProviderDestin
     backend = action_backends.folder_backend(account)
     if isinstance(backend, action_backends.GraphBackend):
         messages, children = await backend.folder_item_count(destination.id)
-        if messages is None or children is None or messages or children:
+        if messages or children:
             raise FolderNotEmptyError(destination.name)
+        if messages is None or children is None:
+            raise FolderCountUnavailable(destination.name)
     else:
         count = await backend.mailbox_message_count(destination.id)
-        if count is None or count:
+        if count is None:
+            raise FolderCountUnavailable(destination.name)
+        if count:
             raise FolderNotEmptyError(destination.name)
 
 

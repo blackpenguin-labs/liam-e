@@ -57,10 +57,10 @@ check is not a semantic classifier and never replaces confirmation. Extra argume
 The shared preference lock serializes candidate creation, quotas, confirmation and deletion.
 There are at most 50 open candidates. Source/field/scope is unique, including after rejection;
 repetition writes no new text into a rejected candidate. Cards contain only a candidate ID. Stored
-tool arguments also contain no copy of the value. An open mail/task proposal remains unchanged
-when proposing a preference; the candidate remains reviewable without a card under Einstellungen
-→ Präferenzen → Vorschläge (UI text). Existing replacement of an open card by mail/task tools is
-retained. A displaced preference card is not rejection: its candidate stays open, loses only its
+tool arguments also contain no copy of the value. A preference proposed behind a card of the
+same turn joins the [confirmation queue](chat.md#confirmation-queue-719). When another turn holds
+the slot, the candidate remains reviewable without a card under Einstellungen → Präferenzen →
+Vorschläge (UI text). A displaced preference card is not rejection: its candidate stays open, loses only its
 card reference and can be reopened through “Vorschlag prüfen” once no other card is open. Cancel
 applies only to the candidate's current card; a displaced or stale card (e.g. from another tab)
 returns 409 `proposal_not_pending` and leaves the new card open.

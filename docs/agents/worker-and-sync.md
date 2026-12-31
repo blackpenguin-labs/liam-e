@@ -3,8 +3,13 @@
 Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its index, and its rules apply here too.
 
 `api/mail/jobs.py` processes the durable `mail_job` queue in the **API process**.
-`MAIL_WORKER_ENABLED` (default `true`) starts the worker at API startup;
-`MAIL_WORKER_POLL_SECONDS` (default `2`) controls the wait between checks.
+`MAIL_WORKER_ENABLED` (default `true`) starts both lanes at API startup. The mail lane handles
+sync (including calendar sync), rules, folder cleanup and push. The summary lane handles
+`insights` and `verified_insights`, one job at a time. Both claim from `mail_job` with disjoint
+kind filters, including when reclaiming stale jobs. Sync and push can run while a summary waits
+for the model. `MAIL_WORKER_POLL_SECONDS` (default `2`) controls each lane's wait between checks.
+At shutdown the API signals both lanes and waits for them to exit before disposing of the
+database. After ten seconds it cancels any lane still working and waits for cancellation to finish.
 `MAIL_SYNC_INTERVAL_MINUTES` (default `5`, `0` disables periodic sync) controls enqueueing
 active accounts; recently synced accounts and accounts whose last error was `auth_expired` are
 skipped. Manual sync and the OAuth callback after reconnection enqueue these accounts too; the
@@ -17,8 +22,11 @@ a missing or unreadable workspace secret, missing Mistral access and a mail host
 allowlist fail at once, because only the owner can fix them. The job records the sync error code. A sync that stores new mail, or drops an insight because the
 text changed, stores the account's insight job in the same transaction (`mail_job.queue_insights`,
 key `insights:<account>`), so the mail and the job that fills in its summary exist together or not
-at all; never queue it in a second step after the commit. An open job is kept, and one that waits
-for a later moment is moved to now. The worker uses the saved language, or the last confirmed browser hint in browser mode;
+at all; never queue it in a second step after the commit. A queued job waiting for a later moment
+is moved to now. If the job is already running, the sync marks it for a follow-up because it may
+have read its batch already. A retry or deferral covers the new mail on its next claim. If the
+running job finishes or fails for good, its settlement queues a fresh job in the same transaction.
+The summary worker uses the saved language, or the last confirmed browser hint in browser mode;
 when no browser hint exists it falls back to English. Each failed summary logs only the cause
 class and HTTP status. If the model API rejects a call with 401, 402 or 403, the job stops its
 batch and insight jobs pause: the wait starts at five minutes, doubles per consecutive access error
@@ -34,9 +42,35 @@ never paused keeps one batch per run. Any answer from the model clears the pause
 is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
 errors and timeouts do not pause; the batch continues with the next mail.
 
-Routine runs (#304) do not go through `mail_job`. They have their own queue (`routine_run`) and
-their own loop beside this worker, so a model call that takes minutes never holds up a sync
+With `MAIL_CLASSIFICATION_ENABLED=true` (default off), the summary lane also classifies indexed
+inbox and archive mail in active accounts, including read and backfilled mail. It skips sample
+accounts, unverified connector rows and mail without text. Each pass selects up to 20
+unclassified messages, newest first, with at least 30 seconds between passes. Due or running
+sync and summary jobs take precedence before each model request, including retries. The
+classification asks the configured insight model for category and tags with
+`MAIL_INSIGHT_MAX_TOKENS` and retries once without the limit if the provider returns HTTP 400.
+It writes only `mail_classification`, keeping the first answer and discarding a result if the
+message changed while it was being classified. It shares the model access pause with summaries.
+After a final HTTP 400, 413, 422 or 5xx, the worker asks the same model to classify a short
+synthetic mail with the same request options. A usable answer counts the original refusal as
+one attempt and the batch continues. The probe contains no mailbox data and stores nothing.
+If the probe fails or the worker must yield before sending it, the pass ends without charging
+an attempt. Other model service failures also end the pass without charging an attempt.
+Unusable answers to mail requests still count. After three counted attempts the worker skips
+that mail on later passes. Failures are logged without message details. A worker restart resets
+the retry counts and the access pause.
+
+Routine runs (#304) use their own queue (`routine_run`) and loop beside the two mail job lanes
 ([routines.md](routines.md#the-lane)).
+
+When a sync job finishes, the mail worker queues an in-memory newsletter precheck for its account.
+One account runs at a time, starting when the mail lane is idle. The precheck runs alongside that
+lane and starts new reads only while the lane is idle. It checks only the newest inbox mail per sender
+with a one-click candidate, up to 40 candidates and ten originals per run, with a one-second pause
+after each fetch. Later runs resume from the last sender checked until the scan reaches the end.
+It skips seed accounts and providers without originals. Incomplete checks stay eligible at the
+next successful sync. The precheck shares in-flight reads and the four-check process limit with
+newsletter listings and writes the same display verdicts.
 
 One mail never costs the page it came with. Every provider parser returns its row through
 `sync_types.storable`, which removes the characters no Postgres text value takes (U+0000 and
@@ -230,28 +264,39 @@ account choice both when claiming a page and before publishing it.
 Each account needs a successful live poll first. The worker rotates
 through folders, newest first within each folder, with at most 25 messages per request
 (`MAIL_SYNC_PAGE_SIZE` if smaller) or ten Studio threads. It waits 30 seconds between pages.
-After a round it checks for newer sent and archived mail at the sync interval, at least
+After a round it checks for newer sent, archived and named-folder mail at the sync interval, at least
 five minutes apart. Search and chat accept `folder=SENT` explicitly. The default inbox,
 unread counts, newsletter detection and the INBOX-only agent read facade exclude sent mail.
 
-- Gmail lists messages in a fixed time window and follows page tokens. The live poll that
-  initializes or rebuilds the history checkpoint bounds the scan at its start, so the next
-  delta handles arrivals during the poll.
+On Outlook with own OAuth and on IMAP each round also discovers named folders, including
+subfolders. Discovery uses a leased step (`folders:`) and Graph queues each continuation and
+child collection separately. A new folder starts with the account's full span even when the
+other folders already have checkpoints. The mail view and the owner's chat use the existing
+`PROVIDER:` keys and the chat's `provider_folder` path. These imports start no automatic
+summary, classification, important-mail notification or rule. With import off the worker
+does no discovery. The browser and chat can still request the live folder list.
+
+- Gmail lists messages in a fixed time window and follows page tokens. A complete live poll
+  that establishes a fresh Gmail history cursor bounds the inbox scan at the poll's start,
+  so the next delta handles arrivals during the poll.
   Even with history import off, the live poll saves that boundary without queuing pages.
-  Later rounds keep the poll boundary for an inbox scan after a span change. An older sync
-  state with no import checkpoint starts its scan at the configured span and ends at the
-  last sync time. A legacy import checkpoint can reuse its open inbox window on a span change.
-  A legacy checkpoint with neither a saved boundary nor an open inbox window falls back to
-  account creation for the inbox.
+  Later rounds keep the poll boundary for an inbox scan after a span change. A legacy import
+  checkpoint can reuse its open inbox window on a span change. When no inbox boundary or open
+  inbox window is available, the inbox scan ends at account creation so the live delta can
+  still process new arrivals. Older inbox mail between account creation and the lost boundary
+  can remain unindexed, even after a span increase, until a complete Gmail cursor rebuild
+  establishes a new boundary.
   A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
   Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next
-  links for archive and sent items ordered by receipt and sending time respectively. A move
+  links for archive and named folders ordered by receipt time and for sent items by sending time. A move
   into one of these folders leaves that time as it was and gives the mail a new ID, so a
   later round, which lists only the time since the round before, never meets a mail that
   was moved in. Once every 24 hours (`SWEEP_INTERVAL`) the worker therefore lists the whole
-  span of both folders again (a sweep): IDs and dates only, 25 per request, and one read for
-  each mail the index does not hold yet (`mail_message.held_uids`). A listed entry whose ID
+  span of these folders again (a sweep). It requests up to 25 IDs, dates and draft flags
+  per page and reads the content of each missing mail. For named folders it checks IDs in
+  that folder (`mail_message.known_uids`), for sent and archive across the account
+  (`mail_message.held_uids`). A listed entry whose ID
   is no Graph message ID is left out and the page goes on (`sync_graph._listed`), and so is a
   mail Graph refuses to read ([A mail that cannot be read](#a-mail-that-cannot-be-read)). A mail
   that enters the archive or the sent folder with an older date is found within that
@@ -259,8 +304,9 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   (`sweep:<folder>` steps) with its own window and position.
   It runs one request per turn behind the round's pages, in turn with
   the check of loaded mail below, and holds back the next round no longer than a check
-  does. The next sweep begins 24 hours after the last one began, never beside a running
-  one. A refused continuation restarts only that listing, with the same growing wait as a
+  does. With named folders, each day the worker queues the folders that finished and keeps
+  any unfinished listing in its original window. A refused continuation restarts only that
+  listing, with the same growing wait as a
   page. A checkpoint from before sweeps existed is swept from its next turn on.
 
   Pages and the steps behind them take turns as well (`Progress.page_ran`): while a sweep or
@@ -276,8 +322,9 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   that turn, before the listing's next page.
 - IMAP opens each selectable mailbox read-only and uses descending UID ranges, the server's
   INTERNALDATE and BODY.PEEK. It checks the inbox generation and stops at the live poll's
-  highest UID. Archive and sent have independent UIDVALIDITY and UIDNEXT values. A mailbox
-  without a recognized special-use role or fallback name is skipped. The live poll reads the
+  highest UID. Archive, sent and each named folder have independent UIDVALIDITY and UIDNEXT
+  values. A role-aware LIST and fallback names separate ordinary mailboxes from system
+  mailboxes. The live poll reads the
   flags of indexed inbox mail to see what was read, flagged, moved or deleted elsewhere: of
   every indexed mail while the inbox holds at most 400; beyond that of the newest 200 on
   every poll and of one slice of the older ones, which is 2,000 mails or a sixth of them,
@@ -461,11 +508,11 @@ at that moment, as the list above says.
 
 ### Loaded mail the provider no longer has
 
-Rows the scan loaded carry the mail's own ID in the archive or sent folder, so the provider
+Rows the scan loaded carry the mail's own ID in the archive, sent or named folder, so the provider
 can say whether that mail is still there. The same holds for an archive row that remembers
 the copy the scan saw ([above](#one-archive-row-per-mail)): it is checked under the copy's
 ID, whether the live poll or the scan first stored that row. Once every 24 hours
-(`CHECK_INTERVAL`) the worker goes through these sent and archive rows of an account in
+(`CHECK_INTERVAL`) the worker goes through these rows of an account in
 batches, one batch per turn like a page, and removes the rows whose mail the provider
 proves gone. It reads IDs, flags or labels, never content. A mail without
 an answer keeps its row, also when the question fails for that one mail or its thread:
@@ -476,6 +523,17 @@ checked, so the check moves on and is not held at that mail. A failure that conc
 whole account fails the batch, which is retried like a page. A
 row removed this way loses its filing, labels and summary, also when the mail only moved
 back to the inbox, where the live poll then indexes it as a new row.
+
+Named folders also include rows from owner moves, which carry the destination ID. A key
+missing from discovery gets a check even before the daily pass. Graph checks each message
+in the exact folder. An IMAP rename changes the wire name, so the new key starts a fresh
+scan. Only a strict LIST including INBOX can establish that the old name is gone. A refused
+SELECT or a mailbox still listed as non-selectable leaves the rows in place. A Graph rename
+that keeps the folder ID needs only the new display path from the live folder list.
+When the inbox poll and history see a move to a named folder in either order, a matching
+inbox disappearance in the archive view becomes a read-only reference. This uses the same
+whole-mail comparison as archive copies. A Graph ID already in the archive view must also
+be confirmed gone there. The named row keeps its own ID for provider actions.
 
 - IMAP reads the flags of one UID range, up to 2,000 rows per batch. A UID missing from the
   answer is expunged. A mail that only carries `\Deleted` still exists and keeps its row.
@@ -841,7 +899,7 @@ stored, the routes report the feature as unavailable and the list above works un
   the HTTP clients of `pywebpush`; it only encrypts (RFC 8291) and `py_vapid` only signs (RFC 8292).
 - **Deadline.** `send` gives one message `push._DEADLINE` seconds of wall-clock time, name lookup
   included. The HTTP client's timeout only bounds each single step and the lookup has none, and
-  the job runs in the serial worker, so without the deadline one slow endpoint would hold up mail
+  the job runs in the mail lane, so without the deadline one slow endpoint would hold up mail
   sync. A job sends to all its subscriptions at the same time, so that one deadline bounds the job.
 - **Key.** A push service accepts a message only when it is signed with the key the browser
   subscribed with (RFC 8292). `push_subscribe` therefore names that key: `push.subscribe` answers

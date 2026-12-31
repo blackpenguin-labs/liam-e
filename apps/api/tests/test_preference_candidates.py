@@ -14,7 +14,11 @@ from api.routers.api.v1.chat.proposals import ProposalConfirmIn
 
 def test_tool_is_proposal_only_and_has_bounded_fields():
     tool = next(t['function'] for t in TOOLS if t['function']['name'] == 'propose_preference')
-    assert set(tool['parameters']['properties']) == {'source_message_id', 'key', 'scope', 'value'}
+    assert set(tool['parameters']['properties']) == {
+        'source_message_id', 'key', 'scope', 'value', 'continue_after_confirmation',
+    }
+    assert tool['parameters']['properties']['continue_after_confirmation'] == {'type': 'boolean'}
+    assert 'continue_after_confirmation' not in candidates.CandidateInput.model_fields
     assert tool['parameters']['properties']['value']['maxLength'] == 500
     assert not any('confirm' in t['function']['name'] for t in TOOLS)
 
@@ -53,7 +57,7 @@ async def test_dispatch_returns_ids_not_values_and_never_confirms(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_typed_confirmation_cannot_be_used_on_other_kinds(monkeypatch):
-    message = SimpleNamespace(role='proposal', proposal_json=proposals.Proposal(kind='archive', reason='', items=[]).model_dump_json())
+    message = SimpleNamespace(role='proposal', proposal_status='pending', proposal_json=proposals.Proposal(kind='archive', reason='', items=[]).model_dump_json())
     monkeypatch.setattr(proposals, '_get_proposal', AsyncMock(return_value=message))
     with pytest.raises(proposals.ProposalSelectionError):
         await proposals.confirm('card', selected_ids=[], preference_decision=candidates.PreferenceDecision(choice='replace', expected_version=0, expected_revision_id=None))

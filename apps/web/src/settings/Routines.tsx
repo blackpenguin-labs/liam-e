@@ -12,7 +12,7 @@ import { useI18n } from '../i18n/I18n'
 import { PreferenceDialog } from './Preferences'
 import { defaultSchedule, DAYS, MAX_HOURS, MAX_MONTH_DAY, formOf, ruleOf, startOf, validForm, type Day, type Frequency, type ScheduleForm } from './routineSchedule'
 import { isOpenRun, routinePreviewQuery, routinesQuery } from './routineQueries'
-import { plannedTime, routineError, scheduleSummary } from './routineText'
+import { plannedTime, routineError, routineRunError, scheduleSummary } from './routineText'
 import './routines.css'
 
 const codeOf = (cause: unknown) => errorCode(cause instanceof Error ? cause.cause : cause)
@@ -97,8 +97,7 @@ function RunLine({ row }: { row: RoutineOut }) {
   const run = row.last_run
   if (!run) return <small>{t.never}</small>
   const when = plannedTime(run.finished_at ?? run.planned_at, row.timezone, locale)
-  const errors: Record<string, string> = t.runErrors
-  const reason = run.status === 'failed' || run.status === 'skipped' ? errors[run.error_code] ?? (run.status === 'failed' ? t.runFailed : undefined) : undefined
+  const reason = run.status === 'failed' || run.status === 'skipped' ? routineRunError(texts, run.error_code) ?? (run.status === 'failed' ? t.runFailed : undefined) : undefined
   return <small>{t.lastRun(t.runStatus[run.status], when)}{reason && <> · {reason}</>}{run.conversation_id && <> · <Link className="le-link" to="/chat/$conversationId" params={{ conversationId: run.conversation_id }}>{t.openConversation}</Link></>}</small>
 }
 

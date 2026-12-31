@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from db.models.mail_account import MailAccount
+from db.models.mail_message import MailMessage
 from db.models.mail_sync_state import MailSyncState
 from sqlalchemy.exc import DBAPIError
 
@@ -68,7 +69,7 @@ async def test_worker_periodically_cleans_filing_history(monkeypatch):
     stop = asyncio.Event()
     async def cleanup(at):
         calls.append(at)
-    async def run_once():
+    async def run_once(**_):
         return False
     async def wait(stop, timeout):
         nonlocal now
@@ -96,7 +97,7 @@ async def test_worker_periodically_removes_old_read_notifications(monkeypatch):
         # The current episode of every account keeps its entry: the worker names those keys.
         assert keep_keys == {'account_auth_expired:acct-1:4'}
         calls.append(at)
-    async def run_once():
+    async def run_once(**_):
         return False
     async def wait(stop, timeout):
         nonlocal now
@@ -123,7 +124,7 @@ async def test_worker_checks_expired_sign_ins_every_minute_without_any_sync(monk
     now = t0
     ticks = []
     stop = asyncio.Event()
-    async def run_once():
+    async def run_once(**_):
         return False
     async def wait(stop, timeout):
         nonlocal now
@@ -231,12 +232,61 @@ async def test_failed_sync_poll_succeeds_on_retry(fake_store, monkeypatch):
     await jobs.enqueue_sync(row.id)
     job = next(iter(fake_store.jobs.values()))
     now = datetime.now(timezone.utc) + timedelta(seconds=1)
-    assert await jobs.run_once(now)
+    synced = []
+    assert await jobs.run_once(now, on_synced=synced.append)
     assert job.status == "queued"
-    assert await jobs.run_once(job.run_after)
+    assert synced == []
+    assert await jobs.run_once(job.run_after, on_synced=synced.append)
     assert job.status == "done"
+    assert synced == [row.id]
     # The insight job for new mail is stored by the sync itself, in its transaction, not by this job.
     assert [j.kind for j in fake_store.jobs.values()] == ["sync"]
+
+
+@pytest.mark.anyio
+async def test_worker_precheck_runs_after_sync_and_leaves_the_job_lane_free(fake_store, monkeypatch, caplog):
+    row = account(fake_store, "newsletter")
+    message = MailMessage(
+        account_id=row.id, provider_uid="1", imap_uidvalidity="2", sender_address="news@example.test",
+        list_unsubscribe="<https://example.test/unsubscribe>", list_unsubscribe_post="List-Unsubscribe=One-Click",
+    )
+    monkeypatch.setattr(jobs.newsletters.mail_message, "newest_unsubscribe_mails", AsyncMock(return_value=[message]))
+    monkeypatch.setattr(jobs.newsletters.verdicts, "get", AsyncMock(return_value=None))
+    syncs = sync_returns(monkeypatch, SyncResult("ok", 1, "", ""))
+    monkeypatch.setattr(jobs.mail_env, "mail_sync_interval_minutes", 0)
+    notify = AsyncMock(return_value=None)
+    monkeypatch.setattr(jobs.push, "deliver", notify)
+    entered, release, stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    await jobs.enqueue_sync(row.id)
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    waits = 0
+
+    async def fetch_original(account, candidate, *, max_bytes, exact):
+        assert account.id == row.id and candidate is message and exact
+        assert next(iter(fake_store.jobs.values())).status == "done"
+        entered.set()
+        await release.wait()
+        raise OSError("Temporary failure")
+
+    async def wait(_, timeout):
+        nonlocal now, waits
+        waits += 1
+        if waits == 1:
+            await entered.wait()
+            await jobs.enqueue_sync(row.id)
+            await fake_store.enqueue(jobs.push.JOB_KIND, {}, dedupe_key="test-push")
+            now += timedelta(seconds=1)
+        else:
+            assert syncs == [row.id, row.id]
+            assert all(job.status == "done" for job in fake_store.jobs.values())
+            notify.assert_awaited_once()
+            release.set()
+            await asyncio.sleep(0)
+            stop.set()
+
+    monkeypatch.setattr(jobs.newsletters.original, "fetch_raw", fetch_original)
+    await asyncio.wait_for(jobs.worker_loop(stop, clock=lambda: now, wait=wait), timeout=5)
+    assert "OSError" in caplog.text
 
 
 @pytest.mark.anyio
@@ -269,7 +319,7 @@ async def test_poll_keeps_the_configured_interval(fake_store, monkeypatch):
     stop = asyncio.Event()
     monkeypatch.setattr(jobs.mail_env, "mail_sync_interval_minutes", 5)
 
-    async def run_once():
+    async def run_once(**_):
         return False
 
     async def wait(stop, timeout):
@@ -305,7 +355,7 @@ async def test_worker_loop_polls_once_per_interval(monkeypatch):
         if len(calls) == 1:
             raise RuntimeError("temporary failure")
 
-    async def run_once():
+    async def run_once(**_):
         return False
 
     passes = 0
@@ -346,7 +396,7 @@ async def test_calendar_scheduler_failure_logs_only_a_fixed_warning(monkeypatch,
     async def fail(now):
         raise RuntimeError("https://calendar.example/test-only?token=test-only")
 
-    async def run_once():
+    async def run_once(**_):
         return False
 
     async def wait(stop, timeout):
@@ -372,3 +422,72 @@ async def test_worker_not_started_when_disabled(monkeypatch):
     app = FastAPI()
     await mail_worker.startup(app)
     assert not hasattr(app.state, "mail_worker")
+    assert not hasattr(app.state, "summary_worker")
+
+
+@pytest.mark.parametrize("kind,cancel_at_shutdown", [("insights", False), (jobs.mail_job.VERIFIED_INSIGHTS, True)])
+async def test_sync_and_push_run_while_summary_waits(fake_store, monkeypatch, kind, cancel_at_shutdown):
+    from fastapi import FastAPI
+    from mistralai_capabilities.fastapi.hooks import FastAPIHooks
+
+    from api.lifespan.shutdown import database
+    from api.lifespan.shutdown import mail_worker as stop_workers
+
+    summary_started = asyncio.Event()
+    push_ran = asyncio.Event()
+    calls = []
+
+    async def summarize(**_):
+        calls.append("summary")
+        summary_started.set()
+        try:
+            if cancel_at_shutdown:
+                await asyncio.Future()
+            else:
+                await app.state.summary_worker[0].wait()
+        finally:
+            calls.append("summary stopped")
+        return jobs.insights.Filled(stored=0, read=0)
+
+    async def sync_account(_account_id):
+        calls.append("sync")
+        return SyncResult(status="ok", synced=0, cursor="", error_code="")
+
+    async def deliver(_payload):
+        calls.append("push")
+        push_ran.set()
+
+    async def dispose():
+        assert all(getattr(app.state, name)[1].done() for name in ("mail_worker", "summary_worker"))
+        calls.append("dispose")
+
+    monkeypatch.setattr(mail_worker.mail_env, "mail_worker_enabled", True)
+    monkeypatch.setattr(mail_worker.mail_env, "mail_sync_interval_minutes", 0)
+    monkeypatch.setattr(mail_worker.mail_env, "mail_worker_poll_seconds", 0.01)
+    monkeypatch.setattr(stop_workers, "_STOP_TIMEOUT", 0.05)
+    monkeypatch.setattr(mail_worker, "routine_loop", lambda stop: stop.wait())
+    monkeypatch.setattr(jobs, "resolve_locale", AsyncMock(return_value="en"))
+    monkeypatch.setattr(jobs.insights, "fill_missing", summarize)
+    monkeypatch.setattr(jobs.sync, "sync_account", sync_account)
+    monkeypatch.setattr(jobs.push, "deliver", deliver)
+    monkeypatch.setattr(database, "dispose_engine", dispose)
+
+    app = FastAPI()
+    hooks = FastAPIHooks.discover()
+    hooks.configure(app)
+    payload = {"message_ids": ["message"]} if kind == jobs.mail_job.VERIFIED_INSIGHTS else {}
+    summary = await fake_store.enqueue(kind, payload, dedupe_key=kind)
+    await hooks.startup(app)
+    try:
+        await asyncio.wait_for(summary_started.wait(), timeout=2)
+        sync = await fake_store.enqueue("sync", {"account_id": "account"}, dedupe_key="sync")
+        push = await fake_store.enqueue(jobs.push.JOB_KIND, {}, dedupe_key="push")
+        await asyncio.wait_for(push_ran.wait(), timeout=2)
+        assert calls == ["summary", "sync", "push"]
+        assert summary.status in jobs.mail_job.RUNNING
+        assert sync.status == push.status == "done"
+    finally:
+        await hooks.shutdown(app)
+    assert calls == ["summary", "sync", "push", "summary stopped", "dispose"]
+    assert summary.status == (jobs.mail_job.RUNNING_REFRESH if cancel_at_shutdown else "done")
+    assert summary.attempts == sync.attempts == push.attempts == 1

@@ -67,3 +67,9 @@ export function routineError(texts: Catalogue, code: string | undefined, fallbac
   const errors: Record<string, string> = texts.routines.errors
   return code && Object.hasOwn(errors, code) ? errors[code]! : fallback
 }
+
+/** The localized reason for a settled run, shared by settings and chat. */
+export function routineRunError(texts: Catalogue, code: string): string | undefined {
+  const errors: Record<string, string> = texts.routines.runErrors
+  return Object.hasOwn(errors, code) ? errors[code] : undefined
+}

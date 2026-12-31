@@ -17,7 +17,7 @@ from db.models.mail_message import IMAP_RETIRED
 from env.mail import env as mail_env
 from utils.mistral import MistralNotConfiguredError
 
-from api.mail import backfill, connector_mailbox, connector_throttle, connectors, drafts, expiry, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
+from api.mail import backfill, connector_mailbox, connector_throttle, connectors, drafts, expiry, gmail_requests, netguard, providers, secrets, service, sync_connector, sync_gmail, sync_graph, sync_imap, transport
 from api.mail.seed_ids import is_seed_account
 from api.mail.sync_types import BODY_VERSION, HTML_VERSION, PollFlag, SyncResult
 
@@ -31,20 +31,6 @@ REREAD_WAIT = timedelta(hours=1)
 REREAD_WAIT_MAX = timedelta(days=1)
 _reread_backoff: dict[str, tuple[int, datetime]] = {}
 _html_reread_backoff: dict[str, tuple[int, datetime]] = {}
-
-
-# Gmail refuses an exhausted quota with 403, not only 429; the login is fine then.
-_QUOTA_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded"}
-
-
-def _quota_refusal(response: httpx.Response) -> bool:
-    try:
-        error = response.json()["error"]
-        return (error.get("status") == "RESOURCE_EXHAUSTED"
-                or error.get("code") in ("TooManyRequests", "ErrorQuotaExceeded", "ErrorTooManyRequests")
-                or any(item.get("reason") in _QUOTA_REASONS for item in error.get("errors", [])))
-    except (httpx.ResponseNotRead, ValueError, KeyError, TypeError, AttributeError):
-        return False
 
 
 def _error_code(error: Exception) -> str:
@@ -65,7 +51,7 @@ def _error_code(error: Exception) -> str:
     if drafts.authentication_failed(error):
         return "auth_expired"
     if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 403:
-        return "provider_error" if _quota_refusal(error.response) else "auth_expired"
+        return "provider_error" if gmail_requests.quota_refusal(error.response) else "auth_expired"
     # A lookup that failed may pass on a retry; a host outside the allowlist or a non-public answer will not.
     if isinstance(error, netguard.ResolutionFailedError):
         return "unreachable"
@@ -234,13 +220,15 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 state.cursor = cursor if changes.incomplete else sync_connector.incremental_cursor(position)
             else:
                 state.cursor = position
-                if changes.full_rebuild and not changes.incomplete:
+                complete_rebuild = changes.full_rebuild and not changes.incomplete
+                if complete_rebuild:
                     state.backfill_cursor = ""
-                # The next Gmail delta owns arrivals during this poll, even after a worker
-                # restart. A rebuild takes its new historyId before listing the inbox.
+                # A complete Gmail rebuild takes a new historyId before listing the inbox.
+                # A delta using an older cursor can still have deliveries from before this poll.
                 if provider is sync_gmail and not state.backfill_cursor:
                     state.backfill_cursor = backfill.Progress.resume(
-                        "", account, datetime.now(UTC), gmail_poll_started=previous.last_sync_at,
+                        "", account, datetime.now(UTC),
+                        gmail_rebuild_started=previous.last_sync_at if complete_rebuild else None,
                     ).encode()
             state.status, state.last_error = "ok", ""
             # The published sync proves the sign-in works: it ends the sign-in episode in this commit.
@@ -283,6 +271,7 @@ async def _check_native_returns(account, changes):
         return {}
     if account.provider == providers.GOOGLE:
         candidates = await message_access.trash_conflicts(account.id, uids, changes.moved_out)
+        candidates = set(candidates) - changes.label_updates.keys()
         if candidates:
             remaining = set(candidates) - changes.deleted
             labels = await sync_gmail.current_labels(account, remaining) if remaining else {}
@@ -468,6 +457,8 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
             ({row["provider_uid"] for row in upserts} | changes.confirmed_inbox) - refused, moved,
             verified=not unverified, restored=changes.confirmed_inbox - refused, trashed=changes.trashed)
         upserts = [row for row in upserts if row["provider_uid"] not in blocked]
+    if changes.label_updates:
+        await message_access.apply_gmail_labels(session, account_id, changes.label_updates, inbox_only=changes.incomplete)
     # Rows this run rewrites that still hold text from an older extraction.
     old_texts = await message_access.stale_body_texts(account_id, "INBOX", BODY_VERSION, [parsed["provider_uid"] for parsed in upserts], session=session)
     new_ids = []

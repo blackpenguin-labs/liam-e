@@ -29,7 +29,7 @@ PDF = b"%PDF-1.4 fake invoice bytes"
 
 def original(**fields):
     message = MailMessage(
-        account_id="a", provider_uid="provider-id", subject="Nebenkostenabrechnung 2025",
+        account_id="a", provider_uid="provider-id", html_status="absent", subject="Nebenkostenabrechnung 2025",
         sender="Hausverwaltung Kurz <info@hv-kurz.example>", sender_address="info@hv-kurz.example",
         rfc_message_id="original@example.org", references="<older@example.org>", thread_id="thread",
         body_text="Hallo\n\nText", internal_date=datetime(2026, 11, 13, 7, 57, tzinfo=timezone.utc),
@@ -187,9 +187,9 @@ async def test_graph_reply_draft_comes_from_create_reply_and_is_not_sent(monkeyp
                             reply_to=original(), reply_all=reply_all, credentials={})
     # The provider's reply draft carries the conversation and its threading headers.
     assert [(request.method, request.url.path) for request in requests] == [
-        ("POST", f"/me/messages/provider-id/{operation}"), ("PATCH", "/me/messages/draft-id"), ("GET", "/me/messages/draft-id/attachments")]
+        ("POST", f"/me/messages/provider-id/{operation}"), ("GET", "/me/messages/draft-id/attachments"), ("PATCH", "/me/messages/draft-id")]
     assert never_sent(requests)
-    patched = json.loads(requests[1].content)
+    patched = json.loads(requests[2].content)
     assert patched["subject"] == "Re: Nebenkostenabrechnung 2025"
     assert patched["toRecipients"] == [{"emailAddress": {"address": "info@hv-kurz.example"}}] and patched["bccRecipients"] == []
 
@@ -241,6 +241,8 @@ async def test_graph_removes_a_half_filled_draft_so_a_failed_save_leaves_none(mo
             return httpx.Response(201, json={"id": "draft-id"})
         if request.method == "PATCH":
             return httpx.Response(500, json={})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": []})
         return httpx.Response(204)
     requests = http_fake(monkeypatch, handle)
     with pytest.raises(httpx.HTTPStatusError):
@@ -303,6 +305,8 @@ async def test_graph_accepted_writes_with_an_unreadable_answer_are_never_refused
 
 
 class FakeDraftIMAP:
+    capabilities = ()
+
     def __init__(self, listing, *, append=("OK", [b"APPEND completed"]), list_status="OK"):
         self.listing = listing
         self.list_status = list_status
@@ -505,8 +509,10 @@ async def store(fake_store, monkeypatch):
     async def open_card(conversation_id):
         return next((row for row in rows.values() if row.conversation_id == conversation_id and row.proposal_status == "pending"), None)
 
-    async def update(id, *, proposal_json, proposal_status, expected_statuses=None):
+    async def update(id, *, proposal_json, proposal_status, expected_statuses=None, expected_claimed_at=None):
         row = rows[id]
+        if expected_claimed_at is not None and row.claimed_at != expected_claimed_at:
+            return None
         if expected_statuses is not None and row.proposal_status not in expected_statuses:
             return None
         # Mirrors the partial unique index: one open card per conversation.
@@ -548,7 +554,7 @@ async def test_saving_settles_the_card_with_one_draft_and_sends_nothing(store, f
     provider.saved.assert_awaited_once()
     provider.sent.assert_not_awaited()
     kwargs = provider.saved.call_args.kwargs
-    assert kwargs["to"] == ["info@hv-kurz.example"] and kwargs["body"] == "Geänderte Antwort\n\nZitat"
+    assert kwargs["to"] == ["info@hv-kurz.example"] and kwargs["quoted"].plain(kwargs["body"]) == "Geänderte Antwort\n\nZitat"
     assert kwargs["reply_to"].id == "orig" and kwargs["forward_of"] is None and kwargs["reply_all"] is False
     # The settled card cannot store a second draft, and it can no longer be sent either.
     with pytest.raises(proposals.ProposalStateError):
@@ -955,3 +961,150 @@ async def test_route_rejects_unknown_fields_and_missing_cards(client, store, pro
     assert client.post(f"/proposals/{card.id}/save-draft", json={"selected_ids": []}).status_code == 422
     assert client.post("/proposals/missing/save-draft", json={}).status_code == 404
     provider.saved.assert_not_awaited()
+
+
+@pytest.mark.parametrize("save", [False, True])
+async def test_chat_card_keeps_html_through_edit_and_claim(store, fake_store, monkeypatch, save):
+    from datetime import date
+    from api.mail.agent_tools import TurnContext, execute_tool
+
+    mail = fake_store.messages["orig"]
+    mail.account_id = store.id
+    mail.html_status = "available"
+    mail.body_html = "<table><tr><td>Original</td></tr></table>"
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={"id": "result"}))
+    outcome = await execute_tool("create_draft", {
+        "mode": "forward", "reply_to_message_id": mail.id, "to": ["reader@example.org"], "body": "Old",
+    }, TurnContext("chat", None, date.today(), account_ids=[store.id]))
+    card = outcome.proposal_message
+    assert proposals.proposal_view(card).draft.quote_format == "html"
+    assert "<table>" not in card.proposal_json and not requests
+    if save:
+        result = await proposals.save_draft(card.id, body="Edited")
+    else:
+        result = await proposals.confirm(card.id, selected_ids=[], body="Edited")
+    assert result.proposal_status == "done"
+    request, = requests
+    assert request.url.path == ("/drafts" if save else "/messages/send")
+    payload = json.loads(request.content)
+    encoded = (payload["message"] if save else payload)["raw"]
+    mime = message_from_bytes(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    html, = [part.get_payload(decode=True) for part in mime.walk() if part.get_content_type() == "text/html"]
+    assert b"<div>Edited</div>" in html and b"<blockquote><table>" in html and b"Old" not in html
+
+
+@pytest.mark.parametrize("operation", ["confirm", "save-draft"])
+@pytest.mark.parametrize("error,code", [
+    (service.CredentialError("private diagnostic"), "credentials_invalid"),
+    (refusal(401), "credentials_invalid"),
+    (refusal(400, {"error": "invalid_grant"}), "credentials_invalid"),
+    (httpx.ReadTimeout("private diagnostic"), "provider_timeout"),
+    (refusal(429), "provider_rate_limited"),
+    (refusal(503), "quote_read_failed"),
+])
+async def test_original_read_failure_preserves_card_and_upload_for_retry(
+        client, store, fake_store, monkeypatch, operation, error, code, caplog):
+    from api.mail import original as source, quotes
+
+    mail = fake_store.messages["orig"]
+    mail.account_id, mail.html_status = store.id, "pending"
+    card = await proposals.create_proposal("chat", send_card(store, quote=send.quote_original(mail),
+                                           quote_format="source", quote_revision=quotes.revision(mail)))
+    upload = await proposals.draft_attachment_access.add(proposal_id=card.id, name="Note.txt", content_type="text/plain", content=b"Note")
+    view = proposals.proposal_view(card)
+    view.draft.attachments.append(proposals.DraftAttachment(
+        id="upload", name="Note.txt", source="uploaded", upload_id=upload.id))
+    stored = card.proposal_json = view.model_dump_json(context={"storage": True})
+    read = AsyncMock(side_effect=[error, (b"Content-Type: text/html\r\n\r\n<p>Original</p>", False)])
+    monkeypatch.setattr(source, "fetch_raw", read)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={"id": "result"}))
+    fields = {"attachment_ids": ["upload"], "body": "Edited"}
+    if operation == "confirm":
+        fields["selected_ids"] = []
+    elif code == "credentials_invalid":
+        code = "draft_credentials_invalid"
+    path = f"/proposals/{card.id}/{operation}"
+    response = client.post(path, json=fields)
+    assert response.is_error and response.json()["detail"]["code"] == code
+    assert "private diagnostic" not in response.text + caplog.text
+    assert card.proposal_status == "pending" and card.proposal_json == stored
+    assert upload.id in fake_store.draft_attachments and not requests
+    assert client.post(path, json=fields).json()["proposal_status"] == "done"
+    assert client.post(path, json=fields).status_code == 409
+    assert read.await_count == 2 and not fake_store.draft_attachments
+    assert [r.url.path for r in requests] == ["/messages/send" if operation == "confirm" else "/drafts"]
+
+
+async def test_image_preview_requires_live_context_and_matching_original(store, fake_store, monkeypatch):
+    from fastapi import Response
+    from api.mail import original as source, quotes
+    from api.routers.api.v1.mail.messages import quote_images
+
+    mail = fake_store.messages["orig"]
+    mail.account_id, mail.html_status = store.id, "available"
+    mail.body_html = '<img src="cid:missing">'
+    revision = quotes.revision(mail)
+    card = await proposals.create_proposal("chat", send_card(store, quote=send.quote_original(mail),
+                                           quote_format="html", quote_revision=revision), context_id="turn")
+    read = AsyncMock(return_value=(b"Subject: original\r\n\r\nbody", False))
+    monkeypatch.setattr(source, "fetch_raw", read)
+    live = AsyncMock(return_value=False)
+    monkeypatch.setattr(proposals.context_access, "is_live", live)
+    assert await quote_images(mail.id, revision, Response(), card.id) == "unknown"
+    live.return_value = True
+    context = Mock(conversation_id="chat", revoked=False, account_scope_json='{"account_ids":[]}')
+    monkeypatch.setattr(proposals.context_access, "get_context", AsyncMock(return_value=context))
+    assert await quote_images(mail.id, revision, Response(), card.id) == "unknown"
+    context.account_scope_json = json.dumps({"account_ids": [store.id]})
+    assert await quote_images(mail.id, "stale", Response(), card.id) == "unknown"
+    read.assert_not_awaited()
+    assert await quote_images(mail.id, revision, Response(), card.id) == "omitted"
+    assert card.proposal_status == "pending"
+    card.proposal_status = "running"
+    assert await quote_images(mail.id, revision, Response(), card.id) == "unknown"
+    read.assert_awaited_once()
+
+
+@pytest.mark.parametrize("operation", ["confirm", "save-draft"])
+async def test_forward_after_throttled_file_read_rechecks_grant_and_respects_deselection(
+        client, store, fake_store, monkeypatch, operation):
+    from email.message import EmailMessage
+    from db.accessors import chat_settings
+    from api.mail import original as source, quotes
+
+    mail = fake_store.messages["orig"]
+    mail.account_id, mail.html_status = store.id, "available"
+    mail.body_html = '<b>Original</b><img src="cid:picture">'
+    raw = EmailMessage()
+    raw.set_content(mail.body_html, subtype="html")
+    raw.add_related(b"GIF89aimage", maintype="image", subtype="gif", filename="picture.gif",
+                    disposition="inline", cid="<picture>")
+    read = AsyncMock(return_value=(raw.as_bytes(), False))
+    monkeypatch.setattr(source, "fetch_raw", read)
+    fetch = AsyncMock(side_effect=refusal(429))
+    monkeypatch.setattr(attachments, "fetch_original", fetch)
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    requests = http_fake(monkeypatch, lambda request: httpx.Response(200, json={"id": "result"}))
+    card = await proposals.create_proposal("chat", send_card(
+        store, mode="forward", quote=send.quote_original(mail), quote_format="html", quote_revision=quotes.revision(mail),
+        attachments=[proposals.DraftAttachment(id="picture", name="picture.gif", source="original")]))
+    path = f"/proposals/{card.id}/{operation}"
+    fields = {"selected_ids": []} if operation == "confirm" else {}
+    first = client.post(path, json={**fields, "attachment_ids": ["picture"]})
+    assert first.status_code == 429 and first.json()["detail"]["code"] == "provider_rate_limited"
+    assert card.proposal_status == "pending" and not requests
+    with monkeypatch.context() as revoked:
+        revoked.setattr(proposals.message_access, "claim_proposal", AsyncMock(side_effect=chat_settings.AccountNotGranted))
+        assert client.post(path, json=fields).json()["detail"]["code"] == "proposal_context_revoked"
+    read.assert_not_awaited()
+    assert client.post(path, json=fields).json()["proposal_status"] == "done"
+    fetch.assert_awaited_once()
+    request, = requests
+    payload = json.loads(request.content)
+    encoded = (payload["message"] if operation == "save-draft" else payload)["raw"]
+    mime = message_from_bytes(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    assert [part.get_content_type() for part in mime.walk()] == ["multipart/alternative", "text/plain", "text/html"]
+    html = mime.get_payload(1).get_payload(decode=True)
+    assert b"<b>Original</b>" in html and b"cid:picture" not in html

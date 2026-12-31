@@ -8,6 +8,7 @@ import type { MailMessageReplyData, ReplyPreview } from '../api/generated/types.
 import { errorCode } from '../api/unwrap'
 import { Button, IconButton, Notice, TextField } from '../ds'
 import { FilePicker } from '../ds/FilePicker'
+import { QuotePreview } from '../ds/QuotePreview'
 import { useFocusTrap } from '../ds/useFocusTrap'
 import { useI18n } from '../i18n/I18n'
 import { formatBytes } from '../i18n/format'
@@ -92,10 +93,13 @@ export function ReplyDialog({ editor, onClose, onSent }: { editor: ReplyEditor; 
       const code = errorCode(result.error)
       const http = result.response?.status
       if (status === 'failed') setError(texts.proposalErrors.send_failed)
+      else if (status === 'provider_rate_limited') setError(texts.errors.provider_rate_limited)
+      else if (status === 'provider_timeout' || status === 'quote_read_failed' || status === 'quote_unavailable') setError(texts.proposalErrors[status])
       else if (status === 'attachment_unsupported') setError(texts.proposalErrors.attachment_unsupported)
       else if (status === 'credentials_invalid') setError(texts.proposalErrors.credentials_invalid)
       else if (status === 'host_not_allowed') setError(texts.errors.host_not_allowed)
       else if (isIdentityRefusal(result.error)) setError(texts.errors.caller_identity_unavailable)
+      else if (code === 'quote_too_large' || code === 'message_too_large' || code === 'attachment_too_large') setError(texts.proposalErrors[code])
       else if (http === 413 || code === 'attachment_limit') setError(texts.mail.replyFiles)
       else if (http === 404 || http === 409) setError(texts.mail.replyChanged)
       else if (http === 403 || http === 401) setError(texts.proposalErrors.credentials_invalid)
@@ -132,10 +136,7 @@ export function ReplyDialog({ editor, onClose, onSent }: { editor: ReplyEditor; 
             <IconButton icon="x" label={texts.mail.removeFile(file.name)} disabled={locked} onClick={() => setFiles(files.filter((_, n) => n !== index))} />
           </li>)}
         </ul>}
-        <figure className="le-confirm-quote">
-          <figcaption className="le-hint">{texts.controls.quoted}</figcaption>
-          <blockquote tabIndex={0} aria-label={texts.controls.quoted}>{preview.quote}</blockquote>
-        </figure>
+        <QuotePreview messageId={id} revision={preview.revision} quote={preview.quote} format={preview.quote_format} />
       </div>
       {unconfirmed && <Notice tone="info">{texts.proposalErrors.send_unconfirmed}</Notice>}
       {error && <Notice tone="danger">{error}</Notice>}

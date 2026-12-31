@@ -27,8 +27,10 @@ def setup(monkeypatch):
     monkeypatch.setattr(insights, "mistral_client", lambda: fake)
     async def upsert(message_id, *, summarized=None, **values):
         fake.summarized.append(summarized)
+        fake.classifications.append((values.pop("category", None), values.pop("tags", [])))
         return MailInsight(message_id=message_id, points_json=json.dumps(values.pop("points")), followups_json=json.dumps(values.pop("followups")), **values)
     fake.summarized = []
+    fake.classifications = []
     monkeypatch.setattr(insights.mail_insight, "store_if_missing", upsert)
     return fake
 
@@ -47,8 +49,44 @@ async def test_compute_insight_parses_model_json(setup):
 async def test_compute_insight_without_text_makes_no_model_call(setup, body):
     row = await insights.compute_insight(message(subject="PayPal-Überweisung", body_text=body), today=date(2026, 2, 1))
     assert setup.requests == []
+    assert setup.classifications == [(None, [])]
     assert json.loads(row.points_json) == [] and json.loads(row.followups_json) == []
     assert row.deadline is None and not row.needs_reply
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({}, (None, [])),
+    ({"category": "unexpected", "tags": ["shipping", "unknown"]}, (None, ["shipping"])),
+    ({"category": ["invoice"], "tags": "receipt"}, (None, [])),
+    ({"category": "order"}, ("order", [])),
+    ({"category": "invoice", "tags": ["unknown", "receipt", "receipt", {}, "tax", "payment_due", "banking"]},
+     ("invoice", ["receipt", "tax", "payment_due"])),
+])
+async def test_classification_is_parsed_without_retrying_the_summary(setup, fields, expected):
+    setup.responses.append(payload(**fields))
+    row = await insights.compute_insight(message(), today=date(2026, 2, 1))
+    assert json.loads(row.points_json) == ["Wichtig"]
+    assert setup.classifications == [expected]
+    assert len(setup.requests) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("locale", "language"), [("en", 0), ("de", 1)])
+async def test_classification_prompt_and_schema_share_the_catalogues(setup, locale, language):
+    setup.responses.append(payload(category="other", tags=[]))
+    await insights.compute_insight(message(), today=date(2026, 2, 1), locale=locale)
+    prompt = setup.requests[0]["messages"][0]["content"]
+    schema = insights.INSIGHT_SCHEMA["schema"]
+    assert set(schema["required"]) >= {"category", "tags"}
+    assert schema["properties"]["category"] == {"type": "string", "enum": list(insights.MAIL_CATEGORIES)}
+    assert schema["properties"]["tags"] == {
+        "type": "array", "items": {"type": "string", "enum": list(insights.MAIL_TAGS)},
+        "maxItems": 3,
+    }
+    for catalogue in (insights.MAIL_CATEGORIES, insights.MAIL_TAGS):
+        for key, descriptions in catalogue.items():
+            assert f"{key} ({descriptions[language]})" in prompt
 
 
 @pytest.mark.anyio
@@ -170,7 +208,7 @@ async def test_fill_missing_respects_limit_and_window(monkeypatch):
 
 
 def test_insight_endpoint_computes_once_then_reuses(client, setup, monkeypatch):
-    setup.responses.extend([payload(), payload()])
+    setup.responses.extend([payload(category="invoice", tags=["tax"])] * 2)
     store = {}
     async def get(mid):
         return store.get(mid)
@@ -185,6 +223,7 @@ def test_insight_endpoint_computes_once_then_reuses(client, setup, monkeypatch):
         response = client.get('/api/v1/mail/messages/m1/insight', params={'locale': locale})
         assert response.status_code == 200
         assert response.json()["points"] == ["Wichtig"]
+        assert {"category", "tags"}.isdisjoint(response.json())
     assert len(setup.requests) == 2
     assert "Schreibe auf Deutsch" in setup.requests[0]["messages"][0]["content"]
     assert "plain English" in setup.requests[1]["messages"][0]["content"]

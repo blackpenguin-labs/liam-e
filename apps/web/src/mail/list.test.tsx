@@ -119,7 +119,8 @@ test('a quick action in a list row files without opening it', async () => {
   client.setQueryData(['mail-quick-actions'], [{ destination: { id: 'folder', name: 'Projects', kind: 'folder' }, use_count: 2, last_used_at: '2026-11-23T00:00:00Z', score: 2 }])
   fireEvent.click(await screen.findByRole('button', { name: 'Ordner: Projects' }))
   await waitFor(() => expect(assign.mock.calls[0]?.[0]?.body).toEqual({ message_ids: ['m1'], folder_id: 'folder' }))
-  expect(await screen.findByText('Zuordnung gespeichert.')).toBeTruthy()
+  expect(await screen.findByText('In Ordner „Projects“ gelegt.')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Rückgängig' })).toBeTruthy()
   expect(router.state.location.pathname).toBe('/mail')
 })
 
@@ -630,6 +631,43 @@ test.each([['a phone', true, 1280, true], ['a tablet', false, 800, true], ['a de
   await waitFor(() => expect(client.getQueryState(['summary'])?.status).toBe('success'))
   await settle()
   expect(screen.queryAllByText(/Stand /u)).toHaveLength(shows ? 1 : 0)
+})
+
+test.each([false, true])('the folder menu switches between indexed folders and inbox (phone: %s)', async mobile => {
+  const account = mobile ? ['a'] : undefined
+  const path = '/mail?app_folder=folder' + (account ? '&account=' + encodeURIComponent(JSON.stringify(account)) : '')
+  const { list } = setup('empty', path, mobile, mobile)
+  let current = 'Ordner: Projects'
+  for (const [name, folder] of [['Gesendet', 'SENT'], ['Archiv', 'ARCHIVE'], ['Papierkorb', 'TRASH'], ['Posteingang', undefined]] as const) {
+    fireEvent.click(await screen.findByRole('button', { name: current }))
+    fireEvent.click(await within(screen.getByRole('menu')).findByText(name, { exact: true }))
+    await waitFor(() => expect(list.mock.lastCall?.[0]?.query).toEqual({
+      cursor: undefined, ...(folder ? { folder } : {}), ...(account ? { account_id: account } : {}),
+    }))
+    if (!mobile) expect(await screen.findByRole('heading', { name })).toBeTruthy()
+    current = name
+  }
+  if (mobile) expect(screen.getByText(/^1 ungelesen/u)).toBeTruthy()
+})
+
+test.each([
+  ['SENT', false, false, false],
+  ['ARCHIVE', false, true, true],
+  ['TRASH', false, false, true],
+] as const)('%s rows and selection offer only the actions for that folder', async (folder, archive, trash, read) => {
+  const action = spyOn(sdk, 'mailMessageAction')
+  const bulk = spyOn(sdk, 'mailMessagesBulkAction')
+  setup('row', '/mail?folder=' + folder, false, false, false, false, false, 1280, {}, folder)
+  await screen.findByText('Termin')
+  const buttons = [['Archivieren', archive], ['In den Papierkorb', trash], ['Als gelesen markieren', read]] as const
+  for (const [name, shown] of buttons) expect(Boolean(screen.queryByRole('button', { name }))).toBe(shown)
+  fireEvent.click(screen.getByRole('button', { name: 'Auswählen: Termin' }))
+  for (const [name, shown] of buttons) expect(Boolean(screen.queryByRole('button', { name }))).toBe(shown)
+  if (folder === 'SENT') {
+    for (const key of ['e', 'u', '#']) fireEvent.keyDown(document.body, { key })
+  }
+  expect(action).not.toHaveBeenCalled()
+  expect(bulk).not.toHaveBeenCalled()
 })
 
 test('folder filter selects the global app-side folder', async () => {

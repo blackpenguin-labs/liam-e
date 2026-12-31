@@ -36,6 +36,8 @@ class ToolOutcome:
     suggestions: list[str] = field(default_factory=list)
     proposal_message: ChatMessage | None = None
     calendars: list[dict[str, str]] = field(default_factory=list)
+    transient: bool = False  # Content is available only to the current turn, never to stored history.
+    final_answer: str | None = None  # The tool can supply the answer after its round is recorded.
 
 
 class SkillWorkflowStep(BaseModel):

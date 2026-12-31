@@ -13,8 +13,9 @@ import { de } from '../i18n/de'
 
 const originalMatchMedia = window.matchMedia, originalFetch = globalThis.fetch
 const mail = { id: 'm1', account_id: 'a', folder: 'inbox', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
-const preview = { sender: 'ich@example.com', to: ['team@example.org'], cc: ['anna@example.com'], subject: 'Re: Termin', quote: 'Anna schrieb:\n> Original', revision: 'revision' }
+const preview = { quote_format: 'html' as const, sender: 'ich@example.com', to: ['team@example.org'], cc: ['anna@example.com'], subject: 'Re: Termin', quote: 'Anna schrieb:\n> Original', revision: 'revision' }
 function setup({ reply = preview, mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, attachments = mail.attachments, folder = mail.folder, calendarDefault = 's' as string | null }: { reply?: typeof preview; calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; attachments?: typeof mail.attachments; folder?: string } = {}) {
+  spyOn(sdk, 'mailMessageQuoteImages').mockResolvedValue({ data: 'omitted' } as never)
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
   let request: Record<string, unknown> | undefined
@@ -984,16 +985,27 @@ test('the reader offers no archive, trash or spam for mail in a named provider f
   expect(action).not.toHaveBeenCalled()
 })
 
+test.each([['archive', true], ['trash', false]] as const)('the reader offers the supported folder actions for %s', async (folder, canTrash) => {
+  const { action } = setup({ mobile: true, folder })
+  await screen.findByRole('heading', { name: 'Termin' })
+  expect(screen.queryByRole('button', { name: de.controls.archive })).toBeNull()
+  expect(Boolean(screen.queryByRole('button', { name: de.controls.trash }))).toBe(canTrash)
+  expect(screen.getByRole('button', { name: de.controls.markUnread })).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
+  expect(Boolean(within(await screen.findByRole('menu')).queryByRole('menuitem', { name: de.mail.spam }))).toBe(canTrash)
+  expect(action).not.toHaveBeenCalled()
+})
+
 test('opening unread sent mail keeps it readable without provider actions', async () => {
   const { action } = setup({ mobile: true, unread: true, folder: 'sent' })
   await screen.findByRole('heading', { name: 'Termin' })
   await settle()
-  for (const name of [de.controls.archive, de.controls.trash, de.controls.markRead, de.controls.markUnread]) {
+  for (const name of [de.controls.archive, de.controls.trash, de.controls.markRead, de.controls.markUnread, de.mail.draftReply, de.mail.reply]) {
     expect(screen.queryByRole('button', { name })).toBeNull()
   }
   fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
   const menu = await screen.findByRole('menu')
-  for (const name of [de.mail.spam, de.mail.flag, de.mail.unflag]) {
+  for (const name of [de.mail.spam, de.mail.flag, de.mail.unflag, de.mail.forward, de.mail.unsubscribe]) {
     expect(within(menu).queryByRole('menuitem', { name })).toBeNull()
   }
   expect(within(menu).getByRole('menuitem', { name: de.mail.original })).toBeTruthy()
@@ -1016,6 +1028,8 @@ test.each([{ mobile: false, all: false }, { mobile: true, all: true }])('manual 
   expect(Boolean(editor.queryByText(preview.cc[0]!))).toBe(all)
   expect(editor.getByText(preview.subject)).toBeTruthy()
   expect(editor.getByRole('blockquote').textContent).toBe(preview.quote)
+  expect(editor.getByText(de.controls.quoteFormat.html, { exact: false })).toBeTruthy()
+  expect(await editor.findByText(de.controls.quoteImages.omitted)).toBeTruthy()
   const button = editor.getByRole('button', { name: de.controls.send }) as HTMLButtonElement
   expect(button.disabled).toBe(true)
   const field = editor.getByLabelText(de.mail.replyBody)
@@ -1064,6 +1078,20 @@ test('no extra recipients hides reply all and a refusal keeps text and files thr
   fireEvent.click(screen.getByRole('button', { name: de.mail.discardConfirm }))
   expect(screen.queryByRole('dialog')).toBeNull()
   expect(send).toHaveBeenCalledTimes(1)
+})
+
+test.each(['quote_too_large', 'message_too_large', 'attachment_too_large'] as const)('reply names the size refusal (%s) and keeps the editor open', async code => {
+  setup()
+  spyOn(sdk, 'mailMessageReply').mockResolvedValue({
+    error: { detail: { code } }, response: new Response(null, { status: 413 }),
+  } as never)
+  fireEvent.click(await screen.findByRole('button', { name: de.mail.reply }))
+  const field = screen.getByLabelText(de.mail.replyBody) as HTMLTextAreaElement
+  fireEvent.change(field, { target: { value: 'Noch da' } })
+  fireEvent.click(screen.getByRole('button', { name: de.controls.send }))
+  await screen.findByText(de.proposalErrors[code])
+  expect(field.value).toBe('Noch da')
+  expect(field.readOnly).toBe(false)
 })
 
 test.each(['unconfirmed', 'network'])('a lost send outcome keeps a copy without offering another send (%s)', async failure => {

@@ -1,20 +1,19 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { mailFilingAssign, mailFilingQuickActions } from '../api/generated/sdk.gen'
-import type { MessageListItemOut } from '../api/generated/types.gen'
+import { mailFilingQuickActions } from '../api/generated/sdk.gen'
 import { unwrap } from '../api/unwrap'
 import { Button, Notice, Tooltip } from '../ds'
 import { useI18n } from '../i18n/I18n'
 import { useBreakpoint } from '../shell/useBreakpoint'
 import { sortDestinations } from './filingOrder'
+import { FilingTimeout, useFilingUndo, type FilingState } from './useFilingUndo'
 
 export const quickActionsQuery = () => ({ queryKey: ['mail-quick-actions'], queryFn: () => unwrap(mailFilingQuickActions({ throwOnError: true })), staleTime: 30_000, refetchOnWindowFocus: 'always' as const })
 
-type FilingState = Pick<MessageListItemOut, 'id' | 'app_folder_id' | 'app_label_ids'>
 export function useQuickActions(messages: FilingState[], onSuccess?: () => void) {
   const { texts, locale } = useI18n(), t = texts.mailFiling
-  const client = useQueryClient(), query = useQuery(quickActionsQuery()), breakpoint = useBreakpoint()
-  const [busy, setBusy] = useState(false), [error, setError] = useState(false)
+  const client = useQueryClient(), query = useQuery(quickActionsQuery()), breakpoint = useBreakpoint(), filing = useFilingUndo()
+  const [busy, setBusy] = useState(false), [error, setError] = useState<string>()
   const rows = query.data ?? []
   const order = new Map(sortDestinations(rows.map(row => row.destination), locale).map((row, index) => [row.id, index]))
   const actions = [...rows].filter(({ destination }) => destination.id && messages.length > 0 && !messages.some(message => destination.kind === 'folder' ? message.app_folder_id === destination.id : message.app_label_ids?.includes(destination.id!)))
@@ -22,12 +21,13 @@ export function useQuickActions(messages: FilingState[], onSuccess?: () => void)
     .slice(0, breakpoint === 'mobile' ? 2 : breakpoint === 'tablet' ? 3 : 5)
   const file = async (id: string, kind: string) => {
     if (busy || !messages.length) return
-    setBusy(true); setError(false)
+    setBusy(true); setError(undefined)
     try {
-      await unwrap(mailFilingAssign({ body: { message_ids: messages.map(message => message.id), ...(kind === 'folder' ? { folder_id: id } : { add_labels: [id] }) }, throwOnError: true }))
+      const ids = messages.map(message => message.id), name = rows.find(row => row.destination.id === id)?.destination.name ?? ''
+      const change = kind === 'folder' ? { folder_id: id } : { add_labels: [id] }
+      await filing.assign(ids, messages, change, kind === 'folder' ? t.movedToFolder(name) : t.labelAdded(name))
       onSuccess?.()
-      for (const key of ['messages', 'message', 'summary', 'mail-quick-actions']) void client.invalidateQueries({ queryKey: [key] })
-    } catch { setError(true); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }) } finally { setBusy(false) }
+    } catch (cause) { setError(cause instanceof FilingTimeout ? t.createUnknown : t.quickError); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }) } finally { setBusy(false) }
   }
   return { actions, file, busy, error, setError, query, t, texts }
 }
@@ -40,6 +40,6 @@ export function QuickActions({ messageId, messages, showEmpty = false, onSuccess
   return <div className="le-quick-actions" role="group" aria-label={t.quickActions}>
     {labelled && actions.length > 0 && <span className="le-quick-label" aria-hidden="true">{t.quickActions}</span>}
     {actions.slice(0, limit).map(({ destination }) => destination.id && <Tooltip key={destination.id} content={destination.name}><Button variant="secondary" icon={destination.kind === 'folder' ? 'folder' : 'tag'} aria-label={`${destination.kind === 'folder' ? t.folder : t.label}: ${destination.name}`} disabled={busy} onClick={event => { event.stopPropagation(); void file(destination.id!, destination.kind) }}><span>{destination.name}</span></Button></Tooltip>)}
-    {(error || query.isError) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { setError(false); void query.refetch() } }}>{t.quickError}</Notice>}
+    {(error || query.isError) && <Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { setError(undefined); void query.refetch() } }}>{error ?? t.quickError}</Notice>}
   </div>
 }

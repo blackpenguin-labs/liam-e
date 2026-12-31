@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 from typing import Literal
 
+from db.accessors import chat_message
 from db.models.chat_message import ChatMessage
 from pydantic import BaseModel, Field, ValidationError
 
@@ -22,7 +23,12 @@ class SkippedUnsubscribeOut(BaseModel):
     address: str | None = Field(default=None, max_length=320)
 
 
+ChatErrorCode = Literal['model_unavailable', 'model_access', 'model_server_access', 'model_unknown', 'context_too_large', 'aborted', 'internal', 'context_revoked', 'conversation_recipient_change_requires_new', 'calendar_reference_unavailable', 'preferences_unavailable', 'continuation_unavailable', 'continuation_limit']
+
+
 class ChatExtrasOut(BaseModel):
+    # Stored routine failures can also carry codes outside the chat stream contract.
+    turn_error: str | None = None
     newsletters: list[NewsletterView] = Field(default_factory=list)
     mails: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)
@@ -68,6 +74,11 @@ class ChatMessageOut(BaseModel):
     claimed_at: datetime | None = None
     proposal: Proposal | None
     proposal_status: str
+    continuation: Literal['available', 'limit'] | None = None
+    queue_position: int | None = None
+    queue_total: int | None = None
+    skipped_proposals: int = 0
+    discarded_proposals: int = 0
     stopped: bool
     extras: ChatExtrasOut
     context: ContextOut | None = None
@@ -77,20 +88,23 @@ def to_message_out(message: ChatMessage) -> ChatMessageOut:
     proposal = proposal_view(message)
     status = ""
     if message.role == "proposal":
-        status = message.proposal_status
+        status = "replaced" if chat_message.proposal_replacement(message) is not None else message.proposal_status
     elif message.role == "draft":
         status = {"sent": "done", "failed": "failed", "cancelled": "cancelled", "pending": "cancelled"}.get(json.loads(message.draft_json).get("status"), "cancelled")
     try:
         extras = ChatExtrasOut.model_validate_json(message.extras_json) if message.extras_json else ChatExtrasOut()
     except ValidationError:
-        if not proposal or proposal.kind != "calendar":
+        if not proposal:
             raise
         # The confirmed command lives in proposal_json. A damaged queue cannot hide the card.
         extras = ChatExtrasOut()
+    position, total, skipped = chat_message.queue_progress(message)
     return ChatMessageOut(
         id=message.id, conversation_id=message.conversation_id, role=message.role,
         content=message.content, tool_name=message.tool_name, created_at=message.created_at,
         claimed_at=message.claimed_at,
         proposal=proposal, proposal_status=status, stopped=message.stopped,
+        queue_position=position, queue_total=total, skipped_proposals=skipped,
+        discarded_proposals=chat_message.discarded_proposals(message),
         extras=extras,
     )

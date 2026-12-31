@@ -216,14 +216,18 @@ async def creation_conflicts(*, slug: str, name: str) -> list[str]:
     Advisory only: confirmation checks again under the catalog lock.
     """
     async with get_session_maker()() as session:
-        conflicts: list[str] = []
-        if await _slug_taken(session, slug):
-            conflicts.append("slug")
-        if await _name_taken(session, name):
-            conflicts.append("name")
-        if await _custom_count(session) >= MAX_CUSTOM_SKILLS:
-            conflicts.append("quota")
-        return conflicts
+        return await creation_conflicts_in_session(session, slug=slug, name=name)
+
+
+async def creation_conflicts_in_session(session, *, slug: str, name: str) -> list[str]:
+    conflicts: list[str] = []
+    if await _slug_taken(session, slug):
+        conflicts.append("slug")
+    if await _name_taken(session, name):
+        conflicts.append("name")
+    if await _custom_count(session) >= MAX_CUSTOM_SKILLS:
+        conflicts.append("quota")
+    return conflicts
 
 
 async def create_custom_skill_in_session(

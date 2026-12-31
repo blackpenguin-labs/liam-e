@@ -18,6 +18,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `notification` — one in-app notification: `kind`, `params_json` (IDs and counts only, never mail text), the in-app `target` path, a unique `dedupe_key`, `created_at`, `read_at` and `dismissed_at`. The unique key is the database's guard against a producer storing one event twice; it is never changed or released, and the entry about an expired sign-in carries the account's `auth_epoch` in it ([worker-and-sync.md](worker-and-sync.md#notifications)).
 - `push_subscription` — one browser the owner subscribed to Web Push: the unique `endpoint_hash` (SHA-256 of the endpoint URL), `encrypted_payload` (the endpoint, the browser's two keys and the VAPID public key the browser subscribed with, Fernet-encrypted like a mail credential; a row counts as subscribed only while that key is the configured one), `details` (whether this device's notifications may name what they are about) and both timestamps. Subscribing again with the same endpoint replaces the keys and keeps `details`; only the newest 20 rows are kept ([worker-and-sync.md](worker-and-sync.md#web-push)).
 - `mail_unsubscribe_attempt` — one confirmed sender selection with account, sender address, method, attempt time, outcome and optional completion time. No unsubscribe URL or mail body. Removing the account removes its attempts.
+- `mail_unsubscribe_verdict` — one display check per indexed message. Its account, rule version and fingerprint bind the result to the original's indexed identity, sender, both unsubscribe headers and URL. It stores the verdict and its timestamps. Removing the message or account removes the verdict.
 - `mail_action` — executed action with `previous_json` and `undone_at` for undo. A direct reply
   uses a namespaced request ID as the primary key, sets `undone_at` on insert to exclude it from
   undo and keeps only a request digest and the send outcome in `previous_json`.
@@ -28,9 +29,14 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `mail_rule` — versioned owner rule with `name`, `position` and `is_active`, an optional `account_id`, the `newsletter` switch and JSON lists for `sender_address`, `sender_domain`, `subject_contains`, `recipient` and their `except_` counterparts, and the actions `folder_id`, up to 20 `label_ids`, `mark_read` or `mark_unread`, and `archive`; updates and deletion require `expected_version`. Filing and rule behaviour: [mail-filing-and-rules.md](mail-filing-and-rules.md).
 - `mail_rule_run`, `mail_rule_action` — one run per rule version and mail with its local result and per-action outcomes; one provider-action claim per rule, mail and action kind across versions with the owning run, status and whether a dispatch may have happened.
 - `mail_insight` — summary (`points_json`), deadline, reply need, follow-up keys (`InsightFollowup`, older rows may hold free text that readers drop) and model per mail.
+- `mail_classification` — one row per indexed message with a category and up to three tags from the
+  fixed catalogue, plus the model and creation time. The insight call can store both rows in the
+  same transaction and keeps the first valid classification for that body. The category has a B-tree
+  index and the tag array has a GIN index for containment queries. Body changes and insight
+  invalidation clear the classification, as do index removals and duplicate merges.
 - `mail_job` — durable sync/insight queue with status, deduplication, attempts and lock time.
 - `mail_draft_attachment` — one browser-uploaded file of an open send proposal (`proposal_id`, `name`, `content_type`, `size`, `content` bytes, `created_at`); rows live only until the proposal card is confirmed or cancelled and are never a mail store.
-- `chat_conversation`, `chat_message` — history; proposals in `proposal_json` with `proposal_status`, mail references/proposals/model in `extras_json`; older drafts carry `draft_json`.
+- `chat_conversation`, `chat_message` — history with proposals in `proposal_json` and `proposal_status`, mail references, proposals and model in `extras_json`. Older drafts carry `draft_json`. A `continuation` row records the clicked card in the unique, nullable `continues_proposal_id` ([chat.md](chat.md#continuing-after-confirmation)).
 - `chat_context` — content-free, revocable provenance of a turn in `conversation_id`: prompt revision and hash, `app_prompt_version`, mail scope version and account scope, calendar scope and feed bindings, local task scope, Google Tasks binding and selected list scope, the preference revisions used with `preference_resolver_version` and `preferences_enabled`, skill ID, revision and hash, and `revoked`; `chat_message.context_id` points to it ([chat.md](chat.md#templates-and-turn-context)). `routine_run_id` marks the turn of a routine run, and `chat_conversation.routine_id` the conversation it started; the account scope of such a turn may carry a `limit` ([routines.md](routines.md#what-a-routine-turn-may-do)).
 - `chat_settings` — installation-wide chat mail grant: `account_ids`, which survive credential renewal, and `version` ([chat.md](chat.md#chat-mail-access-80)).
 - `routine` — a stored prompt the worker runs as a read-only chat turn on a schedule: `name`, `prompt`, optional `skill_id`, the scope ceilings `account_ids` and `calendar_source_ids` (`null` follows the chat grant, or every readable calendar, at run time), `task_source` and `task_source_account_id`, the schedule (`start_local`, `timezone`, `rrule`), `is_active`, `version` and `next_run_at`, the next planned time in UTC ([routines.md](routines.md)).
@@ -80,12 +86,13 @@ workers and sync also use the installation lock because a scoped rule can have r
 earlier scope.
 
 - Removed by account ID: `mail_message`, `mail_credential`, `mail_sync_state`, `mail_oauth_intent`,
-  `mail_action`, `mail_unsubscribe_attempt`, `mail_rule_run`, `mail_rule` (only rules of this
+  `mail_action`, `mail_unsubscribe_attempt`, `mail_unsubscribe_verdict`, `mail_rule_run`, `mail_rule` (only rules of this
   account), `mail_job` (payload `account_id`) and, through its foreign key, `mail_reference_snapshot`.
-- Removed by mail ID: `mail_filing` and `mail_label_assignment` of the account's indexed mail and of
-  its mail kept only as a reference snapshot; `mail_insight` of its indexed mail and every insight
-  whose mail is no longer in the index; `mail_rule_action` of its rules, its indexed mail and its
-  runs. A rule for every account stays, with the other accounts' runs and actions.
+- By mail ID, the delete clears `mail_filing` and `mail_label_assignment` for the account's indexed
+  mail and reference snapshots. It clears `mail_insight` and `mail_classification` for the account's
+  indexed mail and removes any orphaned rows from both tables. It also clears `mail_rule_action`
+  for the account's rules, indexed mail and runs. A rule for every account stays, with the other
+  accounts' runs and actions.
 - Taken out of stored selections: the account's entry in `chat_settings.account_ids` and
   `mcp_settings.account_ids`. Preferences scoped to the account become content-free removed rows,
   and their open candidates expire (`user_preference`, `preference_revision`, `preference_candidate`).
@@ -103,8 +110,9 @@ earlier scope.
   `sender_domain`, `recipient`, `subject_contains` and the corresponding `except_*` criteria.
 - Mail text copied into independent records also stays, including folder and label names
   (`mail_folder.name`), prompts (`prompt_template.name`, `prompt_revision.content`,
-  `routine.name` and `prompt`), skills (`skill_revision.name`, `description`, `instructions`
-  and `workflow_steps_json`), and preference values outside the deleted account's scope
+  `routine.name` and `prompt`), skills (`skill_definition.name` and `description`, and
+  `skill_revision.name`, `description`, `instructions` and `workflow_steps_json`), and preference
+  values outside the deleted account's scope
   (`preference_revision.value`, `preference_candidate.value`). This also covers copies in
   calendar titles (`calendar_event.title`, `calendar_occurrence.title`) and open calendar writes
   (`calendar_write.request_json`), and copies in Google Tasks export titles, cached tasks and

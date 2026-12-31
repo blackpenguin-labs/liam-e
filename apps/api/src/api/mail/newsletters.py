@@ -2,24 +2,27 @@
 
 import asyncio
 import functools
+import hashlib
 import ipaddress
 import json
 import logging
-import time
 import unicodedata
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
-from typing import Callable, Literal
+from datetime import UTC, datetime, timedelta
+from typing import Awaitable, Callable, Literal
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpcore
 import httpx
 from db.accessors import mail_account, mail_message, mail_unsubscribe_attempt as attempts
+from db.accessors import mail_unsubscribe_verdict as verdicts
 from db.models.mail_account import MailAccount
 from env.mail_unsubscribe_grace_days import env
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
 
-from api.mail import actions, connector_write_results as write_result, connectors, dkimcheck, headers, netguard, original, send
+from api.mail import actions, connector_write_results as write_result, connectors, dkimcheck, headers, netguard, original, providers, send
+from api.mail.actions import provider_kind
 from api.mail.seed_ids import is_seed_account
 
 logger = logging.getLogger(__name__)
@@ -32,12 +35,21 @@ CHAT_FETCH_LIMIT = 60  # originals one chat listing fetches at most
 FETCH_PER_SENDER = 3  # originals a listing fetches for one of several senders
 # Originals fetched at the same time while listing: few, since IMAP providers limit connections.
 VERIFY_PARALLEL = 4
+PRECHECK_FETCH_LIMIT = 10
+PRECHECK_SCAN_LIMIT = 40
+PRECHECK_INTERVAL = 1.0  # seconds between background originals
 # A follow-up chip only needs one usable route; it looks at no more senders than this.
 CHIP_SENDER_LIMIT = 5
-# A listing keeps a verdict on one mail's original this long. Proposing and confirming never read it.
-VERDICT_TTL_SECONDS = 3600
-VERDICT_CACHE_SIZE = 1000
-_verdicts: dict[tuple[str, str, str], tuple[float, dkimcheck.OneClickProof | None]] = {}
+# Bump when DKIM verification or the one-click display rules change.
+VERDICT_RULE_VERSION = 1
+
+
+async def account_provider_kind(account_id: str) -> str:
+    """Resolve the kind for a warning when the account was not already loaded."""
+    try:
+        return provider_kind(await mail_account.get_account(account_id))
+    except Exception:
+        return 'unknown'
 
 
 @dataclass
@@ -179,21 +191,25 @@ def _route_for_headers(list_unsubscribe: str, list_unsubscribe_post: str, older_
     return 'none', None
 
 
-async def _check_original_one_click(account: MailAccount | None, message, sender_address: str) -> tuple[dkimcheck.OneClickProof | None, bool]:
+async def _check_original_one_click(account: MailAccount | None, message, sender_address: str, *,
+                                    precheck: bool = False) -> tuple[dkimcheck.OneClickProof | None, bool]:
     """Fetch the exact original of ``message`` read-only (the path behind ``mail_message_original``)
     and verify its one-click DKIM signature over both List-Unsubscribe headers.
 
     Returns (proof, error): error=True when the original is unavailable, cannot be fetched
     complete (only complete bytes are ever verified; a truncated or reconstructed message does
     not pass), or the verification itself errors — that state is kept, it is not a verdict on
-    the message. Never logs header values or addresses, only the error type.
+    the message. Logs contain fixed steps, provider kinds and exception types.
     """
     if account is None or message is None or not original.available(account, message):
         return None, True
     try:
         raw, truncated = await original.fetch_raw(account, message, max_bytes=original.MAX_EXACT_BYTES, exact=True)
     except Exception as error:
-        logger.warning('%s', type(error).__name__)
+        if precheck and isinstance(error, original.ImapOriginalMissing):
+            logger.debug('unsubscribe_original_fetch_skipped provider=imap error=%s', type(error).__name__)
+        else:
+            logger.warning('unsubscribe_original_fetch_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
         return None, True
     if truncated:
         return None, True
@@ -203,13 +219,13 @@ async def _check_original_one_click(account: MailAccount | None, message, sender
         return None, True
     except Exception as error:
         # Any other verifier failure is operational, not a verdict: keep the error state.
-        logger.warning('%s', type(error).__name__)
+        logger.warning('unsubscribe_original_verify_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
         return None, True
     return proof, False
 
 
 class _NotChecked(Exception):
-    """A listing used up its original fetches: this sender's route stays unknown."""
+    """The check did not run, so the route stays unknown."""
 
 
 @dataclass
@@ -217,28 +233,118 @@ class _Fetches:
     left: int
 
 
+_display_checks: dict[tuple[str, str, str, int], asyncio.Task] = {}
+_active_checks: set[asyncio.Task] = set()
+
+
 async def _listing_one_click(account: MailAccount | None, message, sender_address: str,
-                             budgets: tuple[_Fetches, ...]) -> tuple[dkimcheck.OneClickProof | None, bool]:
-    """``_check_original_one_click`` for listings: a verdict (passed or failed) is reused for an
-    hour, because the mail itself never changes. A check that could not run is never kept. Only
-    a real fetch counts against ``budgets``, so a later listing gets further."""
-    if account is None or message is None or not original.available(account, message):
+                             budgets: tuple[_Fetches, ...] = (), *,
+                             may_precheck: Callable[[], bool] | None = None) -> tuple[dkimcheck.OneClickProof | None, bool]:
+    """Reuse a completed display check while the indexed mail and route still match it."""
+    if (account is None or message is None or message.account_id != account.id
+            or not original.available(account, message)):
         return None, True
-    key = (account.id, message.id, sender_address)
-    kept = _verdicts.get(key)
-    if kept and time.monotonic() - kept[0] < VERDICT_TTL_SECONDS:
-        return kept[1], False
-    if any(budget.left <= 0 for budget in budgets):
-        raise _NotChecked
-    for budget in budgets:
-        budget.left -= 1
-    proof, error = await _check_original_one_click(account, message, sender_address)
-    if not error:
-        _verdicts.pop(key, None)
-        while len(_verdicts) >= VERDICT_CACHE_SIZE:
-            del _verdicts[next(iter(_verdicts))]
-        _verdicts[key] = (time.monotonic(), proof)
-    return proof, error
+    method, url = unsubscribe_method(message.list_unsubscribe, message.list_unsubscribe_post)
+    generation = message.imap_uidvalidity
+    if account.provider == 'imap' and generation is None:
+        try:
+            generation = await mail_message.legacy_imap_uidvalidity(message)
+        except (SQLAlchemyError, OSError) as error:
+            logger.warning('unsubscribe_verdict_generation_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
+    key = None
+    if method == 'one_click' and url is not None and (account.provider != 'imap' or generation):
+        fingerprint = hashlib.sha256(json.dumps((
+            sender_address, message.list_unsubscribe, message.list_unsubscribe_post,
+            url, message.provider_uid, generation,
+        )).encode('ascii')).hexdigest()
+        key = (account.id, message.id, fingerprint, VERDICT_RULE_VERSION)
+    elif may_precheck is not None:
+        return None, True  # No reusable identity, so leave this read to an on-demand check.
+
+    async def check():
+        if key is not None:
+            try:
+                kept = await verdicts.get(*key)
+            except (SQLAlchemyError, OSError) as error:
+                logger.warning('unsubscribe_verdict_read_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
+                if may_precheck is not None:
+                    return None, True
+            else:
+                if kept is not None:
+                    return (dkimcheck.OneClickProof(url, dkimcheck.ONE_CLICK_POST_VALUE) if kept else None), False
+        while len(_active_checks) >= VERIFY_PARALLEL:
+            if may_precheck is not None or any(budget.left <= 0 for budget in budgets):
+                raise _NotChecked
+            await asyncio.wait(_active_checks, return_when=asyncio.FIRST_COMPLETED)
+        if (may_precheck is not None and not may_precheck()) or any(budget.left <= 0 for budget in budgets):
+            raise _NotChecked
+        for budget in budgets:
+            budget.left -= 1
+        task = asyncio.current_task()
+        _active_checks.add(task)
+        try:
+            checked_at = datetime.now(UTC)
+            proof, error = await _check_original_one_click(account, message, sender_address, precheck=may_precheck is not None)
+            # A cached positive can only reproduce a URL that the index carries verbatim.
+            if key is not None and not error and (proof is None or proof.url == url):
+                try:
+                    await verdicts.put(*key, passed=proof is not None, checked_at=checked_at)
+                except (SQLAlchemyError, OSError) as failure:
+                    logger.warning('unsubscribe_verdict_write_failed provider=%s error=%s', provider_kind(account), type(failure).__name__)
+            return proof, error
+        finally:
+            _active_checks.remove(task)
+
+    while key is not None and (running := _display_checks.get(key)) is not None:
+        if may_precheck is not None:
+            return None, True  # The display check already owns this read.
+        try:
+            return await asyncio.shield(running)
+        except _NotChecked:
+            # The other caller had no budget or the worker yielded to foreground work.
+            if _display_checks.get(key) is running:
+                del _display_checks[key]
+            continue
+
+    def finished(task: asyncio.Task) -> None:
+        if key is not None and _display_checks.get(key) is task:
+            del _display_checks[key]
+        if not task.cancelled():
+            # A disconnected listing may have left this task running without a waiter.
+            task.exception()
+
+    task = asyncio.create_task(check())
+    task.add_done_callback(finished)
+    if key is not None:
+        _display_checks[key] = task
+    return await (task if may_precheck is not None else asyncio.shield(task))
+
+
+async def precheck_sender_originals(account_id: str, *, may_fetch: Callable[[], bool],
+                                    after_sender: str = '') -> str:
+    """Warm display verdicts for the newest inbox mail per sender, returning the scan position."""
+    if is_seed_account(account_id):
+        return ''
+    account = await mail_account.get_account(account_id)
+    if (account is None or not account.is_active or account.auth_type == connectors.CONNECTOR
+            or account.provider not in (*providers.OAUTH_PROVIDERS, providers.IMAP)):
+        return ''
+    messages = await mail_message.newest_unsubscribe_mails(account_id, after_sender=after_sender,
+                                                           limit=PRECHECK_SCAN_LIMIT)
+    budget = _Fetches(PRECHECK_FETCH_LIMIT)
+    for message in messages:
+        if not may_fetch() or budget.left == 0:
+            return after_sender
+        if unsubscribe_method(message.list_unsubscribe, message.list_unsubscribe_post)[0] == 'one_click':
+            before = budget.left
+            try:
+                await _listing_one_click(account, message, message.sender_address, (budget,), may_precheck=may_fetch)
+            except _NotChecked:
+                return after_sender
+            if budget.left < before:
+                await asyncio.sleep(PRECHECK_INTERVAL)
+        after_sender = message.sender_address
+    return after_sender if len(messages) == PRECHECK_SCAN_LIMIT else ''
 
 
 async def _verified_one_click(account: MailAccount | None, message, sender_address: str, *,
@@ -313,7 +419,8 @@ def _sender(row, account: MailAccount | None, method: UnsubscribeMethod, link: s
 
 
 async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | None = None,
-                           sender_address: str | None = None, verify_one_click: bool = False) -> list[NewsletterSender]:
+                           sender_address: str | None = None, verify_one_click: bool = False,
+                           keep_unverified: bool = False) -> list[NewsletterSender]:
     rows, accounts = await _sender_rows(chat_only=chat_only, account_ids=account_ids, sender_address=sender_address)
     result = []
     for row in rows:
@@ -325,7 +432,10 @@ async def find_newsletters(*, chat_only: bool = False, account_ids: list[str] | 
             # List the header-derived route when verification was not requested.
             method, link = _route_for_headers(row.list_unsubscribe, row.list_unsubscribe_post, row.older_headers)
             error_code = message_id = None
-        sender = _sender(row, accounts.get(row.account_id), method, link, error_code, message_id)
+        # Queue publication needs to distinguish an unavailable verification from a gone sender,
+        # including when only an older message carried the one-click headers.
+        tracked = {(row.account_id, row.sender_address)} if keep_unverified and error_code == 'unsubscribe_unverified' else None
+        sender = _sender(row, accounts.get(row.account_id), method, link, error_code, message_id, tracked=tracked)
         if sender is not None:
             result.append(sender)
     return result
@@ -350,6 +460,18 @@ async def has_usable_route(account_ids: list[str]) -> bool:
             continue
         if route_usable(method, link):
             return True
+    return False
+
+
+async def sender_has_usable_route(account_id: str, sender_address: str) -> bool:
+    """Resolve the route for the mail detail using the same display verdicts as the listing."""
+    rows, accounts = await _sender_rows(chat_only=True, account_ids=[account_id], sender_address=sender_address)
+    for row in rows:
+        if row.sender_address == sender_address:
+            method, link, _, _ = await _resolve_route(
+                accounts.get(row.account_id), row, chat_only=True, check=_listing_one_click,
+            )
+            return route_usable(method, link)
     return False
 
 
@@ -466,20 +588,61 @@ async def newsletter_report(account_ids: list[str], query: str | None = None) ->
     return result, len(rest) - maybe, maybe
 
 
-async def sender_by_id(sender_id: str, *, chat_only: bool = False) -> NewsletterSender | None:
+async def unsubscribe_candidates(account_ids: list[str]) -> tuple[list[NewsletterSender], int]:
+    """Resolve the scoped inbox snapshot for bulk cards, returning usable routes and the
+    number of senders whose verification could not be completed."""
+    if not account_ids:
+        return [], 0
+    rows, accounts = await _sender_rows(chat_only=True, account_ids=account_ids)
+    senders, unchecked = await resolve_candidates(rows, accounts, account_ids)
+    return senders, len(unchecked)
+
+
+async def resolve_candidates(rows, accounts, account_ids: list[str]) -> tuple[list[NewsletterSender], set[tuple[str, str]]]:
+    """Use the same bounded route checks for an overview page and an all-newsletters card."""
+    scope = set(account_ids)
+    candidates = [row for row in rows if row.account_id in scope and _may_have_route(row)]
+    fetches = _Fetches(CHAT_FETCH_LIMIT)
+
+    async def resolve(row) -> tuple[NewsletterSender | None, bool]:
+        account = accounts.get(row.account_id)
+        check = functools.partial(_listing_one_click, budgets=(fetches, _Fetches(FETCH_PER_SENDER)))
+        try:
+            method, link, error, message_id = await _resolve_route(account, row, chat_only=True, check=check)
+        except _NotChecked:
+            return None, True
+        if not route_usable(method, link):
+            return None, error == 'unsubscribe_unverified'
+        return _sender(row, account, method, link, message_id=message_id), False
+
+    senders: list[NewsletterSender] = []
+    unchecked = set()
+    for offset in range(0, len(candidates), VERIFY_PARALLEL):
+        batch = candidates[offset:offset + VERIFY_PARALLEL]
+        results = await asyncio.gather(*(resolve(row) for row in batch))
+        for row, (sender, incomplete) in zip(batch, results, strict=True):
+            if incomplete:
+                unchecked.add((row.account_id, row.sender_address))
+            if sender is not None:
+                senders.append(sender)
+    return senders, unchecked
+
+
+async def sender_by_id(sender_id: str, *, chat_only: bool = False, keep_unverified: bool = False) -> NewsletterSender | None:
     parts = sender_id.split('|', 1)
     if len(parts) != 2 or not all(parts):
         return None
-    # Cards and confirmation both resolve through here, so both apply the same DKIM rule:
-    # a card is never offered for a one-click route that confirmation would refuse.
-    return next((s for s in await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1], verify_one_click=True) if s.address == parts[1]), None)
+    # Resolve one-click routes with the same DKIM rule when preparing a card and at confirmation.
+    senders = await find_newsletters(account_ids=[parts[0]], chat_only=chat_only, sender_address=parts[1],
+                                     verify_one_click=True, keep_unverified=keep_unverified)
+    return next((s for s in senders if s.address == parts[1]), None)
 
 
 async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> UnsubscribeOutcome:
     """Deliver the unsubscribe request so the caller can record it before archiving."""
     outcome = UnsubscribeOutcome(sender.sender_id, 'failed')
     if is_seed_account(account.id) or is_seed_account(sender.account_id):
-        outcome.error_code = 'unsubscribe_blocked'
+        outcome.error_code = 'unsubscribe_seed'
         return outcome
     if sender.error_code:
         # The one-click check could not run when the route was resolved: the error state is
@@ -501,7 +664,7 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
                 return outcome
             proof, error_code = await _verified_one_click(account, message, sender.address)
         except Exception as error:
-            logger.warning("unsubscribe_preflight_failed %s", type(error).__name__)
+            logger.warning('unsubscribe_preflight_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
             outcome.error_code = 'unsubscribe_unverified'
             return outcome
         if proof is None or proof.url != sender.link:
@@ -516,10 +679,13 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
                 outcome.status = 'unconfirmed'
             else:
                 outcome.error_code = 'unsubscribe_rejected'
+        except (
+            netguard.ResolutionFailedError,
+            httpcore.ConnectError, httpcore.ConnectTimeout, httpx.ConnectError, httpx.ConnectTimeout,
+        ):
+            outcome.error_code = 'unsubscribe_unreachable'
         except netguard.BlockedAddressError:
             outcome.error_code = 'unsubscribe_blocked'
-        except (httpcore.ConnectError, httpcore.ConnectTimeout, httpx.ConnectError, httpx.ConnectTimeout):
-            outcome.error_code = 'unsubscribe_unreachable'
     elif sender.method == 'mailto':
         target = parse_mailto(sender.link)
         if target is None:
@@ -530,12 +696,12 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
             outcome.status = 'done'
         except write_result.PermissionMissing as error:
             outcome.error_code = error.code
-        except (send.SendUnconfirmed, write_result.WriteUnconfirmed):
-            # The provider may have accepted the send: an unknown outcome is not a failure. The
-            # caller keeps the receipt pending and reports it as interrupted.
-            raise
+        except (send.SendUnconfirmed, write_result.WriteUnconfirmed) as error:
+            # The provider may have accepted the send. Keep the receipt pending.
+            logger.warning('unsubscribe_mailto_send_unconfirmed provider=%s error=%s', provider_kind(account), type(error).__name__)
+            outcome.status = 'unconfirmed'
         except Exception as error:
-            logger.warning('%s', type(error).__name__)
+            logger.warning('unsubscribe_mailto_send_failed provider=%s error=%s', provider_kind(account), type(error).__name__)
             outcome.error_code = 'unsubscribe_send_failed'
     else:
         outcome.status = 'manual'
@@ -543,7 +709,8 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
     return outcome
 
 
-async def archive_sender(account_id: str, address: str, archived: Callable[[str], None] | None = None) -> list[str]:
+async def archive_sender(account_id: str, address: str, archived: Callable[[str], Awaitable[None]] | None = None,
+                         *, filters: mail_message.ProposalSearchFilters | None = None) -> list[str]:
     """Archive the sender's inbox mail one by one and return the undo IDs.
 
     ``archived`` receives each undo ID as soon as its archive has succeeded. The returned list
@@ -552,17 +719,26 @@ async def archive_sender(account_id: str, address: str, archived: Callable[[str]
     """
     # Archiving is best effort. A failure here does not undo a delivered unsubscribe request.
     try:
-        messages = await mail_message.message_ids_from_sender(account_id, address)
+        messages = (await mail_message.proposal_search_ids(filters) if filters else
+                    await mail_message.message_ids_from_sender(account_id, address))
     except Exception as error:
-        logger.warning('%s', type(error).__name__)
+        logger.warning('unsubscribe_archive_list_failed provider=%s error=%s',
+                       await account_provider_kind(account_id), type(error).__name__)
         return []
     ids = []
+    provider = None
     for message_id in messages:
         try:
+            if filters and not await mail_message.proposal_search_ids(filters, ids=[message_id]):
+                continue
             action = await actions.apply_action(message_id, 'archive')
-            ids.append(action.id)
-            if archived is not None:
-                archived(action.id)
         except Exception as error:
-            logger.warning('%s', type(error).__name__)
+            if provider is None:
+                provider = await account_provider_kind(account_id)
+            logger.warning('unsubscribe_archive_message_failed provider=%s error=%s', provider, type(error).__name__)
+            continue
+        ids.append(action.id)
+        if archived is not None:
+            # A failed checkpoint must stop the run before the next provider action.
+            await archived(action.id)
     return ids

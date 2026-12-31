@@ -555,7 +555,12 @@ def test_rule_proposal_offers_the_provider_actions_and_confirm_creates_them(pg_d
 
         # And again when the rule is saved: a folder that disappeared since the card was prepared.
         pending = await execute_tool("propose_rule", args, ctx)
-        assert pending.proposal_message is not None
+        assert pending.proposal_message.proposal_status == "queued"
+        assert shortened.proposal_message.proposal_status == "queued"
+        await proposals.cancel(archive.proposal_message.id)
+        assert (await chat_message.open_proposal(conversation.id)).id == shortened.proposal_message.id
+        await proposals.cancel(shortened.proposal_message.id)
+        assert (await chat_message.open_proposal(conversation.id)).id == pending.proposal_message.id
         folders.clear()
         with pytest.raises(HTTPException) as error:
             await proposals.confirm(pending.proposal_message.id, selected_ids=[])

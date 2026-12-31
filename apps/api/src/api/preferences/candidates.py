@@ -131,7 +131,7 @@ async def prepare(arguments, ctx):
         if not re.match(direct_request, source.content):
             raise preferences.InvalidPreference
         row = await candidates.create(session, conversation_id=ctx.conversation_id, **data.model_dump())
-        card = await candidates.open_card(session, row) if row.status == 'pending' else None
+        card = await candidates.open_card(session, row, from_turn=True) if row.status == 'pending' else None
         await session.commit()
         return row, card
 
@@ -145,8 +145,7 @@ async def cancel(message, proposal_id):
         card = await candidates.cancel_card(session, row, proposal_id)
         if card is None:
             raise ProposalStateError
-        await session.commit()
-        return card
+        return await messages.commit_and_publish(session, card)
 
 
 async def confirm(message_id, decision):
@@ -177,5 +176,4 @@ async def confirm(message_id, decision):
         proposal.result = proposals.ProposalResult(done=1 if outcome == 'saved' else 0,
             preference_outcome=outcome, preferences_enabled=await preferences_in_use(session))
         updated = await messages.finish_proposal_in_session(session, claimed.id, proposal_json=proposal.model_dump_json())
-        await session.commit()
-        return updated
+        return await messages.commit_and_publish(session, updated)

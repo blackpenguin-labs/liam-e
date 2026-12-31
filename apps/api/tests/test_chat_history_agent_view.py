@@ -45,9 +45,11 @@ async def test_mail_action_text_gives_an_agent_caller_no_folder_or_label_name(cl
     card = Proposal(kind=kind, reason=reason, items=[_item()],
                     search=ProposalSearch(query=FOLDER_NAME, folder="INBOX", provider_folder=FOLDER_NAME,
                                           accounts={"a1": "a@example.org"}, match_count=1) if by_search else None)
+    if by_search:
+        card.result = ProposalResult(search_progress={"total": 2, "current_id": "outside-preview"})
     store.rows.append(ChatMessage(conversation_id=conversation.id, role="proposal", content=reason,
                                   proposal_json=card.model_dump_json(context={"storage": True}),
-                                  proposal_status="pending"))
+                                  proposal_status="running" if by_search else "pending"))
     params = {"conversation_id": conversation.id}
 
     browser = client.get("/api/v1/chat/history", params=params)
@@ -58,6 +60,8 @@ async def test_mail_action_text_gives_an_agent_caller_no_folder_or_label_name(cl
     seen = client.get("/api/v1/chat/history", params=params)
     assert seen.status_code == 200
     assert FOLDER_NAME not in seen.text and LABEL_NAME not in seen.text
+    if by_search:
+        assert "outside-preview" in browser.text and "outside-preview" not in seen.text
     assert seen.json()[0]["proposal"]["items"][0]["title"] == "Hello"
 
 
@@ -86,7 +90,8 @@ async def test_only_browser_history_attempts_interrupted_card_recovery(client, s
     from db.models.chat_message import ChatMessage
 
     conversation = await store.create(id="interrupted-conversation")
-    proposal = Proposal(kind="archive", reason="Tidy up", items=[_item()])
+    proposal = Proposal(kind="archive", reason="Tidy up", items=[_item()],
+                        result=ProposalResult(item_progress={"processed": 0, "total": 1, "current_id": "m1"}))
     row = ChatMessage(conversation_id=conversation.id, role="proposal", proposal_status="running",
                       proposal_json=proposal.model_dump_json())
     store.rows.append(row)
@@ -95,9 +100,39 @@ async def test_only_browser_history_attempts_interrupted_card_recovery(client, s
     params = {"conversation_id": conversation.id}
 
     monkeypatch.setattr(history, "agent_caller", lambda request: True)
-    assert client.get("/api/v1/chat/history", params=params).json()[0]["proposal_status"] == "running"
+    external = client.get("/api/v1/chat/history", params=params).json()[0]
+    assert external["proposal_status"] == "running"
+    assert external["proposal"]["result"]["item_progress"] == {"processed": 0, "total": 1}
     recover.assert_not_awaited()
 
     monkeypatch.setattr(history, "agent_caller", lambda request: False)
     assert client.get("/api/v1/chat/history", params=params).json()[0]["proposal_status"] == "failed"
     recover.assert_awaited_once_with(row)
+
+
+@pytest.mark.anyio
+async def test_unpublished_card_is_hidden_and_preserves_browser_only_access(client, store, monkeypatch):
+    from db.models.chat_message import ChatMessage
+
+    conversation = await store.create(id="queue")
+    card = Proposal(kind="filing", reason=FOLDER_NAME, filing=FilingCommand(folder_id="folder"), items=[_item()])
+    row = ChatMessage(conversation_id=conversation.id, role="proposal", proposal_status="queued",
+                      proposal_json=card.model_dump_json())
+    store.rows.append(row)
+    params = {"conversation_id": conversation.id}
+    assert client.get("/api/v1/chat/history", params=params).json() == []
+    monkeypatch.setattr(history, "agent_caller", lambda request: True)
+    assert client.get("/api/v1/chat/history", params=params).status_code == 403
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["confirm", "cancel", "check", "save-draft", "attachments"])
+async def test_unpublished_card_cannot_be_used_even_by_id(client, store, operation):
+    from db.models.chat_message import ChatMessage
+
+    conversation = await store.create(id="queue")
+    row = ChatMessage(conversation_id=conversation.id, role="proposal", proposal_status="queued", proposal_json="{")
+    store.rows.append(row)
+    response = client.post(f"/api/v1/chat/proposals/{row.id}/{operation}", json={"selected_ids": []})
+    assert response.status_code == 409 and "proposal_not_pending" in response.text
+    assert row.proposal_status == "queued"

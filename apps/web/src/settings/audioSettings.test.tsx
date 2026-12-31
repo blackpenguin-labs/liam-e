@@ -562,10 +562,14 @@ test('when the browser is considered offline with an empty cache, the paused rea
     if (request.method !== 'GET' || !request.path.endsWith('/settings/audio')) return undefined
     reads += 1
     if (reads === 1) return refused(503, 'audio_settings_unavailable')
-    return Response.json(checked({ revision: 2 }))
+    return undefined
   }
   onlineManager.setOnline(false)
-  const { client } = setup({ respond, reuse: createQueryClient() })
+  const { client } = setup({
+    initial: checked({ revision: 2, dictation: { enabled: true, ready: true } }),
+    respond,
+    reuse: createQueryClient(),
+  })
   const key = audioSettingsQuery().queryKey
 
   // The read is paused while offline, yet the page never stays stuck on loading without Retry.
@@ -587,6 +591,16 @@ test('when the browser is considered offline with an empty cache, the paused rea
   expect(await toggle('dictation')).toBeTruthy()
   expect(reads).toBe(2)
   expect(client.getQueryData<AudioSettingsOut>(key)?.revision).toBe(2)
+
+  const dictation = await toggle('dictation')
+  fireEvent.click(dictation)
+  expect(await screen.findByText(de.audioSettings.turnedOff(labels().dictation))).toBeTruthy()
+  expect(isOn(dictation)).toBe(false)
+  fireEvent.click(dictation)
+  expect(await screen.findByText(de.audioSettings.turnedOn(labels().dictation))).toBeTruthy()
+  expect(posts().at(-1)?.body).toEqual({ feature: 'dictation', expected_revision: 3 })
+  expect(isOn(dictation)).toBe(true)
+  expect(reads).toBe(3)
 })
 
 test('when offline with a paused read, „Audio ausschalten“ completes without hanging on a paused refetch', async () => {

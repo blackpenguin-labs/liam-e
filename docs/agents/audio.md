@@ -124,9 +124,9 @@ while the provider connection is still being set up, and once more after the pro
 first queued frame; turning voice mode off closes it with 1008 and ends the provider connection. The socket stays open until playback finishes
 or the turn is stopped, disconnected or revoked. A chat error (such as `model_access`) or a stopped
 reply is forwarded as the turn's last event; `context_revoked` follows only a real revocation (#225).
-Voice mode then ends in the browser. After refused model access its status says so in short
-(`audio.liveModelAccess`, „Bei Mistral fehlt Zugang oder Guthaben.“), the chat notice gives the full
-reason, and neither offers a retry; every other failure keeps „Sprachmodus nicht verfügbar“
+Voice mode then ends in the browser. Refused model access and an oversized request
+(`context_too_large`) have short voice statuses. The chat notice gives the full reason and
+neither offers a retry. Other failures keep „Sprachmodus nicht verfügbar“
 (`audio.liveError`). The chat session reports the turn's code through `send`'s `onError` option (#225). A stopped assistant fragment is not fed back into
 the model for a subsequent voice turn. Live transport and provider behavior require Studio verification.
 Reply audio reaches the browser as whole float32 samples: the server carries a partial sample over to

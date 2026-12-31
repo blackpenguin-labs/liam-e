@@ -24,7 +24,7 @@ PNG = b"\x89PNG\r\n\x1a\n fake image bytes"
 
 def original(**fields):
     message = MailMessage(
-        account_id="a", provider_uid="provider-id", subject="Nebenkostenabrechnung 2025",
+        account_id="a", provider_uid="provider-id", html_status="absent", subject="Nebenkostenabrechnung 2025",
         sender="Hausverwaltung Kurz <info@hv-kurz.example>", sender_address="info@hv-kurz.example",
         rfc_message_id="original@example.org", references="<older@example.org>", thread_id="thread",
         body_text="Hallo\n\nText", internal_date=datetime(2026, 11, 13, 7, 57, tzinfo=timezone.utc),
@@ -51,8 +51,8 @@ def parts_of(raw: bytes):
 # --- MIME assembly for the SMTP and Gmail transports -----------------------
 
 
-def test_smtp_message_carries_attachments_with_name_type_and_content():
-    message = send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None,
+async def test_smtp_message_carries_attachments_with_name_type_and_content():
+    message = await send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None,
                             attachments=[resolved(), resolved(name="Foto.png", content_type="image/png", data=PNG)])
     assert message.get_content_type() == "multipart/mixed"
     attached = [part for part in message.walk() if part.get_filename()]
@@ -64,8 +64,8 @@ def test_smtp_message_carries_attachments_with_name_type_and_content():
     assert message.get_body(preferencelist=("plain",)).get_content() == "Text\n"
 
 
-def test_smtp_message_without_attachments_stays_plain_text():
-    message = send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None)
+async def test_smtp_message_without_attachments_stays_plain_text():
+    message = await send._message(MailAccount(email_address="mira@example.org"), to=["toni@example.org"], cc=[], subject="Hallo", body="Text", reply_to=None)
     assert message.get_content_type() == "text/plain"
 
 
@@ -900,6 +900,19 @@ async def test_fetch_original_from_imap(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_bounded_imap_download_peeks_and_limits_the_decoded_part(monkeypatch):
+    connection = FakeAttachmentIMAP(_imap_raw())
+    connection.select = Mock(wraps=connection.select)
+    connection.uid = Mock(wraps=connection.uid)
+    _imap_patches(monkeypatch, connection)
+    message = original(folder="INBOX", provider_uid="42", imap_uidvalidity="7")
+    with pytest.raises(attachments.AttachmentTooLarge):
+        await attachments.fetch_original(IMAP_ACCOUNT, message, index=0, name="Abrechnung_2025.pdf", download=True, max_bytes=8)
+    connection.select.assert_called_once_with('"INBOX"', readonly=True)
+    assert connection.uid.call_args_list[-1].args == ("FETCH", "42", "(BODY.PEEK[])")
+
+
+@pytest.mark.anyio
 async def test_fetch_original_from_imap_counts_unnamed_parts(monkeypatch):
     """A part with disposition attachment but no file name occupies an index, like in the sync."""
     _imap_patches(monkeypatch, FakeAttachmentIMAP(_imap_raw(unnamed_first=True)))
@@ -927,10 +940,16 @@ async def test_fetch_original_from_imap_never_returns_a_partial_file(monkeypatch
 @pytest.mark.anyio
 async def test_fetch_original_from_imap_refuses_an_oversized_message(monkeypatch):
     raw = _imap_raw()
-    _imap_patches(monkeypatch, FakeAttachmentIMAP(raw, declared_size=attachments.MAX_FETCH_BYTES + 1))
+    connection = FakeAttachmentIMAP(raw, declared_size=attachments.MAX_FETCH_BYTES + 1)
+    _imap_patches(monkeypatch, connection)
     message = original(folder="INBOX", provider_uid="42", imap_uidvalidity=None)
+    account = MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org")
+    with pytest.raises(attachments.MessageSizeError) as error:
+        await attachments.fetch_original(account, message, index=0, name="Abrechnung_2025.pdf")
+    assert error.value.code == "attachment_too_large"
     with pytest.raises(attachments.AttachmentUnavailableError):
-        await attachments.fetch_original(MailAccount(provider="imap", auth_type="imap_password", email_address="mira@example.org"), message, index=0, name="Abrechnung_2025.pdf")
+        await attachments.fetch_original(account, message, index=0, name="Abrechnung_2025.pdf", download=True)
+    assert connection.commands == ["fetch", "fetch"]
 
 
 @pytest.mark.anyio
@@ -948,6 +967,54 @@ def _fake_provider(monkeypatch, handle):
                         lambda **kwargs: real(transport=httpx.MockTransport(handle), base_url="https://provider.example.org"))
     monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
     monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="token"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("large", [False, True])
+async def test_bounded_gmail_download_checks_actual_bytes(monkeypatch, large):
+    data = b"abcde" if large else b"abcd"
+
+    def handle(request):
+        assert request.method == "GET"
+        if request.url.path.endswith("/attachments/file"):
+            return httpx.Response(200, json={"data": base64.urlsafe_b64encode(data).decode()})
+        return httpx.Response(200, json={"payload": {"parts": [
+            {"filename": "a.txt", "mimeType": "text/plain", "body": {"size": 4, "attachmentId": "file"}},
+        ]}})
+
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "a.txt", "size": 4}]))
+    account = MailAccount(provider="google", auth_type="oauth2")
+    fetch = attachments.fetch_original(account, message, index=0, name="a.txt", download=True, max_bytes=4)
+    if large:
+        with pytest.raises(attachments.AttachmentTooLarge):
+            await fetch
+    else:
+        assert (await fetch).data == data
+
+
+@pytest.mark.anyio
+async def test_bounded_graph_download_stops_the_stream_at_the_limit(monkeypatch):
+    class OversizedFile(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"a" * 8192
+            yield b"b" * 8192
+            pytest.fail("The remainder of the oversized response was read")
+
+    def handle(request):
+        assert request.method == "GET"
+        assert request.headers["accept-encoding"] == "identity"
+        if request.url.path.endswith("/attachments"):
+            assert request.url.params["$select"] == "id,name,size,contentType"
+            return httpx.Response(200, json={"value": [{"id": "one", "name": "a.txt", "contentType": "text/plain"}]})
+        assert request.url.path.endswith("/attachments/one/$value")
+        return httpx.Response(200, stream=OversizedFile())
+
+    _fake_provider(monkeypatch, handle)
+    message = original(attachments_json=json.dumps([{"name": "a.txt", "size": 4}]))
+    account = MailAccount(provider="microsoft", auth_type="oauth2")
+    with pytest.raises(attachments.AttachmentTooLarge):
+        await attachments.fetch_original(account, message, index=0, name="a.txt", download=True, max_bytes=8192)
 
 
 @pytest.mark.anyio
@@ -1145,7 +1212,11 @@ async def store(fake_store, monkeypatch):
         rows[card.id] = card
         return card
 
-    async def update(id, **kwargs):
+    async def update(id, *, expected_statuses=None, expected_claimed_at=None, **kwargs):
+        if expected_claimed_at is not None and rows[id].claimed_at != expected_claimed_at:
+            return None
+        if expected_statuses is not None and rows[id].proposal_status not in expected_statuses:
+            return None
         for key, value in kwargs.items():
             setattr(rows[id], key, value)
         return rows[id]

@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
-from api.mail import attachments, connector_mailbox, connector_write_results, netguard, send, service, transport
+from api.mail import attachments, connector_mailbox, connector_write_results, netguard, quotes, send, service, transport
 from api.mail.headers import plain_address
 from api.mail.seed_ids import is_seed_account
 
@@ -31,6 +31,7 @@ class ReplyPreview(BaseModel):
     cc: list[str] = Field(description="Additional recipients for Reply all only.")
     subject: str
     quote: str
+    quote_format: quotes.QuoteFormat = "plain"
     revision: str
 
 
@@ -42,8 +43,11 @@ class ReplyRequest(BaseModel):
     body: str = Field(min_length=1, max_length=100_000)
 
 
+ReplyStatus = Literal["sent", "unconfirmed", "failed", "quote_unavailable", "attachment_unsupported", quotes.ReadFailure]
+
+
 class ReplyResult(BaseModel):
-    status: Literal["sent", "unconfirmed", "failed", "attachment_unsupported", "credentials_invalid", "host_not_allowed"]
+    status: ReplyStatus
 
 
 def _digest(*values: object) -> str:
@@ -65,38 +69,49 @@ def preview(message: MailMessage, account: MailAccount | None) -> ReplyPreview |
     cc = [address for address in cc if plain_address(address)]
     subject = send.prefixed_subject(message.subject, reply_to=message, forward_of=None)
     quote = send.quote_original(message)
+    quote_format = quotes.preview_format(account, message)
     revision = _digest(account.id, account.email_address, message.id, message.provider_uid, message.thread_id,
-                       message.rfc_message_id, message.references, to, cc, subject, quote)
-    return ReplyPreview(sender=account.email_address, to=to, cc=cc, subject=subject, quote=quote, revision=revision)
+                       message.rfc_message_id, message.references, to, cc, subject, quote, quote_format, quotes.revision(message))
+    return ReplyPreview(sender=account.email_address, to=to, cc=cc, subject=subject, quote=quote, quote_format=quote_format, revision=revision)
 
 
 async def _dispatch(account: MailAccount, message: MailMessage, draft: ReplyPreview, request: ReplyRequest,
-                    files: list[attachments.ResolvedAttachment]) -> ReplyResult:
+                    files: list[attachments.ResolvedAttachment]) -> ReplyStatus | attachments.SizeFailure:
     all_recipients = request.mode == "reply_all"
     try:
         await send.send_message(
             account, to=draft.to, cc=draft.cc if all_recipients else [], subject=draft.subject,
-            body=request.body + "\n\n" + draft.quote, reply_to=message, reply_all=all_recipients, attachments=files,
+            body=request.body, reply_to=message, reply_all=all_recipients, attachments=files,
         )
+    except (quotes.QuoteReadError, attachments.MessageSizeError) as error:
+        return error.code
+    except quotes.QuoteUnavailable:
+        return "quote_unavailable"
     except attachments.AttachmentsUnsupportedError:
-        return ReplyResult(status="attachment_unsupported")
+        return "attachment_unsupported"
     except (service.CredentialError, smtplib.SMTPAuthenticationError, connector_mailbox.MailboxUnavailable):
-        return ReplyResult(status="credentials_invalid")
+        return "credentials_invalid"
     except (transport.MailHostNotAllowedError, netguard.BlockedAddressError):
-        return ReplyResult(status="host_not_allowed")
+        return "host_not_allowed"
     except (send.SendUnconfirmed, connector_write_results.WriteUnconfirmed):
-        return ReplyResult(status="unconfirmed")
+        return "unconfirmed"
     except httpx.HTTPStatusError as error:
         if error.response.status_code == 408 or error.response.is_server_error:
-            return ReplyResult(status="unconfirmed")
-        return ReplyResult(status="failed")
-    except (send.SeedAccountError, connector_write_results.WriteRefused,
+            return "unconfirmed"
+        return "failed"
+    except (send.SeedAccountError, send.GraphDraftFailed, attachments.AttachmentUnavailableError, connector_write_results.WriteRefused,
             smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused, httpx.ConnectError, httpx.ConnectTimeout):
-        return ReplyResult(status="failed")
+        return "failed"
     except Exception:
         # A lost response or unexpected transport error is no proof of refusal.
-        return ReplyResult(status="unconfirmed")
-    return ReplyResult(status="sent")
+        return "unconfirmed"
+    return "sent"
+
+
+def _result(status: str) -> ReplyResult:
+    if status in attachments.SIZE_FAILURE_MESSAGES:
+        raise refuse(413, status, attachments.SIZE_FAILURE_MESSAGES[status])
+    return ReplyResult(status=status)
 
 
 async def _settle(row: MailAction) -> None:
@@ -117,12 +132,12 @@ async def submit(message_id: str, request: ReplyRequest, files: list[attachments
         receipt = json.loads(row.previous_json)
         if row.kind != "reply" or receipt.get("fingerprint") != fingerprint:
             raise refuse(409, "reply_conflict", "Diese Anfrage gehört zu einer anderen Antwort.")
-        return ReplyResult(status=receipt["status"])
+        return _result(receipt["status"])
 
     existing = await mail_action.get_many([action_id])
     if existing:
         return replay(existing[0])
-    message = await mail_message.get_message(message_id)
+    message = await mail_message.get_message(message_id, include_html=True)
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     account = await mail_account.get_account(message.account_id)
@@ -145,9 +160,9 @@ async def submit(message_id: str, request: ReplyRequest, files: list[attachments
     except mail_account.AccountGone:
         raise refuse(409, "reply_changed", "Das Konto ist nicht mehr verbunden.") from None
 
-    result = await _dispatch(account, message, draft, request, files)
-    if result.status != "unconfirmed":
-        row.previous_json = json.dumps({**receipt, "status": result.status})
+    status = await _dispatch(account, message, draft, request, files)
+    if status != "unconfirmed":
+        row.previous_json = json.dumps({**receipt, "status": status})
         # send_message hands back cancellation after acceptance at the next await.
         update = asyncio.create_task(_settle(row))
         try:
@@ -155,4 +170,4 @@ async def submit(message_id: str, request: ReplyRequest, files: list[attachments
         except asyncio.CancelledError:
             await update
             raise
-    return result
+    return _result(status)

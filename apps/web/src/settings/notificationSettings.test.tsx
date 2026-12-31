@@ -2,6 +2,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { summaryQuery } from '../api/queries'
 import { client as api } from '../api/generated/client.gen'
 import { de } from '../i18n/de'
 import { en } from '../i18n/en'
@@ -39,6 +40,7 @@ function setup({
   details = false,
   usedKey = keyBytes,
   locale = 'de',
+  unread,
   respond,
 }: {
   available?: boolean
@@ -56,6 +58,8 @@ function setup({
   details?: boolean
   usedKey?: Uint8Array
   locale?: 'de' | 'en'
+  /** The unread count the app shell has loaded. */
+  unread?: number
   respond?: (request: Recorded) => Response | undefined
 } = {}) {
   requests = []
@@ -116,7 +120,13 @@ function setup({
     return new Response(null, { status: 404 })
   }) as typeof fetch
 
+  if (browser) Object.assign(navigator, {
+    setAppBadge: async (count: number) => { steps.push(`badge:${count}`) },
+    clearAppBadge: async () => { steps.push('badge:clear') },
+  })
+
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  if (unread !== undefined) client.setQueryData(summaryQuery().queryKey, { unread_total: unread } as never)
   render(<I18nProvider locale={locale}><QueryClientProvider client={client}><NotificationSettings /></QueryClientProvider></I18nProvider>)
   return state
 }
@@ -126,6 +136,8 @@ afterEach(() => {
   globalThis.fetch = original
   api.setConfig(config)
   delete (navigator as { serviceWorker?: unknown }).serviceWorker
+  delete (navigator as { setAppBadge?: unknown }).setAppBadge
+  delete (navigator as { clearAppBadge?: unknown }).clearAppBadge
   delete (window as { PushManager?: unknown }).PushManager
   delete (window as { Notification?: unknown }).Notification
   delete (window as { matchMedia?: unknown }).matchMedia
@@ -373,4 +385,37 @@ test('a state that cannot be loaded offers a retry and no control', async () => 
   fail = false
   fireEvent.click(screen.getByRole('button', { name: de.chat.retry }))
   expect(await screen.findByRole('button', { name: t.turnOn })).toBeTruthy()
+})
+
+const badges = () => steps.filter(step => step.startsWith('badge:'))
+const turnOn = async () => { fireEvent.click(await screen.findByRole('button', { name: t.turnOn })) }
+
+test('turning on writes the unread count to the app icon without waiting for it to change', async () => {
+  setup({ unread: 5 })
+  await turnOn()
+  await screen.findByText(t.turnedOn)
+  expect(badges()).toEqual(['badge:5'])
+  expect(steps.indexOf('browser:ask')).toBeLessThan(steps.indexOf('badge:5'))
+})
+
+test('a refused permission question writes no badge', async () => {
+  setup({ unread: 5, answer: 'default' })
+  await turnOn()
+  await screen.findByText(t.notAllowed)
+  expect(badges()).toEqual([])
+})
+
+test('a granted permission writes the badge even when storing the device fails', async () => {
+  setup({ unread: 5, respond: request => request.path === '/subscribe' ? refused(503, 'push_unavailable') : undefined })
+  await turnOn()
+  await waitFor(() => expect(badges()).toEqual(['badge:5']))
+})
+
+test('the badge does not wait for the device to be subscribed and stored', async () => {
+  setup({ unread: 5 })
+  globalThis.fetch = (async (input: RequestInfo | URL) => new URL(input instanceof Request ? input.url : input).pathname.endsWith('/subscribe')
+    ? new Promise<Response>(() => {})
+    : Response.json({ available: true, public_key: PUBLIC_KEY })) as unknown as typeof fetch
+  await turnOn()
+  await waitFor(() => expect(badges()).toEqual(['badge:5']))
 })

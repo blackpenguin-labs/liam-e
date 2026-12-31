@@ -80,6 +80,12 @@ test('the list shows the schedule in words, the next run and the last result wit
   expect(screen.getByRole('link', { name: de.routines.openConversation }).getAttribute('href')).toBe('/chat/c1')
 })
 
+test('a failed run explains the context limit and keeps its conversation available', async () => {
+  setup('/settings/routines', [{ ...routine, last_run: { ...routine.last_run, status: 'failed', error_code: 'context_too_large' } }])
+  expect((await screen.findByText(/Letzter Lauf: fehlgeschlagen/)).textContent).toContain(de.routines.runErrors.context_too_large)
+  expect(screen.getByRole('link', { name: de.routines.openConversation }).getAttribute('href')).toBe('/chat/c1')
+})
+
 test('an empty list says how to start, in the app and in the chat', async () => {
   setup('/settings/routines', [])
   expect(await screen.findByText(/Noch keine Routinen/)).toBeTruthy()

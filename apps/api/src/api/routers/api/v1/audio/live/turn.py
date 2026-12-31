@@ -12,6 +12,7 @@ from api.audio.live_access import live_voice_allowed, live_voice_covers
 from api.audio.voice_turn import run_voice_turn
 from api.audio.metrics import VoiceMetrics
 from api.audio.voices import effective_voice
+from api.mail import chat_turns
 from api.mail.agent import run_turn_events
 from api.mail.context_resolver import resolve_context
 from api.mail.models_catalog import list_chat_models, require_available_model
@@ -44,24 +45,25 @@ async def voice_turn(socket: WebSocket) -> None:
             if body.conversation_id is not None and await chat_conversation.get_conversation(body.conversation_id) is None:
                 await socket.send_json({'event': 'refusal', 'code': 'conversation_not_found'})
                 return
-            try:
+            with chat_turns.reserve(body.conversation_id) as turn:
                 if body.conversation_id is None and body.model is not None:
                     require_available_model(body.model, await list_chat_models())
                 resolved = await resolve_context(**body.model_dump(exclude={'locale', 'voice_response', 'voice_stt_elapsed_ms'}))
-            except HTTPException as error:
-                code = error.detail.get('code') if isinstance(error.detail, dict) else None
-                await socket.send_json({'event': 'refusal', 'code': code if isinstance(code, str) else 'internal'})
-                return
-            locale = await resolve_locale(body.locale)
-            if not await live_voice_covers(locale):
-                await socket.close(code=1008)
-                return
-            settings = await ui_settings.get_or_create()
-            events = run_turn_events(**body.model_dump(exclude={'voice_stt_elapsed_ms'}), resolved_context=resolved, resolved_locale=locale, voice_metrics=metrics, voice_model=settings.voice_model, live_voice_turn=True)
-            pace = settings.speech_pace
-            selected_voice = getattr(settings, 'voice_de' if locale == 'de' else 'voice_en', None)
-            voice = await effective_voice(selected_voice, locale) if selected_voice else None
-            await run_voice_turn(socket, events, resolved[1].id, locale=locale, pace=pace, **({'voice': voice} if voice else {}), stt_elapsed_ms=body.voice_stt_elapsed_ms, started_at=received_at, metrics=metrics)
+                if body.conversation_id is None:
+                    turn.bind(resolved[0].id)
+                locale = await resolve_locale(body.locale)
+                if not await live_voice_covers(locale):
+                    await socket.close(code=1008)
+                    return
+                settings = await ui_settings.get_or_create()
+                events = run_turn_events(**body.model_dump(exclude={'voice_stt_elapsed_ms'}), resolved_context=resolved, resolved_locale=locale, voice_metrics=metrics, voice_model=settings.voice_model, live_voice_turn=True)
+                pace = settings.speech_pace
+                selected_voice = getattr(settings, 'voice_de' if locale == 'de' else 'voice_en', None)
+                voice = await effective_voice(selected_voice, locale) if selected_voice else None
+                await run_voice_turn(socket, events, resolved[1].id, locale=locale, pace=pace, **({'voice': voice} if voice else {}), stt_elapsed_ms=body.voice_stt_elapsed_ms, started_at=received_at, metrics=metrics)
+    except HTTPException as error:
+        code = error.detail.get('code') if isinstance(error.detail, dict) else None
+        await socket.send_json({'event': 'refusal', 'code': code if isinstance(code, str) else 'internal'})
     except (ValidationError, ValueError):
         with suppress(Exception): await socket.close(code=1008)
     except WebSocketDisconnect:

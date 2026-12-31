@@ -142,14 +142,22 @@ export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }
     return () => { mounted.current = false }
   }, [])
 
+  const readWhileOffline = async () => {
+    const { queryKey } = readOptions
+    if (client.getQueryState(queryKey)?.fetchStatus === 'paused') {
+      await client.cancelQueries({ queryKey, exact: true })
+    }
+    if (mounted.current) {
+      await client.fetchQuery({ ...readOptions, networkMode: 'always', staleTime: 0 }).catch(() => undefined)
+    }
+  }
+
   const retryRead = async () => {
     if (retrying.current || query.isFetching) return
     retrying.current = true
     try {
       if (query.isPaused || !onlineManager.isOnline()) {
-        if (query.isPaused) await client.cancelQueries({ queryKey: readOptions.queryKey, exact: true }, { revert: true })
-        if (!mounted.current) return
-        await client.fetchQuery({ ...readOptions, networkMode: 'always', staleTime: 0 }).catch(() => undefined)
+        await readWhileOffline()
         return
       }
       await query.refetch()
@@ -159,8 +167,12 @@ export function AudioSettings({ readTimeoutMs = AUDIO_SETTINGS_READ_TIMEOUT_MS }
   }
 
   const refreshAfterDisable = async (cancelRefetch: boolean) => {
-    // A paused refetch never settles while offline, which would leave `busy` and `lock` stuck.
-    if (!mounted.current || !onlineManager.isOnline()) return
+    if (!mounted.current) return
+    if (!onlineManager.isOnline()) {
+      // When switches are visible, their next enable needs the revision from a full snapshot.
+      if (client.getQueryData(readOptions.queryKey)) await readWhileOffline()
+      return
+    }
     await query.refetch({ cancelRefetch })
   }
 

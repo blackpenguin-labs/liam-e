@@ -14,7 +14,7 @@ async def resolve_context(*, conversation_id=None, text, model=None, prompt_revi
                           skill_id=None, skill_revision_id=None,
                           account_id=None, context_message_id=None, context_occurrence_id=None, expected_mail_scope_version=None, calendar_source_ids=None, calendar_timezone='UTC',
                           task_source='none', task_source_account_id=None, google_tasks_enabled=False, without_preferences=False,
-                          routine=None, title=None, **_):
+                          routine=None, routine_request=None, title=None, **_):
     """``routine`` marks the turn of a routine run (see ``chat_context.resolve``); ``title`` then names
     its conversation instead of the first words of the prompt."""
     try:
@@ -39,7 +39,7 @@ async def resolve_context(*, conversation_id=None, text, model=None, prompt_revi
                                           skill_id=skill_id, skill_revision_id=skill_revision_id,
                                           registered_tool_names=registered_tool_names,
                                           # Only the routine lane names a routine; a typed turn sends none.
-                                          **({'routine': routine} if routine is not None else {}),
+                                          **({'routine': routine, 'routine_request': routine_request} if routine is not None else {}),
                                           # Preferences count only if turned on for this model recipient.
                                           preference_recipient=model_recipient())
     except chat_context.SkillNotFound:

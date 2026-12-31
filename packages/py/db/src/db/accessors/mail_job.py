@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from itertools import batched
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import and_, case, cast, delete, or_, select, text, update
+from sqlalchemy import Text, and_, case, cast, delete, literal, or_, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 
 from db.accessors import mail_sync_state
@@ -18,6 +18,8 @@ from db.models.mail_job import MailJob
 # Base-version workers claim only "queued" or stale "running" jobs. Keep both phases of
 # a targeted refresh outside their protocol until a worker that knows its payload finishes.
 VERIFIED_INSIGHTS = "verified_insights"
+INSIGHT_KINDS = ("insights", VERIFIED_INSIGHTS)
+_INSIGHTS_PENDING = "sync_pending"
 PENDING_LABEL_CHECK = "pending_label_check"
 DEFERRED_SYNC_LABEL_CHECK = "deferred_sync"
 # Keep multi-row inserts below asyncpg's 32,767-argument limit (11 arguments per job).
@@ -52,6 +54,15 @@ def _insights(account_id: str) -> MailJob:
     return MailJob(kind="insights", payload_json=json.dumps({"account_id": account_id}), dedupe_key=f"insights:{account_id}")
 
 
+def _insights_payload(payload_json: str) -> dict:
+    # Leave invalid payloads to the job runner's ordinary error handling.
+    try:
+        payload = json.loads(payload_json)
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 async def enqueue_insights(account_id: str) -> bool:
     """Queue the account's insight job unless one is open; whether a job was added."""
     row = _insights(account_id)
@@ -62,16 +73,23 @@ async def queue_insights(session, account_id: str) -> None:
     """Add the account's insight job to the transaction that stores the mail it has to summarize.
 
     Both commit or neither does, so no failure between the two leaves stored mail without its job.
-    An open job is kept as it is. One that waits for a later moment (a retry, a paused model) is
-    moved to now, so new mail does not wait behind an older retry.
+    A queued job is moved forward to now. A running job may already have read its batch,
+    so mark it for another batch if it closes without retrying or deferring.
     """
     row = _insights(account_id)
     stmt = insert(MailJob).values(**row.model_dump())
+    running = MailJob.status == "running"
+    pending_payload = cast(cast(MailJob.payload_json, JSONB).op("||")(
+        literal({_INSIGHTS_PENDING: True}, type_=JSONB)), Text)
     await session.execute(stmt.on_conflict_do_update(
         # Written out, not bound: Postgres has to match it to ``uq_mail_job_open_dedupe`` when planning.
         index_elements=[MailJob.dedupe_key], index_where=text("status IN ('queued', 'running')"),
-        set_={"run_after": row.run_after, "updated_at": row.updated_at},
-        where=and_(MailJob.status == "queued", MailJob.run_after > row.run_after)))
+        set_={
+            "run_after": case((running, MailJob.run_after), else_=row.run_after),
+            "updated_at": row.updated_at,
+            "payload_json": case((running, pending_payload), else_=MailJob.payload_json),
+        },
+        where=or_(running, and_(MailJob.status == "queued", MailJob.run_after > row.run_after))))
 
 
 async def queue_for_notification(session, kind: str, notification_id: str) -> None:
@@ -108,17 +126,40 @@ async def queue_mail_rules(session, account_id: str, message_ids: list[str]) -> 
         await session.execute(insert(MailJob).values(**row.model_dump()).on_conflict_do_nothing())
 
 
-async def claim_next(now: datetime, *, stale_after: timedelta) -> MailJob | None:
-    stmt = select(MailJob).where(or_(and_(MailJob.status.in_(("queued", READY_REFRESH)), MailJob.run_after <= now), and_(MailJob.status.in_(RUNNING), MailJob.locked_at < now - stale_after))).order_by(MailJob.run_after, MailJob.id).with_for_update(skip_locked=True).limit(1)
+async def claim_next(now: datetime, *, stale_after: timedelta, summaries: bool | None = None) -> MailJob | None:
+    """Claim from the selected lane, or from the whole queue when summaries is None."""
+    stmt = select(MailJob).where(or_(
+        and_(MailJob.status.in_(("queued", READY_REFRESH)), MailJob.run_after <= now),
+        and_(MailJob.status.in_(RUNNING), MailJob.locked_at < now - stale_after),
+    ))
+    if summaries is not None:
+        kinds = MailJob.kind.in_(INSIGHT_KINDS)
+        stmt = stmt.where(kinds if summaries else ~kinds)
+    stmt = stmt.order_by(MailJob.run_after, MailJob.id).with_for_update(skip_locked=True).limit(1)
     async with get_session_maker()() as session:
         row = (await session.execute(stmt)).scalar_one_or_none()
         if row is not None:
+            if row.kind == "insights":
+                payload = _insights_payload(row.payload_json)
+                if payload.pop(_INSIGHTS_PENDING, None):
+                    row.payload_json = json.dumps(payload)
             row.status = RUNNING_REFRESH if row.kind == VERIFIED_INSIGHTS else "running"
             row.locked_at = now
             row.attempts += 1
             row.updated_at = now
             await session.commit()
         return row
+
+
+async def classification_should_yield(now: datetime) -> bool:
+    """A due or running sync or summary takes precedence over the next classification."""
+    stmt = select(MailJob.id).where(
+        MailJob.kind.in_(("sync", *INSIGHT_KINDS)),
+        or_(MailJob.status.in_(RUNNING),
+            and_(MailJob.status.in_(("queued", READY_REFRESH)), MailJob.run_after <= now)),
+    ).limit(1)
+    async with get_session_maker()() as session:
+        return await session.scalar(stmt) is not None
 
 
 async def renew(job_id: str, attempt: int) -> bool:
@@ -139,11 +180,13 @@ async def cancel(job_id: str) -> None:
 
 async def finish(job_id: str, attempt: int) -> bool:
     stmt = (update(MailJob).where(MailJob.id == job_id, MailJob.status.in_(RUNNING), MailJob.attempts == attempt)
-            .values(status="done", locked_at=None, updated_at=utcnow()).returning(MailJob.id))
+            .values(status="done", locked_at=None, updated_at=utcnow()).returning(MailJob))
     async with get_session_maker()() as session:
-        applied = (await session.execute(stmt)).scalar_one_or_none() is not None
+        account_id = await _lock_insight_account(session, job_id, attempt)
+        row = (await session.execute(stmt)).scalar_one_or_none()
+        await _follow_up_insights(session, row, account_id)
         await session.commit()
-        return applied
+        return row is not None
 
 
 async def fail(job_id: str, attempt: int, error_code: str, *, retry_at: datetime | None) -> bool:
@@ -153,11 +196,33 @@ async def fail(job_id: str, attempt: int, error_code: str, *, retry_at: datetime
         values["status"] = case((MailJob.kind == VERIFIED_INSIGHTS, READY_REFRESH), else_="queued")
         values["run_after"] = retry_at
     stmt = (update(MailJob).where(MailJob.id == job_id, MailJob.status.in_(RUNNING), MailJob.attempts == attempt)
-            .values(**values).returning(MailJob.id))
+            .values(**values).returning(MailJob))
     async with get_session_maker()() as session:
-        applied = (await session.execute(stmt)).scalar_one_or_none() is not None
+        account_id = await _lock_insight_account(session, job_id, attempt) if retry_at is None else None
+        row = (await session.execute(stmt)).scalar_one_or_none()
+        await _follow_up_insights(session, row, account_id)
         await session.commit()
-        return applied
+        return row is not None
+
+
+async def _lock_insight_account(session, job_id: str, attempt: int) -> str | None:
+    # Take the account lock before updating its job, in the same order as account deletion.
+    # The pending flag can arrive while we wait for this lock, so read it from the settled row.
+    payload_json = await session.scalar(select(MailJob.payload_json).where(
+        MailJob.id == job_id, MailJob.attempts == attempt, MailJob.kind == "insights", MailJob.status == "running",
+    ))
+    if payload_json is None or not isinstance(account_id := _insights_payload(payload_json).get("account_id"), str):
+        return None
+    try:
+        await lock_for_write(session, account_id)
+    except AccountGone:
+        return None
+    return account_id
+
+
+async def _follow_up_insights(session, row: MailJob | None, account_id: str | None) -> None:
+    if account_id is not None and row is not None and _insights_payload(row.payload_json).get(_INSIGHTS_PENDING):
+        await queue_insights(session, account_id)
 
 
 async def defer(job_id: str, attempt: int, *, run_after: datetime, payload: dict | None = None) -> bool:

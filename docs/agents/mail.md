@@ -8,9 +8,9 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `chat_events.py` — typed streaming events; `chat_schemas.py` — chat output models.
 - `actions.py` — index changes and one-time undo; `action_backends.py` — provider actions.
 - `proposals.py` — store, confirm, cancel and execute proposals after confirmation; a confirmed skill card creates the drafted skill.
-- `newsletters.py` — detect newsletters and execute supported unsubscribe methods. The route comes from the sender's newest inbox mail; only if that gives no usable one, from the newest older inbox mail that does (at most the 20 newest with a `List-Unsubscribe` header, whose message refs `NewsletterRow.older_mails` carries). A one-click route additionally requires the carrying mail's original — fetched read-only, complete and never reconstructed (`original.fetch_raw(..., exact=True)`) — to have a valid DKIM signature covering both `List-Unsubscribe` and `List-Unsubscribe-Post`, each present exactly once, from a domain whose organizational domain (Public Suffix List) equals the sender's (`dkimcheck.check_one_click`, RFC 8058); the route's URL is the signed one, and `sender_by_id` and the pre-POST check in `unsubscribe` both enforce it, so a card is never offered for a route confirmation refuses, and the POST goes only to the verified URL, with the signed directive, and without following redirects (`max_redirects=0`). The stored card keeps the id of the message that supplied the route (`ProposalItem.message_id`), and confirmation re-checks exactly that message — another mail carrying the same URL is a changed selection and is rejected before anything is sent. Without a passing check the route falls back to mailto or a manual link, otherwise none; if the check cannot run (original unavailable or not fetchable complete, verification error) the sender keeps its error state (`error_code`, route none) — no POST, no fallback send, nothing archived. Older mails keep one-click eligibility through their own verified original. The chat listing (`newsletter_report`, #570) orders senders (still sending first, unsubscribed last, then by size), lists at most 20 (`CHAT_LIST_LIMIT`), checking senders four at a time until the list is full, never more than 40 (`CHAT_CHECK_LIMIT`) and never fetching more than 60 originals (`CHAT_FETCH_LIMIT`, three per sender when several are listed), reports the unchecked newsletters as `more_senders` and senders only a check could classify as `unchecked_senders`; a certain newsletter whose check did not run is listed without a route (`unsubscribe_unverified`) and takes a `sender` filter. Listings and the follow-up chip check (`has_usable_route`, at most five senders) keep a verdict per account, message and sender address in process memory for one hour; errors are never kept. Proposing and confirming never read that cache.
+- `newsletters.py` — detect newsletters and execute supported unsubscribe methods. The route comes from the sender's newest inbox mail; only if that gives no usable one, from the newest older inbox mail that does (at most the 20 newest with a `List-Unsubscribe` header, whose message refs `NewsletterRow.older_mails` carries). A one-click route additionally requires the carrying mail's original — fetched read-only, complete and never reconstructed (`original.fetch_raw(..., exact=True)`) — to have a valid DKIM signature covering both `List-Unsubscribe` and `List-Unsubscribe-Post`, each present exactly once, from a domain whose organizational domain (Public Suffix List) equals the sender's (`dkimcheck.check_one_click`, RFC 8058); the route's URL is the signed one, and `sender_by_id` and the pre-POST check in `unsubscribe` both enforce it, so a card is never offered for a route confirmation refuses, and the POST goes only to the verified URL, with the signed directive, and without following redirects (`max_redirects=0`). The stored card keeps the id of the message that supplied the route (`ProposalItem.message_id`), and confirmation re-checks exactly that message — another mail carrying the same URL is a changed selection and is rejected before anything is sent. Without a passing check the route falls back to mailto or a manual link, otherwise none; if the check cannot run (original unavailable or not fetchable complete, verification error) the sender keeps its error state (`error_code`, route none) — no POST, no fallback send, nothing archived. Older mails keep one-click eligibility through their own verified original. The chat listing (`newsletter_report`, #570) orders senders (still sending first, unsubscribed last, then by size), lists at most 20 (`CHAT_LIST_LIMIT`), checking senders four at a time until the list is full, never more than 40 (`CHAT_CHECK_LIMIT`) and never fetching more than 60 originals (`CHAT_FETCH_LIMIT`, three per sender when several are listed), reports the unchecked newsletters as `more_senders` and senders only a check could classify as `unchecked_senders`; a certain newsletter whose check did not run is listed without a route (`unsubscribe_unverified`) and takes a `sender` filter. Listings, the follow-up chip check (`has_usable_route`, at most five senders) and the mail detail reuse completed display checks as described under [Newsletter unsubscribe attempts](#newsletter-unsubscribe-attempts).
 - `dkimcheck.py` — RFC 8058 DKIM gate: signature validity (RSA and Ed25519), `h=` coverage of both unsubscribe headers, exactly one instance of each, and `d=` alignment with the sender's organizational domain per the Public Suffix List. Returns the signed URL and directive as the proof, `None` on a definitive negative, and raises `VerificationError` when the check itself cannot run — including a failing public-suffix lookup or signed-header parse, which are operational failures, not verdicts. Fails closed and never logs header values or addresses; `netguard` silences the httpx/httpcore loggers so no request URL is logged at any level.
-- `insights.py` — generate and cache summaries and deadlines; without mail text there is no model call, but an empty summary. If the model API rejects the call with 401, 402 or 403, the on-demand route answers `503 insight_model_access` (reopening does not help until access is restored) instead of `503 insight_unavailable`, and insight jobs pause ([worker-and-sync.md](worker-and-sync.md)). Follow-ups are keys from `InsightFollowup` (`create_task`, `add_to_calendar`, `unsubscribe`, `sender_mails`), never free text: unknown or duplicate keys from the model are dropped without failing the summary, and every reader goes through `stored_followups`, so text stored before #341 is not returned. The web maps each key to an existing mail-view handler and shows a chip only where the chat turn it starts can act: the mail's account is in the chat grant, `add_to_calendar` needs an active writable default calendar, and `unsubscribe` needs `can_unsubscribe`, which is true only for inbox mail whose sender the chat resolves (`newsletters.sender_by_id`) with a method other than `none`. While the mail's account is known to be outside the chat grant, the reader disables every chat-started action (draft, task, forward, unsubscribe) and shows the reason. Add a key only together with that handler.
+- `insights.py` — generate and cache summaries and deadlines; without mail text there is no model call, but an empty summary. If the model API rejects the call with 401, 402 or 403, the on-demand route answers `503 insight_model_access` (reopening does not help until access is restored) instead of `503 insight_unavailable`, and insight jobs pause ([worker-and-sync.md](worker-and-sync.md)). Follow-ups are keys from `InsightFollowup` (`create_task`, `add_to_calendar`, `unsubscribe`, `sender_mails`), never free text: unknown or duplicate keys from the model are dropped without failing the summary, and every reader goes through `stored_followups`, so text stored before #341 is not returned. The web maps each key to an existing mail-view handler and shows a chip only where the chat turn it starts can act: the mail's account is in the chat grant, `add_to_calendar` needs an active writable default calendar, and `unsubscribe` needs `can_unsubscribe`, which is true only for inbox mail whose sender has a usable route (`newsletters.sender_has_usable_route`). While the mail's account is known to be outside the chat grant, the reader disables every chat-started action (draft, task, forward, unsubscribe) and shows the reason. Add a key only together with that handler.
 - `original.py` — retrieve mail headers and source read-only from the provider; none is stored. For an IMAP inbox row the mailbox generation (UIDVALIDITY) is resolved first — from the row or the committed sync cursor — and an unknown or changed generation is rejected before anything is fetched, because a bare UID is a reusable message number.
 - `jobs.py` — durable jobs and periodic sync scheduling.
 - `backfill.py` — [historical mail](worker-and-sync.md#historical-mail) for older inbox mail, archive and sent mail.
@@ -131,8 +131,10 @@ must both match the live folder; when the id is gone there is no fallback to ano
 happens to carry the name. IMAP and Graph use `folder_protected` for a matched protected
 folder. Renaming never touches the mail inside (Gmail `users.labels.patch`,
 Graph `PATCH displayName`, IMAP `RENAME`); after an IMAP `RENAME` the indexed `PROVIDER:` folder
-keys are rewritten to the new wire name. If ordinary IMAP LIST mapped the mailbox to the
-app's `ARCHIVE` key, its archive rows also follow the rename. Deleting a Gmail label removes
+keys are rewritten to the new wire name. Rows under `ARCHIVE`, `TRASH`, `SENT` and `SPAM`
+follow the rename whenever the ordinary IMAP LIST used for indexing resolves that key to the
+same mailbox. When such rows collide on the indexed UID, extra copies remain available as
+read-only references. Deleting a Gmail label removes
 only the label and keeps the mail; deleting a Graph or IMAP folder is refused while it is
 not empty (`folder_not_empty` at
 proposal and again at confirmation) unless the card states `deletes_mail: true`, which makes the
@@ -142,15 +144,19 @@ with a readonly `SELECT ... EXISTS`. A confirmed Graph deletion removes the fold
 subfolders and their contents. An IMAP delete targets the selected mailbox and its contents.
 The local cleanup retires the deleted folder keys and their indexed mail, insights, undo records,
 filings and label assignments for that account. It checks Graph descendants by ID so a folder
-moved out of the tree is kept. The confirmation queues the exact keys before contacting the
-provider. A lost reply triggers a read-back, and the worker retries incomplete index cleanup
-after verifying absence. A definite refusal cancels the queued cleanup. Temporary lookup or
-database errors get up to three attempts in all. A permanent error or an original folder that
-still exists ends recovery, with a recorded error code and a log without mail data. The worker
+moved out of the tree is kept. Confirmation queues the exact folder IDs and aliases before it
+dispatches DELETE. A Graph 404 establishes absence for the exact ID. An IMAP NO without an explicit
+access denial triggers a strict LIST to distinguish a vanished mailbox from a refusal. A lost reply
+triggers a read-back, and the worker retries incomplete index cleanup after verifying absence.
+An empty IMAP LIST or one without INBOX leaves absence unconfirmed and the index intact.
+A definite refusal cancels the queued cleanup. Temporary lookup or database errors, a folder still
+present and a successful IMAP LIST without INBOX get up to three attempts in all.
+A permanent error or exhausted retries end recovery
+with a recorded error code and a log without mail data. The worker
 never issues another delete. If the provider confirmed the delete but index cleanup failed, the card
 reports that the folder was deleted and the picker may still show it until cleanup finishes.
-Recovery uses the recorded folder IDs and the pre-delete cutoff for rows under a deleted
-IMAP mailbox's `ARCHIVE` alias. Local inbox disappearance markers stay in the archive view.
+Recovery uses the recorded folder IDs and IMAP aliases. The pre-delete cutoff preserves alias
+rows indexed after dispatch began. Local inbox disappearance markers stay in the archive view.
 A missing entry in ordinary folder discovery alone does not establish a delete. Like creation,
 rename and delete have deliberately no REST route
 and are never covered by a standing approval.
@@ -161,14 +167,18 @@ For Outlook OAuth and IMAP, `list_provider_folders` reads selectable paths per g
 The browser reads the same live list per account through `mail_account_provider_folders_list`
 (browser-only, named folders only) and filters the message list by the folder key
 (`mail_messages_list` accepts `PROVIDER:` keys next to the built-in folders), so mail moved into
-a named folder stays reachable without the chat. An account without folder support answers
+a named folder stays reachable without the chat. Browse mode omits the provider's sent and drafts
+folders, identified by Graph well-known IDs or IMAP special-use roles (with the existing IMAP
+role lookup fallback for servers without flags). The rule editor requests `for_move=true`, which
+keeps its existing destination list. An account without folder support answers
 409 `provider_action_unsupported` and shows no folder list. Because folder keys are only unique
 per account, a `PROVIDER:` filter needs exactly one `account_id` (none or several answer 422
 `folder_account_required`), and the named-folder filter stays browser-only: agent callers of
 `mail_messages_list` are refused for `PROVIDER:` keys and `SENT` with 403 `agent_operation_refused`.
 The same refusal protects sent mail by ID, including original and insight reads. The owner's
-chat can search sent mail explicitly within the chat grant. In the reader, sent mail has no
-provider actions and opening it leaves its read status alone. Folder keys share one byte limit
+chat can search sent mail explicitly within the chat grant. The browser lists the indexed sent,
+archive and trash folders for all accounts or a selected account. Sent mail is read-only at the
+provider and opening it leaves its read status alone. Folder keys share one byte limit
 (`MAX_FOLDER_KEY_BYTES`, 2048, UTF-8 encoded): `mail_message.folder` is indexed and Postgres
 refuses a B-tree index row above roughly 2704 bytes, so a key must stay safely below that, and
 2048 is well above 1024 characters. The limit applies to new moves and to discovery, not to
@@ -207,6 +217,16 @@ read status alone. IMAP checks UIDVALIDITY and Message-ID, prefers UID MOVE, the
 with UID EXPUNGE. Without either extension, plain EXPUNGE requires an empty deleted set
 before copying and only the selected UID flagged afterwards. Another client can still flag
 mail between the last check and EXPUNGE.
+
+Confirming a mail card or search reuses one signed-in IMAP session per account across its
+messages and search batches. Each new session loads the current credentials and checks the
+host. Each mail still checks its source and keeps its own result and undo ID where applicable.
+If a connection drops during a read-only preflight, that mail gets one reconnect to repeat
+the failed check. A second preflight drop fails the mail before any provider write.
+If a connection drops during a write or its readback, the card records that mail as unconfirmed
+and continues with the remaining mails. The next mail for that account opens a fresh session.
+Permanent deletion uses its checked recovery below if a write may have run. Sessions close when
+the run ends, including when a standing approval stops after the current mail.
 
 A verified Gmail Studio binding can change read status and the star, archive, move to Trash and restore.
 The first ordinary action confirms the provider change through a current point read; the stored
@@ -299,13 +319,16 @@ UIDVALIDITY and the message identity before clearing the flag this attempt may h
 If the message is verified present and unflagged, the action is reported as failed. Otherwise
 its outcome stays unconfirmed. This recovery never issues an expunge. If UID EXPUNGE is refused,
 IMAP removes a deletion flag added by this attempt and verifies the previous flag state.
-When an expunge result cannot be verified in the session, a new read-only session checks the
-same mailbox and UIDVALIDITY. A positive absence check settles the deletion when expunge did not return a
-definitive refusal. If the result still cannot be established, the card reports it as unconfirmed
-and keeps the index row. It does not retry the expunge. If a later confirmed card proves that the
-exact UID is absent in the current trash mailbox with the stored UIDVALIDITY, it reports the mail
-as gone without counting it as a new deletion. A UID that still exists but whose Message-ID does
-not match blocks deletion.
+When an expunge result cannot be verified in the session, a fresh session checks the same mailbox
+and UIDVALIDITY. Recovery selects the mailbox writable when this attempt may have added the
+deletion flag and UID EXPUNGE was refused or never attempted. It rechecks the trash role before
+selecting, then verifies UIDVALIDITY and Message-ID before retrying the flag removal. Other expunge
+recovery checks select the mailbox read-only. A positive absence check settles the deletion when
+expunge did not return a definitive refusal. If the result still cannot be established, the card
+reports it as unconfirmed and keeps the index row. It does not retry the expunge. If a later
+confirmed card proves that the exact UID is absent in the current trash mailbox with the stored
+UIDVALIDITY, it reports the mail as gone without counting it as a new deletion. A UID that still
+exists but whose Message-ID does not match blocks deletion.
 
 Studio also rotates point reads through stored trash, so a restore outside the recent search
 window can reach the inbox without a new message in the thread. For native moves the action
@@ -315,6 +338,14 @@ The worker rechecks `\Deleted` deliveries in `IMAP_DELETED` rows until the flag 
 disappears, or the mailbox generation changes.
 
 ## Newsletter unsubscribe attempts
+
+The list, follow-up chip and mail detail reuse completed DKIM checks from Postgres. A verdict
+is valid for seven days after a pass and 24 hours after a definitive failure. The fingerprint
+covers the sender address, both indexed unsubscribe headers, the URL and provider message
+identity. A passing result is reusable only when the index supplies the same URL as the signed
+original. The verdict stores the fingerprint and check rule version without retaining the URL or
+original. A check that could not run is retried on the next lookup. Proposing and confirming
+always verify the original afresh.
 
 Each selected sender gets a receipt before confirmation rechecks the route. An interrupted attempt
 can remain `pending`. A rejection is `failed`. For one-click and mailto, `done` means the request was
@@ -333,6 +364,46 @@ sender, including after a later failed retry. Mail strictly more than `MAIL_UNSU
 days later (default 7) sets `still_sending`. Each answer keeps the snapshot from that lookup.
 The follow-up buttons send a contextual request for an unsubscribe or mail rule proposal.
 Both need explicit confirmation. Retry requires a currently usable inbox route.
+
+## Replies and forwards
+
+The editor and send card show a text preview and the quote format. The formatting notice
+names the style blocks, CSS classes, unsupported style rules and form contents removed from
+HTML. The Outlook notice explains that formatted quotes use the provider's own header block.
+Connector accounts, plain originals and cards stored before the format field use the
+displayed plain quote.
+For formatted or still unknown originals, the revision binds the stored HTML and delivery
+identity without putting HTML in chat. The owner's text stays separate until assembly.
+
+The open editor or pending card checks inline images through the browser-only
+`mail_message_quote_images` GET. It checks the revision and, for cards, the live context
+and bound original. Only the result reaches the browser. The preview distinguishes an
+omitted image from an inconclusive check. For Outlook it returns a notice after the access
+checks, since the provider's actual draft and its images only exist after confirmation.
+
+Gmail and SMTP sends and Gmail and IMAP drafts share the MIME builder. It keeps the text
+alternative and uses `quotes.py` to sanitize HTML and resolve referenced inline images.
+Missing HTML or a CID requires a bounded, read-only original through `original.fetch_raw`.
+Graph uses the sanitized provider draft below the owner's text and reconciles its inline
+images alongside the selected files. Both paths consider up to 100 distinct inline image
+references independently of the upload count, with the per-file and total byte limits.
+Missing, invalid, oversized and deselected images lose their source in the quote. An
+ordinary attachment can travel only as a selected file. Inline images and selected files
+share the outbound byte budget, counting an original carried inline only once. The limit
+also applies to plain sends through connectors. Gmail send and draft creation check the
+assembled MIME against the app's 25 MiB cap. SMTP and IMAP draft saving also check any
+numeric server-wide SIZE or APPENDLIMIT advertised on the connection. Graph checks files
+that need a new upload against the single-request attachment limit and checks the combined
+size before updating or sending the temporary draft.
+
+An unavailable formatted body stops dispatch with `quote_unavailable`. HTML beyond
+2,000,000 UTF-8 bytes or a source beyond the read bound stops with `quote_too_large`.
+The app requires the confirmed quote format even when the index has plain text available.
+A provider read failure before dispatch keeps the cause and reopens the card with its uploads
+under the same single-slot rule as a refused draft save. A retry needs another click and a new claim.
+An IMAP login refusal without a clear authentication failure becomes a read failure.
+If a failed Graph save cannot remove the unfinished draft, the existing
+`draft_save_unconfirmed` outcome takes precedence.
 
 ## Drafts at the provider
 

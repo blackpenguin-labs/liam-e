@@ -34,6 +34,91 @@ and logs only the class. The live voice turn forwards the same codes and sends n
 Inbox undo requests are aborted after 15 seconds; if the result is unclear, the action remains
 available for another attempt for ten more seconds. A conversation with messages can continue only with its original grant revision, effective accounts and focus.
 
+## Typed turns and disconnects (#771)
+
+The API process runs each accepted text turn in its own task (`api/mail/chat_turns.py`).
+`POST /api/v1/chat/stream` subscribes to its events. A disconnect, tab close or reload
+drops the subscription. The agent continues with the same grant, revocation checks and card
+rules, including standing approvals. A stalled stream closes after 512 unread events, so the
+reader cannot block the turn. There is no replay. The JSON endpoint `POST /api/v1/chat` shares
+the same task lifetime and conversation slot. Live voice reserves that slot through playback
+and releases it when the voice turn ends, including disconnects. A competing text request
+receives HTTP 409 `turn_running` before it writes a message. A competing voice request gets
+the same code in a WebSocket refusal. The typed Stop operation cannot stop a voice turn.
+Routine runs keep their own lifetime.
+
+The browser sends a fresh `request_id` with each text submission, including a continuation.
+If the stream breaks before `start`, the browser calls the browser-only
+`POST /api/v1/chat/stream/recover` with that ID. A pending request stays busy. A recovered
+`start` identifies the exact conversation and user message, even for a new conversation or
+an answer already saved. An error before `start` returns its code. After three inconclusive
+checks the browser keeps the draft and asks the owner to check the conversation. It offers
+no retry for unknown delivery. The process remembers the first event for active requests
+and up to 256 recent IDs, rejecting duplicate submissions while remembered.
+
+Stop before `start` sends `stop: true` on the same lookup. It requests cancellation of that
+turn only. During preflight the stop takes effect at the first event, before any model or
+tool call. A stop that arrives before the original POST blocks that ID. The lookup never
+claims that cancellation succeeded. History shows the actual outcome.
+
+From `start` until the task ends, the browser's conversation list includes
+`running_user_message_id` for that conversation. Agent callers always get `null`.
+When the page opens, the browser returns from the background or an accepted stream breaks,
+the conversation shows the working state while that ID is present. It checks the list every
+two seconds while visible and loads stored history again when the turn ends. It never resends
+the request on reconnect. Before releasing the slot, a failed typed turn stores its fixed
+error code in `extras_json.turn_error` on the user or continuation row. Browser history shows
+the localized reason even when there was no answer text. Partial text stays stopped.
+Agent history omits the code. Older messages have no code.
+
+The owner's Stop button calls the browser-only
+`POST /api/v1/chat/conversations/{conversation_id}/stop` with that `user_message_id`.
+A delayed or repeated stop cannot cancel a later turn. The response is true only for a saved
+stopped answer. An answer already being committed can finish. At 15 minutes or on graceful
+API shutdown, the server requests the same cancellation and waits for cleanup, including
+the partial answer and any mail already under way, before releasing the slot. Shutdown
+drains the tasks before waiting for workers and disposing of the database. Both deployment
+commands limit Uvicorn's initial wait for open requests to three seconds because lifespan
+shutdown starts only after that wait. Self-hosted Compose gives the API 180 seconds in all.
+The host's termination deadline still limits cleanup.
+
+The registry assumes the app's single API process. Running status, exclusion and Stop are
+local to that process. A hard process exit loses unfinished work. Stored history and cards
+remain subject to the usual recovery rules.
+
+## Chat context window
+
+`MAIL_CHAT_CONTEXT_TOKENS` sets the total window for text, voice and routine turns on either
+provider (positive integer, default 32,768). Choose the smallest window the model server
+actually allocates to any configured chat model. Before each call `api/mail/chat_budget.py`
+reserves 2,048 tokens for the reply and estimates the assembled request, including that round's
+tool schemas and refreshed card states. It estimates one token per 2.5 UTF-8 bytes for the app
+prompt, request options and results from `get_message`, `get_thread`, `inbox_overview` or a
+mail digest. For other conversation data it counts two ASCII letters or spaces per token and
+other bytes individually. Each message also includes a framing allowance. The server's
+tokenizer and chat template can differ.
+
+The agent checks the entire history for scope changes before fitting it. Only the outgoing
+copy changes. It shortens older tool results first, keeping mail references under their
+untrusted keys and preserving `has_more` and `next_cursor` when present. Failed and expired reads
+keep their error codes. If needed, the agent then removes earlier turns by context, oldest first.
+A removed turn's card states stay as data without detached tool results. The model gets a notice about missing
+history and can reread mail when the turn offers `get_message`.
+
+If more space is needed, the agent shortens successful tool results from the current turn,
+oldest first. Mail reads keep references under their untrusted keys. Shortened search pages retain
+their mail references, coverage information and pagination, so the model can request smaller pages
+or read individual messages. A result marked `shortened` has lost detail. If the references
+still do not fit, the result is marked `shortened` and `omitted`, and its cursor is dropped so
+the model can retry the original query with a smaller limit without skipping unseen mail.
+The model should acknowledge missing coverage if it cannot retrieve the omitted data. Tool calls
+stay paired with their results, and errors and proposal states are preserved. Stored results
+follow the same persistence rules as before fitting.
+
+If the remaining request still cannot fit, the stream ends with `context_too_large` (HTTP 422
+on the non-streaming endpoint) before that round calls the model.
+Partial text stays stopped. A routine records a failed run and leaves the worker available.
+
 ## Chat provider
 
 Chat turns, mail insights and preference extraction reach the model only through
@@ -187,7 +272,7 @@ Executable tools are registered only in trusted server application code (`api/sk
 `api/mail/agent_tools.py`). Built-in skills (`api/skills/catalog.py`, currently `daily_briefing`
 with the domain aggregation tool `collect_daily_briefing` in `api/skills/briefing.py`, and
 `skill_creator`, and the everyday skills `mail_rules`, `folders_labels`, `inbox_cleanup`,
-`newsletters`, `replies` and `plan_from_mail`, which use only existing tools) and custom
+`newsletters`, `replies` and `plan_from_mail`) and custom
 skills live in `skill_definition`/`skill_revision` and reference registered tools explicitly.
 Turns activate a skill only when `skill_id` or `skill_revision_id` is passed on that turn request
 (turn-scoped, never sticky to later turns or other chats); `chat_context` records `skill_id`,
@@ -225,8 +310,9 @@ that explicit request (`_rule_skill_active` in `api/mail/agent_tools.py` recheck
 origin, slug and status); the server-resolved skill binding decides, never mail text. Every other
 turn keeps the word check. The sync keeps an existing custom skill with one of the built-in slugs
 untouched. A custom skill that only shares a built-in's name stays a separate entry; the `/` menu
-shows each entry's `/slug`, so the two stay distinguishable. A skill lasts one turn, so the
-instructions tell the model that follow-ups continue in the standard chat.
+shows each entry's `/slug`, so the two stay distinguishable. The owner can keep `inbox_cleanup`
+attached to the conversation. The browser then passes its revision again on follow-up turns.
+The other everyday skills return to standard chat after one turn.
 
 ## Chat mail access (#80)
 
@@ -245,6 +331,38 @@ summary (or the settings API) with every chat request. History shows the restart
 the same grant. General task access includes eligible personal tasks and tasks belonging to the
 granted accounts. For new mail with multiple eligible senders, the chat asks which account to use. The draft card shows the sender. Replies and forwards keep the original account. Ordinary inbox access is independent of these chat settings.
 
+## Reading the index and attachments
+
+`search_messages` accepts an exact sender address (case-insensitive), a rolling lower date
+bound (`since_days`), and an inclusive UTC end date (`until_date`). The index applies all
+filters before the page limit. Pass `next_cursor` back as `cursor` with the same filters. It
+keeps the original lower date bound and the last row's date and ID for ties and undated mail.
+
+Use `category` and `tag` with keys from the stored classification catalogue. Both filters
+combine with the existing filters and the turn's mail scope. A cursor rejects changed, added
+or omitted classification filters. Results include `category` and `tags`, with null and an
+empty list for unclassified mail. Filtered results report `classified_only` even with no matches.
+The assistant explains that the search covers classified mail and older mail may be missing.
+
+For overviews of many mails in chat or routine runs, pass `digest: true` to `search_messages`.
+Each entry in `untrusted_mails` includes the stored summary's `points` and `followups` when an
+insight exists, alongside the usual `category` and `tags`. The digest drops the snippet only
+when there are summary points. It reads stored rows without calling the model. Mails with no
+stored insight keep their snippets and count toward `missing_insight_count`. Use `get_insights`
+when a missing summary is needed and `get_message` when an individual mail needs a closer read.
+Digests use the same search scope, filters, pagination and context budget as ordinary searches.
+
+`get_thread` takes the local ID of a verified message and reads up to ten verified messages
+with its indexed thread ID in the same granted account, oldest first. It returns up to 2,000
+body characters per message and reports whether the thread has more messages.
+
+`get_message` includes the indexed attachment names, MIME types, byte sizes and positions.
+`read_attachment` uses that message ID and position to read UTF-8 plain text, CSV or Markdown
+up to 8,192 bytes from supported Gmail and Outlook OAuth or IMAP accounts. It uses the read-only
+provider download path. It checks the grant around the fetch and treats text as untrusted
+literal data. Only the live tool exchange carries attachment text. Stored tool history gets
+a fixed marker, and the model is instructed to summarize without copying attachment text.
+
 ## Actions on search matches
 
 `propose_action` and `propose_filing` accept a `search` target in place of IDs. The card stores
@@ -256,16 +374,104 @@ progress on the card, and reports failed batches alongside successful changes. N
 execution are left for a later proposal. Search cards always require an explicit click and cannot
 permanently delete mail, empty the trash or unsubscribe.
 
-Repeated unsubscribe calls in one turn share a card and keep the first 50 distinct senders
-with usable routes. The tool reports missing senders, unusable routes, overflow and additions
+For archive and trash, `search.unread_only` restricts the inbox to unread mail. Instead of one
+`sender_address`, `search.sender_addresses` accepts up to 50 distinct exact addresses. The preview
+counts matches per address and omits empty groups. A sender with any verified flagged inbox
+mail or a stored deadline or reply need in that inbox is excluded in that account. The same
+filter applies to the preview, confirmation snapshot, batch and individual dispatch checks.
+The owner confirms a nonempty subset of the displayed keys as `selected_senders` alongside
+the ordinary search acknowledgement. Missing, duplicate or unknown entries fail before the
+claim. The search also excludes rows indexed after the claim and keeps the usual undo receipts.
+
+The built-in `inbox_cleanup` uses `inbox_overview` to page through verified inbox groups by
+account and address. The total and protection counts cover the inbox. Dates, recent subjects
+and missing insight counts describe unread mail. The tool resolves unsubscribe routes only
+for that page with the newsletter listing checks. An incomplete check returns null.
+The skill presents up to ten important mails with `show_mails` first. The model identifies
+personal mail. Shown senders and those already proposed in this turn are excluded from later
+selections. While more pages remain in a multi-account chat, a sender search must name one
+account to avoid matching an unreviewed group elsewhere. Unsubscribe uses the existing
+newsletter pages for eligible senders from the reviewed groups. Its tool result leaves the
+turn open for the archive and trash cards. A manual link can be finished after the next
+card appears. Both immediate and manual newsletter archiving use the unread sender filters.
+
+Outside cleanup, repeated unsubscribe calls with sender IDs in one turn share a card and keep
+the first 50 distinct senders with usable routes. The tool reports missing senders, unusable routes, overflow and additions
 refused because the card closed. Chat history displays these omissions, including on stopped
-answers, and only names addresses resolved by the server. A new turn still replaces the earlier
-pending card. Other mail actions keep separate selections because their filters, provider
-destinations, label changes and confirmation requirements belong to the individual proposal.
-Combining those cards could change what the owner authorizes. When a later card takes the open
-slot, the model sees the earlier tool result as replaced. A card the owner cancelled stays
-cancelled. Tool history records proposal creation and uses the card's current status on replay.
-Older cancelled cards without a recorded cause are replayed as cancelled.
+answers, and only names addresses resolved by the server.
+
+For an explicit request to unsubscribe from all newsletters (#777), `propose_action` takes
+`all_senders: true` in place of IDs. The server scans the scoped inbox, uses the display
+verification budget for originals, and prepares one selectable card per 50 usable routes from
+that snapshot. The pages enter the confirmation queue together. Counts describe the snapshot
+and report how many senders could not be checked. The server writes the answer and omits the
+card when the scan finds no usable routes. Each page keeps its own selection. The queue checks
+the grant before publishing each page, and confirmation checks each selected route again.
+
+## Progress on confirmation cards
+
+The browser polls history every three seconds while a confirmation is outstanding or a card is
+running. A click on a listed selection, a search or a manual unsubscribe step runs to completion
+even if the browser disconnects. A stopped standing approval still finishes the current mail.
+
+Listed cards store the selection in card order. `result.item_progress` counts processed and
+selected entries, including failures and manual steps. Searches retain `result.search_progress`.
+Before each provider action the card records the preceding results and the one ID that might
+be in flight. A listed card stores its changing result in `extras_json.item_checkpoint` so that
+emptying the trash writes the full selection only at the start and end. `proposal_view` and
+interruption recovery read the same combined payload. A delivered unsubscribe is recorded before
+archiving and each archive adds its undo ID. A manual step commits its completion with its claim.
+Progress and settlement require the same running claim time. A failed checkpoint stops further
+dispatches. Recovery keeps the counts, failures, manual steps and undo IDs, marks only the
+in-flight item unconfirmed and never resumes the run. A recovered partial card offers Undo
+when its result appears, also on a page opened after the interruption.
+
+## Confirmation queue (#719)
+
+One conversation has at most one pending card. The first proposal of a turn takes that slot.
+Later proposals from the same turn wait in tool order, each with its own ID, payload and context.
+Only repeated unsubscribe calls with explicit sender IDs share a selection. The model sees each tool result with the
+current status on replay, including `queued`, `skipped` and `replaced`. Nonempty model rounds
+get a paragraph break in both the stream and the stored answer when they would otherwise run
+together.
+
+**A new user message alone leaves the pending card and its queue intact.** A new independent
+proposal that takes the slot in a later turn replaces that card and discards its unpublished
+successors. The new card shows how many waiting proposals it discarded. A claimed write still
+settles independently, and its discarded queue stays closed. A calendar clarification can continue
+the original sequence. Preference candidates keep their separate review path when a different turn
+holds the slot. The browser labels a recorded
+replacement separately from an owner's cancellation. Older cancellations without a recorded
+cause still read as cancelled.
+
+`chat_message` stores the waiting cards as `queued`. The current card's private
+`calendar_followups` list in `extras_json` holds their IDs and contexts. Earlier embedded
+appointment commands are still readable. History, the turn response and the stream show only
+published cards, with position and total while the sequence is open. The browser reloads history
+after a decision. Confirmation, draft saving, cancellation, uploads and receipt checks cannot
+act on a waiting card.
+
+Cancellation or a settled result (`done`, `partial` or `failed`) advances the queue, including
+recovery of interrupted claims. An uncertain calendar or Google Tasks write waits for its
+receipt check. A refusal that leaves the current card pending keeps the queue with it.
+Publication checks the original context, grants, routine restrictions and local targets. It
+counts unavailable proposals on the preceding card. A provider read runs with a five-second
+timeout after the settlement transaction commits. The publication transaction rechecks the
+current queue and local state and applies the read result to the same command only. If a
+provider check is inconclusive, the card is offered and confirmation checks the target again.
+A queued card always waits for its own click.
+
+Local changes call `finish_proposal_in_session`. Provider results, saved drafts and receipt
+checks use `set_proposal`. Owner cancellation uses `cancel_proposal` or `preference_candidate.erase`.
+Browser history can settle abandoned claims through `end_interrupted_proposal`. The settlement
+transaction calls `calendar_proposal_queue.release` for local checks. Browser history can resume
+the provider check if the settlement request ended before publication. Replacement closes the
+sequence, including while a provider read is in flight.
+
+`test_proposal_queue_pg.py` and `test_calendar_chat_pg.py` cover publication and recovery,
+including legacy appointments. `test_chat_history_agent_view.py` checks history access and the
+five card endpoints. `test_chat_agent.py` checks tool replay, visible messages and streamed
+events. `proposal.test.tsx` checks the browser's progress, replacement and cancellation states.
 
 ## Standing approvals
 
@@ -287,8 +493,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   `standing_kind`) reads the approval again under a row lock in its own transaction, so an approval
   withdrawn between the first look and the claim leaves the card pending. The claim's own update
   records `standing_approval: true` on the card, so a calendar or Google Tasks card recovered by
-  its check after a cancelled stream keeps it. Only a card stored in a turn runs this way: an appointment card
-  published later from the calendar queue waits for its click.
+  its check after a stopped turn keeps it. Only a card offered directly during the turn runs this way. A card
+  published later from the queue waits for its click.
 - **What the model hears.** The tool result carries `standing_approval: true`, names the card's
   status instead of `pending` and says that the action ran. Only that flag, taken from the card's
   own record, says so: a status other than `pending` alone never does, and without the flag the
@@ -304,9 +510,10 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   version and conflict checks (`expected_version`, the calendar write record and its card check).
   A failed or partial automatic run is shown like a failed or partial confirmed one and is never
   retried by itself.
-- **Stopped while it runs.** A stopped or dropped answer cancels the turn, also in the middle of a
-  card with several mails. `proposals.confirm` then ends between two mails, never inside one: the
-  mail under way is finished and recorded with its undo ID, the mails not yet started are stored
+- **Stopped while it runs.** A browser disconnect leaves the whole card running. An explicit stop,
+  the time limit or shutdown can interrupt a typed turn during a card with several mails.
+  `proposals.confirm` then ends between two mails. It finishes the mail under way and
+  records its undo ID. The mails still waiting are stored
   as failed with the code `interrupted`, and the card is `partial` (or `done` when the last mail
   was under way) with its `undo_action_ids`. The result is stored even when the cancellation
   arrives again meanwhile, so a card never stays `running` or reads `failed` with changed mails.
@@ -316,8 +523,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   folder or label, calendar, Google Tasks) stores its result through one helper,
   `proposals._Ending`. Whichever way the work leaves (a result, an error, a cancellation, a
   cancellation that arrives again while the result is stored, or one that arrived while the claim
-  committed, see `_claimed`), the card's final write runs to its end. A search and a manual
-  unsubscribe step are not stopped by a cancelled request at all; they run on (`_uninterrupted`).
+  committed, see `_claimed`), the card's final write runs to its end. Confirmed selections,
+  searches and manual unsubscribe steps use `_uninterrupted` to survive a cancelled request.
   What a path cannot know it stores as unknown, never as done: `interrupted` for a folder or
   label, for a mail whose action broke off without a record, for the mails a search that broke
   off had not handled and for a search that broke off before it knew its matches (that card is
@@ -325,8 +532,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   as `unknown` (as `failed` with `calendar_unavailable` when it has no write record), a Google
   Tasks card as `unknown`. Google Tasks commits its claim together with the receipt, so its card
   is ended only while it still runs under this confirmation's own `claimed_at`: a claim that was
-  rolled back leaves the card pending, and a card another request runs is not touched. A filing
-  search commits each batch together with the card's count. However a batch breaks off (an error
+  rolled back leaves the card pending, and a card another request runs is not touched. Filing
+  by search or by multiple IDs commits each batch together with the card's count. However a batch breaks off (an error
   or a stop, at that commit or right after it), the search reads the stored card before it writes
   to it again, so the card keeps a batch that went through and does not list it as failed
   (`_keep_stored_progress`). If the read fails, the search stops and leaves the stored checkpoint
@@ -340,15 +547,14 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   (a refused draft save, an unsubscribe card with a manual step) may be
   claimed again by then. A failed one is logged as `proposal_end_failed` with the card ID, the
   kind and the error class. A card it leaves `running` follows the recovery and hint below.
-  A refused draft save looks before that one write whether a newer card holds the conversation's open slot, and
-  then ends as cancelled instead of reopening; a reopening the database refuses all the same is
-  such a failed write and is not followed by a second one. A claim that commits while its
+  A refused draft save checks the open slot and the replacement marker under the write lock.
+  A replaced draft stays closed even if its successor has already settled. A claim that commits while its
   acknowledgement is lost also leaves a `running` card for the same recovery and hint.
-  Confirmations that claim and change in one transaction (task, filing, rule, preference, skill,
+  Confirmations that claim and change in one transaction (task, single-item filing, rule, preference, skill,
   routine) need none of this: a rollback leaves the card pending.
 - **Still running after 15 minutes.** A claim stores `claimed_at`. The web app shows a card of any
   kind that is still `running` 15 minutes later with a hint that the outcome is unknown
-  (`useRunningLong` in `ProposalCard.tsx`); a search keeps its progress line, a calendar or Google
+  (`useRunningLong` in `ProposalCard.tsx`); a multi-item card keeps its progress line, a calendar or Google
   Tasks card its own check. The time counts from `claimed_at` and from nothing later: progress of
   a search does not start it again. A row from before `claimed_at` counts from `created_at`. The
   tab that sent the confirmation or the draft save counts from its click until the card shows
@@ -357,9 +563,8 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   server (no response, or an error without a code), the tab reads the card's stored status again
   (`checkStoredStatus`), after a draft save as after a confirmation: a card claimed on the server
   then shows as running and counts from its `claimed_at`. A calendar card offers its own check
-  instead. On an open page a timer shows the hint the moment the time is up. It also asks for the
-  card once more, because the page stops asking after a minute, and does not wait for that
-  answer. Browser history reads settle a running claim using its recorded process identity.
+  instead. On an open page a timer shows the hint the moment the time is up, even if a history
+  read has yet to answer. Polling continues until the card settles. Browser history reads settle a running claim using its recorded process identity.
   In the same Linux PID namespace, process start time distinguishes an exited process from a
   reused PID. Across containers, each claiming process holds a dedicated Postgres session advisory
   lock. When local process identity is unavailable, recovery records the first time it sees the
@@ -444,12 +649,28 @@ or with „Ab jetzt immer erlauben“ on a proposal card of that kind.
   preference, skill or Google Tasks card, and none that changes an app folder or label
   ([routines.md](routines.md#what-a-routine-turn-may-propose)).
 
+## Continuing after confirmation
+
+A proposal tool can set `continue_after_confirmation` when the next step of the owner's
+request depends on its result. Only the finished answer stores the last marked card's ID
+in `extras_json`. Browser history offers „Weiter“ / “Continue” on that card after a confirmed
+`done` result. Saving a draft, a standing approval, an outstanding manual step, a routine
+run or an intervening request leaves no offer. Queued cards still wait for their own decisions.
+
+The click sends `continue_proposal_id` without text through the existing chat stream. The server
+checks the offer again and records a single `continuation` row under the conversation lock.
+The original request and a summary of the settled result stay in the model request even if
+older exchanges are trimmed. Both the source and new context must remain live. A continuation
+uses the original skill revision, skips preference extraction and cannot propose a rule,
+routine or preference. Its cards always require a separate click, including kinds with a
+standing approval. After three continuations, the next marked result asks for a new message.
+
 ## Follow-up suggestions
 
 `suggest_followups` takes `steps`, each a `text` and the `tool` that carries it out. `tools_for_context`
 narrows the `tool` enum to the tools offered in that turn (display tools excluded) and stores them on
 `TurnContext.step_tools`; the handler drops a step whose tool is not among them, a question, a repeat and
-legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. The server cannot check that a step's text matches its tool; as a backstop to the prompt rule it drops steps that ask for payments, calls, websites or links, an unsubscribe step unless a sender in scope has a route confirmation accepts (`newsletters.route_usable`), and a step whose words name a core action (draft, task, calendar, unsubscribe, filing) must name a tool that performs it; archive, delete and spam need `propose_action`, since `propose_filing` only files into app folders and labels. An unsubscribe card leaves out senders without a usable route. A clicked chip is sent as the next user message, with exactly the skill revision of the turn that offered it — except for the six one-turn built-in skills (`mail_rules`, `folders_labels`, `inbox_cleanup`, `newsletters`, `replies`, `plan_from_mail`), whose chips omit the skill and continue in the standard chat; the chip is hidden while that revision is not the skill's active one or the owner has ended the skill or chosen another skill. The web also hides question
+legacy free `texts` (#342). Task, Google Tasks and calendar tools count only with their scope in the conversation; `propose_rule` and `propose_preference` never. Before the round check, `keep_valid_followup_steps` in `api/mail/agent.py` reduces the arguments to well-formed steps, so a malformed or old-style suggestion never fails the turn. The server cannot check that a step's text matches its tool; as a backstop to the prompt rule it drops steps that ask for payments, calls, websites or links, an unsubscribe step unless a sender in scope has a route confirmation accepts (`newsletters.route_usable`), and a step whose words name a core action (draft, task, calendar, unsubscribe, filing) must name a tool that performs it; archive, delete and spam need `propose_action`, since `propose_filing` only files into app folders and labels. An unsubscribe card leaves out senders without a usable route. A clicked chip is sent as the next user message, with exactly the skill revision of the turn that offered it — except for the five one-turn built-in skills (`mail_rules`, `folders_labels`, `newsletters`, `replies`, `plan_from_mail`), whose chips omit the skill and continue in the standard chat; the chip is hidden while that revision is not the skill's active one or the owner has ended the skill or chosen another skill. The web also hides question
 chips saved with older answers.
 
 A round that wrote answer text, calls only `suggest_followups`, with or without `show_mails`, and

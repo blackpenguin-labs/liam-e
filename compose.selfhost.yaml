@@ -35,6 +35,7 @@ x-api: &api
     MAIL_IMAP_ALLOWED_HOSTS: ${MAIL_IMAP_ALLOWED_HOSTS:-}
     MAIL_BACKFILL_DAYS: ${MAIL_BACKFILL_DAYS:-365}
     MAIL_INSIGHT_MAX_TOKENS: ${MAIL_INSIGHT_MAX_TOKENS:-800}
+    MAIL_CLASSIFICATION_ENABLED: ${MAIL_CLASSIFICATION_ENABLED:-false}
     MAIL_OAUTH_GOOGLE_CLIENT_ID: ${MAIL_OAUTH_GOOGLE_CLIENT_ID:-}
     MAIL_OAUTH_MICROSOFT_CLIENT_ID: ${MAIL_OAUTH_MICROSOFT_CLIENT_ID:-}
     # Optional own OAuth client for Google Tasks (docs/self-hosting.md, "Connect Google Tasks").
@@ -48,6 +49,7 @@ x-api: &api
     LLM_PROVIDER: openai_compatible
     LLM_BASE_URL: ${LLM_BASE_URL:?set LLM_BASE_URL}
     LLM_CHAT_MODELS: ${LLM_CHAT_MODELS:?set LLM_CHAT_MODELS}
+    MAIL_CHAT_CONTEXT_TOKENS: ${MAIL_CHAT_CONTEXT_TOKENS:-}
     LLM_ALLOW_INSECURE_HTTP: ${LLM_ALLOW_INSECURE_HTTP:-false}
     LLM_THINKING: ${LLM_THINKING:-}
     # Optional speech server for dictation and read-aloud (docs/self-hosting.md, "Speech").
@@ -111,6 +113,8 @@ services:
 
   api:
     <<: *api
+    # Allow for request drain, a provider operation in flight and the final database writes.
+    stop_grace_period: 180s
     depends_on:
       migrate:
         condition: service_completed_successfully

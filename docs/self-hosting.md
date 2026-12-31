@@ -17,7 +17,7 @@ to test the workflows you plan to use.
 
 | Service | Image | Role |
 | --- | --- | --- |
-| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; checks browser sign-in through oauth2-proxy and passes the public MCP routes below directly to the API. |
+| `caddy` | `caddy:2.11-alpine` | The only service with published ports (80 and 443). TLS through Let's Encrypt for `LIAM_DOMAIN`; checks browser sign-in through oauth2-proxy and passes the public MCP routes below directly to the API. The three app icons are served without sign-in. |
 | `oauth2-proxy` | `quay.io/oauth2-proxy/oauth2-proxy` | OIDC client of your identity provider; handles `/oauth2/*` (sign-in, callback, sign-out). |
 | `api` | built from `deploy/docker/Dockerfile.api` (`api` target) | FastAPI with the mail worker, `DEPLOYMENT_PROFILE=selfhosted`. |
 | `web` | built from `deploy/docker/Dockerfile.web` (`runtime` target) | The web app; calls `/api` on its own origin. |
@@ -114,6 +114,15 @@ checkout. Keep the existing project's name to retain access to its volumes. Set 
 
 The model server settings:
 
+- `MAIL_CHAT_CONTEXT_TOKENS` sets the [chat context window](agents/chat.md#chat-context-window)
+  in tokens (default 32,768, including 2,048 reserved for the reply). On the Docker host, use
+  the account that manages the stack. Check the context allocated to each chat model on the
+  server, set the smallest value in `deploy/selfhost/.env`, then run the Compose command above
+  from the repository root. For example, use 65,536 if every configured chat model is allocated
+  at least that many tokens. The larger budget keeps more history and tool output. When needed,
+  the app shortens older history first and then current tool results, keeping mail references
+  and pagination where they fit. The app estimates token use. Lower the setting if the server still
+  cuts off long requests. To restore the default, clear the value and run the same command again.
 - `LLM_BASE_URL` is the server's base URL including `/v1`, for example
   `http://192.0.2.10:8080/v1` for a server elsewhere on your network.
 - Plain `http` to a host other than localhost needs `LLM_ALLOW_INSECURE_HTTP=true`, because prompts
@@ -243,6 +252,12 @@ choose how far back it goes. Accounts without a custom span use `MAIL_BACKFILL_D
 `deploy/selfhost/.env` (365 by default). Zero stops the import for every account. Shortening
 the span or stopping the import keeps mail already indexed.
 
+Once the mail worker and model are configured, an operator can set
+`MAIL_CLASSIFICATION_ENABLED=true` in `deploy/selfhost/.env` on the self-hosted server. Run the
+Compose startup command from the repository root on that server to apply it. The model
+classifies indexed inbox and archive mail in the background. Set the value to `false` and run the
+same command to stop future passes. Existing classifications stay in the index.
+
 - **IMAP (iCloud, Yahoo and others).** Enter the account's app password directly in the app's
   connect form; liam-e checks the login and stores the password encrypted, and no secret file is
   needed. As the operator alternative, write the app password into
@@ -335,6 +350,10 @@ for the MCP transport.
 - `/.well-known/oauth-authorization-server`
 - `/api/oauth/register`
 - `/api/oauth/token`
+
+Also serve `GET` and `HEAD` of `/app-180.png`, `/app-192.png` and `/app-512.png` from the web app
+without sign-in. iOS loads the home screen icon without the session cookie and shows a letter if it
+is redirected. After changing the proxy, remove the app from the home screen and add it again.
 
 Keep `/api/oauth/authorize`, `/mcp-consent`, the settings and every other app route behind
 sign-in. Preserve the authorization GET query across login. Restrict consent to the configured

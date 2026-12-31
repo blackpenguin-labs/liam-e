@@ -300,11 +300,11 @@ def test_stale_full_read_cannot_confirm_a_noop_studio_move(pg_db, monkeypatch, c
 
             diagnostics = [record.getMessage() for record in caplog.records if record.name == connectors.__name__]
             assert diagnostics == [
-                "Connector label change not confirmed format=MINIMAL attempt=1 "
+                "connector_label_change_unconfirmed provider=connector format=MINIMAL attempt=1 "
                 "labels_present=True required_met=False forbidden_absent=True",
-                f"Connector label change not confirmed format=MINIMAL attempt=2 "
+                "connector_label_change_unconfirmed provider=connector format=MINIMAL attempt=2 "
                 f"labels_present={not omit_on_retry} required_met=False forbidden_absent={not omit_on_retry}",
-                "Connector label change not confirmed format=MINIMAL attempt=3 "
+                "connector_label_change_unconfirmed provider=connector format=MINIMAL attempt=3 "
                 "labels_present=True required_met=False forbidden_absent=True",
             ]
             assert readbacks == ["MINIMAL"] * 3

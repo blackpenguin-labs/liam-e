@@ -3,7 +3,8 @@
 import asyncio
 import json
 import smtplib
-from datetime import date
+import socket
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,7 +16,7 @@ from db.models.mail_message import MailMessage
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from api.mail import connectors, proposals, service, transport
+from api.mail import connectors, newsletters, proposals, service, transport
 from api.mail.agent_tools import TurnContext, execute_tool
 from api.mail.chat_schemas import to_message_out
 from api.mail.connector_mailbox import encode
@@ -41,6 +42,7 @@ async def store(fake_store, monkeypatch):
         row = rows.get(id)
         if row and row.proposal_status == "pending":
             row.proposal_status = "running"
+            row.claimed_at = datetime.now(UTC)
             return row
         return None
 
@@ -58,7 +60,20 @@ async def store(fake_store, monkeypatch):
         rows[card.id] = card
         return card
 
-    async def update(id, *, expected_statuses=None, **kwargs):
+    async def checkpoint(id, claimed_at, result, *, initial=None):
+        row = rows[id]
+        if row.proposal_status != "running" or row.claimed_at != claimed_at:
+            return False
+        if initial:
+            row.proposal_json = initial
+        row.extras_json = json.dumps({**json.loads(row.extras_json or "{}"), "item_checkpoint": result})
+        return True
+
+    monkeypatch.setattr(proposals.message_access, "checkpoint_items", checkpoint)
+
+    async def update(id, *, expected_statuses=None, expected_claimed_at=None, **kwargs):
+        if expected_claimed_at and rows[id].claimed_at != expected_claimed_at:
+            return None
         if expected_statuses and rows[id].proposal_status not in expected_statuses:
             return None
         for key, value in kwargs.items():
@@ -174,7 +189,9 @@ async def test_search_proposal_applies_confirmation_matches_in_batches(store, fa
     payload = confirmed.json()
     assert payload["proposal_status"] == ("partial" if fails else "done")
     assert payload["proposal"]["search"]["match_count"] == 267
-    assert checkpoints == [0, 50, 100, 150, 200, 250, 266]
+    assert checkpoints == sorted(checkpoints)
+    assert {0, 50, 100, 150, 200, 250, 266}.issubset(checkpoints)
+    assert len(checkpoints) > len(applied)
     assert batches == [50, 50, 50, 50, 50, 16]
     result = payload["proposal"]["result"]
     assert result["search_progress"] == {"total": 266, "processed": 266, "skipped": 1}
@@ -317,6 +334,78 @@ def draft(account):
 
 def mail_proposal():
     return proposals.Proposal(kind="archive", reason="Aufräumen", items=[proposals.ProposalItem(id=str(i), kind="mail", title="Mail", subtitle="", count=None, unread=None, last_read_at=None, method=None) for i in range(3)], draft=None, irreversible=False, result=None)
+
+
+@pytest.mark.parametrize("mode", ["transient", "persistent", "permission", "retry-after"])
+async def test_gmail_bulk_archive_settles_quota_refusals(store, fake_store, search_index, monkeypatch, caplog, mode):
+    from api.mail import action_backends, gmail_requests
+
+    account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="work@example.org")
+    ids = [f"paper-{index:03}" for index in range(3 if mode == "permission" else 200)]
+    for uid in ids:
+        fake_store.messages[uid] = MailMessage(id=uid, provider_uid=uid, account_id=account.id,
+                                               subject="Monthly statement", labels_json='["INBOX"]')
+    elapsed = 10.0
+    requests = []
+
+    async def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def handle(request):
+        assert request.method == "POST" and request.url.path.endswith("/modify")
+        uid = request.url.path.split("/")[-2]
+        requests.append((uid, elapsed))
+        assert json.loads(request.content)["removeLabelIds"] == ["INBOX"]
+        if mode == "permission":
+            return httpx.Response(403, json={"error": {"errors": [{"reason": "insufficientPermissions", "message": "Synthetic private detail"}]}})
+        if mode == "retry-after":
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        if (mode == "transient" and elapsed < 16) or (mode == "persistent" and len(requests) > 1):
+            return httpx.Response(403, json={"error": {"errors": [{"reason": "userRateLimitExceeded"}]}})
+        return httpx.Response(200, json={"id": uid, "labelIds": []})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    monkeypatch.setattr(gmail_requests, "sleep", sleep)
+    monkeypatch.setattr(gmail_requests, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(gmail_requests, "_cooldowns", {})
+    monkeypatch.setattr(gmail_requests, "_next_request", {})
+    turn = TurnContext("chat", None, date.today(), account_ids=[account.id], context_id="live")
+    outcome = await execute_tool("propose_action", {
+        "kind": "archive", "search": {"query": "statement", "folder": "INBOX"}, "reason": "Archive statements",
+    }, turn)
+    row = outcome.proposal_message
+    assert row is not None and not requests
+    with caplog.at_level("INFO", logger="httpx"):
+        confirmed = await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+    result = proposals.proposal_view(confirmed).result
+    assert result.search_progress.processed == len(ids)
+    assert "Synthetic private detail" not in caplog.text and ids[0] not in caplog.text
+    if mode == "transient":
+        assert confirmed.proposal_status == "done" and result.done == 200 and not result.failed
+        assert [uid for uid, _ in requests] == [ids[0]] * 3 + ids
+        assert [when for _, when in requests[:4]] == [10, 11, 13, 17]
+        assert all(after - before >= 0.083 for (_, before), (_, after) in zip(requests, requests[1:]))
+    elif mode == "persistent":
+        assert confirmed.proposal_status == "partial" and result.done == 1
+        assert [uid for uid, _ in requests] == ids[:1] + [ids[1]] * 7
+        assert requests[-1][1] - requests[1][1] == pytest.approx(63)
+        assert [(item.id, item.code, item.outcome) for item in result.failed] == [(uid, "provider_rate_limited", None) for uid in ids[1:]]
+    elif mode == "retry-after":
+        assert confirmed.proposal_status == "failed" and result.done == 0
+        assert requests == [(ids[0], 10.0)]
+        assert [(item.id, item.code) for item in result.failed] == [(uid, "provider_rate_limited") for uid in ids]
+    else:
+        assert confirmed.proposal_status == "failed" and result.done == 0
+        assert [uid for uid, _ in requests] == ids
+        assert [item.code for item in result.failed] == ["action_failed"] * len(ids)
+        assert "reason=insufficientPermissions" in caplog.text
+    if mode in {"transient", "persistent"}:
+        assert "reason=userRateLimitExceeded" in caplog.text
+    assert len(result.undo_action_ids) == result.done == len(fake_store.actions)
+    assert [uid for uid in ids if fake_store.messages[uid].folder == "ARCHIVE"] == ids[:result.done]
 
 
 async def test_new_proposal_cancels_previous_open_one(store):
@@ -647,7 +736,7 @@ async def test_unsubscribe_results_and_manual_steps(store, monkeypatch):
     ])
 
     async def archive_sender(account_id, address, archived):
-        archived("undo-1")
+        await archived("undo-1")
 
     monkeypatch.setattr(proposals.newsletters, "unsubscribe", AsyncMock(side_effect=outcomes))
     monkeypatch.setattr(proposals.newsletters, "archive_sender", archive_sender)
@@ -743,7 +832,7 @@ async def test_send_replaces_body_and_preserves_quote(store, monkeypatch):
     monkeypatch.setattr(proposals.send, "send_message", send)
     row = await proposals.create_proposal("chat", proposal)
     await proposals.confirm(row.id, selected_ids=[], body="Neue Antwort")
-    assert send.call_args.kwargs["body"] == "Neue Antwort\n\n> Original"
+    assert send.call_args.kwargs["quoted"].plain(send.call_args.kwargs["body"]) == "Neue Antwort\n\n> Original"
     assert send.call_args.kwargs["reply_to"] is original
     assert send.call_args.kwargs["reply_all"] is True
 
@@ -975,25 +1064,31 @@ async def test_provider_label_proposal_rejects_unknown_labels_and_checks_bound_n
     write.assert_not_awaited()
 
 
-async def test_confirm_mailto_unknown_send_outcome_is_unconfirmed_not_failed(store, fake_store, monkeypatch):
-    from api.mail import newsletters
-
+@pytest.mark.parametrize("error", [newsletters.send.SendUnconfirmed, newsletters.write_result.WriteUnconfirmed])
+async def test_confirm_mailto_unknown_send_outcome_stays_pending(store, fake_store, monkeypatch, error):
     address = "weekly@example.org"
     target = "mailto:leave@example.org"
     sender_id = f"{store.id}|{address}"
     sender = newsletters.NewsletterSender(sender_id, store.id, address, "Weekly", 1, 0, None, "mailto", target)
     monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
-    monkeypatch.setattr(newsletters.send, "send_message", AsyncMock(side_effect=newsletters.send.SendUnconfirmed()))
+    send = AsyncMock(side_effect=error())
+    monkeypatch.setattr(newsletters.send, "send_message", send)
     archive = AsyncMock()
-    monkeypatch.setattr(newsletters.actions, "apply_action", archive)
+    monkeypatch.setattr(newsletters, "archive_sender", archive)
     item = proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="mailto", target=target)
     card = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="", items=[item]))
     stored = await proposals.confirm(card.id, selected_ids=[sender_id])
     attempt, = fake_store.attempts.values()
     # The only item of the card has an unknown outcome: the stored card and its item say so.
-    problem, = proposals.proposal_view(stored).result.failed
+    result = proposals.proposal_view(stored).result
+    problem, = result.failed
     assert (problem.code, problem.outcome) == ("interrupted", "unconfirmed")
-    assert stored.proposal_status == "partial" and attempt.outcome != "failed"
+    assert (stored.proposal_status, attempt.outcome) == ("partial", "pending")
+    assert result.done == 0 and not result.manual and not result.undo_action_ids
+    with pytest.raises(proposals.ProposalStateError):
+        await proposals.confirm(card.id, selected_ids=[sender_id])
+    assert len(fake_store.attempts) == 1
+    send.assert_awaited_once()
     archive.assert_not_awaited()
 
 
@@ -1064,6 +1159,7 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
     result = proposals.proposal_view(card).result
     if failed:
         assert attempt.outcome == "failed" and result.failed[0].code == "unsubscribe_send_failed"
+        assert "unsubscribe_mailto_send_failed provider=connector error=OSError" in caplog.messages
         assert address not in caplog.text and target not in caplog.text
         archive.assert_not_awaited()
         return
@@ -1073,10 +1169,11 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
         archive.assert_not_awaited()
         assert attempt.outcome == "manual" and result.done == 0 and not result.undo_action_ids
         assert result.manual == [proposals.ManualStep(id=sender_id, link=target, attempt_id=attempt.id)]
-        async def claim_link(message, attempt_id, account_id, sender_address):
+        async def claim_link(message, attempt_id, account_id, sender_address, completed_json):
             message.proposal_status = "running"
             fake_store.attempts[attempt_id].outcome = "done"
-            return True
+            message.proposal_json = completed_json
+            return message
 
         claim = AsyncMock(side_effect=claim_link)
         monkeypatch.setattr(proposals.message_access, "claim_manual_unsubscribe", claim)
@@ -1085,7 +1182,7 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
         claim.assert_not_awaited()
         archive.assert_not_awaited()
         await proposals.confirm(card.id, selected_ids=[], manual_attempt_id=attempt.id)
-        claim.assert_awaited_once_with(card, attempt.id, store.id, address)
+        assert claim.await_args.args[:4] == (card, attempt.id, store.id, address)
         with pytest.raises(proposals.ProposalStateError):
             await proposals.confirm(card.id, selected_ids=[], manual_attempt_id=attempt.id)
         result = proposals.proposal_view(card).result
@@ -1098,6 +1195,8 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
 
 
 @pytest.mark.parametrize("reply,code,receipt", [
+    pytest.param(socket.gaierror, "unsubscribe_unreachable", "failed", id="dns-lookup-failed"),
+    pytest.param("0.0.0.0", "unsubscribe_blocked", "failed", id="dns-non-public"),
     (httpcore.ConnectError, "unsubscribe_unreachable", "failed"),
     (httpcore.ConnectTimeout, "unsubscribe_unreachable", "failed"),
     (httpcore.ReadTimeout, "interrupted", "pending"),
@@ -1109,11 +1208,12 @@ async def test_confirm_records_one_attempt_and_defers_manual_archive(store, fake
     (503, "interrupted", "pending"),
     (599, "interrupted", "pending"),
 ])
-async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, monkeypatch, reply, code, receipt):
+async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, monkeypatch, caplog, reply, code, receipt):
     newsletters = proposals.newsletters
     address = "weekly@example.org"
     sender_id = f"{store.id}|{address}"
-    target = "https://example.org/leave"
+    host = "unsubscribe.example.net"
+    target = f"https://{host}/leave"
     message = MailMessage(id="carrying-mail", account_id=store.id, provider_uid="newsletter")
     fake_store.messages[message.id] = message
     sender = newsletters.NewsletterSender(
@@ -1122,7 +1222,12 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     monkeypatch.setattr(newsletters, "sender_by_id", AsyncMock(return_value=sender))
     proof = newsletters.dkimcheck.OneClickProof(target, "List-Unsubscribe=One-Click")
     monkeypatch.setattr(newsletters, "_verified_one_click", AsyncMock(return_value=(proof, None)))
-    monkeypatch.setattr(newsletters.netguard, "resolve_public", AsyncMock(return_value=["8.8.8.8"]))
+    ip = reply if isinstance(reply, str) else "8.8.8.8"
+    resolve = AsyncMock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))])
+    if reply is socket.gaierror:
+        resolve.side_effect = socket.gaierror(socket.EAI_AGAIN, target)
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    caplog.set_level("DEBUG")
     archive = AsyncMock()
     monkeypatch.setattr(newsletters, "archive_sender", archive)
 
@@ -1130,7 +1235,10 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     stream.start_tls.return_value = stream
     stream.get_extra_info.return_value = None
     dial = AsyncMock(return_value=stream)
-    if isinstance(reply, int):
+    dns_refused = reply is socket.gaierror or isinstance(reply, str)
+    if dns_refused:
+        dial.side_effect = AssertionError("A refused DNS result must not reach the network")
+    elif isinstance(reply, int):
         stream.read.return_value = f"HTTP/1.1 {reply} Test\r\nContent-Length: 0\r\n\r\n".encode()
     elif reply in (httpcore.ConnectError, httpcore.ConnectTimeout):
         dial.side_effect = reply()
@@ -1148,6 +1256,11 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     assert result.done == 0 and not result.manual and not result.undo_action_ids
     problem, = result.failed
     assert (problem.code, problem.outcome) == (code, "unconfirmed" if receipt == "pending" else None)
+    persisted_result = json.loads(stored.proposal_json)["result"]
+    assert persisted_result["failed"] == [problem.model_dump()]
+    for destination in (target, host, ip):
+        assert destination not in caplog.text
+        assert destination not in json.dumps(persisted_result)
     attempt, = fake_store.attempts.values()
     assert attempt.outcome == receipt
     if dial.side_effect:
@@ -1157,12 +1270,16 @@ async def test_one_click_unsubscribe_records_post_outcome(store, fake_store, mon
     archive.assert_not_awaited()
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(card.id, selected_ids=[sender_id])
-    dial.assert_awaited_once()
+    resolve.assert_awaited_once_with(host, None, type=socket.SOCK_STREAM)
+    if dns_refused:
+        dial.assert_not_awaited()
+    else:
+        dial.assert_awaited_once()
 
 
 @pytest.mark.parametrize("failure", ["route", "message", "unconfirmed", "receipt", "lost_receipt_reply", "unwritable_receipt"])
 async def test_unsubscribe_distinguishes_preflight_failure_and_confirmed_delivery(
-        store, fake_store, monkeypatch, failure):
+        store, fake_store, monkeypatch, caplog, failure):
     newsletters = proposals.newsletters
     address = "weekly@example.org"
     sender_id = f"{store.id}|{address}"
@@ -1215,6 +1332,87 @@ async def test_unsubscribe_distinguishes_preflight_failure_and_confirmed_deliver
         assert writes == [(attempt.id, "done")] * 2
         send.assert_awaited_once()
         archive.assert_awaited_once()
+    warnings = {
+        "route": ["unsubscribe_card_resolve_failed"],
+        "message": ["unsubscribe_preflight_failed"],
+        "unconfirmed": ["unsubscribe_card_dispatch_unconfirmed"],
+        "receipt": ["unsubscribe_receipt_failed"],
+        "lost_receipt_reply": ["unsubscribe_receipt_failed", "unsubscribe_receipt_retry_failed"],
+        "unwritable_receipt": ["unsubscribe_receipt_failed", "unsubscribe_receipt_retry_failed"],
+    }[failure]
+    assert caplog.messages == [f"{step} provider=connector error=OSError" for step in warnings]
     post.assert_not_awaited()
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(card.id, selected_ids=[sender_id])
+
+
+@pytest.mark.parametrize("kind", ["archive", "trash"])
+async def test_sender_search_requires_an_exact_selection_and_keeps_undo(store, fake_store, monkeypatch, kind):
+    await fake_store.save_state(account_id=store.id, connector_verified=True,
+                                connector_cursor=encode(("named", "anchor", "proof"), ""))
+    bulk, other = "bulk@example.org", "other@example.org"
+    for i in range(61):
+        fake_store.messages[str(i)] = MailMessage(id=str(i), account_id=store.id, provider_uid=str(i),
+                                                   sender_address=bulk if i < 60 else other)
+
+    async def preview(filters, *, limit):
+        assert filters.is_read is False and filters.sender_addresses == (bulk, other)
+        return {bulk: 60, other: 1}, list(fake_store.messages.values())[:limit]
+
+    async def current(filters, *, ids=None):
+        assert filters.sender_addresses == (bulk,) and filters.created_before is not None
+        return [id for id, row in fake_store.messages.items() if row.sender_address in filters.sender_addresses
+                and (ids is None or id in ids) and row.created_at <= filters.created_before and not row.is_read]
+
+    async def apply(id, action):
+        assert action == kind
+        if id == "0":
+            fake_store.messages["late"] = MailMessage(id="late", account_id=store.id, provider_uid="late", sender_address=bulk)
+            fake_store.messages["2"].is_read = True
+        return SimpleNamespace(id=f"undo-{id}")
+
+    dispatch = AsyncMock(side_effect=apply)
+    monkeypatch.setattr(proposals.actions, "apply_action", dispatch)
+    monkeypatch.setattr(proposals.mail_access, "proposal_sender_preview", preview)
+    monkeypatch.setattr(proposals.mail_access, "proposal_search_ids", current)
+    ctx = TurnContext("chat", None, date.today(), account_ids=[store.id], context_id="live")
+    outcome = await execute_tool("propose_action", {
+        "kind": kind, "search": {"sender_addresses": [bulk.upper(), other], "unread_only": True},
+    }, ctx)
+    row = outcome.proposal_message
+    assert row.proposal_status == "pending"
+    card = proposals.proposal_view(row)
+    assert card.search.sender_counts == {bulk: 60, other: 1} and card.search.match_count == 61
+    assert not proposals.standing_approval_allowed(card)
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+    with TestClient(app) as client:
+        path = f"/proposals/{row.id}/confirm"
+        body = {"selected_ids": [], "acknowledge": "search"}
+        for invalid in ({}, {"selected_senders": []}, {"selected_senders": [bulk, bulk]},
+                        {"selected_senders": [bulk, "outside@example.org"]}, {"selected_ids": [bulk]}):
+            assert client.post(path, json=body | invalid).status_code == 422
+            assert row.proposal_status == "pending"
+            dispatch.assert_not_awaited()
+        selected = body | {"selected_senders": [bulk]}
+        response = client.post(path, json=selected)
+        assert response.status_code == 200 and response.json()["proposal_status"] == "done"
+        assert client.post(path, json=selected).status_code == 409
+    expected = [str(i) for i in range(60) if i != 2]
+    assert [call.args[0] for call in dispatch.await_args_list] == expected
+    result = proposals.proposal_view(row).result
+    assert result.search_progress.total == 60 and result.search_progress.skipped == 1
+    assert result.done == 59 and result.undo_action_ids == [f"undo-{id}" for id in expected]
+
+
+@pytest.mark.parametrize("search", [
+    {"sender_addresses": None}, {"sender_addresses": []}, {"sender_addresses": ["a@example.org", "A@example.org"]},
+    {"sender_addresses": [f"{i}@example.org" for i in range(51)]},
+    {"sender_addresses": ["a@example.org"], "sender_address": "b@example.org"},
+    {"sender_addresses": ["a@example.org"], "unread_only": "yes"},
+    {"sender_addresses": ["a@example.org"], "folder": "TRASH"},
+])
+async def test_invalid_sender_search_cannot_widen_into_an_ordinary_search(search):
+    ctx = TurnContext("chat", None, date.today(), account_ids=["a"])
+    outcome = await execute_tool("propose_action", {"kind": "trash", "search": search}, ctx)
+    assert json.loads(outcome.content) == {"error": "invalid_arguments"}

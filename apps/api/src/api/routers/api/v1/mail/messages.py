@@ -7,13 +7,14 @@ import json
 from urllib.parse import quote, urlsplit
 import logging
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from db.accessors import mail_account as account_access
 from db.accessors import mail_insight as insight_access
 from db.accessors import mail_filing as filing_access
 from db.accessors import mail_message as message_access
 from db.accessors import mail_reference_snapshot
+from db.models.mail_account import MailAccount
 from db.models.mail_insight import MailInsight
 from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
@@ -22,7 +23,7 @@ from pydantic import ValidationError
 from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, insights, newsletters, original, replies
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, gmail_requests, insights, newsletters, original, proposals, providers, quotes, replies
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.mail.uploads import read_uploads
@@ -74,9 +75,16 @@ def decode_cursor(cursor: str) -> tuple[datetime, str]:
         raise refuse(422, "cursor_invalid", "Diese Seite konnte nicht geladen werden. Öffne den Posteingang noch einmal.") from error
 
 
-def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight | None, filing: filing_access.Filing | None = None) -> MessageListItemOut:
+async def account_display() -> tuple[dict[str, MailAccount], dict[str, int]]:
+    accounts = await account_access.list_accounts()
+    return {account.id: account for account in accounts}, color_indexes(accounts)
+
+
+def list_item(message: MailMessage, colors: dict[str, int], insight: MailInsight | None,
+              filing: filing_access.Filing | None, *, account: MailAccount | None) -> MessageListItemOut:
     return MessageListItemOut(
         id=message.id, account_id=message.account_id, folder=message.folder,
+        provider_actions_read_only=actions.unaddressable(message, account),
         color_index=colors.get(message.account_id, 0), subject=message.subject,
         sender_name=sender_name(message.sender), sender_address=message.sender_address,
         snippet=message.snippet, internal_date=message.internal_date,
@@ -125,9 +133,10 @@ async def list_messages(
     )
     insights = await insight_access.get_for_messages([message.id for message in messages])
     filings = await filing_access.for_messages([message.id for message in messages])
-    colors = color_indexes(await account_access.list_accounts())
+    accounts, colors = await account_display()
     return MessagePageOut(
-        items=[list_item(message, colors, insights.get(message.id), filings.get(message.id)) for message in messages],
+        items=[list_item(message, colors, insights.get(message.id), filings.get(message.id), account=accounts.get(message.account_id))
+               for message in messages],
         next_cursor=encode_cursor(messages[-1]) if len(messages) == limit else None,
     )
 
@@ -140,19 +149,14 @@ router.add_api_route(
 
 
 @router.post("/actions", operation_id="mail_messages_bulk_action", summary="Apply an undoable action to messages")
+@gmail_requests.bulk()
 async def bulk_message_action(body: BulkMessageActionIn) -> BulkMessageActionOut:
     """Apply actions independently, with bounded provider concurrency."""
     semaphore = asyncio.Semaphore(4)
-    accounts: asyncio.Future | None = None
-
-    async def colors() -> dict:
-        # One account read per request, shared by all rows; a failure only drops the display rows.
-        nonlocal accounts
-        if accounts is None:
-            accounts = asyncio.ensure_future(account_access.list_accounts())
-        return color_indexes(await accounts)
+    display: asyncio.Task | None = None
 
     async def apply(message_id: str) -> BulkMessageActionResult:
+        nonlocal display
         async with semaphore:
             try:
                 action = await actions.apply_action(message_id, body.kind)
@@ -181,7 +185,12 @@ async def bulk_message_action(body: BulkMessageActionIn) -> BulkMessageActionOut
                 if message is not None:
                     insights = await insight_access.get_for_messages([message.id])
                     filing = await filing_access.for_messages([message.id])
-                    result.message = list_item(message, await colors(), insights.get(message.id), filing.get(message.id))
+                    # One account read per request. A failure only drops the display rows.
+                    if display is None:
+                        display = asyncio.create_task(account_display())
+                    accounts, colors = await display
+                    result.message = list_item(message, colors, insights.get(message.id), filing.get(message.id),
+                                               account=accounts.get(message.account_id))
             except Exception as error:
                 logger.warning("Bulk action display failed: %s", type(error).__name__)
             return result
@@ -229,13 +238,19 @@ async def message_action(message_id: str, body: MessageActionIn) -> MessageActio
     if message is None:
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     insights = await insight_access.get_for_messages([message.id])
-    colors = color_indexes(await account_access.list_accounts())
+    accounts, colors = await account_display()
     filing = await filing_access.for_messages([message.id])
-    return MessageActionOut(action_id=action.id, message=list_item(message, colors, insights.get(message.id), filing.get(message.id)))
+    item = list_item(message, colors, insights.get(message.id), filing.get(message.id),
+                     account=accounts.get(message.account_id))
+    return MessageActionOut(action_id=action.id, message=item)
 
 
-async def _read_message(message_id: str, request: Request | None) -> MailMessage | None:
-    message = await message_access.get_message(message_id)
+async def _read_message(message_id: str, request: Request | None, *, preview: bool = False) -> MailMessage | None:
+    if preview and not (request and agent_caller(request)):
+        # Bind the browser's reply revision to HTML without returning it in the detail.
+        message = await message_access.get_message(message_id, include_html=True)
+    else:
+        message = await message_access.get_message(message_id)
     if request is not None and agent_caller(request) and message is not None and message.folder == "SENT":
         raise agent_operation_refused()
     return message
@@ -269,9 +284,7 @@ async def _chat_can_unsubscribe(message, local_reference: bool) -> bool:
     whose newest inbox mail has no usable route, offers no unsubscribe (#341)."""
     if local_reference or not message.list_unsubscribe or message.folder != "INBOX" or not message.sender_address:
         return False
-    sender = await newsletters.sender_by_id(f"{message.account_id}|{message.sender_address}", chat_only=True)
-    # A route that confirmation would refuse offers nothing to unsubscribe with.
-    return sender is not None and newsletters.route_usable(sender.method, sender.link)
+    return await newsletters.sender_has_usable_route(message.account_id, message.sender_address)
 
 
 @router.get("/{message_id}/original", operation_id="mail_message_original", summary="Read the original headers and source of one message")
@@ -300,6 +313,41 @@ async def get_message_html(message_id: str, response: Response) -> MessageHtmlOu
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     response.headers["Cache-Control"] = "no-store"
     return MessageHtmlOut(html=message.body_html if message.html_status == "available" else None)
+
+
+@router.get("/{message_id}/quote-images", operation_id="mail_message_quote_images", summary="Check inline images for an open quote preview")
+async def quote_images(message_id: str, revision: str, response: Response,
+                       proposal_id: str | None = None) -> Literal["omitted", "checked", "unknown", "outlook", quotes.ReadFailure]:
+    """Read only the original. Outlook's actual reply draft exists only after confirmation."""
+    response.headers["Cache-Control"] = "no-store"
+    message = await message_access.get_message(message_id, include_html=True)
+    if message is None or message.unverified_connector:
+        return "unknown"
+    account = await account_access.get_account(message.account_id)
+    if account is None or not account.is_active or not original.available(account, message):
+        return "unknown"
+    try:
+        if proposal_id is not None:
+            if revision != quotes.revision(message):
+                return "unknown"
+            quoted = await proposals.preview_quote(proposal_id, account, message)
+            if quoted is None:
+                return "unknown"
+        else:
+            draft = replies.preview(message, account)
+            if draft is None or draft.revision != revision or draft.quote_format == "plain":
+                return "unknown"
+            quoted = quotes.Quote(draft.quote, draft.quote_format)
+        if account.provider == providers.MICROSOFT:
+            return "outlook"
+        result = await quotes.mime_quote(account, message, quoted)
+    except quotes.QuoteReadError as error:
+        return error.code
+    except (quotes.QuoteUnavailable, attachments.MessageSizeError):
+        return "unknown"
+    if result and result.omitted:
+        return "omitted"
+    return "checked"
 
 
 @router.get("/{message_id}/attachments/{index}", operation_id="mail_message_attachment_get", summary="Download one attachment of a message",
@@ -344,7 +392,7 @@ async def get_message(message_id: str, request: Request = None) -> MessageDetail
     per-account mailbox and is never returned, to browser and agent callers alike. The reader
     uses the category to hide the actions the backend refuses in a named folder.
     """
-    message = await _read_message(message_id, request)
+    message = await _read_message(message_id, request, preview=True)
     local_reference = message is None
     if local_reference:
         message = await mail_reference_snapshot.read(message_id)
@@ -352,10 +400,9 @@ async def get_message(message_id: str, request: Request = None) -> MessageDetail
         raise refuse(404, "message_not_found", "Die Mail ist nicht mehr da.")
     insights = {} if local_reference else await insight_access.get_for_messages([message.id])
     filing = {} if local_reference else await filing_access.for_messages([message.id])
-    accounts = await account_access.list_accounts()
-    colors = color_indexes(accounts)
-    account = next((account for account in accounts if account.id == message.account_id), None)
-    item = list_item(message, colors, insights.get(message.id), filing.get(message.id))
+    accounts, colors = await account_display()
+    account = accounts.get(message.account_id)
+    item = list_item(message, colors, insights.get(message.id), filing.get(message.id), account=account)
     return MessageDetailOut(
         **{**item.model_dump(), "folder": folder_category(message.folder)},
         to=json.loads(message.recipients_json), cc=json.loads(message.cc_json),

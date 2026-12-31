@@ -48,7 +48,7 @@ export function useTemplateSelection({
   const resolved = list.isSuccess && details.every(item => item.isSuccess)
   const current = list.data?.find(item => item.revision_id === selected) ?? owner
   const [pending, setPending] = useState(false), [error, setError] = useState<string>(), lock = useRef(false)
-  const busy = pending || state.phase === 'working' || state.phase === 'streaming'
+  const busy = pending || !!saved?.running_user_message_id || state.phase === 'working' || state.phase === 'streaming'
 
   useEffect(() => { setError(undefined) }, [conversationId])
 

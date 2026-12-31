@@ -18,7 +18,7 @@ from db.models.mail_message import IMAP_RETIRED, PROVIDER_FOLDER, MailMessage, f
 from sqlalchemy.exc import IntegrityError
 
 from api.errors import refuse
-from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors, providers
+from api.mail import action_capabilities, connector_throttle, connector_write_results as write_result, connectors, gmail_requests, providers
 from api.mail.provider_folders import ProviderFolder
 
 ActionKind = Literal["archive", "trash", "spam", "mark_read", "mark_unread", "restore", "flag", "unflag"]
@@ -36,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 class ActionFailedError(RuntimeError):
     """The provider could not complete an action."""
+
+
+class ActionUpdateUnconfirmedError(ActionFailedError):
+    """The connection was lost after a provider write may have started."""
 
 
 class ActionDeleteUnconfirmedError(ActionFailedError):
@@ -107,7 +111,7 @@ async def write_connector_labels(account, message: MailMessage, *, added: list[s
             await connectors.call_write_tool(account, tool, {"messageId": message.provider_uid, "labelIds": labels}, **target)
 
 
-async def _write_provider_state(message: MailMessage, updates: dict, *, folder: str) -> None:
+async def _write_provider_state(message: MailMessage, account: MailAccount, updates: dict, *, folder: str) -> None:
     """Merge a concurrent sync copy once; provider success must never be rolled back."""
     try:
         try:
@@ -120,11 +124,11 @@ async def _write_provider_state(message: MailMessage, updates: dict, *, folder: 
                 raise
             await message_access.set_state(message.id, **updates)
     except Exception as error:
-        logger.warning("%s", type(error).__name__)
+        logger.warning("mail_action_index_write_failed provider=%s error=%s", provider_kind(account), type(error).__name__)
         raise
 
 
-async def _reconcile_connector_labels(message: MailMessage, labels: list[str] | None) -> str | None:
+async def _reconcile_provider_labels(message: MailMessage, labels: list[str] | None) -> str | None:
     if labels is None:
         return None
     folder_labels = ("TRASH", "SPAM", "INBOX")
@@ -185,11 +189,16 @@ async def apply_delete(message_id: str) -> None:
         _log_action_failure(account, action_capabilities.DELETE_ACTION, type(error).__name__)
 
 
+def provider_kind(account: MailAccount | None) -> str:
+    """Return a fixed log value for the account's transport."""
+    if getattr(account, "auth_type", None) == connectors.CONNECTOR:
+        return "connector"
+    provider = getattr(account, "provider", None)
+    return provider if provider in (*providers.OAUTH_PROVIDERS, providers.IMAP) else "unknown"
+
+
 def _log_action_failure(account: MailAccount, kind: ActionKind, code: str) -> None:
-    provider = "connector" if account.auth_type == connectors.CONNECTOR else account.provider
-    if provider not in {"connector", "google", "microsoft", "imap"}:
-        provider = "unknown"
-    logger.warning("Mail action failed action=%s provider=%s code=%s", kind, provider, code)
+    logger.warning("Mail action failed action=%s provider=%s code=%s", kind, provider_kind(account), code)
 
 
 async def apply_action(message_id: str, kind: ActionKind) -> MailAction:
@@ -212,7 +221,7 @@ def move_source(folder: str) -> bool:
     return folder in {"INBOX", "ARCHIVE", "TRASH"} or folder.startswith(PROVIDER_FOLDER)
 
 
-def _unaddressable(message: MailMessage, account: MailAccount) -> bool:
+def unaddressable(message: MailMessage, account: MailAccount | None) -> bool:
     """Rows no provider action can address. An archive row that only remembers where the history
     scan saw its copy is one of them: that reference was matched by content and is no provider ID.
 
@@ -222,11 +231,11 @@ def _unaddressable(message: MailMessage, account: MailAccount) -> bool:
     """
     if message.folder in {"IMAP_DELETED", IMAP_RETIRED, "SENT"}:
         return True
-    by_message_id = account.provider == providers.IMAP and message.folder == "ARCHIVE"
+    by_message_id = account is not None and account.provider == providers.IMAP and message.folder == "ARCHIVE"
     return message.provider_uid.startswith(message_access.SEEN_IN_ARCHIVE) and not by_message_id
 
 
-async def _commit_action(action: MailAction, write: Awaitable[None]) -> MailAction:
+async def _commit_action(action: MailAction, account: MailAccount, write: Awaitable[None]) -> MailAction:
     """After a write error, recover this operation's undo row by its preassigned ID."""
     action_id = action.id
     kind = action.kind
@@ -236,11 +245,13 @@ async def _commit_action(action: MailAction, write: Awaitable[None]) -> MailActi
         try:
             stored = await action_access.get_many([action_id])
         except Exception as read_error:
-            logger.warning("mail_action_receipt_unread kind=%s error=%s", kind, type(read_error).__name__)
+            logger.warning("mail_action_receipt_unread kind=%s provider=%s error=%s",
+                           kind, provider_kind(account), type(read_error).__name__)
         else:
             if stored:
                 return stored[0]
-        logger.warning("mail_action_receipt_unconfirmed kind=%s error=%s", kind, type(error).__name__)
+        logger.warning("mail_action_receipt_unconfirmed kind=%s provider=%s error=%s",
+                       kind, provider_kind(account), type(error).__name__)
         raise ActionUndoUnconfirmedError() from None
     return action
 
@@ -255,13 +266,14 @@ async def apply_provider_move(message: MailMessage, account: MailAccount, folder
         raise refuse(422, "folder_key_too_long", "Dieser Ordnername ist zu lang zum Speichern.")
     await action_capabilities.require_action(account, "move")
     if (message.account_id != account.id or message.unverified_connector or not move_source(message.folder)
-            or _unaddressable(message, account) or message.folder == folder.key):
+            or unaddressable(message, account) or message.folder == folder.key):
         raise ActionUnsupportedError()
     updates = await folder_backend(account).move(message, folder.key, target_id=folder.id)
     previous = {"folder": message.folder, "moved_to": folder.key}
     action = MailAction(message_id=message.id, account_id=message.account_id, kind="move",
                         previous_json=json.dumps(previous))
-    return await _commit_action(action, message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action))
+    return await _commit_action(action, account,
+                                message_access.commit_trash_move(message, {**updates, "folder": folder.key}, action=action))
 
 
 async def apply_provider_labels(
@@ -270,7 +282,7 @@ async def apply_provider_labels(
     from api.mail.action_backends import LabelBackend
 
     account = await account_access.get_account(message.account_id)
-    if account is None or message.unverified_connector or _unaddressable(message, account):
+    if account is None or message.unverified_connector or unaddressable(message, account):
         raise ActionUnsupportedError()
     # A move alone no longer implies that this account can write Gmail labels.
     await action_capabilities.require_action(account, "label")
@@ -278,7 +290,7 @@ async def apply_provider_labels(
         message, add=add, remove=remove | ({"INBOX"} if kind == "move" else set()), move=kind == "move")
     action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind,
                         previous_json=json.dumps({"label_inverse": inverse}))
-    return await _commit_action(action, message_access.commit_trash_move(message, updates, action=action))
+    return await _commit_action(action, account, message_access.commit_trash_move(message, updates, action=action))
 
 
 async def resolve_rule_destination(rule, account) -> ProviderFolder | str:
@@ -409,13 +421,14 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
 
     message_id = message.id
     await action_capabilities.require_action(account, kind)
-    if _unaddressable(message, account):
+    if unaddressable(message, account):
         raise ActionUnsupportedError()
     retry_partial_trash = (kind == "trash" and gmail_studio(account) and message.folder == "TRASH"
                            and {"INBOX", "TRASH"} <= set(json.loads(message.labels_json)))
     if kind in FOLDER_ACTION_SOURCES and message.folder not in FOLDER_ACTION_SOURCES[kind] and not retry_partial_trash:
         raise ActionUnsupportedError()
     backend = action_backends.backend_for(account)
+    native_gmail = isinstance(backend, action_backends.LabelBackend) and not backend.connector
     previous = {key: getattr(message, key) for key in ("folder", "is_read", "provider_uid", "labels_json")}
     changes = {"folder": FOLDER_ACTION_DESTINATIONS[kind]} if kind in FOLDER_ACTION_SOURCES else {"is_read": kind == "mark_read"}
     if kind in FLAG_ACTIONS:
@@ -426,21 +439,22 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
     if gmail_studio(account) or kind == "trash" or (kind == "restore" and message.folder == "TRASH"):
         try:
             updates = await backend.apply(message, kind)
-        except (ActionUnsupportedError, HTTPException):
+        except (ActionUnsupportedError, ActionUpdateUnconfirmedError, HTTPException):
             raise
         except connector_throttle.RateLimited as error:
-            _log_action_failure(account, kind, connector_throttle.CODE)
-            folder = await _reconcile_connector_labels(message, error.labels)
+            if not native_gmail:
+                _log_action_failure(account, kind, connector_throttle.CODE)
+            folder = await _reconcile_provider_labels(message, error.labels)
             if folder is not None:
                 raise ActionPartialError(folder, connector_throttle.CODE, retryable=error.retryable) from None
             raise
         except write_result.PermissionMissing as error:
-            folder = await _reconcile_connector_labels(message, error.labels)
+            folder = await _reconcile_provider_labels(message, error.labels)
             if folder is not None:
                 raise ActionPartialError(folder, error.code, reconciled=error.provider_unchanged) from None
             raise
         except connectors.LabelChangeUnconfirmed as error:
-            folder = await _reconcile_connector_labels(message, error.labels)
+            folder = await _reconcile_provider_labels(message, error.labels)
             if folder is not None:
                 raise ActionPartialError(folder, reconciled=error.provider_unchanged) from None
             _log_action_failure(account, kind, type(error).__name__)
@@ -453,7 +467,7 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         observed.pop("is_read" if kind in FLAG_ACTIONS else "is_flagged", None)
         previous.update(observed)
         action = MailAction(message_id=message.id, account_id=account.id, kind=kind, previous_json=json.dumps(previous))
-        return await _commit_action(action, message_access.commit_trash_move(message, changes | updates, action=action))
+        return await _commit_action(action, account, message_access.commit_trash_move(message, changes | updates, action=action))
     if kind in FLAG_ACTIONS:
         # The index may be older than the provider; Undo must restore what the provider had.
         try:
@@ -462,22 +476,24 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
                 previous.update(is_flagged=status == "flagged", flag_status=status)
             else:
                 previous["is_flagged"] = await backend.is_flagged(message)
-        except ActionUnsupportedError:
+        except (ActionUnsupportedError, gmail_requests.RateLimited):
             raise
         except Exception as error:
             _log_action_failure(account, kind, type(error).__name__)
             raise ActionFailedError() from None
     optimistic_written = False
     try:
-        await message_access.set_state(message_id, **changes)
-        optimistic_written = True
+        # Gmail retries can outlive a poll. Publish the change only after Gmail accepts it.
+        if not native_gmail:
+            await message_access.set_state(message_id, **changes)
+            optimistic_written = True
         updates = await backend.apply(message, kind)
     except Exception as error:
         if optimistic_written:
             # A concurrent move may have changed folder and provider ID; a flag change only owns the flag.
             await message_access.set_state(message_id, **(
                 {"is_flagged": previous["is_flagged"]} if kind in FLAG_ACTIONS else previous))
-        if isinstance(error, (ActionUnsupportedError, write_result.PermissionMissing)):
+        if isinstance(error, (ActionUnsupportedError, ActionUpdateUnconfirmedError, write_result.PermissionMissing, gmail_requests.RateLimited)):
             raise
         _log_action_failure(account, kind, type(error).__name__)
         raise ActionFailedError() from None
@@ -486,15 +502,18 @@ async def _apply_action(message: MailMessage, account: MailAccount, kind: Action
         # A poll may have committed the old flag while the provider was being changed.
         await message_access.publish_flag(message, changes | updates)
     else:
-        await _write_provider_state(message, updates, folder=changes.get("folder", message.folder))
+        if native_gmail:
+            updates = changes | updates
+        await _write_provider_state(message, account, updates, folder=changes.get("folder", message.folder))
     action = MailAction(message_id=message.id, account_id=message.account_id, kind=kind, previous_json=json.dumps(previous))
-    return await _commit_action(action, action_access.save(action))
+    return await _commit_action(action, account, action_access.save(action))
 
 
 def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
+@gmail_requests.bulk()
 async def undo_actions(action_ids: list[str], *, now: datetime) -> UndoResult:
     result = UndoResult()
     rows = await action_access.get_many(action_ids)
@@ -594,7 +613,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
             assert account is not None
             _log_action_failure(account, action.kind, connector_throttle.CODE)
         try:
-            await _reconcile_connector_labels(message, error.labels)
+            await _reconcile_provider_labels(message, error.labels)
         finally:
             await action_access.release(action.id)
         result.failed.append(action.id)
@@ -605,7 +624,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
                 result.error_code = code
             elif error.status_code == 409 and code == action_capabilities.ERROR_CODE:
                 result.unsupported.append(action.id)
-        logger.warning("%s", type(error).__name__)
+        logger.warning("mail_action_undo_failed provider=%s error=%s", provider_kind(account), type(error).__name__)
         await action_access.release(action.id)
         result.failed.append(action.id)
     else:
@@ -615,5 +634,5 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
         elif action.kind in FLAG_ACTIONS:
             await message_access.publish_flag(message, previous | updates)
         else:
-            await _write_provider_state(message, previous | updates, folder=previous.get("folder", message.folder))
+            await _write_provider_state(message, account, previous | updates, folder=previous.get("folder", message.folder))
         result.restored.append(action.id)

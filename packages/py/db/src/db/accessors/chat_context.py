@@ -157,7 +157,8 @@ async def configure(conversation_id, expected_version, *, revision_id=None, chan
 async def resolve(*, conversation_id, title, model, revision_id, account_id, app_prompt_version, calendar_source_ids=None,
                   task_source='none', task_source_account_id=None, google_tasks_enabled=False, without_preferences=False, context_message_id=None,
                   context_occurrence_id=None, expected_mail_scope_version=None, skill_id=None, skill_revision_id=None,
-                  registered_tool_names=None, preference_recipient=None, routine=None):
+                  registered_tool_names=None, preference_recipient=None, routine=None,
+                  routine_request: tuple[int, ChatMessage] | None = None):
     """``routine`` is a ``(routine_id, run_id, account_ids)`` triple for the turn of a routine run.
 
     Such a turn starts its own conversation and never names a focused account or Google Tasks. Its
@@ -281,6 +282,16 @@ async def resolve(*, conversation_id, title, model, revision_id, account_id, app
                                skill_hash=skill_revision.content_hash if skill_revision else None,
                                routine_run_id=routine[1] if routine is not None else None)
         session.add(snapshot)
+        if routine_request is not None:
+            from db.accessors import routine_run
+
+            attempt, request = routine_request
+            # The conversation becomes visible with its request and its running claim.
+            if not await routine_run.attach_conversation(session, routine[1], attempt, conversation.id):
+                raise routine_run.ClaimLost
+            request.conversation_id = conversation.id
+            request.context_id = snapshot.id
+            session.add(request)
         await session.commit()
         return conversation, snapshot, revision.content if revision else None
 

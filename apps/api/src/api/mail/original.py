@@ -21,6 +21,10 @@ MAX_SOURCE_BYTES = 262_144
 MAX_EXACT_BYTES = 1_048_576
 
 
+class ImapOriginalMissing(RuntimeError):
+    """The selected mailbox returned no data for the requested UID."""
+
+
 def available(account, message) -> bool:
     return bool(account and not is_seed_account(account.id) and account.auth_type != connectors.CONNECTOR
                 and (account.provider in (providers.GOOGLE, providers.MICROSOFT)
@@ -36,10 +40,10 @@ def parse_headers(raw: bytes) -> list[dict[str, str]]:
         return []
 
 
-def _imap_fetch(account, message, host, port, password, max_bytes, expected=None):
+def _imap_fetch(account, message, host, port, password, max_bytes, expected=None, *, exact=False):
     connection = transport.open_imap(host, port)
     try:
-        _ok(connection.login(account.email_address, password))
+        service.login_for_original(connection, account.email_address, password)
         listing = _ok(connection.list('""', '"*"')) if message.folder != "INBOX" else []
         folder = _folder(message.folder, listing)
         _ok(connection.select(_quoted(folder), readonly=True))
@@ -47,17 +51,23 @@ def _imap_fetch(account, message, host, port, password, max_bytes, expected=None
         if not uid.isdigit():
             raise ActionUnsupportedError()
         data = _ok(connection.uid("FETCH", uid, f"(RFC822.SIZE BODY.PEEK[]<0.{max_bytes}>)"))
+        # imaplib returns [None] for a successful UID FETCH without an untagged FETCH response.
+        if data in ([], [None]):
+            raise ImapOriginalMissing("Missing IMAP message")
         body = next((item[1] for item in data if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes)), None)
         if body is None:
-            raise RuntimeError("Missing IMAP message")
+            raise RuntimeError("Incomplete IMAP message")
         # Servers may report the size before or after the body literal, so look at everything but the literal.
         parts = [item[0] if isinstance(item, tuple) else item for item in data]
         size = re.search(rb'RFC822\.SIZE\s+(\d+)', b" ".join(part for part in parts if isinstance(part, bytes)), re.I)
         body = body[:max_bytes]
         if size:
+            declared = int(size.group(1))
+            if exact and len(body) < declared <= max_bytes:
+                raise RuntimeError("Incomplete IMAP message")
             # A literal shorter than the declared size is a short read: an incomplete original,
             # which must never be verified as complete.
-            truncated = len(body) < int(size.group(1))
+            truncated = len(body) < declared
         else:
             truncated = len(body) >= max_bytes
         return body, truncated
@@ -96,7 +106,7 @@ async def fetch_raw(account, message, *, max_bytes: int = MAX_SOURCE_BYTES, exac
             expected = getattr(message, "imap_uidvalidity", None) or await message_access.legacy_imap_uidvalidity(message)
             if not expected:
                 raise ActionUnsupportedError()
-        raw, truncated = await asyncio.to_thread(_imap_fetch, account, message, host, int(credentials.get("imap_port", 993)), password, max_bytes, expected)
+        raw, truncated = await asyncio.to_thread(_imap_fetch, account, message, host, int(credentials.get("imap_port", 993)), password, max_bytes, expected, exact=exact)
     else:
         headers = await _headers(account)
         uid = quote(message.provider_uid, safe='')

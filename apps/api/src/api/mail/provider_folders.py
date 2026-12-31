@@ -9,15 +9,16 @@ from urllib.parse import quote, unquote
 
 import httpx
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from api.mail import providers
 
 GRAPH_FOLDERS = {"INBOX": "inbox", "ARCHIVE": "archive", "TRASH": "deleteditems", "SPAM": "junkemail"}
+_GRAPH_NON_BROWSABLE = ("sentitems", "drafts")
 # These well-known folders have ordinary PROVIDER: keys for reading and moving mail.
 _GRAPH_OTHER_SYSTEM_FOLDERS = (
-    "clutter", "conflicts", "conversationhistory", "drafts", "localfailures", "msgfolderroot",
-    "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders", "sentitems", "serverfailures", "syncissues",
+    "clutter", "conflicts", "conversationhistory", "localfailures", "msgfolderroot",
+    "outbox", "recoverableitemsdeletions", "scheduled", "searchfolders", "serverfailures", "syncissues",
 )
 
 _IMAP_SPECIAL_USE = {
@@ -25,21 +26,26 @@ _IMAP_SPECIAL_USE = {
     # Older servers may use XLIST attributes.
     r"\inbox", r"\allmail", r"\spam", r"\starred",
 }
-_IMAP_SYSTEM_NAMES = {
-    "posteingang", "archive", "archives", "archiv", "outbox", "postausgang",
-    "sent", "sent items", "sent mail", "sent messages", "gesendet", "gesendete elemente",
-    "gesendete nachrichten", "gesendete e-mails", "gesendete mails", "gesendete objekte",
+_IMAP_EXCLUDED_TREES = {
     "draft", "drafts", "entwurf", "entwürfe", "entwuerfe",
     "trash", "deleted", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
     "gelöschte nachrichten", "gelöschte e-mails", "gelöschte objekte",
     "junk", "junk mail", "junk email", "junk e-mail", "junk-e-mail", "junk-e-mails", "spam", "bulk", "bulk mail",
     "spamverdacht", "unerwünscht",
+    "brouillons", "corbeille", "indésirables", "borradores", "papelera", "correo no deseado",
+    "bozze", "cestino", "posta indesiderata",
+}
+_IMAP_SYSTEM_NAMES = {
+    *_IMAP_EXCLUDED_TREES,
+    "posteingang", "archive", "archives", "archiv", "outbox", "postausgang",
+    "sent", "sent items", "sent mail", "sent messages", "gesendet", "gesendete elemente",
+    "gesendete nachrichten", "gesendete e-mails", "gesendete mails", "gesendete objekte",
     "all", "all mail", "all messages", "alle nachrichten", "alle e-mails", "alle mails",
     "flagged", "starred", "markiert", "mit stern markiert", "gekennzeichnet", "important", "wichtig",
     # Common French, Spanish and Italian mailbox names.
-    "boîte de réception", "envoyés", "brouillons", "corbeille", "indésirables",
-    "bandeja de entrada", "enviados", "borradores", "papelera", "correo no deseado", "archivo",
-    "posta in arrivo", "posta inviata", "bozze", "cestino", "posta indesiderata", "archivio",
+    "boîte de réception", "envoyés",
+    "bandeja de entrada", "enviados", "archivo",
+    "posta in arrivo", "posta inviata", "archivio",
 }
 
 
@@ -47,6 +53,8 @@ class ProviderFolder(BaseModel):
     id: str
     name: str
     special: Literal["INBOX", "ARCHIVE", "TRASH", "SPAM"] | None = None
+
+    sent_or_drafts: bool = Field(default=False, exclude=True)
 
     @property
     def key(self) -> str:
@@ -58,15 +66,16 @@ def resolve(folders: list[ProviderFolder], name: str) -> ProviderFolder | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def _graph_folder_page_matches(url: str, parent: str | None) -> bool:
+def graph_folder_page_matches(url: str, parent: str | None, *, messages: bool = False) -> bool:
     """Match the original collection while keeping the continuation URL opaque on the wire."""
     collection = httpx.URL(providers.GRAPH_API).path + "/me/mailFolders"
     path = httpx.URL(url).raw_path.partition(b"?")[0].decode("ascii").removesuffix("/")
     if parent is None:
         return path == collection
-    if not path.startswith(collection) or not path.endswith("/childFolders"):
+    suffix = "/messages" if messages else "/childFolders"
+    if not path.startswith(collection) or not path.endswith(suffix):
         return False
-    key = path[len(collection):-len("/childFolders")]
+    key = path[len(collection):-len(suffix)]
     # Split the path before decoding so encoded separators stay inside the folder ID.
     if key.startswith("/") and "/" not in key[1:]:
         return unquote(key[1:], errors="strict") == parent
@@ -76,10 +85,42 @@ def _graph_folder_page_matches(url: str, parent: str | None) -> bool:
     return quoted is not None and quoted[1].replace("''", "'") == parent
 
 
+async def graph_system_folders(
+    client: httpx.AsyncClient, aliases: list[str], *, hierarchy: bool = False,
+) -> tuple[dict[str, tuple[str | None, str | None]], int | None]:
+    """Resolve well-known IDs independently of localized display names."""
+    root_count = None
+
+    async def special_folder(alias: str) -> tuple[str | None, str | None]:
+        nonlocal root_count
+        select = "id,parentFolderId" if hierarchy else "id"
+        if alias == "msgfolderroot":
+            select += ",childFolderCount"
+        response = await client.get(f"/me/mailFolders/{alias}", params={"$select": select})
+        if response.status_code == 404 and alias not in ("inbox", "msgfolderroot"):
+            return None, None
+        response.raise_for_status()
+        data = response.json()
+        uid = data.get("id")
+        if not isinstance(uid, str) or not uid:
+            raise ValueError("Invalid Graph system folder")
+        parent = data.get("parentFolderId")
+        if hierarchy and alias != "msgfolderroot" and (not isinstance(parent, str) or not parent):
+            raise ValueError("Invalid Graph system folder parent")
+        if alias == "msgfolderroot":
+            root_count = data.get("childFolderCount")
+            if type(root_count) is not int or root_count < 0:
+                raise ValueError("Invalid Graph root folder count")
+        return uid, parent
+
+    systems = dict(zip(aliases, await asyncio.gather(*(special_folder(alias) for alias in aliases)), strict=True))
+    return systems, root_count
+
+
 async def graph_folders(
     headers: dict[str, str], *, all_keys: bool = False, mutable_only: bool = False,
     siblings_of: str | None = None, delete_target: tuple[str, str] | None = None,
-    protected_folders: list[ProviderFolder] | None = None,
+    protected_folders: list[ProviderFolder] | None = None, browsing: bool = False,
 ) -> list[ProviderFolder]:
     """Traverse child folders and pages. Well-known names can be localized or renamed.
 
@@ -106,37 +147,16 @@ async def graph_folders(
         mutable_only = all_keys = True
     async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API, headers=headers,
                                  limits=httpx.Limits(max_connections=4)) as client:
-        root_count = None
-
-        async def special_folder(alias: str) -> tuple[str | None, str | None]:
-            nonlocal root_count
-            select = "id,parentFolderId" if mutable_only else "id"
-            if alias == "msgfolderroot":
-                select += ",childFolderCount"
-            response = await client.get(f"/me/mailFolders/{alias}", params={"$select": select})
-            if response.status_code == 404 and alias not in ("inbox", "msgfolderroot"):
-                return None, None
-            response.raise_for_status()
-            data = response.json()
-            uid = data.get("id")
-            if not isinstance(uid, str) or not uid:
-                raise ValueError("Invalid Graph system folder")
-            parent = data.get("parentFolderId")
-            if mutable_only and alias != "msgfolderroot" and (not isinstance(parent, str) or not parent):
-                raise ValueError("Invalid Graph system folder parent")
-            if alias == "msgfolderroot":
-                root_count = data.get("childFolderCount")
-                if type(root_count) is not int or root_count < 0:
-                    raise ValueError("Invalid Graph root folder count")
-            return uid, parent
-
-        # Only rename/delete need the extra lookups. A system folder can have user-created children.
+        # A system folder can have user-created children, so identify roles by ID.
         aliases = list(GRAPH_FOLDERS.values())
+        if browsing or mutable_only:
+            aliases.extend(_GRAPH_NON_BROWSABLE)
         if mutable_only:
             aliases.extend(_GRAPH_OTHER_SYSTEM_FOLDERS)
-        systems = dict(zip(aliases, await asyncio.gather(*(special_folder(alias) for alias in aliases)), strict=True))
+        systems, root_count = await graph_system_folders(client, aliases, hierarchy=mutable_only)
         by_alias = {alias: uid for alias, (uid, _) in systems.items()}
         special = {by_alias[alias]: key for key, alias in GRAPH_FOLDERS.items()}
+        non_browsable = {by_alias.get(alias) for alias in _GRAPH_NON_BROWSABLE}
         pending = deque([("/me/mailFolders", "", None, False, root_count)])
         folders = {}
         parents: dict[str, str | None] = {}
@@ -172,7 +192,7 @@ async def graph_folders(
                     if is_hidden:
                         hidden.add(uid)
                     folder = ProviderFolder(id=uid, name=path if siblings_of is None else item["displayName"],
-                                            special=special.get(uid))
+                                            special=special.get(uid), sent_or_drafts=uid in non_browsable)
                     if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # such a key and discovery hides the folder — but its children may still
@@ -188,7 +208,7 @@ async def graph_folders(
                     count += 1
                 url = page.get("@odata.nextLink")
                 if mutable_only and "@odata.nextLink" in page and (
-                    not isinstance(url, str) or not url or not _graph_folder_page_matches(url, parent)
+                    not isinstance(url, str) or not url or not graph_folder_page_matches(url, parent)
                 ):
                     raise ValueError("Invalid Graph folder continuation")
                 if url and not _safe_delta_url(url):
@@ -397,6 +417,7 @@ def imap_mailboxes(
 
 def _parse_imap_mailboxes(
     listing: list, *, mutable_only: bool, strict: bool, protected_ids: set[str] | None,
+    inventory: list[tuple[str, str, list[str]]] | None = None,
 ) -> list[tuple[list[str], str]]:
     parsed = []
     role_rows = []
@@ -456,9 +477,11 @@ def _parse_imap_mailboxes(
                 raise ValueError("Invalid IMAP LIST name")
             continue
         wire = raw.decode("ascii")
-        if mutable_only:
+        if mutable_only or inventory is not None:
             delimiter = re.sub(rb'\\(.)', rb'\1', match[2] or b"").decode("ascii")
             role_rows.append((wire, delimiter, bool(_IMAP_SPECIAL_USE.intersection(flags))))
+            if inventory is not None:
+                inventory.append((wire, delimiter, flags))
         if not {"\\noselect", "\\nonexistent"}.intersection(flags):
             parsed.append((flags, wire))
     if mutable_only:
@@ -478,6 +501,38 @@ def _parse_imap_mailboxes(
         # Duplicate rows can supply a role even when the other row does not carry it.
         return list({wire: (flags, wire) for flags, wire in parsed if wire not in protected}.values())
     return parsed
+
+
+def imap_history_folders(listing: list) -> tuple[set[str], list[str]]:
+    """All listed names and the selectable, ordinary mailboxes among them.
+
+    A non-selectable or newly special mailbox is no proof of deletion. INBOX must
+    be present before the absence of another name can be trusted.
+    """
+    inventory = []
+    selectable = _parse_imap_mailboxes(listing, mutable_only=False, strict=True, protected_ids=None, inventory=inventory)
+    if not any(wire.upper() == "INBOX" for _, wire in selectable):
+        raise ValueError("Incomplete IMAP inventory")
+    excluded, subtrees = set(), set()
+    for wire, delimiter, flags in inventory:
+        parts = wire.split(delimiter) if delimiter else [wire]
+        root = len(parts) == 1 or (len(parts) == 2 and parts[0].casefold() in {"inbox", "[gmail]", "[google mail]"})
+        try:
+            name = imap_display_name(parts[-1]).casefold() if root else ""
+        except ValueError:
+            # An undecodable name cannot identify a fallback role or a display path.
+            excluded.add(wire)
+            continue
+        if wire.upper() == "INBOX" or _IMAP_SPECIAL_USE.intersection(flags) or name in _IMAP_SYSTEM_NAMES:
+            excluded.add(wire)
+            if delimiter and ({r"\trash", r"\junk", r"\spam", r"\drafts"}.intersection(flags)
+                              or name in _IMAP_EXCLUDED_TREES):
+                subtrees.add(wire + delimiter)
+    names = {wire for wire, _, _ in inventory}
+    prefixes = tuple(subtrees)
+    keys = [PROVIDER_FOLDER + wire for _, wire in selectable
+            if wire not in excluded and not wire.startswith(prefixes) and folder_key_within_limit(PROVIDER_FOLDER + wire)]
+    return names, list(dict.fromkeys(keys))
 
 
 def imap_display_name(wire: str) -> str:

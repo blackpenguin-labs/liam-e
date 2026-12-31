@@ -94,6 +94,8 @@ def test_deleted_source_is_not_replaced_and_can_still_be_cancelled(pg_db):
         message = await proposals.create_proposal('synthetic', proposals.Proposal(kind='task', reason='Example', items=[],
             task=TaskCreateCommand(action='create', title='Example', start=datetime.now(UTC).date().isoformat(), timezone='UTC',
                 source_account_id=account.id, source_message_id=mail.id)), context_id=initial.context_id)
+        assert message.proposal_status == 'queued'
+        await proposals.cancel(initial.id)
         async with get_session_maker()() as session:
             row = await session.get(MailMessage, mail.id)
             await session.delete(row)
@@ -127,6 +129,8 @@ def test_existing_task_can_be_changed_after_source_mail_is_removed(pg_db, action
         card = await proposals.create_proposal('synthetic', proposals.Proposal(kind='task', reason='Example', items=[],
             task=TaskCreateCommand(action='create', title='Example', start=datetime.now(UTC).date().isoformat(), timezone='UTC',
                 source_account_id=account.id, source_message_id=mail.id)), context_id=initial.context_id)
+        assert card.proposal_status == 'queued'
+        await proposals.cancel(initial.id)
         done = await proposals.confirm(card.id, selected_ids=[])
         series_id = proposals.proposal_view(done).result.task_series_id
         async with get_session_maker()() as session:

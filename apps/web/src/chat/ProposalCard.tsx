@@ -2,7 +2,7 @@ import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-quer
 import { Link } from '@tanstack/react-router'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalCheck, chatProposalConfirm, chatProposalSaveDraft, mailActionsUndo } from '../api/generated/sdk.gen'
-import type { ChatMessageOut, Proposal, SkillEdit } from '../api/generated/types.gen'
+import type { ChatMessageOut, ItemProblem, Proposal, SkillEdit } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
 import { foldersQuery } from '../settings/mailQueries'
@@ -32,7 +32,7 @@ const RUNNING_UNKNOWN_MS = 15 * 60_000
  * cannot be read shows no hint. `confirming` is when this tab sent a confirmation that has not
  * answered yet: until the card shows its claim, also while it still reads as before the click,
  * the time counts from there. A timer shows the hint on an open page the moment the time is up.
- * That page may have stopped asking long ago, so the timer also asks for the card once more,
+ * The timer also asks for the card once more,
  * without waiting for the answer: a card that settled meanwhile then shows its result instead.
  */
 function useRunningLong(client: QueryClient, message: ChatMessageOut, clock: Clock, confirming?: number) {
@@ -46,7 +46,7 @@ function useRunningLong(client: QueryClient, message: ChatMessageOut, clock: Clo
     if (remaining <= 0) return
     const timer = clock.setTimeout(() => {
       setReached(since)
-      void client.invalidateQueries({ queryKey: ['history', conversation] })
+      void client.invalidateQueries({ queryKey: ['history', conversation] }, { cancelRefetch: false })
     }, remaining)
     return () => clock.clearTimeout(timer)
   }, [client, clock, conversation, since])
@@ -56,7 +56,7 @@ function useRunningLong(client: QueryClient, message: ChatMessageOut, clock: Clo
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
 // `reloaded`: the status under which a card carried out without a click last reloaded what it changed.
-type CardState = { undoStart?: number; deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean; sawOpenDestination?: boolean; refreshedDestination?: boolean }
+type CardState = { sawRunning?: boolean; undoClaim?: string | null; undoStart?: number; deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean; sawOpenDestination?: boolean; refreshedDestination?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -65,6 +65,14 @@ function cardState(client: QueryClient, id: string): CardState {
   if (!entry) { entry = {}; entries.set(id, entry) }
   return entry
 }
+function offerUndo(client: QueryClient, message: ChatMessageOut, clock: Clock) {
+  const saved = cardState(client, message.id)
+  // History may finish before the request returns. Its late answer cannot restart the timer.
+  if (saved.deadline !== undefined && saved.undoClaim === message.claimed_at) return
+  saved.undoClaim = message.claimed_at
+  saved.deadline = clock.now() + (message.proposal?.standing_approval ? STANDING_UNDO_MS : 10_000)
+}
+
 // The deadline is read on every render: a card carried out by a standing approval gets its window
 // only once its turn shows it, which can be after the card's history row is already on screen.
 function useUndoWindow(client: QueryClient, id: string, clock: Clock) {
@@ -102,7 +110,7 @@ function refreshProviderDestination(client: QueryClient, result: ChatMessageOut)
   if (saved.refreshedDestination) return
   saved.refreshedDestination = true
   const inventory = destination.kind === 'folder' ? providerFoldersQuery : providerLabelsQuery
-  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true, refetchType: cleanupPending ? 'none' : 'active' })
+  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: destination.kind !== 'folder', refetchType: cleanupPending ? 'none' : 'active' })
 }
 
 function safeLink(value: string | null): string | null {
@@ -111,6 +119,14 @@ function safeLink(value: string | null): string | null {
     const url = new URL(value)
     return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null
   } catch { return null }
+}
+
+const unsubscribeReasonCodes = ['unsubscribe_rejected', 'unsubscribe_blocked', 'unsubscribe_unreachable', 'unsubscribe_seed'] as const
+
+function additionalUnsubscribeReasons(kind: Proposal['kind'], failed: ItemProblem[], alreadyShown?: string) {
+  return kind === 'unsubscribe' ? unsubscribeReasonCodes.filter(code =>
+    code !== alreadyShown && failed.some(item => item.code === code && !item.outcome),
+  ) : []
 }
 
 function failureText(code: string | undefined, kind: Proposal['kind'], texts: Catalogue): string {
@@ -150,6 +166,9 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'provider_failed': return texts.errors.provider_failed
     case 'provider_permission_missing': return texts.errors.provider_permission_missing
     case 'credentials_invalid': return texts.proposalErrors.credentials_invalid
+    case 'provider_rate_limited': return texts.errors.provider_rate_limited
+    case 'provider_timeout': case 'quote_read_failed': return texts.proposalErrors[code]
+    case 'quote_unavailable': case 'quote_too_large': case 'message_too_large': return texts.proposalErrors[code]
     case 'send_failed': return texts.proposalErrors.send_failed
     case 'interrupted': return texts.proposalErrors.interrupted
     case 'send_unconfirmed': return texts.proposalErrors.send_unconfirmed
@@ -164,7 +183,8 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'attachment_limit': return texts.proposalErrors.attachment_limit
     case 'attachment_invalid': return texts.proposalErrors.attachment_invalid
     case 'account_gone': return texts.proposalErrors.account_gone
-    case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': case 'unsubscribe_invalid': case 'unsubscribe_send_failed': case 'unsubscribe_unverified': return texts.proposalErrors.unsubscribe_failed
+    case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': case 'unsubscribe_seed': return texts.proposalErrors[code]
+    case 'unsubscribe_invalid': case 'unsubscribe_send_failed': case 'unsubscribe_unverified': return texts.proposalErrors.unsubscribe_failed
     case 'proposal_not_pending': return texts.proposalErrors.proposal_not_pending
     case 'proposal_context_revoked': return texts.proposalErrors.proposal_context_revoked
     case 'selection_empty': return texts.proposalErrors.selection_empty
@@ -174,34 +194,52 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
   }
 }
 
-function SearchConfirmation({ proposal, title, reason, busy, disabled, onConfirm, onCancel }: {
+function SearchConfirmation({ proposal, title, reason, busy, disabled, onConfirm, onCancel, deselected, onDeselectedChange }: {
   proposal: Proposal; title: string; reason: string; busy: boolean; disabled?: boolean;
-  onConfirm: () => void; onCancel: () => void;
+  onConfirm: (senders?: string[]) => void; onCancel: () => void;
+  deselected: Set<string>; onDeselectedChange: (value: Set<string>) => void;
 }) {
   const { texts } = useI18n()
   const search = proposal.search
   if (!search) return null
   const t = texts.proposal.search
   const folder = search.provider_folder ?? t.folders[search.folder as keyof typeof t.folders] ?? search.folder
+  const criteria = <>
+    {proposal.kind === 'filing' && <p>{t.count(search.match_count)}</p>}
+    <p>{t.scope(folder, Object.values(search.accounts).join(', '))}</p>
+    {search.query && <p>{t.query(search.query)}</p>}
+    {search.sender_address && <p>{t.sender(search.sender_address)}</p>}
+    {search.unread_only && <p>{t.unread}</p>}
+    {search.sender_counts && <p>{t.protectedSenders}</p>}
+    <p className="le-hint">{t.recheck}</p>
+  </>
+  const sample = <ul className="le-confirm-list" aria-label={t.sample}>
+    {proposal.items.map(item => <li key={item.id} className="le-confirm-item flex-wrap wrap-anywhere">
+      <strong>{texts.mail.subjectText(item.title)}</strong><span className="le-hint">{item.subtitle}</span>
+    </li>)}
+  </ul>
+  if (search.sender_counts && (proposal.kind === 'archive' || proposal.kind === 'trash')) {
+    const senders = Object.entries(search.sender_counts)
+    const count = senders.reduce((sum, [address, n]) => deselected.has(address) ? sum : sum + n, 0)
+    const isArchive = proposal.kind === 'archive'
+    const senderTitle = isArchive ? texts.proposal.titles.archive : texts.proposal.titles.trash
+    const label = isArchive ? texts.proposal.confirm.archive : texts.proposal.confirm.trash
+    const overview = search.overview_total && search.overview_total > senders.length
+      ? t.overview(senders.length, search.overview_total) : ''
+    return <div className="wrap-anywhere"><ConfirmCard title={senderTitle(count)} reason={[reason, overview].filter(Boolean).join(' ')}
+      items={senders.map(([id, n]) => ({ id, title: id, subtitle: t.senderCount(n) }))}
+      option={<>{criteria}{sample}</>} busy={busy} confirmDisabled={disabled} confirmLabel={() => label(count)}
+      deselected={deselected} onDeselectedChange={onDeselectedChange} onConfirm={onConfirm} onCancel={onCancel} /></div>
+  }
   return <section className="le-confirm le-rise">
     <div className="le-confirm-head">
       <h3 className="le-confirm-title">{title}</h3>
       <span className="le-hint">{reason}</span>
     </div>
-    <div className="le-confirm-option">
-      {proposal.kind === 'filing' && <p>{t.count(search.match_count)}</p>}
-      <p>{t.scope(folder, Object.values(search.accounts).join(', '))}</p>
-      {search.query && <p>{t.query(search.query)}</p>}
-      {search.sender_address && <p>{t.sender(search.sender_address)}</p>}
-      <p className="le-hint">{t.recheck}</p>
-    </div>
-    <ul className="le-confirm-list" aria-label={t.sample}>
-      {proposal.items.map(item => <li key={item.id} className="le-confirm-item flex-wrap wrap-anywhere">
-        <strong>{texts.mail.subjectText(item.title)}</strong><span className="le-hint">{item.subtitle}</span>
-      </li>)}
-    </ul>
+    <div className="le-confirm-option">{criteria}</div>
+    {sample}
     <div className="le-confirm-foot">
-      <Button variant="primary" disabled={busy || disabled} onClick={onConfirm}>{t.confirm}</Button>
+      <Button variant="primary" disabled={busy || disabled} onClick={() => onConfirm()}>{t.confirm}</Button>
       <Button variant="ghost" disabled={busy} onClick={onCancel}>{texts.controls.cancel}</Button>
     </div>
   </section>
@@ -249,7 +287,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   if (proposal.kind === 'routine') return <Notice tone="success"><span>{texts.routines.card.done[proposal.routine?.action ?? 'create']}</span>{proposal.routine?.action !== 'delete' && <> <Link className="le-link" to="/settings/routines">{texts.routines.card.open}</Link></>}</Notice>
   if (proposal.kind === 'task') return <Notice tone="success"><span>{texts.taskChat.done}</span>{result?.task_series_id && <> <Link className="le-link" to="/tasks/$taskId" params={{ taskId: result.task_series_id }}>{texts.tasks.detail}</Link></>}</Notice>
   if (proposal.kind === 'preference') return <Notice tone="success">{result?.preference_outcome === 'kept' ? texts.preferenceCandidates.kept : result?.preference_outcome === 'unchanged' ? texts.preferenceCandidates.unchanged : result?.preferences_enabled ? texts.preferences.saved : texts.preferences.savedOff}</Notice>
-  if ((proposal.kind === 'filing' && !proposal.search) || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone[proposal.rule?.action ?? 'create']}</Notice>
+  if ((proposal.kind === 'filing' && !proposal.search && message.proposal_status === 'done') || proposal.kind === 'rule') return <Notice tone="success">{proposal.kind === 'filing' ? texts.mailFiling.filingDone : texts.mailFiling.ruleDone[proposal.rule?.action ?? 'create']}</Notice>
   if (proposal.kind === 'destination_rename') {
     const command = proposal.destination_rename
     const failed = result?.failed ?? []
@@ -308,12 +346,16 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   if (undone && !result?.manual?.length) return <Notice tone="info">{texts.proposal.undone}</Notice>
   const failed = result?.failed ?? []
   const searchProgress = result?.search_progress
+  const progress = result?.item_progress ?? searchProgress
   const skipped = searchProgress?.skipped ?? 0
   if (searchProgress?.total === 0 && message.proposal_status === 'done') return <Notice tone="info">{texts.proposal.search.empty}</Notice>
   const entirelyFailed = message.proposal_status === 'failed'
-  const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing') : undefined
+  const otherFailure = entirelyFailed ? failed.find(item => !item.outcome && item.code !== 'provider_permission_missing' && item.code !== 'provider_rate_limited') : undefined
   const deleteKind = proposal.kind === 'delete' || proposal.kind === 'empty_trash'
-  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed').length
+  const unconfirmed = failed.filter(item => item.outcome === 'unconfirmed' && item.code !== 'provider_rate_limited').length
+  const throttled = failed.filter(item => item.code === 'provider_rate_limited' && !item.outcome).length
+  const throttledUnconfirmed = failed.filter(item => item.code === 'provider_rate_limited' && item.outcome === 'unconfirmed').length
+  const throttledPartial = failed.some(item => item.code === 'provider_rate_limited' && item.outcome === 'partial')
   // An unsubscribe request whose delivery is unknown is neither requested nor failed.
   const unsubscribeUnknown = proposal.kind === 'unsubscribe' && unconfirmed > 0
   const onlyUnknown = unsubscribeUnknown && !result?.done && !result?.manual?.length
@@ -333,8 +375,11 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
   const changed = failed.filter(item => item.code === 'item_changed').length
   const reconciled = failed.filter(item => item.outcome === 'reconciled').length
   const partlyChanged = failed.filter(item => item.outcome === 'partial').length
-  const interrupted = failed.some(item => item.id === message.id && item.code === 'interrupted')
-  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed - Number(interrupted)
+  const interrupted = failed.some(item => item.id === message.id && item.code === 'interrupted' && !item.outcome)
+  const uncertain = failed.some(item => item.code === 'interrupted' && item.outcome === 'unconfirmed')
+  const unknownDeletions = failed.filter(item => item.code === 'delete_unconfirmed').length
+  const stopped = progress && ((progress.processed ?? 0) < progress.total || interrupted)
+  const other = failed.length - gone - changed - reconciled - partlyChanged - unconfirmed - throttled - throttledUnconfirmed - Number(interrupted)
   const partial = texts.proposal.partial
   const goneText = texts.proposal.partialGone[proposal.kind === 'unsubscribe' ? 'unsubscribe' : 'mail']
   const failureCount = proposal.kind in partial ? partial[proposal.kind as keyof typeof partial] : texts.proposal.partialMailAction
@@ -343,9 +388,15 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
       {interrupted && !unsubscribeUnknown && otherFailure?.code !== 'interrupted' && <> {texts.proposalErrors.interrupted}</>}
       {reconciled > 0 && <> {texts.inbox.bulkProviderReconciled(reconciled)}</>}
       {partlyChanged > 0 && <> {texts.inbox.bulkProviderPartial(partlyChanged)}</>}
-      {unconfirmed > 0 && !onlyUnknown && <> {unsubscribeUnknown ? texts.proposalErrors.interrupted : texts.proposal.deleteUnconfirmed(unconfirmed)}</>}
+      {throttled > 0 && <> {texts.proposal.rateLimited(throttled)}</>}
+      {throttledUnconfirmed > 0 && <> {texts.inbox.providerRateUnconfirmed}</>}
+      {throttledPartial && !throttled && !throttledUnconfirmed && <> {texts.errors.provider_rate_limited}</>}
+      {stopped && <> {texts.proposal.stopped(progress.processed ?? 0, progress.total)}</>}
+      {uncertain && !onlyUnknown && <> {stopped && !unsubscribeUnknown ? texts.proposal.unknownMail : texts.proposalErrors.interrupted}</>}
+      {deleteKind && unknownDeletions > 0 && <> {texts.proposal.deleteUnconfirmed(unknownDeletions)}</>}
       {proposal.kind === 'empty_trash' && <> {texts.proposal.trashMayContainMail}</>}
       {skipped > 0 && <> {texts.proposal.search.skipped(skipped)}</>}</span>
+    {additionalUnsubscribeReasons(proposal.kind, failed, otherFailure?.code).map(code => <p key={code}>{texts.proposalErrors[code]}</p>)}
   </Notice>{result?.manual?.map(entry => {
     const href = safeLink(entry.link)
     const item = proposal.items.find(candidate => candidate.id === entry.id)
@@ -357,6 +408,11 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
     {!entirelyFailed && failed.some(item => item.code === 'provider_folder_changed') && <Notice tone="info">{texts.proposalErrors.provider_folder_changed}</Notice>}
     {failed.some(item => item.code === 'provider_label_changed') && <Notice tone="info">{texts.proposalErrors.provider_label_changed}</Notice>}
     {error && <Notice tone="danger">{error}</Notice>}</>
+}
+
+function cardProgress(message: ChatMessageOut) {
+  const result = message.proposal?.result
+  return result?.item_progress ?? result?.search_progress
 }
 
 // When the card was last claimed. A row without a time was not claimed since claim times are stored.
@@ -376,8 +432,8 @@ function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
     if (row.proposal_status === 'pending') return Number.isNaN(claimed) || claimed < answered
     if (row.proposal_status !== 'running') return false
     if (!Number.isNaN(answered) && (Number.isNaN(claimed) || claimed < answered)) return true
-    // Search checkpoints advance within a claim. Prefer history when it has caught up.
-    return (result.proposal?.result?.search_progress?.processed ?? -1) > (row.proposal?.result?.search_progress?.processed ?? -1)
+    // Checkpoints advance within a claim. Prefer history when it has caught up.
+    return (cardProgress(result)?.processed ?? -1) > (cardProgress(row)?.processed ?? -1)
   }
   // 'unknown': the provider may have acted; keep it over a pending or in-flight row.
   if (result.proposal_status === 'unknown') return ['pending', 'running', 'unknown'].includes(row.proposal_status)
@@ -388,7 +444,7 @@ function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
  * `composer`: the conversation still shows its message field (not a restart notice in its place).
  * `fresh`: the card belongs to the turn this session ran last, however that turn ended, so one a standing approval carried out still offers „Rückgängig“.
  */
-export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false, fresh = false }: { message: ChatMessageOut; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean; fresh?: boolean }) {
+export function ProposalCard({ message, clock = systemClock, oldGrant = false, grantVersion, skillRevoked = false, composer = false, fresh = false, onContinue }: { message: ChatMessageOut; onContinue?: () => void; clock?: Clock; oldGrant?: boolean; grantVersion?: number | null; skillRevoked?: boolean; composer?: boolean; fresh?: boolean }) {
   const { texts, locale } = useI18n()
   const client = useQueryClient()
   const [updated, setUpdated] = useState<ChatMessageOut | null>(null)
@@ -410,24 +466,36 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const proposal = current.proposal
   const approval = useStandingApproval(current, !oldGrant)
   // When this tab sent a request that claims the card (a confirmation or a draft save), until it answers.
-  const [confirming, setConfirming] = useState<number>()
-  const runningLong = useRunningLong(client, current, clock, confirming)
+  const [confirming, setConfirming] = useState<{ since: number; before: ChatMessageOut }>()
+  const settledRun = current.proposal_status === 'done' || current.proposal_status === 'partial'
+  // A manual unsubscribe click can start on a previously settled result.
+  const awaitingClaim = confirming && current.proposal_status === confirming.before.proposal_status
+    && current.claimed_at === confirming.before.claimed_at
+  const answeredByHistory = confirming && !awaitingClaim && settledRun
+  const runningLong = useRunningLong(client, current, clock, awaitingClaim ? confirming.since : undefined)
   // Confirmed by a standing approval, without a click on this card.
   const unasked = Boolean(proposal?.standing_approval) && current.proposal_status !== 'pending' && current.proposal_status !== 'cancelled'
-  if (unasked && fresh && (current.proposal_status === 'done' || current.proposal_status === 'partial')) cardState(client, current.id).deadline ??= clock.now() + STANDING_UNDO_MS
-  // Nobody clicked, so nothing on screen has reloaded what the card changed: the same data a
-  // confirmation click refreshes. It runs when the card's turn shows it, also after an answer that
-  // was stopped or failed, and again when a card still running then settles.
-  const ranUnasked = unasked && fresh ? current.proposal_status : undefined
+  // A reload can observe either the running claim or its recovery directly. Give the
+  // result one undo window when it first appears, even without the POST response.
+  const state = cardState(client, current.id)
+  if (current.proposal_status === 'running') state.sawRunning = true
+  const recovered = current.proposal_status === 'partial' && proposal?.result?.failed?.some(item => item.code === 'interrupted')
+  if (settledRun && (state.sawRunning || recovered || answeredByHistory || (unasked && fresh))) {
+    if (answeredByHistory && proposal?.kind === 'unsubscribe') state.undoStart = confirming.before.proposal?.result?.undo_action_ids?.length ?? 0
+    offerUndo(client, current, clock)
+  }
+  // A standing approval or a run seen through history can finish without a local
+  // confirmation response to refresh the affected queries.
+  const observedStatus = (unasked && fresh) || (settledRun && (state.sawRunning || recovered)) ? current.proposal_status : undefined
   useEffect(() => {
     const saved = cardState(client, current.id)
-    if (!ranUnasked || saved.reloaded === ranUnasked) return
-    saved.reloaded = ranUnasked
+    if (!observedStatus || saved.reloaded === observedStatus) return
+    saved.reloaded = observedStatus
     for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders']) void client.invalidateQueries({ queryKey: [key] })
     void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
     // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
     if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
-  }, [client, current.id, ranUnasked, proposal?.kind])
+  }, [client, current.id, observedStatus, proposal?.kind])
   const newDestination = proposal?.filing?.new_destination
   const destinations = useQuery({ ...foldersQuery(), enabled: (proposal?.kind === 'filing' && !newDestination) || proposal?.kind === 'destination_rename' || proposal?.kind === 'destination_delete' })
   const accounts = useQuery({ ...accountsQuery(), enabled: (proposal?.kind !== undefined && isProviderDestinationKind(proposal.kind)) })
@@ -452,21 +520,18 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     attempt.accept(row)
   }), [client, message.conversation_id, message.id])
   const searchCard = Boolean(proposal?.search)
-  const pollSearch = searchCard && !statusCheck
   const pullingProgress = statusCheck === 'failed'
-    || (!statusCheck && (current.proposal_status === 'running' || (searchCard && applying && current.proposal_status === 'pending')))
+    || (!statusCheck && (current.proposal_status === 'running' || awaitingClaim))
   useEffect(() => {
     if (!pullingProgress) return
-    let count = 0
     let timer: ReturnType<typeof setTimeout>
     const poll = () => {
       void client.invalidateQueries({ queryKey: ['history', current.conversation_id] }, { cancelRefetch: false })
-      count += 1
-      if (pollSearch || count < 20) timer = clock.setTimeout(poll, 3_000)
+      timer = clock.setTimeout(poll, 3_000)
     }
     timer = clock.setTimeout(poll, 3_000)
     return () => clock.clearTimeout(timer)
-  }, [client, clock, current.conversation_id, current.id, pullingProgress, pollSearch])
+  }, [client, clock, current.conversation_id, current.id, pullingProgress])
   const checkStoredStatus = async () => {
     const attempt = recovery.current
     if (!attempt || checking.current) return
@@ -486,7 +551,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const followUp = (result: ChatMessageOut, confirm: boolean) => {
     if (confirm && proposal?.kind === 'unsubscribe') cardState(client, result.id).undoStart = proposal.result?.undo_action_ids?.length ?? 0
     if (confirm && (result.proposal_status === 'running' || result.proposal_status === 'done' || result.proposal_status === 'partial')) {
-      cardState(client, result.id).deadline = clock.now() + 10_000
+      if (result.proposal_status !== 'running') offerUndo(client, result, clock)
       approval.afterConfirm(result)
     }
     if (result.proposal_status !== 'pending' && shown.current === result.id) cardState(client, result.id).focus = true
@@ -523,7 +588,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   const apply = async (operation: () => Promise<ChatMessageOut>, confirm = false, claims = confirm) => {
     if (pending.current || statusCheck) return
     pending.current = true; setBusy(true); setError(undefined); setUnchanged(false)
-    if (claims) setConfirming(clock.now())
+    if (claims) setConfirming({ since: clock.now(), before: current })
     // „Ab jetzt immer erlauben“ counts as ticked on screen at this click, not as read once the answer is back.
     if (confirm) approval.beforeConfirm()
     try {
@@ -596,7 +661,14 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
   // Still running after RUNNING_UNKNOWN_MS: the stored status stays, the card of every kind says that the outcome is unknown.
   const unknownOutcome = proposal && runningLong && <Notice tone="info">{texts.proposal.runningLong}</Notice>
   return <>
+    {current.queue_position != null && current.queue_total != null && <p className="le-hint" role="status">{texts.proposal.queuePosition(current.queue_position, current.queue_total)}</p>}
     {renderCard()}
+    {onContinue && !busy && !oldGrant && !message.context?.routine_run_id && current.proposal_status === 'done'
+      && proposal?.result && !proposal.standing_approval && !proposal.result.draft_saved && !proposal.result.manual?.length && !proposal.result.failed?.length
+      && (message.continuation === 'limit' ? <Notice tone="info">{texts.errors.continuation_limit}</Notice>
+        : message.continuation === 'available' && <Notice tone="info" action={{ label: texts.proposal.continueTask, onClick: onContinue }}>{texts.proposal.nextStep}</Notice>)}
+    {Boolean(current.discarded_proposals) && <Notice tone="info">{texts.proposal.discardedProposals(current.discarded_proposals!)}</Notice>}
+    {Boolean(current.skipped_proposals) && <Notice tone="info">{texts.proposal.skippedProposals(current.skipped_proposals!)}</Notice>}
     {/* This tab's own request has not answered: the card still reads as before the click, and the hint stands below it. */}
     {current.proposal_status !== 'running' && unknownOutcome}
     {unchanged && <Notice tone="info">{texts.proposal.statusUnchanged}</Notice>}
@@ -606,6 +678,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
 
   function renderCard() {
     if (!proposal) return null
+    if (current.proposal_status === 'replaced') return <p className="le-hint">{texts.proposal.replaced}</p>
     if (oldGrant && current.proposal_status === 'pending') return <>
       <Notice tone="info" action={busy ? undefined : { label: texts.controls.cancel, onClick: () => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) } }}>{skillRevoked ? texts.skills.cancelOnly : proposal.kind === 'calendar' ? texts.calendarSettings.cancelOnly : texts.chatAccounts.cancelOnly}</Notice>
       {error && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
@@ -613,7 +686,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const longRunning = current.proposal_status === 'running' && unknownOutcome
     if (!KNOWN_KINDS.has(proposal.kind)) return <><Notice tone="info">{texts.proposal.unsupported}</Notice>{longRunning}</>
     const unaskedNote = unasked && <StandingApprovalNote carriedOut={current.proposal_status === 'done' || current.proposal_status === 'partial'} />
-    if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={() => { setConfirming(clock.now()); approval.beforeConfirm() }} onConfirmed={approval.afterConfirm} onAnswered={() => setConfirming(undefined)} />{longRunning}{unaskedNote}{approval.outcome}</>
+    if (proposal.kind === 'calendar') return <><CalendarProposal key={current.id} message={current} option={approval.option} onConfirming={() => { setConfirming({ since: clock.now(), before: current }); approval.beforeConfirm() }} onConfirmed={approval.afterConfirm} onAnswered={() => setConfirming(undefined)} />{longRunning}{unaskedNote}{approval.outcome}</>
     const settled = (content: ReactNode) => <div ref={outcome} tabIndex={-1} className="le-proposal-outcome">{content}{unaskedNote}{approval.outcome}</div>
     if (proposal.kind === 'google_task') {
       const path = { proposal_id: current.id }
@@ -625,33 +698,35 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       return current.proposal_status === 'pending' ? card : settled(card)
     }
     if (current.proposal_status === 'running') {
-      const progress = proposal.result?.search_progress
-      // A search keeps the count it reached; any other card has nothing to show but the hint.
+      const progress = cardProgress(current)
       if (longRunning && !progress) return settled(longRunning)
-      return settled(<><p className="le-hint" role={searchCard ? 'status' : undefined}>
+      return settled(<><p className="le-hint" role={progress || searchCard ? 'status' : undefined}>
         {progress ? texts.proposal.search.progress(progress.processed ?? 0, progress.total) : texts.proposal.running}
       </p>{longRunning}</>)
     }
     if (current.proposal_status === 'cancelled') return settled(<p className="le-hint">{texts.proposal.cancelled}</p>)
-    if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome)) {
+    if (current.proposal_status === 'failed' && !proposal.result?.failed?.some(item => item.outcome || item.code === 'provider_rate_limited')) {
       const failures = proposal.result?.failed ?? []
       const failure = failures.find(item => item.code === 'provider_permission_missing') ?? failures[0]
       return settled(<Notice tone="danger">
         <span>{failureText(failure?.code, proposal.kind, texts)}</span>
+        {additionalUnsubscribeReasons(proposal.kind, failures, failure?.code).map(code => <p key={code}>{texts.proposalErrors[code]}</p>)}
         {proposal.kind === 'empty_trash' && <> {texts.proposal.noDeletionConfirmed} {texts.proposal.trashMayContainMail}</>}
       </Notice>)
     }
     if (current.proposal_status === 'done' || current.proposal_status === 'partial' || current.proposal_status === 'failed') return settled(<>
       <Result key={current.id + (proposal.result?.done ?? 0)} message={current} proposal={proposal} clock={clock} onUndone={() => outcome.current?.focus()} composer={composer}
-        confirming={busy} completeLink={oldGrant ? undefined : manual_attempt_id => {
+        confirming={busy && !answeredByHistory} completeLink={oldGrant ? undefined : manual_attempt_id => {
           void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids: [], manual_attempt_id }, throwOnError: true })), true)
         }} />
       {error && !searchCard && <Notice tone="danger">{failureText(error, proposal.kind, texts)}</Notice>}
     </>)
     if (current.proposal_status !== 'pending') return null
     const searchActions = {
-      onConfirm: () => { void apply(() => unwrap(chatProposalConfirm({
-        path: { proposal_id: current.id }, body: { selected_ids: [], acknowledge: 'search' }, throwOnError: true,
+      deselected: cardState(client, current.id).deselected ?? new Set<string>(),
+      onDeselectedChange: (value: Set<string>) => { cardState(client, current.id).deselected = value; refresh(n => n + 1) },
+      onConfirm: (selected_senders?: string[]) => { void apply(() => unwrap(chatProposalConfirm({
+        path: { proposal_id: current.id }, body: { selected_ids: [], acknowledge: 'search', ...(selected_senders && { selected_senders }) }, throwOnError: true,
       })), true) },
       onCancel: () => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) },
     }
@@ -787,7 +862,15 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const hasLinks = proposal.kind === 'unsubscribe' && items.some(item => item.method === 'link')
     const confirmLabel = hasLinks ? () => list.manualConfirm : folders.size ? list.folderMoveConfirm : list.confirm[proposal.kind]
     const excluded = proposal.excluded_accounts ?? []
-    const reason = [proposal.reason, hasLinks && list.manualHint, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
+    const page = proposal.unsubscribe_page
+    const details = [proposal.reason, hasLinks && list.manualHint, ...changes, excluded.length ? list.accountsExcluded(excluded.join(', ')) : ''].filter(Boolean).join(' · ')
+    const reason = page ? [
+      list.unsubscribePage(page.offset, items.length, page.total),
+      page.unchecked ? list.unsubscribeUnchecked(page.unchecked) : '',
+      page.unread_only && list.search.unreadArchive,
+      page.unread_only && list.search.protectedSenders,
+      details,
+    ].filter(Boolean).join(' ') : details
     if (proposal.search) return <>
       <SearchConfirmation proposal={proposal} title={title(proposal.search.match_count)} reason={reason} busy={busy} {...searchActions} />
       {error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>
@@ -807,6 +890,6 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const saveDraft = proposal.kind === 'send' && proposal.draft?.draft_save_supported === true && !saved.noDraftSaving
       ? (body: string, attachment_ids: string[]) => { void apply(() => unwrap(chatProposalSaveDraft({ path: { proposal_id: current.id }, body: { body, attachment_ids }, throwOnError: true })), false, true) }
       : undefined
-    return <><ConfirmCard key={current.id} option={approval.option} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmTone={deleteKind ? 'danger' : 'primary'} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids, acknowledge: deleteKind ? proposal.kind : undefined }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
+    return <><ConfirmCard key={current.id} proposalId={current.id} option={approval.option} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmTone={deleteKind ? 'danger' : 'primary'} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids, acknowledge: deleteKind ? proposal.kind : undefined }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
   }
 }

@@ -1,5 +1,6 @@
 """HTTP prompt contracts, including shared initial selection and conflict statuses."""
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
@@ -80,7 +81,7 @@ def test_both_entries_forward_selection(path, body, monkeypatch):
         yield DoneEvent(conversation_id='c', message_id='m', stopped=False)
     monkeypatch.setattr(agent, 'run_turn_events', run)
     monkeypatch.setattr(stream, 'run_turn_events', run)
-    monkeypatch.setattr(stream, 'resolve_context', AsyncMock(return_value=('snapshot',)))
+    monkeypatch.setattr(stream, 'resolve_context', AsyncMock(return_value=(SimpleNamespace(id='c'), 'snapshot', None)))
     monkeypatch.setattr(chat_message, 'list_messages', AsyncMock(return_value=[]))
     body.update(prompt_revision_id='revision', account_id='account')
     response = TestClient(build_app()).post(path, json=body)

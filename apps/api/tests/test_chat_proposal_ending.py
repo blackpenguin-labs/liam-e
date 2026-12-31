@@ -224,7 +224,7 @@ async def test_a_final_write_stored_without_an_answer_is_not_repeated_over_a_new
     row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Example", items=[
         proposals.ProposalItem(id=sender_id, kind="sender", title="Weekly", subtitle="", method="link", target=link)]))
 
-    async def manual(item, result, recorded):
+    async def manual(item, result, claimed, page):
         result.manual.append(proposals.ManualStep(id=item.id, link=link, attempt_id="attempt"))
 
     set_proposal = proposals.message_access.set_proposal
@@ -327,6 +327,9 @@ async def test_a_search_whose_request_is_stopped_runs_on_and_stores_its_result(s
     monkeypatch.setattr(proposals.actions, "apply_action", act)
     running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], acknowledge="search"))
     await reached.wait()
+    checkpoint = to_message_out(row).proposal.result
+    assert checkpoint.search_progress.processed == 1 and checkpoint.search_progress.current_id == "mail-1"
+    assert checkpoint.done == 1 and checkpoint.undo_action_ids == ["undo-mail-0"]
     running.cancel()
     await asyncio.sleep(0)
     assert row.proposal_status == "running"
@@ -334,6 +337,27 @@ async def test_a_search_whose_request_is_stopped_runs_on_and_stores_its_result(s
     with pytest.raises(asyncio.CancelledError):
         await running
     assert row.proposal_status == "done" and proposals.proposal_view(row).result.done == 3
+
+
+async def test_search_checkpoint_failure_keeps_receipts_and_stops_before_dispatch(store, fake_store, search_index, monkeypatch):  # noqa: F811
+    row = await search_card(store, fake_store)
+    save = proposals.message_access.set_proposal
+
+    async def fail_second(id, **fields):
+        if fields["proposal_status"] == "running" and proposals.Proposal.model_validate_json(
+                fields["proposal_json"]).result.search_progress.current_id == "mail-1":
+            raise OSError("test-only")
+        return await save(id, **fields)
+
+    action = AsyncMock(return_value=SimpleNamespace(id="undo-first"))
+    monkeypatch.setattr(proposals.actions, "apply_action", action)
+    monkeypatch.setattr(proposals.message_access, "set_proposal", fail_second)
+    stored = await proposals.confirm(row.id, selected_ids=[], acknowledge="search")
+    action.assert_awaited_once_with("mail-0", "archive")
+    result = proposals.proposal_view(stored).result
+    assert stored.proposal_status == "partial" and result.undo_action_ids == ["undo-first"]
+    assert result.search_progress.processed == 1 and result.search_progress.current_id is None
+    assert [(item.id, item.outcome) for item in result.failed] == [("mail-1", None), ("mail-2", None)]
 
 
 async def test_a_search_stopped_while_it_looks_up_its_matches_ends_as_interrupted(store, fake_store, search_index, monkeypatch):  # noqa: F811
@@ -453,6 +477,7 @@ async def filing_search(account, fake_store, monkeypatch, where, breaks):
 
     async def write_in_session(session, proposal_id, **fields):
         uncommitted.append((proposal_id, fields))
+        return row
 
     async def commit():
         commits.append(where)
@@ -641,7 +666,8 @@ async def test_a_mail_that_breaks_off_unrecorded_counts_as_interrupted_with_the_
     # The first mail keeps its undo ID. The one that broke off and the one never reached are
     # unknown or not done, so the card reads neither done nor failed as a whole.
     assert row.proposal_status == "partial" and (result.done, result.undo_action_ids) == (1, ["undo-0"])
-    assert [(problem.id, problem.code) for problem in result.failed] == [("1", "interrupted"), ("2", "interrupted")]
+    assert [(problem.id, problem.code, problem.outcome) for problem in result.failed] == [
+        ("1", "interrupted", "unconfirmed"), ("2", "interrupted", None)]
 
 
 @pytest.mark.parametrize("status", ["pending", "running", "done", "partial", "failed", "unknown", "cancelled"])
@@ -730,9 +756,10 @@ async def manual_step_card(account, monkeypatch):
     row = await proposals.create_proposal("chat", card)
     row.proposal_status = "done"
 
-    async def claim_link(message, attempt_id, account_id, address):
+    async def claim_link(message, attempt_id, account_id, address, completed_json):
         message.proposal_status = "running"
-        return True
+        message.proposal_json = completed_json
+        return message
 
     monkeypatch.setattr(proposals.message_access, "claim_manual_unsubscribe", claim_link)
     return row
@@ -780,6 +807,9 @@ async def test_a_manual_unsubscribe_step_stopped_after_its_first_archive_keeps_t
     monkeypatch.setattr(proposals, "_complete_link", step)
     running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[], manual_attempt_id="attempt"))
     await archive.reached.wait()
+    checkpoint = to_message_out(row).proposal.result
+    assert row.proposal_status == "running" and checkpoint.undo_action_ids == ["undo-mail-0"]
+    assert checkpoint.done == 1 and not checkpoint.manual
     (stepping if stopped == "step" else archive.tasks)[0].cancel()
     await asyncio.sleep(0)
     archive.release.set()
@@ -804,6 +834,9 @@ async def test_an_unsubscribe_whose_archiving_is_stopped_keeps_the_undo_ids_it_m
     row = await proposals.create_proposal("chat", proposals.Proposal(kind="unsubscribe", reason="Example", items=[item]))
     running = asyncio.ensure_future(proposals.confirm(row.id, selected_ids=[sender_id]))
     await archive.reached.wait()
+    checkpoint = to_message_out(row).proposal.result
+    assert row.proposal_status == "running" and checkpoint.undo_action_ids == ["undo-mail-0"]
+    assert checkpoint.done == 1 and not checkpoint.manual
     attempt, = fake_store.attempts.values()
     outcome_before_stop = attempt.outcome
     # The request is sent and the first mail archived. The sender's run is stopped, as at
@@ -818,3 +851,62 @@ async def test_an_unsubscribe_whose_archiving_is_stopped_keeps_the_undo_ids_it_m
     with pytest.raises(proposals.ProposalStateError):
         await proposals.confirm(row.id, selected_ids=[sender_id])
     send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind", ["archive", "delete", "empty_trash"])
+async def test_click_runs_on_after_disconnect_with_exact_selection_and_checkpoint(store, monkeypatch, kind):  # noqa: F811
+    card = mail_proposal()
+    card.kind = kind
+    deleting = kind != "archive"
+    calls = []
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def get(id):
+        return SimpleNamespace(id=id, folder="TRASH" if deleting else "INBOX", unverified_connector=False)
+
+    async def change(id, *args):
+        calls.append(id)
+        if id == "0":
+            reached.set()
+            await release.wait()
+            raise proposals.actions.ActionUnsupportedError
+        return SimpleNamespace(id="undo-" + id)
+
+    monkeypatch.setattr(proposals.mail_access, "get_message", get)
+    monkeypatch.setattr(proposals.actions, "apply_delete" if deleting else "apply_action", change)
+    row = await proposals.create_proposal("chat", card)
+    checkpoints = []
+    checkpoint = proposals.message_access.checkpoint_items
+
+    async def save(*args, **kwargs):
+        stored = await checkpoint(*args, **kwargs)
+        checkpoints.append(to_message_out(row).proposal)
+        return stored
+
+    monkeypatch.setattr(proposals.message_access, "checkpoint_items", save)
+    run = asyncio.create_task(proposals.confirm(row.id, selected_ids=["2", "0"], acknowledge=kind if deleting else None))
+    await reached.wait()
+    run.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert calls == ["0", "2"] and row.proposal_status == "partial"
+    assert [item.selected for item in checkpoints[0].items] == [True, False, True]
+    assert [(card.result.item_progress.processed, card.result.item_progress.total) for card in checkpoints] == [
+        (0, 2), (1, 2), (2, 2)]
+    assert [(p.id, p.code) for p in checkpoints[1].result.failed] == [("0", "action_unsupported")]
+    assert checkpoints[1].result.done == 0 and checkpoints[1].result.item_progress.current_id == "2"
+    assert checkpoints[2].result.done == 1 and checkpoints[2].result.undo_action_ids == ([] if deleting else ["undo-2"])
+
+
+async def test_checkpoint_error_stops_before_another_dispatch_and_settles(store, monkeypatch):  # noqa: F811
+    action = archive(monkeypatch)
+    row = await proposals.create_proposal("chat", mail_proposal())
+    monkeypatch.setattr(proposals.message_access, "checkpoint_items", AsyncMock(side_effect=[True, OSError()]))
+    updated = await proposals.confirm(row.id, selected_ids=["0", "1", "2"])
+    action.assert_awaited_once_with("0", "archive")
+    result = proposals.proposal_view(updated).result
+    assert updated.proposal_status == "partial" and result.item_progress.processed == 1
+    assert result.undo_action_ids == ["undo-0"] and result.item_progress.current_id is None
+    assert [(p.id, p.code) for p in result.failed] == [(row.id, "interrupted")]

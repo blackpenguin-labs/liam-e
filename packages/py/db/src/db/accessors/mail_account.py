@@ -104,7 +104,7 @@ async def update_backfill(account_id: str, *, enabled: bool, span: str | None) -
 
 
 async def delete_account(account_id: str) -> bool:
-    from db.accessors import chat_settings, mcp_settings, user_preference
+    from db.accessors import chat_settings, mail_classification, mail_unsubscribe_verdict, mcp_settings, user_preference
     from db.models.mail_action import MailAction
     from db.models.mail_credential import MailCredential
     from db.models.mail_filing import MailFiling
@@ -153,6 +153,8 @@ async def delete_account(account_id: str) -> bool:
         # Such a row can no longer be matched to an account, and no insight is stored without its
         # mail, so every insight whose mail is gone is removed here as well.
         await session.execute(delete(MailInsight).where(~exists().where(MailMessage.id == MailInsight.message_id)))
+        await mail_classification.delete_for_messages(session, message_ids)
+        await mail_classification.delete_orphans(session)
         # A mail kept only as a reference snapshot has left the index and may still hold a filing and
         # labels. Its snapshot goes with the account row (ON DELETE CASCADE), so its ID is read here.
         snapshot_ids = select(MailReferenceSnapshot.id).where(MailReferenceSnapshot.account_id == account_id)
@@ -161,6 +163,7 @@ async def delete_account(account_id: str) -> bool:
         await session.execute(delete(MailLabelAssignment).where(
             or_(MailLabelAssignment.message_id.in_(message_ids), MailLabelAssignment.message_id.in_(snapshot_ids))))
         await session.execute(delete(MailMessage).where(MailMessage.account_id == account_id))
+        await mail_unsubscribe_verdict.delete_for_account(session, account_id)
         await session.execute(delete(MailAction).where(MailAction.account_id == account_id))
         await session.execute(delete(MailJob).where(cast(MailJob.payload_json, JSONB)["account_id"].astext == account_id))
         await session.execute(delete(MailCredential).where(MailCredential.account_id == account_id))

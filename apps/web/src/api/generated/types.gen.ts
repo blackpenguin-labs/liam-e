@@ -968,6 +968,10 @@ export type ChatExtrasOut = {
      * Suggestions
      */
     suggestions?: Array<string>;
+    /**
+     * Turn Error
+     */
+    turn_error?: string | null;
 };
 
 /**
@@ -984,6 +988,10 @@ export type ChatMessageOut = {
     content: string;
     context?: ContextOut | null;
     /**
+     * Continuation
+     */
+    continuation?: 'available' | 'limit' | null;
+    /**
      * Conversation Id
      */
     conversation_id: string;
@@ -991,6 +999,10 @@ export type ChatMessageOut = {
      * Created At
      */
     created_at: string;
+    /**
+     * Discarded Proposals
+     */
+    discarded_proposals?: number;
     extras: ChatExtrasOut;
     /**
      * Id
@@ -1002,9 +1014,21 @@ export type ChatMessageOut = {
      */
     proposal_status: string;
     /**
+     * Queue Position
+     */
+    queue_position?: number | null;
+    /**
+     * Queue Total
+     */
+    queue_total?: number | null;
+    /**
      * Role
      */
     role: string;
+    /**
+     * Skipped Proposals
+     */
+    skipped_proposals?: number;
     /**
      * Stopped
      */
@@ -1179,6 +1203,12 @@ export type ChatStreamRequest = {
      */
     context_occurrence_id?: string | null;
     /**
+     * Continue Proposal Id
+     *
+     * Resume a marked, confirmed card in this conversation instead of submitting text.
+     */
+    continue_proposal_id?: string | null;
+    /**
      * Conversation Id
      */
     conversation_id?: string | null;
@@ -1207,6 +1237,12 @@ export type ChatStreamRequest = {
      */
     prompt_revision_id?: string | null;
     /**
+     * Request Id
+     *
+     * Browser reference for recovering a lost start event.
+     */
+    request_id?: string | null;
+    /**
      * Skill Id
      */
     skill_id?: string | null;
@@ -1225,7 +1261,7 @@ export type ChatStreamRequest = {
     /**
      * Text
      */
-    text: string;
+    text?: string;
     /**
      * Voice Response
      *
@@ -1574,6 +1610,10 @@ export type ConversationOut = {
      * Routine Id
      */
     routine_id?: string | null;
+    /**
+     * Running User Message Id
+     */
+    running_user_message_id?: string | null;
     /**
      * Title
      */
@@ -2025,13 +2065,15 @@ export type EditTask = {
  * access or credit is restored in the Mistral account. `model_server_access`: the same refusal from
  * an OpenAI-compatible model server, fixed on that server. `model_unknown`: the conversation's model is
  * no longer configured (LLM_CHAT_MODELS). `conversation_recipient_change_requires_new`: an earlier turn
- * loaded preferences for another model recipient, so its history needs a new conversation. `model_unavailable`: any other model failure.
+ * loaded preferences for another model recipient, so its history needs a new conversation.
+ * `context_too_large`: the current round exceeds the configured context even after trimming history.
+ * `model_unavailable`: any other model failure.
  */
 export type ErrorEvent = {
     /**
      * Code
      */
-    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'aborted' | 'internal' | 'context_revoked' | 'conversation_recipient_change_requires_new' | 'calendar_reference_unavailable' | 'preferences_unavailable';
+    code: 'model_unavailable' | 'model_access' | 'model_server_access' | 'model_unknown' | 'context_too_large' | 'aborted' | 'internal' | 'context_revoked' | 'conversation_recipient_change_requires_new' | 'calendar_reference_unavailable' | 'preferences_unavailable' | 'continuation_unavailable' | 'continuation_limit';
     /**
      * Event
      */
@@ -2584,6 +2626,26 @@ export type ItemProblem = {
      * Outcome
      */
     outcome?: 'reconciled' | 'partial' | 'unconfirmed' | null;
+};
+
+/**
+ * ItemProgress
+ *
+ * For listed items, processed counts the selection in card order.
+ */
+export type ItemProgress = {
+    /**
+     * Current Id
+     */
+    current_id?: string | null;
+    /**
+     * Processed
+     */
+    processed?: number;
+    /**
+     * Total
+     */
+    total: number;
 };
 
 /**
@@ -3305,6 +3367,12 @@ export type MessageDetailOut = {
      * Needs Reply
      */
     needs_reply: boolean;
+    /**
+     * Provider Actions Read Only
+     *
+     * Whether provider mutations are unavailable for this indexed message.
+     */
+    provider_actions_read_only?: boolean;
     reply?: ReplyPreview | null;
     /**
      * Sender Address
@@ -3456,6 +3524,12 @@ export type MessageListItemOut = {
      * Needs Reply
      */
     needs_reply: boolean;
+    /**
+     * Provider Actions Read Only
+     *
+     * Whether provider mutations are unavailable for this indexed message.
+     */
+    provider_actions_read_only?: boolean;
     /**
      * Sender Address
      */
@@ -4246,6 +4320,7 @@ export type Proposal = {
     } & TaskStateCommand) | ({
         action: 'patch';
     } & TaskPatchCommand) | null;
+    unsubscribe_page?: UnsubscribePage | null;
 };
 
 /**
@@ -4273,6 +4348,10 @@ export type ProposalConfirmIn = {
      * Selected Ids
      */
     selected_ids: Array<string>;
+    /**
+     * Selected Senders
+     */
+    selected_senders?: Array<string> | null;
     skill_edit?: SkillEdit | null;
     task_edit?: TaskCreateCommand | null;
 };
@@ -4371,6 +4450,7 @@ export type ProposalResult = {
      */
     failed?: Array<ItemProblem>;
     google_task?: TaskWriteOut | null;
+    item_progress?: ItemProgress | null;
     /**
      * Manual
      */
@@ -4445,6 +4525,10 @@ export type ProposalSearch = {
      */
     match_count: number;
     /**
+     * Overview Total
+     */
+    overview_total?: number | null;
+    /**
      * Provider Folder
      */
     provider_folder?: string | null;
@@ -4456,6 +4540,16 @@ export type ProposalSearch = {
      * Sender Address
      */
     sender_address?: string | null;
+    /**
+     * Sender Counts
+     */
+    sender_counts?: {
+        [key: string]: number;
+    } | null;
+    /**
+     * Unread Only
+     */
+    unread_only?: boolean;
 };
 
 /**
@@ -4701,6 +4795,20 @@ export type ReconcileOut = {
 };
 
 /**
+ * RecoverTurn
+ */
+export type RecoverTurn = {
+    /**
+     * Request Id
+     */
+    request_id: string;
+    /**
+     * Stop
+     */
+    stop?: boolean;
+};
+
+/**
  * RegisteredToolOut
  */
 export type RegisteredToolOut = {
@@ -4787,6 +4895,10 @@ export type ReplyPreview = {
      */
     quote: string;
     /**
+     * Quote Format
+     */
+    quote_format?: 'plain' | 'html' | 'source';
+    /**
      * Revision
      */
     revision: string;
@@ -4811,7 +4923,7 @@ export type ReplyResult = {
     /**
      * Status
      */
-    status: 'sent' | 'unconfirmed' | 'failed' | 'attachment_unsupported' | 'credentials_invalid' | 'host_not_allowed';
+    status: 'sent' | 'unconfirmed' | 'failed' | 'quote_unavailable' | 'attachment_unsupported' | 'credentials_invalid' | 'provider_timeout' | 'provider_rate_limited' | 'quote_read_failed' | 'host_not_allowed';
 };
 
 /**
@@ -5925,6 +6037,10 @@ export type ScheduleOut = {
  */
 export type SearchProgress = {
     /**
+     * Current Id
+     */
+    current_id?: string | null;
+    /**
      * Processed
      */
     processed?: number;
@@ -6026,6 +6142,14 @@ export type SendDraft = {
      * Quote
      */
     quote: string;
+    /**
+     * Quote Format
+     */
+    quote_format?: 'plain' | 'html' | 'source';
+    /**
+     * Quote Revision
+     */
+    quote_revision?: string | null;
     /**
      * Reply To Message Id
      */
@@ -7049,6 +7173,16 @@ export type StatusEvent = {
 };
 
 /**
+ * StopTurn
+ */
+export type StopTurn = {
+    /**
+     * User Message Id
+     */
+    user_message_id: string;
+};
+
+/**
  * SubscribeIn
  */
 export type SubscribeIn = {
@@ -7847,6 +7981,28 @@ export type UndoOut = {
      * Unsupported
      */
     unsupported?: Array<string>;
+};
+
+/**
+ * UnsubscribePage
+ */
+export type UnsubscribePage = {
+    /**
+     * Offset
+     */
+    offset: number;
+    /**
+     * Total
+     */
+    total: number;
+    /**
+     * Unchecked
+     */
+    unchecked: number;
+    /**
+     * Unread Only
+     */
+    unread_only?: boolean;
 };
 
 /**
@@ -9257,6 +9413,38 @@ export type ChatConversationUpdateResponses = {
 
 export type ChatConversationUpdateResponse = ChatConversationUpdateResponses[keyof ChatConversationUpdateResponses];
 
+export type ChatTurnStopData = {
+    body: StopTurn;
+    path: {
+        /**
+         * Conversation Id
+         */
+        conversation_id: string;
+    };
+    query?: never;
+    url: '/api/v1/chat/conversations/{conversation_id}/stop';
+};
+
+export type ChatTurnStopErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatTurnStopError = ChatTurnStopErrors[keyof ChatTurnStopErrors];
+
+export type ChatTurnStopResponses = {
+    /**
+     * Response Chat Turn Stop
+     *
+     * Successful Response
+     */
+    200: boolean;
+};
+
+export type ChatTurnStopResponse = ChatTurnStopResponses[keyof ChatTurnStopResponses];
+
 export type ChatHistoryData = {
     body?: never;
     path?: never;
@@ -9526,6 +9714,33 @@ export type ChatStreamResponses = {
 };
 
 export type ChatStreamResponse = ChatStreamResponses[keyof ChatStreamResponses];
+
+export type ChatTurnRecoverData = {
+    body: RecoverTurn;
+    path?: never;
+    query?: never;
+    url: '/api/v1/chat/stream/recover';
+};
+
+export type ChatTurnRecoverErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type ChatTurnRecoverError = ChatTurnRecoverErrors[keyof ChatTurnRecoverErrors];
+
+export type ChatTurnRecoverResponses = {
+    /**
+     * Response Chat Turn Recover
+     *
+     * Successful Response
+     */
+    200: StartEvent | ErrorEvent | 'pending' | 'unknown';
+};
+
+export type ChatTurnRecoverResponse = ChatTurnRecoverResponses[keyof ChatTurnRecoverResponses];
 
 export type GoogleTasksDisconnectData = {
     body: Selection;
@@ -10008,7 +10223,12 @@ export type MailAccountProviderFoldersListData = {
          */
         account_id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * For Move
+         */
+        for_move?: boolean;
+    };
     url: '/api/v1/mail/accounts/{account_id}/provider-folders';
 };
 
@@ -10726,6 +10946,47 @@ export type MailMessageOriginalResponses = {
 };
 
 export type MailMessageOriginalResponse = MailMessageOriginalResponses[keyof MailMessageOriginalResponses];
+
+export type MailMessageQuoteImagesData = {
+    body?: never;
+    path: {
+        /**
+         * Message Id
+         */
+        message_id: string;
+    };
+    query: {
+        /**
+         * Revision
+         */
+        revision: string;
+        /**
+         * Proposal Id
+         */
+        proposal_id?: string | null;
+    };
+    url: '/api/v1/mail/messages/{message_id}/quote-images';
+};
+
+export type MailMessageQuoteImagesErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailMessageQuoteImagesError = MailMessageQuoteImagesErrors[keyof MailMessageQuoteImagesErrors];
+
+export type MailMessageQuoteImagesResponses = {
+    /**
+     * Response Mail Message Quote Images
+     *
+     * Successful Response
+     */
+    200: 'omitted' | 'checked' | 'unknown' | 'outlook' | 'credentials_invalid' | 'provider_timeout' | 'provider_rate_limited' | 'quote_read_failed' | 'host_not_allowed';
+};
+
+export type MailMessageQuoteImagesResponse = MailMessageQuoteImagesResponses[keyof MailMessageQuoteImagesResponses];
 
 export type MailMessageReplyData = {
     /**

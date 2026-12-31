@@ -3,11 +3,12 @@
 import asyncio
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from db.models.mail_account import MailAccount
 from db.models.mail_message import MailMessage
 
-from api.mail import action_backends
+from api.mail import action_backends, gmail_requests
 from api.mail.seed_ids import seed_id
 from api.routers.api.v1.mail import messages
 
@@ -86,6 +87,42 @@ def test_provider_failure_does_not_stop_other_items(client, bulk_store):
     assert store.messages['one'].folder == 'INBOX'
     assert store.messages['two'].folder == 'ARCHIVE'
     assert 'private provider diagnostic' not in response.text
+
+
+def test_gmail_bulk_route_pauses_only_the_throttled_account(client, fake_store, monkeypatch):
+    seed = seed_id("account", "privat")
+    for account_id in ("a", seed):
+        fake_store.accounts[account_id] = MailAccount(id=account_id, provider="google", auth_type="oauth2",
+                                                    email_address=f"{'seed' if account_id == seed else 'mail'}@example.org")
+    ids = ["first", "second", "third", "sample"]
+    for uid in ids:
+        fake_store.messages[uid] = MailMessage(id=uid, provider_uid=uid, account_id=seed if uid == "sample" else "a")
+    requests = []
+    now = 10.0
+
+    def handle(request):
+        requests.append(request.url.path.split("/")[-2])
+        if now < 130:
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        return httpx.Response(200, json={"labelIds": []})
+
+    http = httpx.AsyncClient
+    monkeypatch.setattr(action_backends.httpx, "AsyncClient", lambda **kw: http(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(action_backends, "_headers", AsyncMock(return_value={}))
+    monkeypatch.setattr(gmail_requests, "monotonic", lambda: now)
+    monkeypatch.setattr(gmail_requests, "_cooldowns", {})
+    monkeypatch.setattr(gmail_requests, "_next_request", {})
+    monkeypatch.setattr(messages.insight_access, "get_for_messages", AsyncMock(return_value={}))
+    rows = client.post("/api/v1/mail/messages/actions", json={"message_ids": ids, "kind": "archive"}).json()["results"]
+    assert requests == ["first"]
+    assert [row.get("error_code") for row in rows] == ["provider_rate_limited"] * 3 + [None]
+    assert [row["status"] for row in rows] == ["failed"] * 3 + ["done"]
+    assert all(fake_store.messages[uid].folder == "INBOX" for uid in ids[:3])
+    assert list(fake_store.actions) == [rows[-1]["action_id"]]
+    now = 130
+    row = client.post("/api/v1/mail/messages/second/actions", json={"kind": "archive"}).json()
+    assert requests == ["first", "second"] and row["action_id"] in fake_store.actions
+    assert fake_store.messages["second"].folder == "ARCHIVE"
 
 
 def test_applied_action_id_survives_display_failure(client, bulk_store, monkeypatch):

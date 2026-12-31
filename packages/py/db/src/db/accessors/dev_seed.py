@@ -1,14 +1,17 @@
 """Persist the local development seed without touching unrelated rows."""
 
 import json
+from collections.abc import Sequence
 
 from sqlalchemy import delete
 
+from db.accessors import mail_classification, mail_unsubscribe_verdict
 from db.engine import get_session_maker
 from db.models.chat_context import ChatContext
 from db.models.chat_conversation import ChatConversation
 from db.models.chat_message import ChatMessage
 from db.models.mail_account import MailAccount
+from db.models.mail_classification import MailClassification
 from db.models.mail_insight import MailInsight
 from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
@@ -73,15 +76,20 @@ async def add_context(context: ChatContext) -> ChatContext:
         return context
 
 
-async def replace_mail_data(accounts: list[MailAccount], states: list[MailSyncState], messages: list[MailMessage], insights: list[MailInsight], jobs: list[MailJob]) -> None:
+async def replace_mail_data(accounts: list[MailAccount], states: list[MailSyncState], messages: list[MailMessage],
+                            insights: list[MailInsight], jobs: list[MailJob], *,
+                            classifications: Sequence[MailClassification] = ()) -> None:
     """Replace only the provided deterministic IDs in a single transaction."""
     async with get_session_maker()() as session:
         await session.execute(delete(MailJob).where(MailJob.id.in_([j.id for j in jobs])))
         await session.execute(delete(MailInsight).where(MailInsight.message_id.in_([m.id for m in messages])))
         await session.execute(delete(MailSyncState).where(MailSyncState.account_id.in_([a.id for a in accounts])))
-        await session.execute(delete(MailMessage).where(MailMessage.id.in_([m.id for m in messages])))
+        message_ids = [message.id for message in messages]
+        await session.execute(delete(MailMessage).where(MailMessage.id.in_(message_ids)))
+        await mail_classification.delete_for_messages(session, message_ids)
+        await mail_unsubscribe_verdict.delete_for_messages(session, message_ids)
         await session.execute(delete(MailAccount).where(MailAccount.id.in_([a.id for a in accounts])))
-        session.add_all([*accounts, *states, *messages, *insights, *jobs])
+        session.add_all([*accounts, *states, *messages, *insights, *jobs, *classifications])
         await session.commit()
 
 

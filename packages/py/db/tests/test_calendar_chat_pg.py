@@ -176,7 +176,8 @@ def test_corrupt_queue_cannot_append_or_block_settling_an_existing_card(appointm
     asyncio.run(run())
 
 
-def test_malformed_followup_does_not_block_a_later_valid_card(appointment_stream):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_malformed_followup_does_not_block_a_later_valid_card(appointment_stream, legacy):
     from api.mail import proposals
     from db.engine import get_session_maker
     from db.models.chat_message import ChatMessage
@@ -190,6 +191,11 @@ def test_malformed_followup_does_not_block_a_later_valid_card(appointment_stream
         async with get_session_maker().begin() as session:
             row = await session.get(ChatMessage, first.id)
             extras = json.loads(row.extras_json)
+            if legacy:
+                entry, = extras['calendar_followups']
+                queued = await session.get(ChatMessage, entry.pop('id'))
+                entry['proposal'] = json.loads(queued.proposal_json)
+                await session.delete(queued)
             extras['calendar_followups'][:0] = [None, {'proposal': {}}]
             row.extras_json = json.dumps(extras)
         assert (await proposals.cancel(first.id)).proposal_status == 'cancelled'
@@ -325,6 +331,55 @@ def test_unfinished_appointment_survives_discarded_queue(appointment_stream, con
         assert (await proposals.confirm(dinner.id, selected_ids=[])).proposal_status == 'done'
         expected = [('Breakfast', 'personal', first.id)] if confirm_first else []
         assert dispatched == [*expected, ('Dinner', 'personal', dinner.id)]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy_overlap", [False, True])
+def test_old_calendar_followup_cannot_take_slot_from_unknown_card_with_queue(appointment_stream, legacy_overlap):
+    from api.mail import proposals
+    from api.routers.api.v1.chat import history
+    from db.accessors import calendar_proposal_queue as queue, chat_message
+
+    streams, dispatched = appointment_stream
+
+    async def run():
+        await _seed_appointment_calendars()
+        conversation, (old,) = await _appointment_turn(streams, None,
+            'Schedule breakfast in Personal. Schedule lunch in Work.', 'Ready.',
+            _create_args('Breakfast', '08:00', '09:00'), _create_args('Lunch', '12:00', '13:00', calendar_name='Work'))
+        assert old.queue_total == 2
+        await proposals.cancel(old.id)
+        await proposals.cancel((await chat_message.open_proposal(conversation)).id)
+
+        _, (head,) = await _appointment_turn(streams, conversation,
+            'Schedule a review in Personal. Schedule dinner in Work.', 'Ready.',
+            _create_args('Review', '14:00', '15:00'), _create_args('Dinner', '18:00', '19:00', calendar_name='Work'))
+        assert head.queue_total == 2
+        claimed = await chat_message.claim_proposal(head.id)
+        await chat_message.set_proposal(head.id, proposal_json=claimed.proposal_json, proposal_status='unknown')
+
+        args = dict(conversation_id=conversation, context_id=head.context.id, payload=json.loads(claimed.proposal_json))
+        with pytest.raises(queue.SequenceReplaced):
+            await queue.append(old.id, **args)
+        added = await queue.append(head.id, **args)
+        assert added.proposal_status == 'queued'
+        assert not await chat_message.open_proposal(conversation)
+
+        if legacy_overlap:
+            # Older versions could create a second head here via the closed sequence.
+            existing = await chat_message.add_message(conversation_id=conversation, context_id=head.context.id,
+                role='proposal', proposal_json=claimed.proposal_json, proposal_status='pending')
+        await chat_message.set_proposal(head.id, proposal_json=claimed.proposal_json, proposal_status='done')
+        if legacy_overlap:
+            assert (await chat_message.open_proposal(conversation)).id == existing.id
+            await proposals.cancel(existing.id)
+            await history.history(conversation)
+        dinner = await chat_message.open_proposal(conversation)
+        assert proposals.proposal_view(dinner).calendar.after.title == 'Dinner'
+        await proposals.cancel(dinner.id)
+        assert (await chat_message.open_proposal(conversation)).id == added.id
+        assert not dispatched
+
     asyncio.run(run())
 
 
@@ -1076,4 +1131,35 @@ def test_missing_explicit_event_rejected_before_either_chat_endpoint_calls_model
                 assert error.value.detail['code'] == 'calendar_reference_unavailable'
         async with make() as session:
             assert not await session.scalar(select(func.count()).select_from(ChatConversation))
+    asyncio.run(run())
+
+
+def test_task_and_calendar_cards_share_the_turn_queue(appointment_stream):
+    from api.mail import agent, proposals
+    from db.accessors import chat_message
+
+    async def run():
+        await _seed_appointment_calendars()
+        streams, dispatched = appointment_stream
+        calls = _calendar_calls({}, _create_args('Lunch', '12:00', '13:00'), {})
+        for index in (0, 2):
+            function = calls[index].data.choices[0].delta.tool_calls[0].function
+            function.name = 'propose_task'
+            function.arguments = json.dumps(dict(action='create', title=f'Task {index}', start='2027-01-15', timezone='UTC'))
+        streams.extend([calls, ['Ready.']])
+        events = [event async for event in agent.run_turn_events(conversation_id=None,
+                  text='Create two tasks and schedule lunch at noon.', task_source='all')]
+        assert events[-1].event == 'done'
+        first, = [event.message for event in events if event.event == 'proposal']
+        assert first.proposal.kind == 'task' and first.queue_total == 3
+        assert 'synthetic-personal' not in first.model_dump_json()
+        await proposals.cancel(first.id)
+        second = await chat_message.open_proposal(first.conversation_id)
+        assert proposals.proposal_view(second).calendar.after.title == 'Lunch'
+        assert (await proposals.confirm(second.id, selected_ids=[])).proposal_status == 'done'
+        assert dispatched == [('Lunch', 'personal', second.id)]
+        third = await chat_message.open_proposal(first.conversation_id)
+        assert proposals.proposal_view(third).task.title == 'Task 2'
+        assert (await proposals.confirm(third.id, selected_ids=[])).proposal_status == 'done'
+        assert not await chat_message.open_proposal(first.conversation_id)
     asyncio.run(run())

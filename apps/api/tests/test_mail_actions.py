@@ -54,6 +54,18 @@ def test_optimistic_write_conflict_returns_502_and_changes_nothing(client, setup
 
 
 @pytest.mark.anyio
+async def test_undo_failure_logs_step_and_provider_without_diagnostic(setup, caplog):
+    store, backend = setup
+    action = await actions.apply_action("m", "archive")
+    backend.revert.side_effect = RuntimeError("private diagnostic")
+    result = await actions.undo_actions([action.id], now=datetime.now(UTC))
+    assert result.failed == [action.id]
+    assert "mail_action_undo_failed provider=google error=RuntimeError" in caplog.messages
+    assert "private diagnostic" not in caplog.text
+    assert store.actions[action.id].undone_at is None
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("undo", [False, True])
 async def test_post_provider_duplicate_from_sync_is_merged(setup, undo):
     store, backend = setup
@@ -88,12 +100,30 @@ async def test_post_provider_conflict_with_other_mail_is_raised(setup, undo, cap
         else:
             await actions.apply_action("m", "archive")
     assert "copy" in store.messages
-    assert "IntegrityError" in caplog.text
+    assert "mail_action_index_write_failed provider=google error=IntegrityError" in caplog.messages
     assert store.messages["m"].folder == "ARCHIVE"
     if undo:
         assert store.actions[action.id].undone_at is not None
     else:
         assert not store.actions
+
+
+async def test_archive_logs_the_provider_when_its_undo_receipt_cannot_be_confirmed(setup, monkeypatch, caplog):
+    store, backend = setup
+    error = OSError("Synthetic storage diagnostic")
+    monkeypatch.setattr(actions.action_access, "save", AsyncMock(side_effect=error))
+    monkeypatch.setattr(actions.action_access, "get_many", AsyncMock(side_effect=error))
+
+    with pytest.raises(actions.ActionUndoUnconfirmedError):
+        await actions.apply_action("m", "archive")
+
+    backend.apply.assert_awaited_once()
+    assert store.messages["m"].folder == "ARCHIVE"
+    assert not store.actions
+    assert caplog.messages == [
+        "mail_action_receipt_unread kind=archive provider=google error=OSError",
+        "mail_action_receipt_unconfirmed kind=archive provider=google error=OSError",
+    ]
 
 
 def test_provider_failure_restores_index_and_returns_502(client, setup, caplog):
