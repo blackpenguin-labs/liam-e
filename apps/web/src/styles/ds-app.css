@@ -78,7 +78,7 @@
 @media (max-width: 639px) { .le-voice-overlay { padding: 0; } .le-voice-panel { width: 100%; height: 100dvh; min-height: 0; border-radius: 0; } }
 /* The calendar choice above the composer keeps apart from it. */
 .le-chat-scope { margin-block-end: var(--space-4); }
-.le-confirm-draft { padding: var(--space-3); }
+.le-confirm-draft { overflow-wrap: anywhere; padding: var(--space-3); }
 .le-confirm-draft .le-input { width: 100%; }
 .le-confirm-attachments { margin-top: var(--space-3); }
 .le-confirm-upload { margin: var(--space-3) 0 0; }

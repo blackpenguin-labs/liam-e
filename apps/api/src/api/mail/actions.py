@@ -624,7 +624,7 @@ async def _undo_action(action: MailAction, account: MailAccount | None, result: 
                 result.error_code = code
             elif error.status_code == 409 and code == action_capabilities.ERROR_CODE:
                 result.unsupported.append(action.id)
-        logger.warning("%s", type(error).__name__)
+        logger.warning("mail_action_undo_failed provider=%s error=%s", provider_kind(account), type(error).__name__)
         await action_access.release(action.id)
         result.failed.append(action.id)
     else:

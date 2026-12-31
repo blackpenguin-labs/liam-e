@@ -58,6 +58,13 @@ test('confirmation rows allow long titles, details and attachment names to wrap'
   expect(css.match(/\.le-confirm-item-name \{([^}]+)\}/u)?.[1]).toContain('min-width: 0')
 })
 
+test('confirmation head and draft wrap unbroken text', async () => {
+  const css = await Bun.file(new URL('../styles/ds.css', import.meta.url)).text()
+  const appCss = await Bun.file(new URL('../styles/ds-app.css', import.meta.url)).text()
+  expect(css.match(/\.le-confirm-head \{([^}]+)\}/u)?.[1]).toContain('overflow-wrap: anywhere')
+  expect(appCss.match(/\.le-confirm-draft \{([^}]+)\}/u)?.[1]).toContain('overflow-wrap: anywhere')
+})
+
 test('the "more" button of a row names the subject for screen readers, its tooltip says only what it does', () => {
   const subject = Array(20).fill('Sehr langer Betreff').join(' ')
   render(<MailRow mail={{ ...mail, subject }} selected={false} coarse onOpen={() => {}} onArchive={() => {}} onToggleRead={() => {}} onTrash={() => {}} />)
