@@ -1,6 +1,7 @@
 """Connector capability boundaries."""
 
 import ast
+import logging
 from pathlib import Path
 
 import pytest
@@ -219,6 +220,7 @@ async def test_named_legacy_account_keeps_its_index_when_identity_is_unprovable(
 async def test_connector_write_rejects_unflagged_permission_diagnostic(monkeypatch, caplog, tool, target_key):
     import httpx
 
+    caplog.set_level(logging.INFO, logger='httpx')
     requests = []
     reply = {'content': [{'type': 'text', 'text': (
         'Request had insufficient authentication scopes. Permission denied. '
@@ -237,7 +239,8 @@ async def test_connector_write_rejects_unflagged_permission_diagnostic(monkeypat
     with pytest.raises(ValueError, match='^provider_permission_missing$'):
         await connectors._call_tool('gmail', tool, {target_key: 'selected', 'labelIds': ['UNREAD']})
     assert [request.url.path for request in requests] == [f'/v1/connectors/gmail/tools/{tool}/call']
-    assert caplog.messages == ['connector_tool_call_failed provider=connector code=provider_permission_missing']
+    diagnostics = [record.getMessage() for record in caplog.records if record.name == connectors.__name__]
+    assert diagnostics == ['connector_tool_call_failed provider=connector code=provider_permission_missing']
 
 
 @pytest.mark.anyio
@@ -257,7 +260,8 @@ async def test_connector_label_confirmation_logs_each_unsuccessful_read(monkeypa
 
     assert failure.value.labels == ['INBOX', 'sample-label']
     assert read.await_count == 3
-    assert caplog.messages == [
+    diagnostics = [record.getMessage() for record in caplog.records if record.name == connectors.__name__]
+    assert diagnostics == [
         f'connector_label_change_unconfirmed provider=connector format=MINIMAL attempt={attempt} '
         'labels_present=True required_met=True forbidden_absent=False'
         for attempt in (1, 2, 3)
