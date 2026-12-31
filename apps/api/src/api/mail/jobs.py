@@ -420,23 +420,33 @@ async def _worker_loop(
 
 
 async def summary_loop(stop: asyncio.Event) -> None:
-    """Run summaries first and classify older mail when both queues allow it."""
+    """Keep polling for summaries while the single classification batch is in flight."""
     classifier = classification.ClassificationBatch()
     next_batch = datetime.min.replace(tzinfo=UTC)
-    while not stop.is_set():
+    batch: asyncio.Task | None = None
+
+    async def classify_idle_mail() -> None:
+        nonlocal next_batch
         try:
-            if await run_once(summaries=True):
-                continue
+            await classifier.run(stop)
         except Exception as error:
-            _logger.warning("Summary worker failed (%s)", type(error).__name__)
-        else:
-            if classification.classification_env.mail_classification_enabled and datetime.now(UTC) >= next_batch:
-                try:
-                    await classifier.run(stop)
-                except Exception as error:
-                    _logger.warning("Mail classification batch failed (%s)", type(error).__name__)
-                next_batch = datetime.now(UTC) + classification.BATCH_INTERVAL
-        await _wait_for_stop(stop, max(0.01, mail_env.mail_worker_poll_seconds))
+            _logger.warning("Mail classification batch failed (%s)", type(error).__name__)
+        next_batch = datetime.now(UTC) + classification.BATCH_INTERVAL
+
+    # A normal stop drains started requests. Cancelling the worker cancels and joins the batch.
+    async with asyncio.TaskGroup() as tasks:
+        while not stop.is_set():
+            try:
+                if await run_once(summaries=True):
+                    continue
+            except Exception as error:
+                _logger.warning("Summary worker failed (%s)", type(error).__name__)
+            else:
+                if (classification.classification_env.mail_classification_enabled
+                        and not stop.is_set() and (batch is None or batch.done())
+                        and datetime.now(UTC) >= next_batch):
+                    batch = tasks.create_task(classify_idle_mail())
+            await _wait_for_stop(stop, max(0.01, mail_env.mail_worker_poll_seconds))
 
 
 async def _wait_for_stop(stop: asyncio.Event, timeout: float) -> None:
