@@ -249,6 +249,12 @@ choose how far back it goes. Accounts without a custom span use `MAIL_BACKFILL_D
 `deploy/selfhost/.env` (365 by default). Zero stops the import for every account. Shortening
 the span or stopping the import keeps mail already indexed.
 
+Once the mail worker and model are configured, an operator can set
+`MAIL_CLASSIFICATION_ENABLED=true` in `deploy/selfhost/.env` on the self-hosted server. Run the
+Compose startup command from the repository root on that server to apply it. The model
+classifies indexed inbox and archive mail in the background. Set the value to `false` and run the
+same command to stop future passes. Existing classifications stay in the index.
+
 - **IMAP (iCloud, Yahoo and others).** Enter the account's app password directly in the app's
   connect form; liam-e checks the login and stores the password encrypted, and no secret file is
   needed. As the operator alternative, write the app password into

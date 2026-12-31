@@ -6,7 +6,7 @@ import imaplib
 import json
 import logging
 import ssl
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -15,7 +15,7 @@ from env.mail import env as mail_env
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabaseTimeout
 
 from api.locales import resolve_locale
-from api.mail import action_backends, insights, netguard, newsletters, provider_destinations, sync
+from api.mail import action_backends, classification, insights, netguard, newsletters, provider_destinations, sync
 from api.notifications import push, triggers
 
 _handlers: dict[str, Callable[[dict[str, Any]], Awaitable[None]]] = {}
@@ -419,13 +419,22 @@ async def _worker_loop(
 
 
 async def summary_loop(stop: asyncio.Event) -> None:
-    """Run one summary batch at a time alongside the mail worker."""
+    """Run summaries first and classify older mail when both queues allow it."""
+    classifier = classification.ClassificationBatch()
+    next_batch = datetime.min.replace(tzinfo=UTC)
     while not stop.is_set():
         try:
             if await run_once(summaries=True):
                 continue
         except Exception as error:
             _logger.warning("Summary worker failed (%s)", type(error).__name__)
+        else:
+            if classification.classification_env.mail_classification_enabled and datetime.now(UTC) >= next_batch:
+                try:
+                    await classifier.run(stop)
+                except Exception as error:
+                    _logger.warning("Mail classification batch failed (%s)", type(error).__name__)
+                next_batch = datetime.now(UTC) + classification.BATCH_INTERVAL
         await _wait_for_stop(stop, max(0.01, mail_env.mail_worker_poll_seconds))
 
 

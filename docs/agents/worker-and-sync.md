@@ -42,6 +42,16 @@ never paused keeps one batch per run. Any answer from the model clears the pause
 is never paused; jobs already waiting keep their time, at most the pause length. Rate limits, server
 errors and timeouts do not pause; the batch continues with the next mail.
 
+With `MAIL_CLASSIFICATION_ENABLED=true` (default off), the summary lane also classifies indexed
+inbox and archive mail in active accounts, including read and backfilled mail. It skips sample
+accounts, unverified connector rows and mail without text. Each pass selects up to 20
+unclassified messages, newest first, with at least 30 seconds between passes. Due or running
+sync and summary jobs take precedence before each message. The classification asks the configured
+insight model for category and tags and writes only `mail_classification`, keeping the first
+answer and discarding a result if the message changed while it was being classified. It shares
+the model access pause with summaries. Other model failures are logged without message details
+and tried up to three times per mail. A worker restart resets those retry counts and the pause.
+
 Routine runs (#304) use their own queue (`routine_run`) and loop beside the two mail job lanes
 ([routines.md](routines.md#the-lane)).
 
