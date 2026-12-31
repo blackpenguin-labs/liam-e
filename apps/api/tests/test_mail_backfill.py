@@ -159,7 +159,11 @@ async def test_quota_defers_the_same_page_without_expiring_sign_in(monkeypatch, 
     await backfill.run_page(owner)
     assert defer.await_args.args[1] >= start + timedelta(seconds=900 if status else 300)
     pending = json.loads(defer.await_args.kwargs["cursor"])["pages"]
-    assert list(pending) == (["ARCHIVE", "SENT"] if provider == "microsoft" else ["SENT", "ARCHIVE", "INBOX"])
+    assert list(pending) == {
+        "microsoft": ["ARCHIVE", "folders:", "SENT"],
+        "imap": ["SENT", "ARCHIVE", "folders:", "INBOX"],
+        "google": ["SENT", "ARCHIVE", "INBOX"],
+    }[provider]
     assert state.cursor == "7:5" and state.status == "ok" and not state.sign_in_expired and not state.backfill_cursor
     failed.assert_not_awaited()
 
@@ -666,6 +670,8 @@ async def test_failing_step_backs_off_while_the_others_go_on_and_shows_in_the_ac
     monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
     monkeypatch.setattr(backfill.mail_message, "insert_history", AsyncMock())
     monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(sync_graph, "history_folders", AsyncMock(return_value=backfill.FolderPage()))
+    monkeypatch.setattr(backfill.mail_message, "stored_provider_folders", AsyncMock(return_value=[]))
     monkeypatch.setattr(backfill.mail_env, "mail_sync_interval_minutes", 24 * 60)
     clock = [STAMP]
 
@@ -679,7 +685,7 @@ async def test_failing_step_backs_off_while_the_others_go_on_and_shows_in_the_ac
     while len(waits) < 4:
         tried = len(calls)
         await backfill.run_page(owner)
-        if calls[tried] == "ARCHIVE":
+        if len(calls) == tried or calls[tried] == "ARCHIVE":
             # Its own page went through; the worker is due again after the page delay.
             clock[0] = state.backfill_after
             continue
@@ -730,6 +736,8 @@ async def test_listing_whose_continuation_keeps_expiring_backs_off_and_shows_in_
     monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
     monkeypatch.setattr(backfill.mail_message, "insert_history", AsyncMock())
     monkeypatch.setattr(backfill, "_fetch", fetch)
+    monkeypatch.setattr(sync_graph, "history_folders", AsyncMock(return_value=backfill.FolderPage()))
+    monkeypatch.setattr(backfill.mail_message, "stored_provider_folders", AsyncMock(return_value=[]))
     monkeypatch.setattr(backfill.mail_env, "mail_sync_interval_minutes", 24 * 60)
     clock = [STAMP]
 
@@ -746,6 +754,9 @@ async def test_listing_whose_continuation_keeps_expiring_backs_off_and_shows_in_
         while True:
             tried = len(calls)
             await backfill.run_page(owner)
+            if len(calls) == tried:
+                clock[0] = state.backfill_after
+                continue
             if calls[tried] == ("SENT", "second"):
                 return others
             others += calls[tried][0] == "ARCHIVE"
@@ -1360,7 +1371,7 @@ async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_reco
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
     owner = account("microsoft")
     first = backfill.Progress.resume("", owner, STAMP)
-    assert list(first.pages) == ["SENT", "ARCHIVE"] and not first.checks
+    assert list(first.pages) == ["SENT", "ARCHIVE", "folders:"] and not first.checks
     stamp = int(STAMP.timestamp())
     first.pages = {"SENT": "page"}
     for _ in range(2):
@@ -1372,7 +1383,7 @@ async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_reco
     # Then the next round loads the other folder, and the stuck listing keeps its window and place.
     later = STAMP + timedelta(minutes=5)
     second = backfill.Progress.resume(first.encode(), owner, later)
-    assert second.pages == {"ARCHIVE": "", "SENT": "page"} and second.window("SENT") == (first.since, first.until)
+    assert second.pages == {"ARCHIVE": "", "folders:": "", "SENT": "page"} and second.window("SENT") == (first.since, first.until)
     assert second.window("ARCHIVE") == (first.until - 1, int(later.timestamp())) and second.failures == {"SENT": 2}
     second.advance("SENT", HistoryPage(), catch_up=True)
     # Its own window ended at the first round, so it lists the time since then before it is done.
@@ -1383,7 +1394,7 @@ async def test_round_goes_on_without_a_stuck_listing_and_catches_up_once_it_reco
     # account lists the whole span again as well.
     second.pages.clear()
     third = backfill.Progress.resume(second.encode(), owner, STAMP + backfill.CHECK_INTERVAL)
-    assert third.steps() == ["SENT", "ARCHIVE", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
+    assert third.steps() == ["SENT", "ARCHIVE", "folders:", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
     third.checked_rows("SENT", [("a", "1", "")], 2)
     third.checked_rows("ARCHIVE", [("a", "1", ""), ("b", "2", "")], 2)
     assert third.checks == {"ARCHIVE": "b"}
@@ -1410,7 +1421,7 @@ async def test_graph_lists_the_whole_span_again_once_a_day_beside_its_rounds(mon
     swept = backfill.Progress.resume(soon.encode(), owner, later)
     assert swept.sweeps == {"SENT": "", "ARCHIVE": ""} and swept.sweep_window == [span, stamp] and swept.swept == stamp
     assert swept.window("ARCHIVE") == (soon.until - 1, stamp)
-    assert swept.steps() == ["SENT", "ARCHIVE", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
+    assert swept.steps() == ["SENT", "ARCHIVE", "folders:", "check:SENT", "check:ARCHIVE", "sweep:SENT", "sweep:ARCHIVE"]
     # Behind the pages, the sweep and the check of loaded mail take turns.
     swept.pages.clear()
     assert [swept.next_step(stamp) for _ in range(4)] == ["check:SENT", "sweep:SENT", "check:ARCHIVE", "sweep:ARCHIVE"]
@@ -1421,7 +1432,7 @@ async def test_graph_lists_the_whole_span_again_once_a_day_beside_its_rounds(mon
     # A sweep that is still listing does not hold back the next round, which lists the time
     # since this one. The sweep keeps its window and position, and no second one begins beside it.
     carried = backfill.Progress.resume(swept.encode(), owner, later + timedelta(minutes=5))
-    assert carried.pages == {"SENT": "", "ARCHIVE": ""} and carried.window("ARCHIVE") == (stamp - 1, stamp + 300)
+    assert carried.pages == {"SENT": "", "ARCHIVE": "", "folders:": ""} and carried.window("ARCHIVE") == (stamp - 1, stamp + 300)
     assert carried.sweeps == {"ARCHIVE": "next"} and carried.sweep_window == [span, stamp] and carried.swept == stamp
     # A refused continuation restarts that listing in the sweep's window and waits like a failed step.
     carried.pages.clear()
@@ -1465,7 +1476,7 @@ async def test_fresh_pages_of_every_round_leave_the_sweep_and_the_check_their_tu
                 progress.advance(step, HistoryPage())
             saved = progress.encode()
     # Every second turn belongs to a step behind the pages, and the pages keep the other one.
-    assert ran == ["SENT", "check:SENT", "ARCHIVE", "sweep:SENT", "SENT", "check:ARCHIVE", "ARCHIVE", "sweep:ARCHIVE"]
+    assert ran == ["SENT", "check:SENT", "ARCHIVE", "sweep:SENT", "folders:", "check:ARCHIVE", "SENT", "sweep:ARCHIVE"]
     # A step behind the pages that waits for its retry leaves its turn to a page.
     stamp = int(STAMP.timestamp())
     waiting = backfill.Progress(30, None, stamp, {"SENT": ""}, checks={"SENT": ""}, page_ran=True)
@@ -1726,6 +1737,7 @@ async def test_page_that_left_mail_out_is_stored_and_reports_each_one_without_it
     owner = account("microsoft")
     progress = backfill.Progress.resume("", owner, datetime.now(UTC))
     progress.pages = {"ARCHIVE": ""}
+    progress.windows["ARCHIVE"] = [PAGE.since, PAGE.until]
     state = MailSyncState(account_id=owner.id, status="ok", cursor="delta", backfill_cursor=progress.encode())
     files = [{"id": f"hidden{HALF}", "name": "hidden.pdf"}]
     listed = [GRAPH_MAIL | {"id": "AAMkAGI2_broken=", "subject": "Hidden", "attachments": files}, GRAPH_MAIL | {"id": GRAPH_ID}]
@@ -2591,3 +2603,196 @@ async def test_account_patch_preserves_rename_and_rejects_invalid_or_unavailable
     fake_store.states[owner.id].connector_cursor = connector_mailbox.encode((uuid4().hex, "anchor", "proof"), "7")
     assert client.patch(url, json=choice).status_code == 200
     assert client.patch(f"{base}/gone", json=choice).status_code == 404
+
+
+@pytest.mark.parametrize(("provider", "auth"), [("imap", "imap_password"), ("microsoft", "oauth2")])
+async def test_named_folder_import_off_never_lists_even_a_saved_continuation(monkeypatch, provider, auth):
+    owner = account(provider, auth)
+    saved = backfill.Progress.resume("", owner, STAMP)
+    saved.pages = {"folders:": ""}
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="7:5", backfill_cursor=saved.encode())
+    claim = AsyncMock(return_value=state)
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", claim)
+    for module in (sync_graph, sync_imap):
+        monkeypatch.setattr(module, "history_folders", AsyncMock())
+    owner.backfill_enabled = False
+    await backfill.run_page(owner)
+    claim.assert_not_awaited()
+    sync_graph.history_folders.assert_not_awaited()
+    sync_imap.history_folders.assert_not_awaited()
+
+
+async def test_graph_history_discovers_paged_children_and_checks_the_exact_folder(monkeypatch):
+    owner = account("microsoft")
+    link = providers.GRAPH_API + "/me/mailFolders?next=1"
+    asked = []
+
+    def respond(req):
+        path = req.url.path.split("/me/mailFolders")[1]
+        assert req.method == "GET"
+        asked.append(path)
+        if not path:
+            if "next" in req.url.params:
+                return httpx.Response(200, json={"value": [{"id": "projects", "childFolderCount": 1}]})
+            return httpx.Response(200, json={
+                "value": [{"id": name + "-id", "childFolderCount": 1} for name in
+                          ("inbox", "archive", "drafts", "sentitems", "deleteditems", "junkemail")]
+                         + [{"id": "hidden", "isHidden": True, "childFolderCount": 1}],
+                "@odata.nextLink": link,
+            })
+        if path == "/projects/childFolders":
+            return httpx.Response(200, json={"value": [{"id": "a/b+", "childFolderCount": 0}]})
+        if path == "/a/b+/messages":
+            assert b"/a%2Fb%2B/messages" in req.url.raw_path
+            assert req.url.params["$orderby"] == "receivedDateTime desc"
+            return httpx.Response(200, json={"value": [
+                {"id": "own", "receivedDateTime": STAMP.isoformat(), "subject": "Invoice"},
+                {"id": "draft", "receivedDateTime": STAMP.isoformat(), "isDraft": True},
+            ]})
+        if path.startswith("/a/b+/messages/"):
+            return httpx.Response(404 if path.endswith("/gone") else 400)
+        return httpx.Response(200, json={"id": path[1:] + "-id"})
+
+    http(monkeypatch, respond)
+    first = await sync_graph.history_folders(owner, "", "", {})
+    assert not first.keys and first.cursor == link and first.children == ["inbox-id", "archive-id", "sentitems-id"]
+    second = await sync_graph.history_folders(owner, "", first.cursor, first.systems)
+    assert second.keys == ["PROVIDER:projects"] and second.children == ["projects"]
+    child = await sync_graph.history_folders(owner, "projects", "", first.systems)
+    assert child.keys == ["PROVIDER:a/b+"]
+    with pytest.raises(ValueError):
+        await sync_graph.history_folders(owner, "projects", link, first.systems)
+    with pytest.raises(ValueError):
+        await sync_graph.fetch_history(owner, replace(
+            PAGE, folder=child.keys[0], cursor=providers.GRAPH_API + "/me/mailFolders/drafts/messages?next=1",
+        ))
+    page = await sync_graph.fetch_history(owner, replace(PAGE, folder=child.keys[0]))
+    assert [(row["folder"], row["subject"]) for row in page.rows] == [("PROVIDER:a/b+", "Invoice")]
+    assert await sync_graph.gone_from(owner, child.keys[0], ["gone", "unknown"]) == {"gone"}
+    assert asked.count("/inbox") == 1
+
+
+async def test_imap_history_uses_exact_wire_names_and_only_a_complete_list_proves_absence(monkeypatch):
+    class Named(Mailbox):
+        listing = [
+            b'() "/" INBOX', b'(\\Noselect) "/" Projects', b'() "/" "Projects/M&APw-nchen"',
+            b'(\\Sent) "/" Out', b'(\\Archive) "/" Old', b'(\\Trash) "/" Bin', b'() "/" Bin/Sub',
+            b'(\\Junk) "/" Ads', b'() "/" Notes', b'(\\Drafts) "/" Notes', b'() "/" "Drafts"',
+        ]
+
+        def list(self, *args):
+            return "OK", self.listing
+
+        def select(self, mailbox, *, readonly):
+            assert readonly and mailbox == '"Projects/M&APw-nchen"'
+            return super().select(mailbox)
+
+    owner = account("imap", "imap_password")
+    server = Named([1, 2], flags={2: r"\Draft"})
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "mail.example"}))
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value=uuid4().hex))
+    monkeypatch.setattr(sync_imap.transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(sync_imap.transport, "open_imap", lambda *_: server)
+    key = "PROVIDER:Projects/M&APw-nchen"
+    assert (await sync_imap.history_folders(owner)).keys == [key]
+    request = replace(PAGE, folder=key)
+    first = await sync_imap.fetch_history(owner, request, "7:1", "")
+    assert [(row["folder"], row["provider_uid"]) for row in first.rows] == [(key, "7:1")]
+    assert not (await sync_imap.fetch_history(owner, request, "7:1", first.watermark)).rows
+    server.uids = []
+    assert await sync_imap.gone_from(owner, key, ["7:1", "8:1"]) == {"7:1"}
+    for answer in ([None], [b'() "/" Other'], [b'() "/" INBOX', b'broken']):
+        server.listing = answer
+        with pytest.raises(ValueError):
+            await sync_imap.gone_from(owner, key, ["7:1"])
+    server.listing = [b'() "/" INBOX', b'(\\Noselect) "/" "Projects/M&APw-nchen"']
+    assert not await sync_imap.gone_from(owner, key, ["7:1"])
+    server.listing = [b'() "/" INBOX', b'() "/" Renamed']
+    assert await sync_imap.gone_from(owner, key, ["7:1", "8:1"]) == {"7:1", "8:1"}
+
+
+async def test_named_folder_rounds_resume_per_folder_and_failed_checks_do_not_block_the_next_pass(monkeypatch):
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
+    owner = account("microsoft")
+    old, new = "PROVIDER:old", "PROVIDER:new"
+    first = backfill.Progress.resume("", owner, STAMP)
+    first.discovered("folders:", backfill.FolderPage(keys=[old]), graph=True)
+    first.pages.clear()
+    later = STAMP + timedelta(days=1)
+    next_round = backfill.Progress.resume(first.encode(), owner, later)
+    next_round.discovered("folders:", backfill.FolderPage(keys=[old, new]), graph=True)
+    assert next_round.window(old) == (first.until - 1, next_round.until)
+    assert next_round.window(new) == (next_round.until - 30 * 86400, next_round.until)
+    assert old in next_round.checks and old in next_round.sweeps
+    next_round.pages.clear()
+    next_round.sweeps = {old: "opaque"}
+    next_round.checks = {old: "position"}
+    for step in ("sweep:" + old, "check:" + old):
+        for _ in range(backfill.VISIBLE_FAILURES):
+            next_round.failed(step, next_round.until, "provider_error")
+    carried = backfill.Progress.resume(next_round.encode(), owner, later + timedelta(days=1))
+    assert carried.checks[old] == "position" and carried.sweeps[old] == "opaque"
+    assert carried.windows["sweep:" + old] == next_round.sweep_window and carried.error == "provider_error"
+    assert new in carried.checks and new in carried.sweeps
+
+
+@pytest.mark.parametrize("provider", ["imap", "microsoft"])
+async def test_unreadable_named_folder_yields_to_its_sibling_and_keeps_retry_state(monkeypatch, provider):
+    owner = account(provider, "imap_password" if provider == "imap" else "oauth2")
+    clock = [STAMP + timedelta(seconds=1)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    class Server(Mailbox):
+        def list(self, *args):
+            return "OK", [b'() "/" INBOX', b'() "/" Closed', b'() "/" Open']
+
+        def select(self, mailbox, *, readonly):
+            assert readonly
+            return ("NO", [b"[NOPERM]"]) if mailbox == '"Closed"' else super().select(mailbox)
+
+    def respond(req):
+        path = req.url.path.split("/me/mailFolders")[1]
+        if path == "":
+            return httpx.Response(200, json={"value": [{"id": uid, "childFolderCount": 0} for uid in ("Closed", "Open")]})
+        if path == "/Closed/messages":
+            return httpx.Response(403)
+        if path == "/Open/messages":
+            return httpx.Response(200, json={"value": [{"id": "delivery", "receivedDateTime": STAMP.isoformat()}]})
+        return httpx.Response(200, json={"id": path[1:] + "-id"})
+
+    if provider == "imap":
+        monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "mail.example"}))
+        monkeypatch.setattr(service, "imap_password", AsyncMock(return_value=uuid4().hex))
+        monkeypatch.setattr(sync_imap.transport, "check_mail_host", AsyncMock())
+        monkeypatch.setattr(sync_imap.transport, "open_imap", lambda *_: Server([1]))
+    else:
+        http(monkeypatch, respond)
+
+    progress = backfill.Progress.resume("", owner, clock[0])
+    progress.pages = {"folders:": ""}
+    state = MailSyncState(account_id=owner.id, status="ok", cursor="7:5", backfill_cursor=progress.encode())
+
+    async def defer(previous, until, *, cursor=None):
+        state.backfill_after = until
+        state.backfill_cursor = cursor
+
+    stored = AsyncMock(return_value=[])
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    monkeypatch.setattr(backfill.mail_sync_state, "claim_backfill", AsyncMock(return_value=state))
+    monkeypatch.setattr(backfill.mail_sync_state, "defer_backfill", defer)
+    monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
+    monkeypatch.setattr(backfill.mail_message, "stored_provider_folders", AsyncMock(return_value=[]))
+    monkeypatch.setattr(backfill.mail_message, "unproven_archive_uids", AsyncMock(return_value=[]))
+    monkeypatch.setattr(backfill.mail_message, "retire_imap_generation", AsyncMock())
+    monkeypatch.setattr(backfill.mail_message, "insert_history", stored)
+    for _ in range(3):
+        await backfill.run_page(owner)
+        clock[0] = state.backfill_after
+    saved = backfill.Progress.load(state.backfill_cursor)
+    assert saved.failures == {"PROVIDER:Closed": 1}
+    assert saved.pages == {"PROVIDER:Closed": ""}
+    assert [row["folder"] for row in stored.await_args.args[2]] == ["PROVIDER:Open"]

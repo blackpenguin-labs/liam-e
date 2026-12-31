@@ -6,6 +6,7 @@ import imaplib
 import json
 import logging
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from email import policy
 from email.utils import parsedate_to_datetime
@@ -14,11 +15,12 @@ from typing import Any
 
 from db.accessors import mail_message as message_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import HTML_IDENTITY_VERSION, MailMessage
+from db.models.mail_message import HTML_IDENTITY_VERSION, PROVIDER_FOLDER, MailMessage
 
 from api.mail import service, transport
 from api.mail.headers import sender_address
-from api.mail.sync_types import HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
+from api.mail.provider_folders import imap_history_folders
+from api.mail.sync_types import FolderPage, HistoryPage, HistoryRequest, Reread, SyncChanges, addresses, body_text, html_body, common, one_mail, storable, unstorable
 
 logger = logging.getLogger(__name__)
 
@@ -513,6 +515,12 @@ def _imap_date(date: datetime) -> str:
 _HISTORY_UID_RANGE = 4096
 
 
+def _inventory(connection) -> tuple[set[str], list[str]]:
+    from api.mail.action_backends import _listing_with_roles
+
+    return imap_history_folders(_listing_with_roles(connection))
+
+
 def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: str,
              known_inbox: frozenset[int] = frozenset(), cancelled: Event | None = None) -> HistoryPage:
     from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
@@ -522,11 +530,17 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
             raise TimeoutError
 
     check_cancelled()
-    listing = _ok(connection.list('""', '"*"')) if request.folder != "INBOX" else []
-    try:
-        mailbox = _folder(request.folder, listing)
-    except ActionUnsupportedError:
-        return HistoryPage()
+    named = request.folder.startswith(PROVIDER_FOLDER)
+    if named:
+        if request.folder not in _inventory(connection)[1]:
+            return HistoryPage()
+        mailbox = request.folder.removeprefix(PROVIDER_FOLDER)
+    else:
+        listing = _ok(connection.list('""', '"*"')) if request.folder != "INBOX" else []
+        try:
+            mailbox = _folder(request.folder, listing)
+        except ActionUnsupportedError:
+            return HistoryPage()
     check_cancelled()
     counts = _ok(connection.select(_quoted(mailbox), readonly=True))
     check_cancelled()
@@ -562,6 +576,8 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
     # SINCE compares calendar days without time zones. Check the precise INTERNALDATE
     # below. UIDNEXT bounds the other end, including arrivals since the round started.
     criteria = ["UID", f"{low}:{high}", "UNDELETED"]
+    if named:
+        criteria.append("UNDRAFT")
     if request.since is not None:
         since = datetime.fromtimestamp(request.since, UTC) - timedelta(days=1)
         criteria.extend(["SINCE", _imap_date(since)])
@@ -597,7 +613,7 @@ def _history(connection, request: HistoryRequest, inbox_cursor: str, watermark: 
             flags = flags_match[1].lower().split() if flags_match else []
             if delivered is None:
                 raise ValueError("Missing IMAP history delivery time")
-            if b"\\deleted" in flags or (request.since is not None and delivered.timestamp() < request.since):
+            if b"\\deleted" in flags or (named and b"\\draft" in flags) or (request.since is not None and delivered.timestamp() < request.since):
                 continue
             row = parse_rfc822(part[1], max_body_chars=request.max_body_chars)
             row.update(folder=request.folder, provider_uid=str(uid) if request.folder == "INBOX" else f"{validity}:{uid}",
@@ -691,10 +707,18 @@ def _gone(connection, folder: str, uids: list[str]) -> set[str]:
     """
     from api.mail.action_backends import ActionUnsupportedError, _folder, _ok, _quoted, _uidvalidity
 
-    try:
-        mailbox = _folder(folder, _ok(connection.list('""', '"*"')))
-    except ActionUnsupportedError:
-        return set()  # Without a recognized mailbox nothing is proven.
+    if folder.startswith(PROVIDER_FOLDER):
+        names, keys = _inventory(connection)
+        mailbox = folder.removeprefix(PROVIDER_FOLDER)
+        if mailbox not in names:
+            return set(uids)
+        if folder not in keys:
+            return set()
+    else:
+        try:
+            mailbox = _folder(folder, _ok(connection.list('""', '"*"')))
+        except ActionUnsupportedError:
+            return set()  # Without a recognized mailbox nothing is proven.
     _ok(connection.select(_quoted(mailbox), readonly=True))
     prefix = _uidvalidity(connection) + ":"
     # The UID of another generation names no mail here, so nothing is proven for its row. The
@@ -719,8 +743,7 @@ def _gone(connection, folder: str, uids: list[str]) -> set[str]:
     return {f"{prefix}{uid}" for uid in wanted if str(uid) not in present}
 
 
-async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
-    """Which of these loaded archive or sent UIDs the mailbox no longer holds (`_gone`)."""
+async def _read_mailbox[T](account: MailAccount, operation: Callable[[imaplib.IMAP4], T]) -> T:
     credentials = await service.load_credentials(account)
     host = credentials["imap_host"]
     await transport.check_mail_host(host)
@@ -730,8 +753,18 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
         connection = transport.open_imap(host, int(credentials.get("imap_port", 993)))
         try:
             connection.login(account.email_address, password)
-            return _gone(connection, folder, uids)
+            return operation(connection)
         finally:
             _logout(connection)
 
     return await asyncio.to_thread(read)
+
+
+async def history_folders(account: MailAccount) -> FolderPage:
+    _, keys = await _read_mailbox(account, _inventory)
+    return FolderPage(keys=keys)
+
+
+async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
+    """Which of these indexed UIDs the mailbox no longer holds."""
+    return await _read_mailbox(account, lambda connection: _gone(connection, folder, uids))
