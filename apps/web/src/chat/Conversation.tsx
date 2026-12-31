@@ -26,6 +26,7 @@ import { SlashPicker } from './SlashPicker'
 import { useFavoriteSkills } from './skill-favorites'
 import { buildSlashOptions, detectSlashQuery, isSkillCreator, isTurnOnlySkill, skillName, stripSlashToken, toActiveSkillSelection, type SlashOption } from './skill-selection'
 import { SKILL_REFUSALS } from './transport'
+import { routineRunError } from '../settings/routineText'
 
 type Accounts = AccountSummaryOut[]
 // A retry would send the same request and be refused again. A removed model (`model_unknown`) is not
@@ -391,6 +392,8 @@ export function Conversation({ conversationId }: { conversationId: string }) {
   const { showEnd, scrollToEnd } = useFollowScroll(scrollRef, [history.data, state, conversationId])
   const accounts = summary?.accounts ?? []
   const messages = history.data ?? []
+  const runningRequest = running ? messages.find(message => message.id === running) : undefined
+  const routineRunning = running && (runningRequest ? runningRequest.context?.routine_run_id : saved?.routine_id)
   const grantVersion = summary?.mail_scope_version
   const readable = new Set(sources.isSuccess ? sources.data.filter(readableCalendar).map(source => source.id) : [])
   // A typed turn reads every readable calendar, so any other set means the calendars changed. The
@@ -525,10 +528,15 @@ export function Conversation({ conversationId }: { conversationId: string }) {
     if (message.role === 'user' || message.role === 'continuation') {
       const code = message.extras.turn_error
       const shownLive = live && state.phase === 'error' && state.userMessageId === message.id
-      const shownRevoked = code === 'context_revoked' && message.context?.revoked && firstRevokedId
+      const routine = message.context?.routine_run_id
+      const shownRevoked = !routine && code === 'context_revoked' && message.context?.revoked && firstRevokedId
+      const chatError = code && Object.hasOwn(texts.errors, code) ? texts.errors[code as keyof typeof texts.errors] : undefined
+      const errorText = code && ((routine ? routineRunError(texts, code) : undefined)
+        ?? ((!routine || code !== 'internal') && typeof chatError === 'string' ? chatError : undefined)
+        ?? (routine ? texts.routines.runFailed : texts.errors.internal))
       return <>
         <ChatMessage role="user">{message.role === 'continuation' ? texts.proposal.continueTask : message.content}</ChatMessage>
-        {code && !shownLive && !shownRevoked && <Notice tone="danger" action={followUps && NEEDS_NEW_CONVERSATION.has(code) ? restartAction : undefined}>{texts.errors[code]}</Notice>}
+        {code && !shownLive && !shownRevoked && <Notice tone="danger" action={followUps && NEEDS_NEW_CONVERSATION.has(code) ? restartAction : undefined}>{errorText}</Notice>}
       </>
     }
     if (message.role === 'proposal' || message.role === 'draft') return renderProposal(message)
@@ -578,5 +586,5 @@ export function Conversation({ conversationId }: { conversationId: string }) {
       {state.phase === 'done' && <>{!oldGrant && state.calendars?.map(ref => <CalendarReference key={ref.occurrence_id} occurrenceId={ref.occurrence_id} sourceId={ref.source_id} />)}{state.mails.map(mail => <Reference key={mail.id} mail={mail} accounts={accounts} draft={draft} />)}{state.proposal && renderProposal(state.proposal)}{followUps && liveChipSkill !== 'unavailable' && <Suggestions items={state.suggestions} onSend={text => sendFollowUp(text, undefined, liveChipSkill)} />}</>}
     </div>}
     <div className="le-sr" aria-live="polite">{state.conversationId === conversationId && state.phase === 'done' ? state.text : ''}</div>
-  </div>{showEnd && <div className="le-chat-end"><Button variant="secondary" onClick={scrollToEnd}>{texts.chat.toEnd}</Button></div>}<div className="le-chat-composer">{oldGrant ? <Notice tone="info" action={{ label: texts.prompts.restart, onClick: restart }}>{oldCalendar ? texts.calendarSettings.restart : texts.chatAccounts.restart}</Notice> : routineScoped ? <Notice tone="info" action={restartAction}>{texts.taskChat.scopeConflict}</Notice> : routineScopeUnknown ? (sources.isError ? <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice> : <p role="status">{texts.calendar.loading}</p>) : <ChatComposer conversationId={conversationId} onRecordingStart={speech.stop} autoFocus={busy && state.conversationId === conversationId} />}</div></div>
+  </div>{showEnd && <div className="le-chat-end"><Button variant="secondary" onClick={scrollToEnd}>{texts.chat.toEnd}</Button></div>}<div className="le-chat-composer">{oldGrant ? <Notice tone="info" action={{ label: texts.prompts.restart, onClick: restart }}>{oldCalendar ? texts.calendarSettings.restart : texts.chatAccounts.restart}</Notice> : routineScoped ? <Notice tone="info" action={restartAction}>{texts.taskChat.scopeConflict}</Notice> : routineScopeUnknown ? (sources.isError ? <Notice tone="danger" action={{ label: texts.calendar.retry, onClick: () => { void sources.refetch() } }}>{texts.calendar.error}</Notice> : <p role="status">{texts.calendar.loading}</p>) : routineRunning ? null : <ChatComposer conversationId={conversationId} onRecordingStart={speech.stop} autoFocus={busy && state.conversationId === conversationId} />}</div></div>
 }

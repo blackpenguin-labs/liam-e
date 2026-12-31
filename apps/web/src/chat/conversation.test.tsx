@@ -1749,6 +1749,47 @@ test.each(['model_unavailable', 'context_revoked', 'context_too_large'] as const
   expect(screen.queryByRole('button', { name: de.chat.retry })).toBeNull()
 })
 
+const routineRequest = (turn_error?: string) => ({
+  ...historyRow('u', 'user', { turn_error }),
+  context: { ...currentContext, account_scope_json: '{"selection":null,"account_ids":["a"],"limit":["a"]}', routine_run_id: 'run' },
+})
+
+test.each(['done', 'failed'])('a reopened routine conversation polls until the run is %s', async outcome => {
+  runningUserId = 'u'
+  setup('/chat/c')
+  history = [routineRequest()]
+  expect(await screen.findByText(de.status.thinking)).toBeTruthy()
+  expect(await screen.findByText(de.taskChat.scopeConflict)).toBeTruthy()
+  expect(screen.queryByRole('button', { name: de.controls.stop })).toBeNull()
+
+  history = outcome === 'done'
+    ? [routineRequest(), historyRow('answer', 'assistant')]
+    : [routineRequest('time_limit')]
+  runningUserId = null
+  const result = outcome === 'done' ? 'Antwort answer' : de.routines.runErrors.time_limit
+  expect(await screen.findByText(result, {}, { timeout: 3500 })).toBeTruthy()
+  expect(screen.queryByText(de.status.thinking)).toBeNull()
+})
+
+test.each(['de', 'en'] as const)('stored routine errors use the %s run catalogue with a fallback', async locale => {
+  const texts = locale === 'de' ? de : en
+  const { client } = setup('/chat/c', false, null, false, locale)
+  await screen.findByRole('button', { name: texts.controls.send })
+  const errors = {
+    ...texts.routines.runErrors,
+    preferences_unavailable: texts.errors.preferences_unavailable,
+    internal: texts.routines.runFailed,
+    unknown_run_error: texts.routines.runFailed,
+  }
+  for (const [code, reason] of Object.entries(errors)) {
+    act(() => client.setQueryData(['history', 'c'], [routineRequest(code)]))
+    await waitFor(() => {
+      const request = screen.getByText('Frage u').closest<HTMLElement>('#message-u')!
+      expect(within(request).getByText(reason)).toBeTruthy()
+    })
+  }
+})
+
 test('Stop overtakes a pending status check and a late result cannot revive the turn', async () => {
   setup('/chat/c')
   let release!: () => void

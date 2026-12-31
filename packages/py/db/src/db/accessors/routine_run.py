@@ -7,8 +7,8 @@ nothing. A run that stays ``running`` past the caller's limit (the worker died, 
 in the middle of it) is failed as ``interrupted`` by :func:`fail_stale` and never run again: its
 turn may already have stored a conversation.
 
-Settling and the sweep store the run's notification in their own transaction
-(``notification.create_in_session``): a run is never settled without the entry that reports it.
+Settling and the sweep store the run's notification and any request error in the same
+transaction as the terminal run status.
 """
 
 from collections.abc import Callable, Collection
@@ -16,11 +16,15 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.accessors.chat_message import set_turn_error
 from db.accessors.notification import Entry, create_in_session
 from db.accessors.routine import OPEN_STATUSES
 from db.engine import get_session_maker
 from db.models._common import utcnow
+from db.models.chat_context import ChatContext
+from db.models.chat_message import ChatMessage
 from db.models.routine import Routine
 from db.models.routine_run import RoutineRun
 
@@ -55,20 +59,54 @@ async def claim_next(now: datetime) -> RoutineRun | None:
         return row
 
 
+class ClaimLost(Exception):
+    """The routine attempt no longer owns the run."""
+
+
+async def attach_conversation(session: AsyncSession, run_id: str, attempt: int, conversation_id: str) -> bool:
+    statement = (update(RoutineRun).where(*_claimed(run_id, attempt), RoutineRun.conversation_id.is_(None))
+                 .values(conversation_id=conversation_id).returning(RoutineRun.id))
+    return (await session.execute(statement)).scalar_one_or_none() is not None
+
+
 async def set_conversation(run_id: str, attempt: int, conversation_id: str) -> bool:
     """Record the conversation the claimed run has just started."""
-    statement = update(RoutineRun).where(*_claimed(run_id, attempt)).values(conversation_id=conversation_id).returning(RoutineRun.id)
     async with get_session_maker().begin() as session:
-        return (await session.execute(statement)).scalar_one_or_none() is not None
+        return await attach_conversation(session, run_id, attempt, conversation_id)
+
+
+def _requests():
+    return (select(ChatMessage).join(ChatContext, ChatContext.id == ChatMessage.context_id)
+            .where(ChatMessage.role == "user"))
+
+
+async def running_requests(conversation_ids: Collection[str]) -> dict[str, str]:
+    if not conversation_ids:
+        return {}
+    query = (_requests().join(RoutineRun, RoutineRun.id == ChatContext.routine_run_id)
+             .where(RoutineRun.status == "running", RoutineRun.conversation_id == ChatMessage.conversation_id,
+                    RoutineRun.conversation_id.in_(conversation_ids))
+             .with_only_columns(ChatMessage.conversation_id, ChatMessage.id))
+    async with get_session_maker()() as session:
+        return {conversation_id: message_id for conversation_id, message_id in await session.execute(query)}
+
+
+async def _record_failure(session: AsyncSession, run: RoutineRun) -> None:
+    if run.conversation_id is None:
+        return
+    query = (_requests().where(ChatMessage.conversation_id == run.conversation_id, ChatContext.routine_run_id == run.id)
+             .with_for_update(of=ChatMessage))
+    request = (await session.scalars(query)).one_or_none()
+    if request is not None:
+        set_turn_error(request, run.error_code)
 
 
 async def finish(run_id: str, attempt: int, *, status: str, error_code: str = "", now: datetime | None = None,
                  notification: Entry | None = None, settle_clock: Callable[[], datetime] | None = None) -> bool:
     """Settle the claimed run as ``done``, ``failed`` or ``skipped``; ``False`` when the claim was lost.
 
-    ``notification`` is stored in the same transaction, and only when the claim still held: the
-    run is never settled without the entry that reports it. If storing it fails, the run stays
-    ``running`` and :func:`fail_stale` reports it later.
+    The request error and ``notification`` are stored in the same transaction, after checking
+    the claim. If a write fails, the run stays ``running`` and :func:`fail_stale` reports it later.
 
     With ``settle_clock`` the settlement time is read inside the transaction, after the routine's
     row is locked, and the settlement is refused with :class:`PlanDue` while the routine has a
@@ -91,11 +129,15 @@ async def finish(run_id: str, attempt: int, *, status: str, error_code: str = ""
                 raise PlanDue
         statement = (update(RoutineRun).where(*_claimed(run_id, attempt))
                      .values(status=status, error_code=error_code, locked_at=None, finished_at=stamp)
-                     .returning(RoutineRun.id))
-        settled = (await session.execute(statement)).scalar_one_or_none() is not None
-        if settled and notification is not None:
+                     .returning(RoutineRun))
+        settled = (await session.scalars(statement)).one_or_none()
+        if settled is None:
+            return False
+        if status == "failed":
+            await _record_failure(session, settled)
+        if notification is not None:
             await create_in_session(session, *notification, now=stamp)
-        return settled
+        return True
 
 
 async def defer(run_id: str, attempt: int) -> bool:
@@ -131,8 +173,9 @@ async def fail_stale(now: datetime, *, stale_after: timedelta,
     async with get_session_maker().begin() as session:
         rows = list((await session.scalars(statement)).all())
         session.expunge_all()
-        if notification is not None:
-            for row in rows:
+        for row in rows:
+            await _record_failure(session, row)
+            if notification is not None:
                 await create_in_session(session, *notification(row), now=now)
         return rows
 

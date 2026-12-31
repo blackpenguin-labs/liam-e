@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from conftest import build_app
 from db.accessors import agent_access, calendar_source, chat_context, chat_conversation, chat_message, chat_settings, routine, routine_run, skill_definition
+from db.models.chat_context import ChatContext
 from db.models.chat_conversation import ChatConversation
 from db.models.chat_message import ChatMessage
 from fastapi.testclient import TestClient
@@ -299,7 +300,10 @@ def chats(monkeypatch):
     monkeypatch.setattr(chat_message, "list_messages", listed)
     monkeypatch.setattr(chat_context, "get_contexts", AsyncMock(return_value={}))
     monkeypatch.setattr(chat_context, "replaced_feed_contexts", AsyncMock(return_value=set()))
-    return NS(routine=routine_chat, typed=typed_chat, list_messages=listed)
+    running = AsyncMock(return_value={routine_chat.id: rows[routine_chat.id][0].id})
+    monkeypatch.setattr(routine_run, "running_requests", running)
+    return NS(routine=routine_chat, typed=typed_chat, list_messages=listed, running=running,
+              request=rows[routine_chat.id][0])
 
 
 AGENT = {"x-api-key": "workspace-key-test-only"}
@@ -311,16 +315,42 @@ def test_the_conversation_list_hides_routine_conversations_from_an_agent_caller(
     browser = client.get(path)
     assert browser.status_code == 200
     assert {item["id"]: item["routine_id"] for item in browser.json()} == {chats.routine.id: "routine-1", chats.typed.id: None}
+    assert {item["id"]: item["running_user_message_id"] for item in browser.json()} == {
+        chats.routine.id: chats.request.id, chats.typed.id: None,
+    }
+    chats.running.assert_awaited_once_with([chats.routine.id])
+    chats.running.reset_mock()
     agent = client.get(path, headers=AGENT)
+    chats.running.assert_not_awaited()
     assert agent.status_code == 200 and [item["id"] for item in agent.json()] == [chats.typed.id]
+    chats.running.return_value = {}
+    assert all(item["running_user_message_id"] is None for item in client.get(path).json())
     assert chats.routine.id not in agent.text and "Morgenlage" not in agent.text and "routine-1" not in agent.text
+
+
+def test_editing_a_running_routine_conversation_keeps_its_running_request(client, chats, monkeypatch):
+    monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
+    configure = AsyncMock(return_value=chats.routine)
+    monkeypatch.setattr(chat_context, "configure", configure)
+    path = f"/api/v1/chat/conversations/{chats.routine.id}"
+    body = {"title": "New title", "expected_version": chats.routine.version}
+    browser = client.patch(path, json=body)
+    assert browser.status_code == 200 and browser.json()["running_user_message_id"] == chats.request.id
+    configure.reset_mock()
+    chats.running.reset_mock()
+
+    assert client.patch(path, json=body, headers=AGENT).status_code == 403
+    configure.assert_not_awaited()
+    chats.running.assert_not_awaited()
 
 
 def test_the_history_of_a_routine_conversation_is_refused_to_an_agent_caller(client, chats, monkeypatch):
     monkeypatch.setattr(agent_access, "is_enabled", AsyncMock(return_value=True))
     path = "/api/v1/chat/history"
+    chat_message.set_turn_error(chats.request, "interrupted")
     browser = client.get(path, params={"conversation_id": chats.routine.id})
     assert browser.status_code == 200 and [item["content"] for item in browser.json()] == ["Was steht heute an?", "Antwort"]
+    assert browser.json()[0]["extras"]["turn_error"] == "interrupted"
     chats.list_messages.reset_mock()
     agent = client.get(path, params={"conversation_id": chats.routine.id}, headers=AGENT)
     assert agent.status_code == 403 and agent.json()["detail"] == "agent_operation_refused"
@@ -334,3 +364,20 @@ def test_the_history_of_a_routine_conversation_is_refused_to_an_agent_caller(cli
 
 def test_the_mcp_transport_serves_no_routine_tool():
     assert OPERATIONS and not [item for item in OPERATIONS if "routine" in item.operation_id or "routine" in item.path]
+
+
+def test_history_reads_a_legacy_failure_from_its_run(client, chats, monkeypatch):
+    chats.request.context_id = "routine-context"
+    context = ChatContext(id=chats.request.context_id, conversation_id=chats.routine.id,
+                          routine_run_id="run", app_prompt_version="test", account_scope_json='{}')
+    monkeypatch.setattr(chat_context, "get_contexts", AsyncMock(return_value={context.id: context}))
+    run = NS(conversation_id=chats.routine.id, status="failed", error_code="time_limit")
+    monkeypatch.setattr(routine_run, "get", AsyncMock(return_value=run))
+
+    path = "/api/v1/chat/history"
+    params = {"conversation_id": chats.routine.id}
+    result = client.get(path, params=params)
+    assert result.status_code == 200 and result.json()[0]["extras"]["turn_error"] == "time_limit"
+    assert not chats.request.extras_json
+    run.conversation_id = chats.typed.id
+    assert client.get(path, params=params).json()[0]["extras"]["turn_error"] is None
