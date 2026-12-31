@@ -87,7 +87,7 @@ async def test_confirm_seeded_unsubscribe_is_blocked(seeded, monkeypatch):
         return [NewsletterRow(account_id, address, mail.sender, 23, 23, None, mail.list_unsubscribe, "", "[]")]
     monkeypatch.setattr(newsletters.mail_message, "newsletter_senders", rows)
     await proposals.confirm(row.id, selected_ids=[item.id])
-    assert proposals.proposal_view(row).result.failed[0].code == "unsubscribe_blocked"
+    assert proposals.proposal_view(row).result.failed[0].code == "unsubscribe_seed"
     assert not store.actions
 
 
@@ -109,7 +109,7 @@ async def test_all_unsubscribe_methods_blocked(seeded, method, link):
     account = store.accounts[seed_id("account", "privat")]
     sender = newsletters.NewsletterSender("id", account.id, "news@example.org", "News", 1, 1, None, method, link)
     outcome = await newsletters.unsubscribe(sender, account)
-    assert (outcome.status, outcome.error_code) == ("failed", "unsubscribe_blocked")
+    assert (outcome.status, outcome.error_code) == ("failed", "unsubscribe_seed")
     assert not store.actions
 
 
