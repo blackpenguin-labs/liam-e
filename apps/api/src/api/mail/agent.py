@@ -28,6 +28,7 @@ from api.mail.chat_events import ChatEvent, StartEvent, StatusEvent, DeltaEvent,
 from api.mail.chat_schemas import ChatExtrasOut, ContextOut, to_message_out
 from api.mail.insights import BERLIN
 from api.mail import action_capabilities, chat_budget, continuations, headers, state
+from api.mail.tool_markup import ToolMarkupFilter
 from api.mail import models_catalog
 from api.audio.metrics import VoiceMetrics
 from api.skills import (
@@ -241,6 +242,10 @@ async def _turn_scope_note(ctx: TurnContext) -> tuple[str, set[str]]:
     return '\n'.join(lines), available_actions
 
 
+# Added to the system prompt of a request the model cannot call suggest_followups in, so that it
+# does not write the call into its answer instead (see api.mail.tool_markup).
+NO_TOOLS_NOTE = '\nIn dieser Antwort kannst du keine Werkzeuge mehr aufrufen. Antworte nur mit Text und schreibe keinen Werkzeugaufruf.'
+NO_FOLLOWUPS_NOTE = '\nsuggest_followups steht in diesem Turn nicht zur Verfügung: Biete keine Folgevorschläge an und schreibe keinen Werkzeugaufruf in den Text.'
 # Added to the system prompt of a routine run. German like the scope notes beside it.
 UNATTENDED_NOTE = ('\nDieser Turn ist ein geplanter Lauf einer Routine: Niemand liest live mit und niemand kann rückfragen. '
                    'Stelle keine Rückfragen, sondern liefere das Ergebnis direkt. Vorschläge bleiben als Karten offen, '
@@ -396,9 +401,11 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
     mails, suggestions, calendars = [], [], []
     saved = False
     ctx = None
+    held = None  # releases the text the current round's markup filter holds
 
     async def save(stopped):
         if saved: return None
+        if held: held()
         extras = ChatExtrasOut(
             newsletters=ctx.newsletter_views if ctx and not stopped else [],
             mails=mails,
@@ -597,6 +604,10 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             if turn_tools and (not last or capabilities.tool_choice):
                 kwargs['tools'] = turn_tools
             if last and turn_tools and capabilities.tool_choice: kwargs['tool_choice'] = 'none'
+            offered = [] if last else [schema['function']['name'] for schema in kwargs.get('tools', [])]
+            if CLOSING_TOOL not in offered:
+                system = kwargs['messages'][0]
+                kwargs['messages'][0] = {**system, 'content': system['content'] + (NO_FOLLOWUPS_NOTE if offered else NO_TOOLS_NOTE)}
             if not chat_budget.fit_request(kwargs, earlier_turns, live_start):
                 if all_text or ctx.skipped_unsubscribes:
                     await save(True)
@@ -618,12 +629,28 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 voice_metrics.reasoning_effort = kwargs.get('reasoning_effort')
             model_started = time.monotonic()
             if voice_metrics is not None: voice_metrics.model_started = model_started
+            markup = ToolMarkupFilter(TOOL_REGISTRY.has)
+
+            def answer_delta(content: str) -> DeltaEvent:
+                nonlocal round_text, all_text
+                separator = '\n\n' if not round_text and all_text and not all_text[-1].isspace() and not content[0].isspace() else ''
+                round_text += content
+                all_text += separator + content
+                return DeltaEvent(text=separator + content)
+
+            def release_held() -> str:
+                """What the filter still holds, added to the answer: a round that ends early keeps it."""
+                content = markup.flush()
+                return answer_delta(content).text if content else ''
+
+            held = release_held
             try:
                 async with aclosing(_model_deltas(provider, kwargs)) as deltas:
                     delta_count = 0
                     async for delta in deltas:
                         delta_count += 1
                         if delta_count % REVOCATION_DELTA_INTERVAL == 0 and not await live():
+                            release_held()
                             if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                             yield ErrorEvent(code='context_revoked')
                             return
@@ -632,11 +659,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                             if voice_metrics is not None:
                                 voice_metrics.thinking_chunks += sum(getattr(c, 'type', None) == 'thinking' for c in content)
                             content = ''.join(getattr(c, 'text', '') for c in content if getattr(c, 'type', None) == 'text' and isinstance(getattr(c, 'text', None), str))
-                        if isinstance(content, str) and content:
-                            separator = '\n\n' if not round_text and all_text and not all_text[-1].isspace() and not content[0].isspace() else ''
-                            round_text += content
-                            all_text += separator + content
-                            yield DeltaEvent(text=separator + content)
+                        if isinstance(content, str) and content and (content := markup.feed(content)):
+                            yield answer_delta(content)
                         details = getattr(delta, 'reasoning_details', None)
                         if isinstance(details, list):
                             reasoning_details = reasoning_details or []
@@ -647,6 +671,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                                 merge_tool_call_fragments(calls, calls_by_index, tool_calls)
                             except ChatProviderResponseError as error:
                                 raise _ModelCallFailed() from error
+                    if tail := release_held():
+                        yield DeltaEvent(text=tail)
                     try:
                         check_merged_round(calls, calls_by_index)
                         keep_valid_followup_steps(calls)
@@ -658,6 +684,8 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                 # Class and status only: the error text may quote the provider's answer.
                 status = status_code(error)
                 logger.warning('Chat model call failed: %s status=%s', type(error).__name__, 'none' if status is None else status)
+                if tail := release_held():
+                    yield DeltaEvent(text=tail)
                 if all_text or (ctx and ctx.skipped_unsubscribes): await save(True)
                 saved = True
                 access = 'model_access' if provider_name() == 'mistral' else 'model_server_access'
@@ -668,6 +696,12 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
                     voice_metrics.model_ms += (time.monotonic() - model_started) * 1000
                     voice_metrics.model_started = None
             if not calls:
+                if markup.dropped and not all_text.strip() and not (mails or calendars or suggestions or ctx.latest_proposal_id
+                                                                    or ctx.newsletter_views or ctx.skipped_unsubscribes):
+                    # Nothing but the written call: an empty answer is a failure, not a result.
+                    saved = True
+                    yield ErrorEvent(code='model_unavailable')
+                    return
                 async with aclosing(finish()) as closing_events:
                     async for event in closing_events:
                         yield event
