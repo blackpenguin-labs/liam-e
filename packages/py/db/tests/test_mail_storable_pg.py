@@ -268,6 +268,9 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
 
     monkeypatch.setattr(backfill, "_fetch", fetch)
     monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
+    if provider != "google":
+        inventory = backfill.FolderPage(keys=["PROVIDER:Projects"])
+        monkeypatch.setattr(sync_imap if imap else sync_graph, "history_folders", AsyncMock(return_value=inventory))
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
     monkeypatch.setattr(sync_graph, "gone_from", gone_from)
 
@@ -280,7 +283,7 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
             account_id=account.id, folder="IMAP_RETIRED" if imap else "ARCHIVE", provider_uid="inbox:4:1" if imap else "moved",
             internal_date=DATE, body_version=BODY_VERSION, **ORDINARY, **whole)
         with caplog.at_level(logging.WARNING):
-            for _ in range(3):
+            for _ in range(5 if imap else 4 if provider == "microsoft" else 3):
                 await backfill.run_page(account)
         state = await mail_sync_state.get_state(account.id)
         # Every folder's page is published: no step failed, and none waits for a retry.
@@ -289,9 +292,14 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
         assert "deferred" not in caplog.text and "hidden" not in caplog.text
         assert (await mail_message.known_uids(account.id, "SENT")).keys() == {
             uid("SENT", number) for number in (before, without_id, after)}
+        folders = ["SENT", "ARCHIVE"]
+        if provider != "google":
+            folders.append("PROVIDER:Projects")
+            assert (await mail_message.known_uids(account.id, "PROVIDER:Projects")).keys() == {
+                uid("PROVIDER:Projects", number) for number in (before, without_id, after)}
         skipped = [record.getMessage() for record in caplog.records if "mail skipped" in record.getMessage()]
         assert sorted(skipped) == sorted(f"Mail history: mail skipped, the index cannot hold it ({reason})"
-                                         for reason, _ in refused for _ in ("SENT", "ARCHIVE"))
+                                         for reason, _ in refused for _ in folders)
         archived = {message.provider_uid for message in await mail_message.list_page(folder="ARCHIVE")}
         kept = await mail_message.get_message(left.id)
         if provider == "google":

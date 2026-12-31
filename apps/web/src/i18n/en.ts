@@ -1029,7 +1029,7 @@ export const en = {
     chat: 'Chat', inbox: 'Inbox', accounts: 'Accounts', conversations: 'Conversations', routineRuns: 'Routines',
     newConversation: 'New conversation', newConversationTip: 'Starts a new conversation.', menu: 'Menu', openMenu: 'Open menu', closeMenu: 'Close menu', close: 'Close',
     conversationsTip: 'Opens the list of your conversations',
-    showFolders: 'Show folders', hideFolders: 'Hide folders', noFolders: 'No folders', foldersLoading: 'Loading folders …', foldersError: 'Not all folders could be loaded.',
+    showFolders: 'Show folders', hideFolders: 'Hide folders', foldersLoading: 'Loading folders …', foldersError: 'Not all folders could be loaded.',
     chatTip: 'Chat about your emails and get things done', inboxTip: 'See email from all accounts in one list', accountsTip: 'Connect and manage accounts',
     accountCount: n => n === 0 ? 'no accounts' : accounts(n),
     unread: n => plural(n, { zero: 'nothing unread', one: '# unread', other: '# unread' }),
@@ -1571,6 +1571,7 @@ export const en = {
   },
   assistant: { name: 'liam-e' },
   inbox: {
+    folders: { SENT: 'Sent', ARCHIVE: 'Archive', TRASH: 'Trash' },
     startSelection: 'Select', selectTip: 'Select emails to act on them together', endSelection: 'End selection', endSelectionTip: 'Ends selection and leaves your emails as they are', selectAll: 'Select all',
     selectionCount: n => plural(n, { zero: 'Nothing selected', one: '# selected', other: '# selected' }), selectMail: subject => 'Select: ' + subjectText(subject), selectLimit: 'You can select up to 100 emails at a time.',
     bulkTips: { archive: 'Archives the selected emails (E)', mark_read: 'Marks the selected emails as read (U)', mark_unread: 'Marks the selected emails as unread (U)', trash: 'Moves the selected emails to trash (Delete)', spam: 'Marks the selected emails as spam' },

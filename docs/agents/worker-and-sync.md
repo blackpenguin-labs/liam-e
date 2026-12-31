@@ -264,9 +264,17 @@ account choice both when claiming a page and before publishing it.
 Each account needs a successful live poll first. The worker rotates
 through folders, newest first within each folder, with at most 25 messages per request
 (`MAIL_SYNC_PAGE_SIZE` if smaller) or ten Studio threads. It waits 30 seconds between pages.
-After a round it checks for newer sent and archived mail at the sync interval, at least
+After a round it checks for newer sent, archived and named-folder mail at the sync interval, at least
 five minutes apart. Search and chat accept `folder=SENT` explicitly. The default inbox,
 unread counts, newsletter detection and the INBOX-only agent read facade exclude sent mail.
+
+On Outlook with own OAuth and on IMAP each round also discovers named folders, including
+subfolders. Discovery uses a leased step (`folders:`) and Graph queues each continuation and
+child collection separately. A new folder starts with the account's full span even when the
+other folders already have checkpoints. The mail view and the owner's chat use the existing
+`PROVIDER:` keys and the chat's `provider_folder` path. These imports start no automatic
+summary, classification, important-mail notification or rule. With import off the worker
+does no discovery. The browser and chat can still request the live folder list.
 
 - Gmail lists messages in a fixed time window and follows page tokens. A complete live poll
   that establishes a fresh Gmail history cursor bounds the inbox scan at the poll's start,
@@ -281,12 +289,14 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   A delivery to oneself with both INBOX and SENT stays in the inbox, including on Studio.
   Archive includes user-labelled mail outside INBOX, SENT, drafts, spam and trash.
 - Microsoft Graph already pages the inbox by delta. The worker follows same-origin next
-  links for archive and sent items ordered by receipt and sending time respectively. A move
+  links for archive and named folders ordered by receipt time and for sent items by sending time. A move
   into one of these folders leaves that time as it was and gives the mail a new ID, so a
   later round, which lists only the time since the round before, never meets a mail that
   was moved in. Once every 24 hours (`SWEEP_INTERVAL`) the worker therefore lists the whole
-  span of both folders again (a sweep): IDs and dates only, 25 per request, and one read for
-  each mail the index does not hold yet (`mail_message.held_uids`). A listed entry whose ID
+  span of these folders again (a sweep). It requests up to 25 IDs, dates and draft flags
+  per page and reads the content of each missing mail. For named folders it checks IDs in
+  that folder (`mail_message.known_uids`), for sent and archive across the account
+  (`mail_message.held_uids`). A listed entry whose ID
   is no Graph message ID is left out and the page goes on (`sync_graph._listed`), and so is a
   mail Graph refuses to read ([A mail that cannot be read](#a-mail-that-cannot-be-read)). A mail
   that enters the archive or the sent folder with an older date is found within that
@@ -294,8 +304,9 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   (`sweep:<folder>` steps) with its own window and position.
   It runs one request per turn behind the round's pages, in turn with
   the check of loaded mail below, and holds back the next round no longer than a check
-  does. The next sweep begins 24 hours after the last one began, never beside a running
-  one. A refused continuation restarts only that listing, with the same growing wait as a
+  does. With named folders, each day the worker queues the folders that finished and keeps
+  any unfinished listing in its original window. A refused continuation restarts only that
+  listing, with the same growing wait as a
   page. A checkpoint from before sweeps existed is swept from its next turn on.
 
   Pages and the steps behind them take turns as well (`Progress.page_ran`): while a sweep or
@@ -311,8 +322,9 @@ unread counts, newsletter detection and the INBOX-only agent read facade exclude
   that turn, before the listing's next page.
 - IMAP opens each selectable mailbox read-only and uses descending UID ranges, the server's
   INTERNALDATE and BODY.PEEK. It checks the inbox generation and stops at the live poll's
-  highest UID. Archive and sent have independent UIDVALIDITY and UIDNEXT values. A mailbox
-  without a recognized special-use role or fallback name is skipped. The live poll reads the
+  highest UID. Archive, sent and each named folder have independent UIDVALIDITY and UIDNEXT
+  values. A role-aware LIST and fallback names separate ordinary mailboxes from system
+  mailboxes. The live poll reads the
   flags of indexed inbox mail to see what was read, flagged, moved or deleted elsewhere: of
   every indexed mail while the inbox holds at most 400; beyond that of the newest 200 on
   every poll and of one slice of the older ones, which is 2,000 mails or a sixth of them,
@@ -496,11 +508,11 @@ at that moment, as the list above says.
 
 ### Loaded mail the provider no longer has
 
-Rows the scan loaded carry the mail's own ID in the archive or sent folder, so the provider
+Rows the scan loaded carry the mail's own ID in the archive, sent or named folder, so the provider
 can say whether that mail is still there. The same holds for an archive row that remembers
 the copy the scan saw ([above](#one-archive-row-per-mail)): it is checked under the copy's
 ID, whether the live poll or the scan first stored that row. Once every 24 hours
-(`CHECK_INTERVAL`) the worker goes through these sent and archive rows of an account in
+(`CHECK_INTERVAL`) the worker goes through these rows of an account in
 batches, one batch per turn like a page, and removes the rows whose mail the provider
 proves gone. It reads IDs, flags or labels, never content. A mail without
 an answer keeps its row, also when the question fails for that one mail or its thread:
@@ -511,6 +523,17 @@ checked, so the check moves on and is not held at that mail. A failure that conc
 whole account fails the batch, which is retried like a page. A
 row removed this way loses its filing, labels and summary, also when the mail only moved
 back to the inbox, where the live poll then indexes it as a new row.
+
+Named folders also include rows from owner moves, which carry the destination ID. A key
+missing from discovery gets a check even before the daily pass. Graph checks each message
+in the exact folder. An IMAP rename changes the wire name, so the new key starts a fresh
+scan. Only a strict LIST including INBOX can establish that the old name is gone. A refused
+SELECT or a mailbox still listed as non-selectable leaves the rows in place. A Graph rename
+that keeps the folder ID needs only the new display path from the live folder list.
+When the inbox poll and history see a move to a named folder in either order, a matching
+inbox disappearance in the archive view becomes a read-only reference. This uses the same
+whole-mail comparison as archive copies. A Graph ID already in the archive view must also
+be confirmed gone there. The named row keeps its own ID for provider actions.
 
 - IMAP reads the flags of one UID range, up to 2,000 rows per batch. A UID missing from the
   answer is expunged. A mail that only carries `\Deleted` still exists and keeps its row.

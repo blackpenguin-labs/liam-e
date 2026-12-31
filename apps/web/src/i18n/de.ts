@@ -1023,7 +1023,7 @@ export const de = {
     chat: 'Chat', inbox: 'Posteingang', accounts: 'Konten', conversations: 'Unterhaltungen', routineRuns: 'Routinen',
     newConversation: 'Neue Unterhaltung', newConversationTip: 'Startet eine neue Unterhaltung.', menu: 'Menü', openMenu: 'Menü öffnen', closeMenu: 'Menü schließen', close: 'Schließen',
     conversationsTip: 'Öffnet die Liste deiner Unterhaltungen',
-    showFolders: 'Ordner anzeigen', hideFolders: 'Ordner ausblenden', noFolders: 'Keine Ordner', foldersLoading: 'Ordner werden geladen …', foldersError: 'Nicht alle Ordner konnten geladen werden.',
+    showFolders: 'Ordner anzeigen', hideFolders: 'Ordner ausblenden', foldersLoading: 'Ordner werden geladen …', foldersError: 'Nicht alle Ordner konnten geladen werden.',
     chatTip: 'Mit deinen Mails chatten und Aufgaben erledigen', inboxTip: 'Mails aus allen Konten in einer Liste', accountsTip: 'Konten verbinden und verwalten',
     accountCount: (n: number) => plural(n, { zero: 'kein Konto', one: '# Konto', other: '# Konten' }),
     unread: (n: number) => plural(n, { zero: 'nichts ungelesen', one: '# ungelesen', other: '# ungelesen' }),
@@ -1565,6 +1565,7 @@ export const de = {
   },
   assistant: { name: 'liam-e' },
   inbox: {
+    folders: { SENT: 'Gesendet', ARCHIVE: 'Archiv', TRASH: 'Papierkorb' },
     startSelection: 'Auswählen', selectTip: 'Mails auswählen, um mehrere auf einmal zu bearbeiten', endSelection: 'Auswahl beenden', endSelectionTip: 'Beendet die Auswahl, ohne Mails zu ändern', selectAll: 'Alle auswählen', selectionCount: (n: number) => plural(n, { zero: 'Keine ausgewählt', one: '# ausgewählt', other: '# ausgewählt' }), selectMail: (subject: string) => `Auswählen: ${subjectText(subject)}`, selectLimit: 'Höchstens 100 Mails auf einmal.',
     bulkTips: { archive: 'Archiviert die ausgewählten Mails (E)', mark_read: 'Markiert die ausgewählten Mails als gelesen (U)', mark_unread: 'Markiert die ausgewählten Mails als ungelesen (U)', trash: 'Legt die ausgewählten Mails in den Papierkorb (Entf)', spam: 'Markiert die ausgewählten Mails als Spam' },
     bulkResult: (kind: 'archive' | 'trash' | 'spam' | 'mark_read' | 'mark_unread', done: number, total: number) => {

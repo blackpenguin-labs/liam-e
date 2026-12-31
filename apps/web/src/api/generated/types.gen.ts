@@ -3367,6 +3367,12 @@ export type MessageDetailOut = {
      * Needs Reply
      */
     needs_reply: boolean;
+    /**
+     * Provider Actions Read Only
+     *
+     * Whether provider mutations are unavailable for this indexed message.
+     */
+    provider_actions_read_only?: boolean;
     reply?: ReplyPreview | null;
     /**
      * Sender Address
@@ -3518,6 +3524,12 @@ export type MessageListItemOut = {
      * Needs Reply
      */
     needs_reply: boolean;
+    /**
+     * Provider Actions Read Only
+     *
+     * Whether provider mutations are unavailable for this indexed message.
+     */
+    provider_actions_read_only?: boolean;
     /**
      * Sender Address
      */
@@ -10211,7 +10223,12 @@ export type MailAccountProviderFoldersListData = {
          */
         account_id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * For Move
+         */
+        for_move?: boolean;
+    };
     url: '/api/v1/mail/accounts/{account_id}/provider-folders';
 };
 

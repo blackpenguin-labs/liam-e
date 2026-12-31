@@ -633,6 +633,43 @@ test.each([['a phone', true, 1280, true], ['a tablet', false, 800, true], ['a de
   expect(screen.queryAllByText(/Stand /u)).toHaveLength(shows ? 1 : 0)
 })
 
+test.each([false, true])('the folder menu switches between indexed folders and inbox (phone: %s)', async mobile => {
+  const account = mobile ? ['a'] : undefined
+  const path = '/mail?app_folder=folder' + (account ? '&account=' + encodeURIComponent(JSON.stringify(account)) : '')
+  const { list } = setup('empty', path, mobile, mobile)
+  let current = 'Ordner: Projects'
+  for (const [name, folder] of [['Gesendet', 'SENT'], ['Archiv', 'ARCHIVE'], ['Papierkorb', 'TRASH'], ['Posteingang', undefined]] as const) {
+    fireEvent.click(await screen.findByRole('button', { name: current }))
+    fireEvent.click(await within(screen.getByRole('menu')).findByText(name, { exact: true }))
+    await waitFor(() => expect(list.mock.lastCall?.[0]?.query).toEqual({
+      cursor: undefined, ...(folder ? { folder } : {}), ...(account ? { account_id: account } : {}),
+    }))
+    if (!mobile) expect(await screen.findByRole('heading', { name })).toBeTruthy()
+    current = name
+  }
+  if (mobile) expect(screen.getByText(/^1 ungelesen/u)).toBeTruthy()
+})
+
+test.each([
+  ['SENT', false, false, false],
+  ['ARCHIVE', false, true, true],
+  ['TRASH', false, false, true],
+] as const)('%s rows and selection offer only the actions for that folder', async (folder, archive, trash, read) => {
+  const action = spyOn(sdk, 'mailMessageAction')
+  const bulk = spyOn(sdk, 'mailMessagesBulkAction')
+  setup('row', '/mail?folder=' + folder, false, false, false, false, false, 1280, {}, folder)
+  await screen.findByText('Termin')
+  const buttons = [['Archivieren', archive], ['In den Papierkorb', trash], ['Als gelesen markieren', read]] as const
+  for (const [name, shown] of buttons) expect(Boolean(screen.queryByRole('button', { name }))).toBe(shown)
+  fireEvent.click(screen.getByRole('button', { name: 'Auswählen: Termin' }))
+  for (const [name, shown] of buttons) expect(Boolean(screen.queryByRole('button', { name }))).toBe(shown)
+  if (folder === 'SENT') {
+    for (const key of ['e', 'u', '#']) fireEvent.keyDown(document.body, { key })
+  }
+  expect(action).not.toHaveBeenCalled()
+  expect(bulk).not.toHaveBeenCalled()
+})
+
 test('folder filter selects the global app-side folder', async () => {
   const { router, list } = setup('row')
   fireEvent.click(await screen.findByRole('button', { name: 'Ordner und Labels' }))

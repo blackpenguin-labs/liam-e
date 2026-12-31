@@ -110,7 +110,7 @@ function refreshProviderDestination(client: QueryClient, result: ChatMessageOut)
   if (saved.refreshedDestination) return
   saved.refreshedDestination = true
   const inventory = destination.kind === 'folder' ? providerFoldersQuery : providerLabelsQuery
-  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: true, refetchType: cleanupPending ? 'none' : 'active' })
+  void client.invalidateQueries({ queryKey: inventory(destination.account_id).queryKey, exact: destination.kind !== 'folder', refetchType: cleanupPending ? 'none' : 'active' })
 }
 
 function safeLink(value: string | null): string | null {

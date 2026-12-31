@@ -306,7 +306,7 @@ function RuleSettingsForm() {
   // named folders for Outlook and IMAP, one Gmail label for a Gmail OAuth account.
   const accountHasFolders = Boolean(selectedAccount && selectedAccount.provider !== 'google' && selectedAccount.action_capabilities?.move)
   const accountHasLabels = Boolean(selectedAccount && selectedAccount.provider === 'google' && selectedAccount.action_capabilities?.label)
-  const providerFolders = useQuery({ ...providerFoldersQuery(selectedAccount?.id ?? ''), enabled: accountHasFolders })
+  const providerFolders = useQuery({ ...providerFoldersQuery(selectedAccount?.id ?? '', true), enabled: accountHasFolders })
   const providerLabels = useQuery({ ...providerLabelsQuery(selectedAccount?.id ?? ''), enabled: accountHasLabels })
   const clearProviderDestination = { provider_folder: null, provider_folder_name: '', provider_label_id: null, provider_label_name: '' } as const
   const choose = (key: 'account_id' | 'folder_id', label: string, options: { id?: string; name: string }[]) => {

@@ -385,9 +385,11 @@ class GraphBackend:
 
     async def list_folders(
         self, *, all_keys: bool = False, mutable_only: bool = False, protected_folders: list[ProviderFolder] | None = None,
+        browsing: bool = False,
     ) -> list[ProviderFolder]:
         return await graph_folders(
             await _headers(self.account), all_keys=all_keys, mutable_only=mutable_only, protected_folders=protected_folders,
+            browsing=browsing,
         )
 
     async def folder_delete_subtree(self, folder_id: str, name: str) -> list[ProviderFolder]:
@@ -995,9 +997,11 @@ class ImapBackend:
 
     async def list_folders(
         self, *, all_keys: bool = False, mutable_only: bool = False, protected_ids: set[str] | None = None,
+        browsing: bool = False,
     ) -> list[ProviderFolder]:
         return await self._with_action_connection(partial(
             self._list_folders, all_keys=all_keys, mutable_only=mutable_only, protected_ids=protected_ids,
+            browsing=browsing,
         ), retry_preflight=True)
 
     async def indexed_folder_aliases(self, wire: str) -> list[str]:
@@ -1016,16 +1020,29 @@ class ImapBackend:
 
     def _list_folders(
         self, connection, all_keys: bool, mutable_only: bool, protected_ids: set[str] | None,
+        browsing: bool = False,
     ) -> list[ProviderFolder]:
-        listing = _listing_with_roles(connection) if mutable_only else _ok(connection.list('""', '"*"'))
+        listing = _listing_with_roles(connection) if mutable_only or browsing else _ok(connection.list('""', '"*"'))
         special = {}
         if not mutable_only:
             for key in ("ARCHIVE", "TRASH", "SPAM"):
                 with suppress(ActionUnsupportedError):
                     special[_folder(key, listing)] = key
+        mailboxes = imap_mailboxes(listing, mutable_only=mutable_only, protected_ids=protected_ids)
+        sent_or_drafts = set()
+        if browsing:
+            for role, flag in (("SENT", r"\sent"), ("DRAFTS", r"\drafts")):
+                assigned = {name for flags, name in mailboxes if flag in flags}
+                if assigned:
+                    sent_or_drafts.update(assigned)
+                else:
+                    # Use the same fallback as indexing sent mail and saving drafts.
+                    with suppress(ActionUnsupportedError):
+                        sent_or_drafts.add(_folder(role, listing))
         folders = [ProviderFolder(id=name, name=imap_display_name(name),
-                                  special="INBOX" if name.upper() == "INBOX" else special.get(name))
-                   for _, name in imap_mailboxes(listing, mutable_only=mutable_only, protected_ids=protected_ids)]
+                                  special="INBOX" if name.upper() == "INBOX" else special.get(name),
+                                  sent_or_drafts=name in sent_or_drafts)
+                   for _, name in mailboxes]
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
         # indexed, so moves refuse it and discovery does not offer it. The display name has no
         # limit here — a rule shortens a longer name when it stores it. ``all_keys`` lifts the

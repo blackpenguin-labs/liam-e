@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 from db.accessors import agent_access
-from db.models.mail_message import MAX_FOLDER_KEY_BYTES, MailMessage
+from db.models.mail_message import IMAP_RETIRED, MAX_FOLDER_KEY_BYTES, MailMessage
 
 from api.routers.api.v1.mail import messages
 
@@ -222,10 +222,23 @@ def test_sent_search_is_explicit_and_never_offers_unsubscribe(client, access):
     access.page.return_value = [row]
     response = client.get("/api/v1/mail/messages", params={"folder": "SENT", "q": "receipt"})
     assert response.status_code == 200 and response.json()["items"][0]["folder"] == "SENT"
+    assert response.json()["items"][0]["provider_actions_read_only"] is True
     assert access.page.await_args.kwargs["folder"] == "SENT"
     access.get.return_value = row
     assert client.get("/api/v1/mail/messages/m1").json()["can_unsubscribe"] is False
     access.sender.assert_not_awaited()
+
+
+def test_retired_imap_archive_row_stays_readable_without_provider_actions(client, access):
+    row = message(folder=IMAP_RETIRED)
+    access.page.return_value = [row]
+    access.get.return_value = row
+    response = client.get("/api/v1/mail/messages", params={"folder": "ARCHIVE"})
+    assert response.status_code == 200
+    assert response.json()["items"][0]["provider_actions_read_only"] is True
+    detail = client.get("/api/v1/mail/messages/m1").json()
+    assert detail["folder"] == "archive"
+    assert detail["provider_actions_read_only"] is True
 
 
 @pytest.mark.parametrize("suffix", ["?folder=SENT", "/m1", "/m1/original", "/m1/insight"])

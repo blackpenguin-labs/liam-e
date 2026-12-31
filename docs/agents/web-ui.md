@@ -6,7 +6,7 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 
 - `/` — chat start with greeting, account status, quick actions and composer; optionally with mail context.
 - `/chat/$conversationId` — conversation with history, replies and proposal cards.
-- `/mail` — inbox with list and filters, including the named provider folders per account
+- `/mail` — inbox, sent, archive and trash with list and filters, including the named provider folders per account
   („Anbieter-Ordner“); the folder choice filters by account and folder key together, and mail in
   a named folder offers no archive, trash or spam in list and reader ([mail.md](mail.md)). The
   folder list reloads on the inbox refresh and after a confirmed move, so a folder that appeared

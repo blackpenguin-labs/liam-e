@@ -97,11 +97,13 @@ class NamedProviderFolderOut(BaseModel):
 
 @router.get("/{account_id}/provider-folders", operation_id="mail_account_provider_folders_list",
             summary="List the named provider folders of one account")
-async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]:
+async def list_provider_folders(account_id: str, for_move: bool = False) -> list[NamedProviderFolderOut]:
     """Read the account's folders live from the provider and return the named ones (#361).
 
-    Special folders (inbox, archive, trash, spam) keep their built-in keys and are not listed;
-    the web's built-in views cover them. A key above the shared byte limit
+    Inbox, archive, trash and spam keep their built-in keys and are not listed here.
+    The browse list also omits provider folders with the sent or drafts role. Set
+    ``for_move`` to keep those named destinations available when configuring moves.
+    A key above the shared byte limit
     (MAX_FOLDER_KEY_BYTES) cannot be indexed by a new move, so live discovery does not offer
     it — but a folder that already holds indexed mail under such a key stays listed, so the
     web keeps it selectable and the mail in it reachable; new moves to it remain refused.
@@ -119,7 +121,7 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
     except actions.ActionUnsupportedError:
         raise action_capabilities.unsupported() from None
     try:
-        folders = await backend.list_folders()
+        folders = await backend.list_folders(all_keys=not for_move, browsing=not for_move)
     except HTTPException:
         raise
     except Exception as error:
@@ -127,7 +129,9 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
         # folders that hold indexed mail stay in the answer and that mail stays reachable.
         logger.warning("Provider folder listing failed: %s", type(error).__name__)
         folders = []
-    named = [folder for folder in folders if folder.special is None and folder_key_within_limit(folder.key)]
+    excluded = {folder.key for folder in folders if folder.sent_or_drafts and not for_move}
+    named = [folder for folder in folders if folder.special is None and folder.key not in excluded
+             and folder_key_within_limit(folder.key)]
     listed = {folder.key for folder in named}
     # The byte limit guards new moves and discovery, not reading: merge in the stored keys the
     # live list no longer offers, so a folder that already holds indexed mail stays selectable.
@@ -139,7 +143,7 @@ async def list_provider_folders(account_id: str) -> list[NamedProviderFolderOut]
         names = {key: provider_folders.imap_display_name(key[len(PROVIDER_FOLDER):]) for key in stored}
     return [NamedProviderFolderOut(key=folder.key, name=folder.name) for folder in named] + [
         NamedProviderFolderOut(key=key, name=names.get(key, ""))
-        for key in stored if key not in listed
+        for key in stored if key not in listed and key not in excluded
     ]
 
 
