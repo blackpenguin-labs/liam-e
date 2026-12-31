@@ -56,11 +56,19 @@ Updates recheck the rule version after acquiring the destination locks. Removing
 an account also removes rules scoped to it and their runs, without widening those rules to other accounts.
 
 Rules run in ascending priority. Each rule needs a positive condition, which can be an account,
-a sender address, an exact sender domain, a subject substring, a recipient (To or Cc) or
+a sender address, a sender domain, a subject substring, a recipient (To or Cc) or
 `newsletter`. Each text field accepts up to 20 values, one per line in the editor. Matching
 ignores case. Any value in a field suffices and all selected conditions must match. A match
-in any of the four corresponding `except_` fields skips every action of this rule. The
-newsletter switch requires a nonblank `List-Unsubscribe` header on the indexed mail itself.
+in any of the four corresponding `except_` fields skips every action of this rule.
+In sender addresses, `*` stands for zero or more characters. The pattern covers the whole
+address, as in `*@example.org` or `billing@*`, and every other character is literal.
+The only placeholder syntax for a sender domain is a leading `*.`. For example, `*.example.org` matches
+`news.example.org` and `a.b.example.org`. The base domain `example.org` needs its own value.
+These patterns also work in sender exceptions. Saving refuses misplaced domain stars
+and placeholder-only values such as `*.` and `*@*`. Existing rules with valid patterns
+start using them in previews, manual applications and automatic runs. Subject and
+recipient conditions still treat stars literally.
+The newsletter switch requires a nonblank `List-Unsubscribe` header on the indexed mail itself.
 Gmail OAuth, Graph and IMAP supply it when present. Headerless Studio connector mail cannot
 match this condition. It never follows a link or looks at other mail from the sender.
 The migration preserves each old literal as one value, including commas, and maps empty

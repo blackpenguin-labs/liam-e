@@ -163,6 +163,7 @@ export const en = {
     sourceAccountGone: 'This email’s account is no longer available. Create a new rule without this source if needed.',
     sourceLoadManual: 'The source email could not be loaded. You can create the rule manually.',
     conditionHint: 'Enter one value per line. Any value in a field can match. All fields you fill in must match.',
+    senderPatternHint: 'In sender addresses, * stands for any number of characters, including zero, as in *@example.org. *.example.org matches all subdomains of example.org. This also applies to exceptions.',
     conditionRequired: 'Choose an account or enter at least one condition.',
     newsletter: 'Newsletters only', newsletterHint: 'Applies to emails with an unsubscribe header.',
     exceptions: 'Exceptions', exceptionField: name => `Exception – ${name}`,

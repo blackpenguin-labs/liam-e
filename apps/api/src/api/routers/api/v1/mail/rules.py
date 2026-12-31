@@ -58,6 +58,12 @@ class RulePreviewIn(RuleIn):
     expected_version: int | None = Field(default=None, ge=1)
     preview_draft: bool = False
 
+    def check_sender_patterns(self):
+        # A saved-rule preview loads the stored conditions, including legacy values.
+        if self.saved_rule_id is None or self.preview_draft:
+            return super().check_sender_patterns()
+        return self
+
 
 class ApplyIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
