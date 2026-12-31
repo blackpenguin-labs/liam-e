@@ -129,11 +129,20 @@ async def _suggest(ids: list[str], result: MailSetup) -> None:
     stats = await mail_message.setup_mail_stats(ids)
     existing = destinations_by_name(await mail_filing.list_destinations())
     covered = rule_coverage(await mail_rule.list_rules())
-    # A new domain folder would overlap any address already covered by a folder rule.
-    covered_folder_domains = {
-        value.rsplit("@", 1)[-1] for condition, value, kind in covered
-        if condition == "sender_address" and kind == "folder" and valid_sender_address_pattern(value)
-    }
+    # A domain folder can overlap an existing address rule. For patterns that span domains,
+    # count overlap only where the ranked senders include a matching address.
+    ranked_senders = [sender.casefold() for sender, _ in stats.senders]
+    covered_folder_domains = set()
+    for condition, value, kind in covered:
+        if condition != "sender_address" or kind != "folder" or not valid_sender_address_pattern(value):
+            continue
+        domain = value.rsplit("@", 1)[-1]
+        if "*" in domain:
+            covered_folder_domains.update(
+                sender.rsplit("@", 1)[-1] for sender in ranked_senders if matches_sender_address(sender, value)
+            )
+        else:
+            covered_folder_domains.add(domain)
     added: Counter[DestinationKind] = Counter()
     seen = set()
 
@@ -165,10 +174,7 @@ async def _suggest(ids: list[str], result: MailSetup) -> None:
         for value, count in candidates:
             if reason == "sender_domain":
                 domain = value.casefold()
-                # Compare the domain portions with the same address prefix on both sides.
-                if domain.rstrip(".") in _MAIL_PROVIDER_DOMAINS or any(
-                    matches_sender_address("x@" + domain, "x@" + pattern) for pattern in covered_folder_domains
-                ):
+                if domain.rstrip(".") in _MAIL_PROVIDER_DOMAINS or domain in covered_folder_domains:
                     continue
             if add(kind, _CATEGORY_NAMES.get(value, value) if reason == "provider_label" else value, reason, count):
                 accepted += 1

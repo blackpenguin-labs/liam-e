@@ -29,6 +29,8 @@ def test_sender_pattern_input(field, value, normalized):
         with pytest.raises(ValidationError):
             RuleIn.model_validate(body)
         with pytest.raises(ValidationError):
+            RulePreviewIn.model_validate(body | {"saved_rule_id": ""})
+        with pytest.raises(ValidationError):
             RulePreviewIn.model_validate(body | {"saved_rule_id": "rule", "preview_draft": True})
         # Already stored values remain readable and can be used in a saved-rule preview.
         assert getattr(RuleSnapshot.model_validate(body | {"id": "rule", "version": 1}), field) == [value]

@@ -133,18 +133,18 @@ def test_counted_folder_suggestions_skip_domains_with_a_saved_address_folder(cli
 
 @pytest.mark.parametrize(("fields", "expected"), [
     ({"sender_domain": ["*.example.org"], "folder_id": "folder"},
-     {"sender@news.example.org", "sender@example.org", "example.org"}),
+     {"sender@news.example.org", "billing@example.org", "example.org"}),
     ({"sender_address": ["*@news.example.org"], "label_ids": ["label"]},
-     {"sender@example.org", "news.example.org", "example.org"}),
+     {"billing@example.org", "news.example.org", "example.org"}),
     ({"sender_address": ["billing@*"], "folder_id": "folder"},
-     {"sender@news.example.org", "sender@example.org"}),
+     {"sender@news.example.org", "billing@example.org", "news.example.org"}),
     ({"sender_address": ["*@*"], "folder_id": "folder"},
-     {"sender@news.example.org", "sender@example.org", "news.example.org", "example.org"}),
+     {"sender@news.example.org", "billing@example.org", "news.example.org", "example.org"}),
 ])
 def test_counted_suggestions_respect_stored_sender_patterns(client, index, fields, expected):
     mail_rule.list_rules.return_value = [MailRule(name="Existing", **fields)]
     mail_message.setup_mail_stats.return_value = mail_message.SetupMailStats(
-        [("sender@news.example.org", 3), ("sender@example.org", 2)],
+        [("sender@news.example.org", 3), ("billing@example.org", 2)],
         [("news.example.org", 3), ("example.org", 2)], [], 0,
     )
     rules = client.get(PATH, params={"analyse": "true"}).json()["rules"]

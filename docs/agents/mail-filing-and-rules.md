@@ -206,6 +206,9 @@ archived deliveries. Sent, spam, trash and draft rows are excluded.
 
 Every suggested sender, domain or newsletter destination has a corresponding rule suggestion.
 Provider labels can be suggested as standalone labels.
+A global folder rule with only an address condition and no exceptions can cover several domains
+through a pattern such as `billing@*`. Setup removes a domain folder suggestion when a ranked
+sender from that domain matches such a pattern.
 
 The filing analysis applies a five-second PostgreSQL timeout to each mail-index statement and
 respects shorter database timeouts. The analysis shows a retry message when a statement times out.

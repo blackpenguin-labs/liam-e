@@ -60,7 +60,7 @@ class RulePreviewIn(RuleIn):
 
     def check_sender_patterns(self):
         # A saved-rule preview loads the stored conditions, including legacy values.
-        if self.saved_rule_id is None or self.preview_draft:
+        if not self.saved_rule_id or self.preview_draft:
             return super().check_sender_patterns()
         return self
 

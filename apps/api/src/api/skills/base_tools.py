@@ -48,24 +48,19 @@ BASE_TOOLS: tuple[RegisteredTool, ...] = (
         parameters=_params({})),
     RegisteredTool(name="propose_rule", kind="propose", status_code="preparing_proposal",
         description=(
-            "Only on an explicit rule request: the current user message asks for a rule, or the owner selected the mail_rules skill for this turn. Check list_rules first. "
-            "For create (default), provide name, conditions and at least one action. Use new_destination to create a missing app folder or label. "
-            "Match any value within a field and all specified fields together. Subject values are literal substrings. "
-            "In sender_address and except_sender_address, * matches zero or more characters in the whole address (e.g. *@example.org or billing@*). All other characters are literal. "
-            "In sender_domain and except_sender_domain, only a leading *. is allowed (e.g. *.example.org matches any subdomain and excludes example.org itself). "
-            "Values made only of placeholders, such as *. and *@*, are refused. "
-            "Any matching except_ value skips the email. Exceptions alone are insufficient. "
-            "newsletter=true requires a nonempty List-Unsubscribe header in the index. "
-            "For a provider destination, name it for the rule's account: the exact folder path from list_provider_folders (Outlook, IMAP) as provider_folder_name, "
-            "or the exact label name from list_provider_labels (own-OAuth Gmail) as provider_label_name. "
-            "The server resolves the name against that account's live inventory, stores the key or id with the inventory's name and refuses an unknown or ambiguous name; "
-            "never pass a provider key or id yourself. A listed name of any length is accepted; the stored display name is shortened to the server's bound. "
-            "The archive folder from list_provider_folders means the archive action and the trash folder the trash action; inbox and spam are refused. "
-            "Pass null for a name field to clear that provider destination. "
-            "For update, pause, resume or delete, pass rule_id and expected_version from list_rules. "
-            "For update include only changed fields (null clears account or folder, each array replaces that field, [] clears it, label_ids replaces all labels). "
-            "Choosing another moving action (archive, trash or a provider folder) replaces the stored move. "
-            "Pause, resume and delete take no edits. Each card needs a click."
+            "Propose a rule only if the current user message asks for one or the owner selected the mail_rules skill for this turn. "
+            "Check list_rules first. Each card needs a click. "
+            "Create (default) needs a name, conditions and an action. new_destination can create an app folder or label. "
+            "Match any value in a field and all specified fields. Any matching exception skips the mail. Exceptions alone are insufficient. "
+            "Sender addresses use * for zero or more characters in a whole-address match (e.g. *@example.org). Other characters are literal. "
+            "Sender domains allow only leading *. (e.g. *.example.org covers subdomains only). Both apply to sender exceptions. *. and *@* are invalid. "
+            "Subjects use literal substrings. newsletter=true needs a nonempty indexed List-Unsubscribe header. "
+            "Use the rule account's exact path from list_provider_folders (Outlook/IMAP) as provider_folder_name, "
+            "or exact name from list_provider_labels (own-OAuth Gmail) as provider_label_name. Use names of any length, never keys or IDs. "
+            "Unknown or ambiguous names are refused. Archive and trash folders map to their actions. Inbox and spam are refused. "
+            "Update, pause, resume and delete need rule_id and expected_version from list_rules. Update only changed fields. "
+            "Null clears account, folder or provider destination. Arrays replace the field, and [] clears it. "
+            "A new move (archive, trash or provider folder) replaces the old move. Pause, resume and delete take no edits."
         ),
         parameters=_params({"action": {"type": "string", "enum": ["create", "update", "pause", "resume", "delete"]},
                             "rule_id": _S, "expected_version": {"type": "integer", "minimum": 1},
