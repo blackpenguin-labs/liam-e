@@ -2,7 +2,7 @@ import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-quer
 import { Link } from '@tanstack/react-router'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { chatProposalAttachmentUpload, chatProposalCancel, chatProposalCheck, chatProposalConfirm, chatProposalSaveDraft, mailActionsUndo } from '../api/generated/sdk.gen'
-import type { ChatMessageOut, Proposal, SkillEdit } from '../api/generated/types.gen'
+import type { ChatMessageOut, ItemProblem, Proposal, SkillEdit } from '../api/generated/types.gen'
 import { errorCode, unwrap } from '../api/unwrap'
 import { Button, ConfirmCard, Notice } from '../ds'
 import { foldersQuery } from '../settings/mailQueries'
@@ -121,6 +121,14 @@ function safeLink(value: string | null): string | null {
   } catch { return null }
 }
 
+const unsubscribeReasonCodes = ['unsubscribe_rejected', 'unsubscribe_blocked', 'unsubscribe_unreachable'] as const
+
+function additionalUnsubscribeReasons(kind: Proposal['kind'], failed: ItemProblem[], alreadyShown?: string) {
+  return kind === 'unsubscribe' ? unsubscribeReasonCodes.filter(code =>
+    code !== alreadyShown && failed.some(item => item.code === code && !item.outcome),
+  ) : []
+}
+
 function failureText(code: string | undefined, kind: Proposal['kind'], texts: Catalogue): string {
   switch (code) {
     case 'google_tasks_stale': return texts.googleTasks.chatStale
@@ -175,7 +183,8 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'attachment_limit': return texts.proposalErrors.attachment_limit
     case 'attachment_invalid': return texts.proposalErrors.attachment_invalid
     case 'account_gone': return texts.proposalErrors.account_gone
-    case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': case 'unsubscribe_invalid': case 'unsubscribe_send_failed': case 'unsubscribe_unverified': return texts.proposalErrors.unsubscribe_failed
+    case 'unsubscribe_rejected': case 'unsubscribe_blocked': case 'unsubscribe_unreachable': return texts.proposalErrors[code]
+    case 'unsubscribe_invalid': case 'unsubscribe_send_failed': case 'unsubscribe_unverified': return texts.proposalErrors.unsubscribe_failed
     case 'proposal_not_pending': return texts.proposalErrors.proposal_not_pending
     case 'proposal_context_revoked': return texts.proposalErrors.proposal_context_revoked
     case 'selection_empty': return texts.proposalErrors.selection_empty
@@ -387,6 +396,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
       {deleteKind && unknownDeletions > 0 && <> {texts.proposal.deleteUnconfirmed(unknownDeletions)}</>}
       {proposal.kind === 'empty_trash' && <> {texts.proposal.trashMayContainMail}</>}
       {skipped > 0 && <> {texts.proposal.search.skipped(skipped)}</>}</span>
+    {additionalUnsubscribeReasons(proposal.kind, failed, otherFailure?.code).map(code => <p key={code}>{texts.proposalErrors[code]}</p>)}
   </Notice>{result?.manual?.map(entry => {
     const href = safeLink(entry.link)
     const item = proposal.items.find(candidate => candidate.id === entry.id)
@@ -700,6 +710,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       const failure = failures.find(item => item.code === 'provider_permission_missing') ?? failures[0]
       return settled(<Notice tone="danger">
         <span>{failureText(failure?.code, proposal.kind, texts)}</span>
+        {additionalUnsubscribeReasons(proposal.kind, failures, failure?.code).map(code => <p key={code}>{texts.proposalErrors[code]}</p>)}
         {proposal.kind === 'empty_trash' && <> {texts.proposal.noDeletionConfirmed} {texts.proposal.trashMayContainMail}</>}
       </Notice>)
     }

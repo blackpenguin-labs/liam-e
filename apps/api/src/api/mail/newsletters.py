@@ -666,10 +666,13 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
                 outcome.status = 'unconfirmed'
             else:
                 outcome.error_code = 'unsubscribe_rejected'
+        except (
+            netguard.ResolutionFailedError,
+            httpcore.ConnectError, httpcore.ConnectTimeout, httpx.ConnectError, httpx.ConnectTimeout,
+        ):
+            outcome.error_code = 'unsubscribe_unreachable'
         except netguard.BlockedAddressError:
             outcome.error_code = 'unsubscribe_blocked'
-        except (httpcore.ConnectError, httpcore.ConnectTimeout, httpx.ConnectError, httpx.ConnectTimeout):
-            outcome.error_code = 'unsubscribe_unreachable'
     elif sender.method == 'mailto':
         target = parse_mailto(sender.link)
         if target is None:
