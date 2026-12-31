@@ -3058,3 +3058,15 @@ async def test_the_last_round_says_that_no_tool_can_be_called(store, monkeypatch
     events, fake = await run(store, monkeypatch, [[chunk('search_messages', {})], ['Antwort']])
     first, last = (request['messages'][0]['content'] for request in fake.requests)
     assert agent.NO_TOOLS_NOTE not in first and agent.NO_TOOLS_NOTE in last
+
+
+async def test_a_written_tool_call_after_results_keeps_those_results(store, monkeypatch):
+    monkeypatch.setattr(agent.mail_env, 'mail_chat_max_tool_rounds', 2)
+    events, fake = await run(store, monkeypatch, [[chunk(*FOLLOW_UP)], [LEAKED_CALL]])
+    assert [e.event for e in events[-2:]] == ['suggestions', 'done']
+
+
+async def test_a_failed_stream_keeps_text_the_filter_still_held(store, monkeypatch):
+    events, fake = await run(store, monkeypatch, [['Vergleich: a <', RuntimeError('broken')]])
+    assert events[-1].event == 'error'
+    assert [r.content for r in store.rows if r.role == 'assistant'] == ['Vergleich: a <']
