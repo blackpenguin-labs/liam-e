@@ -151,6 +151,17 @@ async def claim_next(now: datetime, *, stale_after: timedelta, summaries: bool |
         return row
 
 
+async def classification_should_yield(now: datetime) -> bool:
+    """A due or running sync or summary takes precedence over the next classification."""
+    stmt = select(MailJob.id).where(
+        MailJob.kind.in_(("sync", *INSIGHT_KINDS)),
+        or_(MailJob.status.in_(RUNNING),
+            and_(MailJob.status.in_(("queued", READY_REFRESH)), MailJob.run_after <= now)),
+    ).limit(1)
+    async with get_session_maker()() as session:
+        return await session.scalar(stmt) is not None
+
+
 async def renew(job_id: str, attempt: int) -> bool:
     now = utcnow()
     stmt = (update(MailJob).where(MailJob.id == job_id, MailJob.status.in_(RUNNING), MailJob.attempts == attempt)

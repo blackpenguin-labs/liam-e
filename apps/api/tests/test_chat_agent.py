@@ -79,7 +79,7 @@ async def store(fake_store, monkeypatch):
     monkeypatch.setattr(chat_message, 'set_proposal', set_proposal)
     monkeypatch.setattr(chat_message, 'checkpoint_items', AsyncMock(return_value=True))
     for obj, name, fn in [(chat_conversation, 'create_conversation', create), (chat_conversation, 'get_conversation', get), (chat_conversation, 'touch_conversation', touch), (chat_message, 'add_message', add), (chat_message, 'get_message', get_message), (chat_message, 'list_messages', list_messages), (chat_message, 'replace_with_proposal', replace_card)]: monkeypatch.setattr(obj, name, fn)
-    monkeypatch.setattr(mail_message, 'list_page', AsyncMock(return_value=[]))
+    monkeypatch.setattr(mail_message, 'list_chat_page', AsyncMock(return_value=[]))
     monkeypatch.setattr(mail_insight, 'get_for_messages', AsyncMock(return_value={}))
     account = await fake_store.create_account(provider='imap', auth_type='imap_password', email_address='mira@example.org')
     contexts = {}
@@ -492,7 +492,7 @@ async def test_cancel_persists_partial_answer_as_stopped_and_runs_no_more_tools(
         if event.event == 'delta': break
     await stream.aclose()
     assert store.rows[-1].content == 'Teil' and store.rows[-1].stopped
-    mail_message.list_page.assert_not_called()
+    mail_message.list_chat_page.assert_not_called()
 
 
 async def test_history_with_dangling_tool_call_is_repaired(store, monkeypatch):
@@ -595,23 +595,28 @@ async def test_default_budget_fits_a_full_mail_read_in_a_new_chat(store, monkeyp
 
 
 async def test_shortened_history_keeps_read_errors_thread_and_search_continuations(store, monkeypatch):
+    from db.models.mail_classification import MailClassification
+
     from api.mail import chat_attachments, chat_search
 
     conversation = await store.create()
     rows = full_thread(store, monkeypatch, 'Meeting notes. ')
-    mail_message.list_page.return_value = rows
+    mail_message.list_chat_page.return_value = [
+        (row, MailClassification(message_id=row.id, category='appointment', tags=[], model='test-only'))
+        for row in rows
+    ]
     monkeypatch.setattr(chat_attachments, 'read', AsyncMock(return_value={'untrusted_attachment': {'text': 'Notes'}}))
     calls = [chunk('get_message', {'message_id': 'missing'}),
              chunk('read_attachment', {'message_id': rows[0].id, 'index': 0}, 'call2', 1),
              chunk('get_thread', {'message_id': rows[0].id}, 'call3', 2),
-             chunk('search_messages', {'limit': 10}, 'call4', 3)]
+             chunk('search_messages', {'limit': 10, 'category': 'appointment'}, 'call4', 3)]
     monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', 64000)
     events, _ = await run(store, monkeypatch, [calls, ['Done']],
                           resolved_context=(conversation, store.snapshot('old'), None))
     assert events[-1].event == 'done'
     original = [row.content for row in store.rows]
 
-    budget = 26000
+    budget = 26750
     monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
     events, fake = await run(store, monkeypatch, [['Done']],
                              resolved_context=(conversation, store.snapshot('current'), None))
@@ -626,12 +631,15 @@ async def test_shortened_history_keeps_read_errors_thread_and_search_continuatio
         mails = results[name]['untrusted_mails']
         assert [m['id'] for m in mails] == [row.id for row in rows[:10]]
         assert all('body_text' not in m and 'snippet' not in m for m in mails)
-    assert results['search_messages']['next_cursor'] == chat_search.next_cursor(rows[9], None)
+    search = results['search_messages']
+    assert search['next_cursor'] == chat_search.next_cursor(rows[9], None, category='appointment')
+    assert search['classified_only']
+    assert all(m['category'] == 'appointment' and m['tags'] == [] for m in search['untrusted_mails'])
     assert [row.content for row in store.rows[:len(original)]] == original
 
 
 async def test_budget_shortens_old_results_then_drops_whole_turns_across_rounds(store, recorder, monkeypatch):
-    budget = 27700
+    budget = 28100
     monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
     conversation = await store.create()
     old, recent, current = [store.snapshot(name) for name in ('old', 'recent', 'current')]
@@ -1458,10 +1466,10 @@ async def test_mail_tools_use_the_granted_accounts_including_an_empty_selection(
         assert {row['id'] for row in await tool('list_accounts', {})} == set(ids)
         await tool('search_messages', {})
         if ids:
-            assert mail_message.list_page.await_args.kwargs['account_ids'] == ids
-            mail_message.list_page.reset_mock()
+            assert mail_message.list_chat_page.await_args.kwargs['account_ids'] == ids
+            mail_message.list_chat_page.reset_mock()
         else:
-            mail_message.list_page.assert_not_awaited()
+            mail_message.list_chat_page.assert_not_awaited()
         assert await tool('get_message', {'message_id': hidden_mail.id}) == {'error': 'message_not_found'}
         assert await tool('show_mails', {'message_ids': [hidden_mail.id]}) == {'error': 'message_not_found'}
         assert await tool('create_draft', {'mode': 'reply', 'reply_to_message_id': hidden_mail.id}) == {'error': 'message_not_found'}

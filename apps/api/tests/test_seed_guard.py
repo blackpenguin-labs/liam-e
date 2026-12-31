@@ -30,7 +30,7 @@ async def seeded(fake_store, monkeypatch):
     monkeypatch.setattr(dev_seed.db_env, "database_url", "postgresql+asyncpg://localhost/test")
     chats = {}
 
-    async def replace(accounts, states, messages, insights, jobs):
+    async def replace(accounts, states, messages, insights, jobs, *, classifications):
         fake_store.accounts.update({row.id: row for row in accounts})
         fake_store.states.update({row.account_id: row for row in states})
         fake_store.messages.update({row.id: row for row in messages})

@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from db.accessors import chat_conversation as conversation_access, chat_message as message_access
 from db.accessors import mail_account, mail_insight, mail_job, mail_message, mail_sync_state, chat_context, calendar_occurrence, calendar_source, preference_revision
+from db.models.chat_message import ChatMessage
 from api.calendar.chat_target import choice_for_clarification, previous_choice
 from api.locales import DEFAULT_LOCALE, Locale, resolve_locale
 from api.mail.chat_turns import Turn
@@ -264,7 +265,7 @@ def _routine_calendar_limit(conversation, routine_row) -> list[str] | None:
     return routine_row.calendar_source_ids
 
 
-async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None, continue_proposal_id: str | None = None, typed_turn: Turn | None = None) -> AsyncGenerator[ChatEvent]:
+async def run_turn_events(*, conversation_id: str | None, text: str, account_id: str | None = None, expected_mail_scope_version: int | None = None, context_message_id: str | None = None, model: str | None = None, prompt_revision_id: str | None = None, skill_id: str | None = None, skill_revision_id: str | None = None, calendar_source_ids: list[str] | None = None, context_occurrence_id: str | None = None, calendar_timezone: str = 'Europe/Berlin', task_source: str = 'none', task_source_account_id: str | None = None, google_tasks_enabled: bool = False, without_preferences: bool = False, locale: Locale | None = None, voice_response: bool = False, resolved_context=None, resolved_locale: Locale | None = None, voice_metrics: VoiceMetrics | None = None, voice_model: str = 'chat', live_voice_turn: bool = False, routine_row=None, continue_proposal_id: str | None = None, typed_turn: Turn | None = None, routine_request: ChatMessage | None = None) -> AsyncGenerator[ChatEvent]:
     """All rounds share one persisted snapshot; revocation is checked at each boundary.
 
     ``routine_row`` is read only in the turn of a routine run (a context marked with the run): the
@@ -383,7 +384,7 @@ async def run_turn_events(*, conversation_id: str | None, text: str, account_id:
             yield ErrorEvent(code='continuation_unavailable')
             return
     else:
-        user = await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
+        user = routine_request or await message_access.add_message(conversation_id=conversation.id, role='user', content=text, context_id=snapshot.id)
 
     async def live():
         if continuation and not await chat_context.is_live(continuation.card.context_id):

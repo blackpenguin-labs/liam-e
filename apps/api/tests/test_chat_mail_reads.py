@@ -100,12 +100,56 @@ async def test_chat_attachment_refusals_return_only_a_fixed_code(mail_read, kind
     assert 'Synthetic file' not in caplog.text
 
 
-@pytest.mark.parametrize('filters', [{'cursor': 'bad|cursor'}, {'until_date': '2026-02-30'}, {'sender_address': ' '}])
+@pytest.mark.parametrize('filters', [
+    {'cursor': 'bad|cursor'}, {'until_date': '2026-02-30'}, {'sender_address': ' '},
+    {'category': 'receipt'}, {'tag': 'invoice'}, {'tag': ''}, {'tag': None}, {'category': ['invoice']},
+])
 async def test_bad_search_filters_fail_without_querying(mail_read, filters, monkeypatch):
     from db.accessors import mail_message
 
     ctx, _, _ = mail_read
     query = AsyncMock()
-    monkeypatch.setattr(mail_message, 'list_page', query)
+    monkeypatch.setattr(mail_message, 'list_chat_page', query)
     assert json.loads((await execute_tool('search_messages', filters, ctx)).content) == {'error': 'invalid_arguments'}
     query.assert_not_awaited()
+
+
+async def test_classified_search_tool_uses_scope_and_reports_coverage(mail_read, monkeypatch):
+    from db.accessors import mail_insight, mail_message
+    from db.models.mail_classification import MailClassification
+
+    from api.mail.agent_tools import tools_for_context
+    from api.mail.insights import MAIL_CATEGORIES, MAIL_TAGS
+
+    ctx, row, _ = mail_read
+    classification = MailClassification(message_id=row.id, category='invoice', tags=['tax', 'receipt'], model='test-only')
+    search = AsyncMock(return_value=[(row, classification)])
+    monkeypatch.setattr(mail_message, 'list_chat_page', search)
+    monkeypatch.setattr(mail_insight, 'get_for_messages', AsyncMock(return_value={}))
+
+    schema = next(tool['function']['parameters'] for tool in tools_for_context(ctx)
+                  if tool['function']['name'] == 'search_messages')
+    assert schema['properties']['category']['enum'] == list(MAIL_CATEGORIES)
+    assert schema['properties']['tag']['enum'] == list(MAIL_TAGS)
+    assert not {'category', 'tag'} & set(schema['required'])
+
+    async def page(arguments):
+        return json.loads((await execute_tool('search_messages', arguments, ctx)).content)
+
+    filters = {'category': 'invoice', 'tag': 'tax', 'unread_only': True, 'query': 'December'}
+    result = await page(filters)
+    search.assert_awaited_once()
+    params = search.await_args.kwargs
+    assert {key: params[key] for key in filters} == filters
+    assert params['account_ids'] == [row.account_id]
+    assert result['classified_only'] is True
+    assert [status['id'] for status in result['account_statuses']] == [row.account_id]
+    mail, = result['untrusted_mails']
+    assert (mail['id'], mail['category'], mail['tags']) == (row.id, 'invoice', ['tax', 'receipt'])
+
+    assert await page({**filters, 'account_id': 'outside-grant'}) == {'error': 'account_out_of_scope'}
+    ctx.account_ids.clear()
+    empty = await page(filters)
+    assert empty['mail_scope_empty'] and empty['classified_only']
+    assert empty['untrusted_mails'] == empty['account_statuses'] == []
+    search.assert_awaited_once()

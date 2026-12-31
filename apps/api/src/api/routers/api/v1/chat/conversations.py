@@ -3,7 +3,7 @@
 from db.accessors import chat_conversation as conversation_access
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
-from db.accessors import chat_context
+from db.accessors import chat_context, routine_run
 from db.accessors.prompt_template import StaleVersion
 from api.errors import refuse
 from api.mail import chat_turns
@@ -28,8 +28,10 @@ async def list_conversations(request: Request = None) -> list[schemas.Conversati
     external = request is not None and agent_caller(request)
     if external:
         conversations = [c for c in conversations if getattr(c, "routine_id", None) is None]
+    running = {} if external else await routine_run.running_requests(
+        [c.id for c in conversations if getattr(c, "routine_id", None) is not None])
     return [schemas.ConversationOut.from_model(c, running_user_message_id=(
-        None if external else chat_turns.running_message(c.id))) for c in conversations]
+        None if external else running.get(c.id) or chat_turns.running_message(c.id))) for c in conversations]
 
 
 class StopTurn(BaseModel):
@@ -74,4 +76,6 @@ async def update_conversation(conversation_id: str, body: ChatConversationUpdate
         raise refuse(404, 'context_unavailable', 'Die Unterhaltung oder Vorlage ist nicht verfügbar. Lade die Übersicht neu.') from None
     if conversation is None:
         raise refuse(404, 'conversation_not_found', 'Diese Unterhaltung gibt es nicht mehr. Starte eine neue Unterhaltung.')
-    return schemas.ConversationOut.from_model(conversation, running_user_message_id=chat_turns.running_message(conversation.id))
+    running = await routine_run.running_requests([conversation.id]) if conversation.routine_id is not None else {}
+    return schemas.ConversationOut.from_model(conversation, running_user_message_id=(
+        running.get(conversation.id) or chat_turns.running_message(conversation.id)))

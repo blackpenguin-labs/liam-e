@@ -27,7 +27,8 @@ ChatErrorCode = Literal['model_unavailable', 'model_access', 'model_server_acces
 
 
 class ChatExtrasOut(BaseModel):
-    turn_error: ChatErrorCode | None = None
+    # Stored routine failures can also carry codes outside the chat stream contract.
+    turn_error: str | None = None
     newsletters: list[NewsletterView] = Field(default_factory=list)
     mails: list[str] = Field(default_factory=list)
     suggestions: list[str] = Field(default_factory=list)

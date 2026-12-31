@@ -516,6 +516,7 @@ async def skill_runtime(monkeypatch):
     monkeypatch.setattr(mail_sync_state, "get_state", AsyncMock(return_value=None))
     monkeypatch.setattr(mail_job, "latest_for_account", AsyncMock(return_value=None))
     monkeypatch.setattr(mail_message, "list_page", AsyncMock(return_value=[due_mail]))
+    monkeypatch.setattr(mail_message, "list_chat_page", AsyncMock(return_value=[(due_mail, None)]))
     monkeypatch.setattr(mail_message, "get_message", AsyncMock(side_effect=lambda mid: mails.get(mid)))
     monkeypatch.setattr(mail_insight, "get_for_messages", AsyncMock(side_effect=lambda ids: {i: insights_by_mail[i] for i in ids if i in insights_by_mail}))
 

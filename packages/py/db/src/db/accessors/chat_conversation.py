@@ -77,9 +77,10 @@ async def _remove_routine_conversations(session: AsyncSession, *conditions) -> i
     cards = (await session.scalars(select(ChatMessage.id).where(
         ChatMessage.conversation_id.in_(ids), ChatMessage.role == "proposal"))).all()
     await mail_draft_attachment.delete_for_proposals_in_session(session, cards)
+    # Settlement locks the run before writing its request.
+    await session.execute(update(RoutineRun).where(RoutineRun.conversation_id.in_(ids)).values(conversation_id=None))
     await session.execute(delete(ChatMessage).where(ChatMessage.conversation_id.in_(ids)))
     await session.execute(delete(ChatContext).where(ChatContext.conversation_id.in_(ids)))
-    await session.execute(update(RoutineRun).where(RoutineRun.conversation_id.in_(ids)).values(conversation_id=None))
     await session.execute(delete(ChatConversation).where(ChatConversation.id.in_(ids)))
     return len(ids)
 

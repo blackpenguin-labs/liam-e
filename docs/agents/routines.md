@@ -208,6 +208,15 @@ request would get (`chat_account_not_granted`, `skill_disabled`, …), the turn'
 a claim executes nothing planned before the pause. A queued manual run stays queued and runs, and a
 scheduled run claimed just before the pause still ends `skipped` (`routine_paused`) in the lane.
 
+The chat shows the request and its working indicator while the run is active, including when
+the owner opens or reloads the conversation. The conversation list reports the running request
+from the database, and the open chat polls until the run ends and then reloads its history.
+When a failed run keeps its conversation, settlement saves the code on the request in the same
+transaction as the run status and notification. The sweep does the same for an interrupted
+run. The chat shows the localized reason below the request and can read it from an older run
+that still stores its failure. Failures before a conversation exists still report their reason
+in the routine's run history.
+
 **Model access errors.** HTTP 401, 402 or 403 from the model (`model_access`,
 `model_server_access`) pause the lane like insight jobs: five minutes, doubling per consecutive
 access error, at most an hour, remembered in the process. The run drops the conversation of that

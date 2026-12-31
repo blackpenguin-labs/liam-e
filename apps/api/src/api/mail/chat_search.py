@@ -1,4 +1,4 @@
-"""Keyset cursors for the chat mail search, including its original relative date bound."""
+"""Keyset cursors for chat mail search, preserving the relative date bound and classification filters."""
 
 import base64
 from datetime import date, datetime, time, timedelta, timezone
@@ -24,7 +24,11 @@ def page_bounds(arguments: dict) -> tuple[tuple[datetime | None, str] | None, da
         if not isinstance(cursor, str) or not 1 <= len(cursor) <= 512:
             raise ValueError("Invalid cursor")
         raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True).decode()
-        timestamp, message_id, cutoff = raw.split("|")
+        timestamp, message_id, cutoff, *classification = raw.split("|")
+        category, tag = arguments.get('category'), arguments.get('tag')
+        expected = [category or "", tag or ""] if category or tag else []
+        if classification != expected:
+            raise ValueError("Classification filters changed")
         if not message_id or "\x00" in message_id or bool(cutoff) != (since is not None):
             raise ValueError("Invalid cursor key")
         before = (_read_timestamp(timestamp), message_id)
@@ -40,7 +44,10 @@ def page_bounds(arguments: dict) -> tuple[tuple[datetime | None, str] | None, da
     return before, date_from, date_to
 
 
-def next_cursor(last: MailMessage, date_from: datetime | None) -> str:
+def next_cursor(last: MailMessage, date_from: datetime | None, *,
+                category: str | None = None, tag: str | None = None) -> str:
     parts = (last.internal_date.isoformat() if last.internal_date else "", last.id,
              date_from.isoformat() if date_from else "")
+    if category or tag:
+        parts += (category or "", tag or "")
     return base64.urlsafe_b64encode("|".join(parts).encode()).decode().rstrip("=")

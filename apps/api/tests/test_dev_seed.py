@@ -153,7 +153,9 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
     monkeypatch.setattr(dev_seed.chat_access, "add_message", add_message)
     monkeypatch.setattr(dev_seed.chat_access, "replace_with_proposal", replace_card)
 
-    async def replace(accounts, states, messages, rows, jobs):
+    stored_classifications = {}
+
+    async def replace(accounts, states, messages, rows, jobs, *, classifications):
         for account in accounts:
             fake_store.accounts.pop(account.id, None)
         for state in states:
@@ -161,11 +163,13 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
         for message in messages:
             fake_store.messages.pop(message.id, None)
             insights.pop(message.id, None)
+            stored_classifications.pop(message.id, None)
         fake_store.jobs.update({row.id: row for row in jobs})
         fake_store.accounts.update({row.id: row for row in accounts})
         fake_store.states.update({row.account_id: row for row in states})
         fake_store.messages.update({row.id: row for row in messages})
         insights.update({row.message_id: row for row in rows})
+        stored_classifications.update({row.message_id: row for row in classifications})
 
     monkeypatch.setattr(dev_seed.seed_access, "replace_mail_data", replace)
     async def skip_tasks(_now):
@@ -188,6 +192,10 @@ async def test_seed_is_repeatable_and_preserves_other_rows(fake_store, monkeypat
         assert seeded and all(row.context_id in contexts for row in seeded)
         assert all(contexts[row.context_id].conversation_id == row.conversation_id for row in seeded)
         assert (result.accounts, result.mails, result.unread, result.insights, result.conversations, result.proposals) == (4, 69, 47, 1, 5, 2)
+        assert len(stored_classifications) == 4
+        assert all(message_id in fake_store.messages for message_id in stored_classifications)
+        invoice = stored_classifications[dev_seed.seed_id("mail", "hausverwaltung-nebenkosten")]
+        assert (invoice.category, invoice.tags) == ("invoice", ["payment_due"])
         assert skill_card.await_args.args[0].id == dev_seed.seed_id("conversation", "skill-offene-rechnungen")
         assert len(conversations) == 6
         assert len(chats) == 8

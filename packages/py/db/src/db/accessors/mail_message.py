@@ -21,6 +21,7 @@ from db.accessors import mail_account, mail_classification, mail_reference_snaps
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
+from db.models.mail_classification import MailClassification
 from db.models.mail_filing import MailFiling
 from db.models.mail_label_assignment import MailLabelAssignment
 
@@ -1248,25 +1249,18 @@ async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection
         return list((await session.scalars(statement)).all())
 
 
-async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
+async def _page_statement(*, chat_only, folder, account_ids, unread_only, important_only, query, before,
+                          limit, sender_address, date_from, date_to, include_archive=False):
     # Keep both index expressions literal so they also match under a generic prepared plan.
     date_key = literal_column(LIST_DATE_SQL, DateTime(timezone=True))
     folder_key = literal_column(LIST_FOLDER_SQL, String)
     indexed = folder_key == ("ARCHIVE" if folder == IMAP_RETIRED else folder)
     # App classifications span the locally indexed inbox and archive; trash remains separate.
-    if folder == "INBOX" and (app_folder_id or app_label_id):
+    if folder == "INBOX" and include_archive:
         indexed = folder_key.in_(("INBOX", "ARCHIVE"))
     stmt = select(MailMessage).where(indexed)
     if folder == IMAP_RETIRED:
         stmt = stmt.where(MailMessage.folder == IMAP_RETIRED)
-    filing = select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id)
-    if app_folder_id is not None:
-        stmt = stmt.where(exists(filing.where(MailFiling.folder_id == app_folder_id)))
-    elif hide_filed:
-        stmt = stmt.where(~exists(filing.where(MailFiling.folder_id.is_not(None))))
-    if app_label_id is not None:
-        stmt = stmt.where(exists(select(MailLabelAssignment.message_id).where(
-            MailLabelAssignment.message_id == MailMessage.id, MailLabelAssignment.label_id == app_label_id)))
     if account_ids is not None:
         stmt = stmt.where(MailMessage.account_id.in_(account_ids))
     if chat_only:
@@ -1275,8 +1269,6 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
         stmt = stmt.where(MailMessage.is_read.is_(False))
     if important_only:
         stmt = stmt.where(_important())
-    if with_attachments:
-        stmt = stmt.where(MailMessage.has_attachments.is_(True))
     if sender_address is not None:
         stmt = stmt.where(func.lower(MailMessage.sender_address) == sender_address.lower())
     if date_from is not None:
@@ -1287,9 +1279,49 @@ async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_i
         stmt = stmt.where(tuple_(date_key, MailMessage.id) < tuple_(before[0] or LIST_DATE_EPOCH, before[1]))
     if query:
         stmt = stmt.where(await _text_matches(query))
-    stmt = stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
+    return stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
+
+
+async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
+    stmt = await _page_statement(
+        chat_only=chat_only, folder=folder, account_ids=account_ids, unread_only=unread_only,
+        important_only=important_only, query=query, before=before, limit=limit, sender_address=sender_address,
+        date_from=date_from, date_to=date_to, include_archive=bool(app_folder_id or app_label_id),
+    )
+    filing = select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id)
+    if app_folder_id is not None:
+        stmt = stmt.where(exists(filing.where(MailFiling.folder_id == app_folder_id)))
+    elif hide_filed:
+        stmt = stmt.where(~exists(filing.where(MailFiling.folder_id.is_not(None))))
+    if app_label_id is not None:
+        stmt = stmt.where(exists(select(MailLabelAssignment.message_id).where(
+            MailLabelAssignment.message_id == MailMessage.id, MailLabelAssignment.label_id == app_label_id)))
+    if with_attachments:
+        stmt = stmt.where(MailMessage.has_attachments.is_(True))
     async with get_session_maker()() as session:
         return list((await session.execute(stmt)).scalars().all())
+
+
+async def list_chat_page(*, account_ids: list[str], folder: str, unread_only: bool, important_only: bool,
+                         query: str, before: tuple[datetime | None, str] | None, limit: int,
+                         sender_address: str | None, date_from: datetime | None, date_to: datetime | None,
+                         category: str | None, tag: str | None) -> list[tuple[MailMessage, MailClassification | None]]:
+    """Read verified mail and its classification from the same statement."""
+    stmt = await _page_statement(
+        chat_only=True, folder=folder, account_ids=account_ids, unread_only=unread_only,
+        important_only=important_only, query=query, before=before, limit=limit, sender_address=sender_address,
+        date_from=date_from, date_to=date_to,
+    )
+    stmt = stmt.add_columns(MailClassification).join(
+        MailClassification, MailClassification.message_id == MailMessage.id,
+        isouter=category is None and tag is None,
+    )
+    if category is not None:
+        stmt = stmt.where(MailClassification.category == category)
+    if tag is not None:
+        stmt = stmt.where(MailClassification.tags.contains([tag]))
+    async with get_session_maker()() as session:
+        return [(message, classification) for message, classification in await session.execute(stmt)]
 
 
 async def list_chat_thread(message_id: str, account_ids: list[str], *, limit: int) -> list[MailMessage]:

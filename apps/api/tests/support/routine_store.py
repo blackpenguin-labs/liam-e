@@ -7,7 +7,7 @@ attempt. The live contracts for the same rules are in ``packages/py/db/tests/tes
 
 from datetime import UTC, datetime
 
-from db.accessors import chat_conversation, routine, routine_run
+from db.accessors import chat_conversation, chat_message, routine, routine_run
 from db.accessors import notification as notification_access
 from db.models.routine import Routine
 from db.models.routine_run import RoutineRun
@@ -27,7 +27,7 @@ class RoutineStore:
         for name, write in (("create_in_session", self.create), ("update_in_session", self.update), ("resume_in_session", self.resume),
                             ("delete_in_session", self.delete_routine), ("pause_in_session", self.pause)):
             monkeypatch.setattr(routine, name, lambda session, *args, _write=write, **kwargs: _write(*args, **kwargs))
-        for name in ("claim_next", "set_conversation", "finish", "defer", "fail_stale", "list_for_routine", "latest_by_routine", "cleanup"):
+        for name in ("claim_next", "set_conversation", "running_requests", "finish", "defer", "fail_stale", "list_for_routine", "latest_by_routine", "cleanup"):
             monkeypatch.setattr(routine_run, name, getattr(self, name))
         monkeypatch.setattr(routine_run, "get", self.get_run)
         monkeypatch.setattr(chat_conversation, "delete_routine_conversation", self.delete_routine_conversation)
@@ -142,9 +142,27 @@ class RoutineStore:
 
     async def set_conversation(self, run_id, attempt, conversation_id):
         run = self._claimed(run_id, attempt)
-        if run is not None:
-            run.conversation_id = conversation_id
-        return run is not None
+        if run is None or run.conversation_id is not None:
+            return False
+        run.conversation_id = conversation_id
+        return True
+
+    async def _request(self, run):
+        if run.conversation_id is not None:
+            return next((row for row in await chat_message.list_messages(run.conversation_id) if row.role == "user"), None)
+        return None
+
+    async def running_requests(self, conversation_ids):
+        requests = {}
+        for run in self.runs.values():
+            if run.status == "running" and run.conversation_id in conversation_ids:
+                if request := await self._request(run):
+                    requests[run.conversation_id] = request.id
+        return requests
+
+    async def _record_failure(self, run, code):
+        if request := await self._request(run):
+            chat_message.set_turn_error(request, code)
 
     async def finish(self, run_id, attempt, *, status, error_code="", now=None, notification=None, settle_clock=None):
         run = self._claimed(run_id, attempt)
@@ -158,6 +176,8 @@ class RoutineStore:
             if notification is not None:
                 # One transaction: a notification that cannot be stored leaves the run as it was.
                 await notification_access.create(*notification[:4], job_kind=notification.job_kind, now=now)
+            if status == "failed":
+                await self._record_failure(run, error_code)
             run.status, run.error_code, run.locked_at, run.finished_at = status, error_code, None, now or datetime.now(UTC)
         return run is not None
 
@@ -177,6 +197,7 @@ class RoutineStore:
                 entry = notification(run)
                 await notification_access.create(*entry[:4], job_kind=entry.job_kind, now=now)
         for run in stale:
+            await self._record_failure(run, "interrupted")
             run.status, run.error_code, run.locked_at, run.finished_at = "failed", "interrupted", None, now
         return stale
 

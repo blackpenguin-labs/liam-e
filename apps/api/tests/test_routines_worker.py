@@ -57,6 +57,12 @@ def lane(store, fake_store, monkeypatch):  # noqa: F811
         routine_id, run_id, account_ids = kw["routine"]
         conversation = await store.create(title=kw["title"], model="", routine_id=routine_id)
         snapshot = store.snapshot(f"context-{run_id}-{len(state.resolved)}", routine_run_id=run_id)
+        attempt, request = kw["routine_request"]
+        if not await worker.routine_run.set_conversation(run_id, attempt, conversation.id):
+            del store.conversations[conversation.id]
+            raise worker.routine_run.ClaimLost
+        request.conversation_id, request.context_id = conversation.id, snapshot.id
+        store.rows.append(request)
         return conversation, snapshot, None
 
     monkeypatch.setattr(context_resolver, "resolve_context", resolve)
@@ -703,7 +709,7 @@ async def test_a_scheduled_routine_answers_after_a_full_mail_search(lane, monkey
     mails = [MailMessage(account_id=lane.chat.account.id, provider_uid=str(i), subject=f"Planning {i}",
                          sender="team@example.org", snippet=("Meeting notes for the team. " * 20)[:400])
              for i in range(51)]
-    mail_message.list_page.return_value = mails
+    mail_message.list_chat_page.return_value = [(mail, None) for mail in mails]
     fake = lane.model([[chunk("search_messages", {"limit": 50})], ["Here is the mail summary."]])
     lane.now = utc("2027-03-26T06:00")
     assert await lane.tick()
@@ -783,6 +789,11 @@ async def test_another_insight_failure_in_a_routine_turn_stays_a_tool_result(lan
     assert told == {"untrusted_insights": [{"message_id": "m1", "error": "unavailable"}]}
 
 
+def assert_turn_error(lane, run, code):
+    request, = [message for message in lane.chat.rows if message.conversation_id == run.conversation_id and message.role == "user"]
+    assert json.loads(request.extras_json)["turn_error"] == code
+
+
 async def test_another_model_failure_fails_the_run_without_a_pause(lane):
     row = daily(lane)
     lane.model([access_error(500)])
@@ -791,6 +802,7 @@ async def test_another_model_failure_fails_the_run_without_a_pause(lane):
     run, = lane.routines.runs.values()
     assert (run.status, run.error_code) == ("failed", "model_unavailable")
     assert run.conversation_id is not None and not worker.access_paused(lane.now)
+    assert_turn_error(lane, run, "model_unavailable")
 
 
 async def test_oversized_turn_fails_without_pausing_the_next_routine(lane, monkeypatch):
@@ -825,8 +837,19 @@ async def test_a_run_past_its_time_limit_fails_as_time_limit(lane, monkeypatch):
     await lane.tick()
     run, = lane.routines.runs.values()
     assert (run.status, run.error_code) == ("failed", "time_limit")
+    assert_turn_error(lane, run, "time_limit")
     entry, = lane.notifications.values()
     assert (entry.kind, entry.target) == ("routine_run_failed", f"/chat/{run.conversation_id}")
+
+
+async def test_an_exception_before_the_model_starts_is_recorded_on_the_request(lane, monkeypatch):
+    monkeypatch.setattr(agent, "resolve_locale", AsyncMock(side_effect=RuntimeError))
+    row = daily(lane)
+    await lane.routines.run_now(row.id, now=lane.now)
+    await lane.tick()
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code) == ("failed", "internal")
+    assert_turn_error(lane, run, "internal")
 
 
 @pytest.mark.parametrize("origin", ["schedule", "manual"])
@@ -904,6 +927,7 @@ async def test_a_run_is_never_settled_without_its_notification(lane, fake_store)
     fake_store.notification_failure = None
     assert await worker.sweep_stale(lane.now) == 1
     assert (run.status, run.error_code) == ("failed", "interrupted")
+    assert_turn_error(lane, run, "interrupted")
     entry, = lane.notifications.values()
     assert (entry.kind, entry.dedupe_key, entry.target) == ("routine_run_failed", f"routine_run:{run.id}", f"/chat/{run.conversation_id}")
 
@@ -1006,8 +1030,7 @@ async def test_an_attempt_whose_claim_was_lost_keeps_no_conversation_and_reports
     monkeypatch.setattr(worker.routine_run, "set_conversation", AsyncMock(return_value=False))
     monkeypatch.setattr(worker.routine_run, "finish", AsyncMock(return_value=False))
     assert await lane.tick() is True
-    conversation, = lane.chat.conversations
-    assert lane.routines.removed_conversations == [conversation]
+    assert not lane.chat.conversations and not lane.chat.rows
     assert not fake.requests and not lane.notifications
 
 
@@ -1048,12 +1071,15 @@ async def test_mail_jobs_keep_running_while_a_routine_run_waits_for_the_model(la
         await asyncio.wait_for(synced.wait(), 5)
         run, = lane.routines.runs.values()
         assert run.status == "running" and not release.is_set()
+        request, = lane.chat.rows
+        assert await worker.routine_run.running_requests([run.conversation_id]) == {run.conversation_id: request.id}
         release.set()
         for _ in range(500):
             if run.status == "done":
                 break
             await asyncio.sleep(0.01)
         assert run.status == "done"
+        assert await worker.routine_run.running_requests([run.conversation_id]) == {}
     finally:
         stop.set()
         release.set()

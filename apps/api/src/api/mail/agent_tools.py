@@ -1304,6 +1304,11 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         folder = arguments.get('folder', 'INBOX')
         if folder not in ('INBOX', 'ARCHIVE', 'SENT', 'TRASH'):
             return result({'error': 'invalid_arguments'})
+        for key, catalogue in (('category', insights.MAIL_CATEGORIES), ('tag', insights.MAIL_TAGS)):
+            if key in arguments and (not isinstance(arguments[key], str) or arguments[key] not in catalogue):
+                return result({'error': 'invalid_arguments'})
+        category, tag = arguments.get('category'), arguments.get('tag')
+        coverage = {'classified_only': True} if category is not None or tag is not None else {}
         account_id = arguments.get('account_id') or ctx.account_id
         if 'provider_folder' in arguments:
             if not account_id or 'folder' in arguments:
@@ -1321,11 +1326,10 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             return result({'error': 'invalid_arguments'})
         if scope == []:
             return result({'untrusted_mails': [], 'account_ids': [], 'account_statuses': [], 'has_more': False,
-                           'next_cursor': None, 'mail_scope_empty': True})
+                           'next_cursor': None, 'mail_scope_empty': True, **coverage})
         target_ids = [account_id] if account_id else scope
         requested = max(1, min(int(arguments.get('limit', 10)), 50))
-        rows = await mail_message.list_page(
-            chat_only=True,
+        rows = await mail_message.list_chat_page(
             folder=folder,
             account_ids=target_ids,
             unread_only=bool(arguments.get('unread_only', False)),
@@ -1336,20 +1340,28 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             date_from=date_from,
             date_to=date_to,
             limit=requested + 1,
+            category=category,
+            tag=tag,
         )
         has_more = len(rows) > requested
         rows = rows[:requested]
-        insight_map = await mail_insight.get_for_messages([m.id for m in rows]) if rows else {}
+        insight_map = await mail_insight.get_for_messages([m.id for m, _ in rows]) if rows else {}
         statuses = await _account_statuses(target_ids)
         payload = {
-            'untrusted_mails': [_summary(m, insight_map.get(m.id)) for m in rows],
+            'untrusted_mails': [
+                {**_summary(m, insight_map.get(m.id)),
+                 'category': classification.category if classification else None,
+                 'tags': classification.tags if classification else []}
+                for m, classification in rows
+            ],
             'account_ids': target_ids,
             'account_statuses': statuses,
             'has_more': has_more,
-            'next_cursor': chat_search.next_cursor(rows[-1], date_from) if has_more else None,
-            'missing_insight_count': sum(1 for m in rows if m.id not in insight_map),
+            'next_cursor': chat_search.next_cursor(rows[-1][0], date_from, category=category, tag=tag) if has_more else None,
+            'missing_insight_count': sum(1 for m, _ in rows if m.id not in insight_map),
+            **coverage,
         }
-        if folder == 'INBOX' and arguments.get('important_only') and not rows and before is None:
+        if not coverage and folder == 'INBOX' and arguments.get('important_only') and not rows and before is None:
             other = await mail_message.list_page(chat_only=True, folder='INBOX', account_ids=target_ids, limit=1)
             payload['inbox_has_other_mails'] = bool(other)
             if other:

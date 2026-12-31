@@ -33,7 +33,7 @@ def _message_cost(message: dict) -> int:
 
 
 def _mail_reference(mail: dict) -> dict:
-    return {key: mail[key] for key in ('id', 'account_id', 'subject', 'sender', 'date') if key in mail}
+    return {key: mail[key] for key in ('id', 'account_id', 'subject', 'sender', 'date', 'category', 'tags') if key in mail}
 
 
 def _short_result(payload) -> dict:
@@ -43,7 +43,7 @@ def _short_result(payload) -> dict:
             short['untrusted_mail'] = _mail_reference(mail)
         if isinstance(mails := payload.get('untrusted_mails'), list):
             short['untrusted_mails'] = [_mail_reference(m) for m in mails if isinstance(m, dict)]
-            short.update({key: payload[key] for key in ('has_more', 'next_cursor') if key in payload})
+            short.update({key: payload[key] for key in ('has_more', 'next_cursor', 'classified_only') if key in payload})
     return short
 
 
