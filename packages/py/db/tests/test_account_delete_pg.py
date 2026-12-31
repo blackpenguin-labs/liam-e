@@ -18,6 +18,7 @@ from db.models.mail_account import MailAccount
 from db.models.mail_action import MailAction
 from db.models.mail_credential import MailCredential
 from db.models.mail_filing import MailFiling
+from db.models.mail_classification import MailClassification
 from db.models.mail_insight import MailInsight
 from db.models.mail_job import MailJob
 from db.models.mail_label_assignment import MailLabelAssignment
@@ -54,6 +55,7 @@ def _of_account(account_id: str, message_id: str) -> dict:
         MailRule: MailRule.account_id == account_id,
         MailUnsubscribeAttempt: MailUnsubscribeAttempt.account_id == account_id,
         MailInsight: MailInsight.message_id == message_id,
+        MailClassification: MailClassification.message_id == message_id,
         MailFiling: MailFiling.message_id.in_(mail_ids),
         MailLabelAssignment: MailLabelAssignment.message_id.in_(mail_ids),
         MailMessage: MailMessage.account_id == account_id,
@@ -85,6 +87,7 @@ async def _populate(account_id: str) -> str:
             MailRuleAction(rule_id=rule.id, message_id=message.id, kind="archive", run_id=run.id),
             MailUnsubscribeAttempt(account_id=account_id, sender_address="news@example.org", method="mailto"),
             MailInsight(message_id=message.id, model="test-only"),
+            MailClassification(message_id=message.id, category="other", tags=[], model="synthetic"),
             MailFiling(message_id=message.id, folder_id=None),
             MailLabelAssignment(message_id=message.id, label_id="label"),
             MailAction(message_id=message.id, account_id=account_id, kind="archive", previous_json="{}"),
@@ -211,16 +214,24 @@ def test_insight_of_mail_an_inbox_rebuild_removed_goes_with_the_account(pg_db):
         indexed = await mail_message.upsert_message(account_id=account.id, folder="ARCHIVE", provider_uid="2")
         kept = await mail_message.upsert_message(account_id=other.id, folder="INBOX", provider_uid="1")
         for message in (removed, indexed, kept):
-            await mail_insight.store_if_missing(message.id, points=["point"], deadline=None, needs_reply=False,
-                                                followups=[], model="test-only")
+            async with get_session_maker().begin() as session:
+                session.add(MailInsight(message_id=message.id, model="synthetic"))
+                session.add(MailClassification(message_id=message.id, category="other", tags=[], model="synthetic"))
 
         # An inbox rebuild removes the mail and leaves its insight, which then names no account.
         assert await mail_message.delete_folder(account.id, "INBOX") == 1
         assert await _count(MailMessage, MailMessage.id == removed.id) == 0
         assert await _count(MailInsight, MailInsight.message_id == removed.id) == 1
+        assert await _count(MailClassification, MailClassification.message_id == removed.id) == 0
+
+        # A stale orphan has no account reference. The account sweep removes it too.
+        async with get_session_maker().begin() as session:
+            session.add(MailClassification(message_id="orphan", category="other", tags=[], model="synthetic"))
 
         await routes.delete_account(account.id)
         assert await _count(MailInsight, MailInsight.message_id.in_([removed.id, indexed.id])) == 0
+        assert await _count(MailClassification) == 1
+        assert await _count(MailClassification, MailClassification.message_id == kept.id) == 1
         # The other account's mail is still in the index and keeps its insight.
         assert await _count(MailInsight, MailInsight.message_id == kept.id) == 1
 
@@ -244,13 +255,14 @@ def test_provider_folder_delete_removes_index_and_dependents_under_one_sync_fenc
                     MailFiling(message_id=mail.id, folder_id="folder"),
                     MailLabelAssignment(message_id=mail.id, label_id="label"),
                     MailInsight(message_id=mail.id, model="test-only"),
+                    MailClassification(message_id=mail.id, category="other", tags=[], model="synthetic"),
                     MailAction(message_id=mail.id, account_id=mail.account_id, kind="move", previous_json="{}"),
                 ])
 
         async def verify(removed_count, generation, status):
             removed_ids = [mail.id for mail in removed]
             kept_ids = [mail.id for mail in kept]
-            for model in (MailMessage, MailFiling, MailLabelAssignment, MailInsight, MailAction):
+            for model in (MailMessage, MailFiling, MailLabelAssignment, MailInsight, MailClassification, MailAction):
                 message_id = model.id if model is MailMessage else model.message_id
                 assert await _count(model, message_id.in_(removed_ids)) == removed_count
                 assert await _count(model, message_id.in_(kept_ids)) == len(kept_ids)
@@ -327,7 +339,7 @@ def test_writers_wait_for_delete_and_cannot_recreate_rows(pg_db, monkeypatch, wr
 
     async def run():
         account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
-        message = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1")
+        message = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1", body_text="Original")
         folder = await mail_filing.create_destination("Folder", "folder")
         label = await mail_filing.create_destination("Label", "label")
         rule = await mail_rule.create(name="Shared")
@@ -338,7 +350,8 @@ def test_writers_wait_for_delete_and_cannot_recreate_rows(pg_db, monkeypatch, wr
         writes = {
             "filing": lambda: mail_filing.assign([message.id], folder_id=folder.id, add_labels=[label.id]),
             "insight": lambda: mail_insight.store_if_missing(
-                message.id, points=[], deadline=None, needs_reply=False, followups=[], model="test-only",
+                message.id, points=["Original"], deadline=None, needs_reply=False, followups=[], model="synthetic",
+                category="work", tags=[], summarized=message.body_text,
             ),
             "action": lambda: mail_action.record(message_id=message.id, account_id=account.id,
                                                 kind="archive", previous_json="{}"),

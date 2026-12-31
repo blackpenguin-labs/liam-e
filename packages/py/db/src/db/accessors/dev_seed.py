@@ -4,7 +4,7 @@ import json
 
 from sqlalchemy import delete
 
-from db.accessors import mail_unsubscribe_verdict
+from db.accessors import mail_classification, mail_unsubscribe_verdict
 from db.engine import get_session_maker
 from db.models.chat_context import ChatContext
 from db.models.chat_conversation import ChatConversation
@@ -82,6 +82,7 @@ async def replace_mail_data(accounts: list[MailAccount], states: list[MailSyncSt
         await session.execute(delete(MailSyncState).where(MailSyncState.account_id.in_([a.id for a in accounts])))
         message_ids = [message.id for message in messages]
         await session.execute(delete(MailMessage).where(MailMessage.id.in_(message_ids)))
+        await mail_classification.delete_for_messages(session, message_ids)
         await mail_unsubscribe_verdict.delete_for_messages(session, message_ids)
         await session.execute(delete(MailAccount).where(MailAccount.id.in_([a.id for a in accounts])))
         session.add_all([*accounts, *states, *messages, *insights, *jobs])

@@ -170,7 +170,14 @@ def fixture(case, payload):
         ).encode()
     if case.purpose == "insights":
         day, reply, actions, word = case.expected
-        answer = {"points": [word], "deadline": day, "needs_reply": reply, "followups": actions}
+        answer = {
+            "points": [word],
+            "deadline": day,
+            "needs_reply": reply,
+            "followups": actions,
+            "category": "other",
+            "tags": [],
+        }
     elif case.purpose == "preferences":
         answer = {"candidates": []}
         if case.expected:

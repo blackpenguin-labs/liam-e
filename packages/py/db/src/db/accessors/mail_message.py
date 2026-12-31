@@ -17,7 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import aliased, load_only, undefer
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from db.accessors import mail_account, mail_reference_snapshot, mail_rule_run, mail_sync_state, mail_unsubscribe_verdict, notification
+from db.accessors import mail_account, mail_classification, mail_reference_snapshot, mail_rule_run, mail_sync_state, mail_unsubscribe_verdict, notification
 from db.models.mail_insight import MailInsight
 from db.models.mail_action import MailAction
 from db.models.mail_account import MailAccount
@@ -147,7 +147,7 @@ async def upsert_message(
                         MailMessage.account_id == account_id,
                         MailMessage.folder == folder,
                         MailMessage.provider_uid == provider_uid,
-                    ).with_for_update()
+                    ).with_for_update().execution_options(populate_existing=True)
                 )
                 message = result.scalar_one_or_none()
                 new = message is None
@@ -156,7 +156,7 @@ async def upsert_message(
                         account_id=account_id, folder=folder, provider_uid=provider_uid
                     )
                 reverified = message.unverified_connector and not unverified_connector
-                drop_insight = drop_insight or reverified
+                drop_insight = drop_insight or reverified or (not new and message.body_text != body_text)
                 message.unverified_connector = unverified_connector
                 if imap_uidvalidity is not None:
                     message.imap_uidvalidity = imap_uidvalidity
@@ -568,7 +568,9 @@ async def delete_for_account(account_id: str) -> None:
             select(MailMessage).where(MailMessage.account_id == account_id).order_by(MailMessage.id).with_for_update()
         )
         messages = result.scalars().all()
-        await mail_unsubscribe_verdict.delete_for_messages(session, [message.id for message in messages])
+        removed = [message.id for message in messages]
+        await mail_classification.delete_for_messages(session, removed)
+        await mail_unsubscribe_verdict.delete_for_messages(session, removed)
         for message in messages:
             await session.delete(message)
         await session.commit()
@@ -1679,6 +1681,7 @@ async def _merge_copy(session, keep: MailMessage, duplicate: MailMessage, *, ver
     await session.execute(delete(MailFiling).where(MailFiling.message_id == duplicate.id))
     await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id == duplicate.id))
     await session.execute(delete(MailInsight).where(MailInsight.message_id == duplicate.id))
+    await mail_classification.delete_for_messages(session, [duplicate.id])
     await mail_unsubscribe_verdict.delete_for_messages(session, [duplicate.id])
     await session.delete(duplicate)
 
@@ -1971,28 +1974,32 @@ async def _drop_insight(session, message_id: str) -> bool:
     # before this delete or see the new text (mail_insight.store_if_missing, `summarized`).
     await session.flush()
     removed = await session.execute(delete(MailInsight).where(MailInsight.message_id == message_id))
+    await mail_classification.delete_for_messages(session, [message_id])
     return bool(removed.rowcount)
 
 
 async def set_body(message_id: str, *, session: AsyncSession | None = None, body_version: int, body_text: str | None = None, snippet: str | None = None, body_complete: bool = False, drop_insight: bool = False) -> None:
     """Store a re-read body; without text only the version moves on (the provider no longer has the mail).
-    `drop_insight` removes its insight in the same transaction.
+    Remove the insight and classification when the text changes or `drop_insight` is set.
 
     `body_complete` belongs to the text passed with it. Without text the row keeps the text of
     the extraction before, which is not the whole text of the version it now carries: the row
     then holds no proof (`_same_mail`)."""
     async with _writer(session) as session:
-        row = await get_message(message_id, session)
+        await session.flush()
+        row = (await session.execute(select(MailMessage).where(matches_ids([message_id]))
+                                     .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
         if row is None:
             return
         row.body_version = body_version
         row.body_complete = body_complete and body_text is not None and row.html_status != "available"
         if body_text is not None:
+            drop_insight = drop_insight or row.body_text != body_text
             row.body_text = body_text
         if snippet is not None:
             row.snippet = snippet
         if drop_insight:
-            await _drop_insight(session, message_id)
+            await _drop_insight(session, row.id)
 
 
 async def delete_folder(
@@ -2026,6 +2033,7 @@ async def delete_folder(
             await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(ids)))
             await session.execute(delete(MailAction).where(MailAction.message_id.in_(ids)))
         removed = (await session.scalars(delete(MailMessage).where(*conditions).returning(MailMessage.id))).all()
+        await mail_classification.delete_for_messages(session, removed)
         await mail_unsubscribe_verdict.delete_for_messages(session, removed)
         return len(removed)
 
@@ -2345,6 +2353,7 @@ def _mail_keys(rows: Collection[Mapping]):
 async def _delete_rows(session: AsyncSession, ids: Collection[str]) -> None:
     await mail_unsubscribe_verdict.delete_for_messages(session, ids)
     for chunk in batched(sorted(ids), 1_000):
+        await mail_classification.delete_for_messages(session, chunk)
         for model, column in ((MailInsight, MailInsight.message_id), (MailAction, MailAction.message_id),
                               (MailFiling, MailFiling.message_id), (MailLabelAssignment, MailLabelAssignment.message_id),
                               (MailMessage, MailMessage.id)):
