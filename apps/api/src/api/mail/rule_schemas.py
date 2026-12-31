@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
+from api.mail.rule_patterns import valid_sender_address_pattern, valid_sender_domain_pattern
 from db.models.mail_message import PROVIDER_FOLDER, folder_key_within_limit, stored_provider_destination_name
 from db.models.mail_rule import CONDITION_FIELDS, condition_values
 
@@ -111,8 +112,19 @@ class RuleFields(BaseModel):
     def values(self) -> dict:
         return self.model_dump(include=set(RuleFields.model_fields))
 
+    def validate_sender_patterns(self) -> None:
+        if not all(map(valid_sender_address_pattern, self.sender_address + self.except_sender_address)):
+            raise ValueError("A sender address placeholder needs a literal address character")
+        if not all(map(valid_sender_domain_pattern, self.sender_domain + self.except_sender_domain)):
+            raise ValueError("A sender domain placeholder must be a leading *. followed by a domain")
+
 
 class RuleIn(RuleFields):
+    @model_validator(mode="after")
+    def check_sender_patterns(self):
+        self.validate_sender_patterns()
+        return self
+
     @model_validator(mode="after")
     def require_action(self):
         if not self.has_action():

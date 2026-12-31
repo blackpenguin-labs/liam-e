@@ -1311,6 +1311,8 @@ async def _confirm_rule(message: ChatMessage) -> ChatMessage:
             raise ProposalContextRevokedError
         previous = command.previous
         try:
+            if command.action in ("create", "update"):
+                command.validate_sender_patterns()
             if command.action in ("create", "update") and (command.provider_folder or command.provider_label_id):
                 # The stored key is resolved against the account's live inventory at save time,
                 # too: the name comes from that inventory, a caller-supplied name never reaches

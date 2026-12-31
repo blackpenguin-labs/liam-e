@@ -10,6 +10,7 @@ from db.models.mail_folder import MailFolder
 from db.models.mail_rule import CONDITION_FIELDS, MailRule
 
 from api.mail.providers import IMAP_PRESETS
+from api.mail.rule_patterns import matches_sender_address, matches_sender_domain, valid_sender_address_pattern
 
 DestinationKind = Literal["folder", "label"]
 RuleCondition = Literal["sender_address", "sender_domain", "newsletter"]
@@ -91,6 +92,16 @@ def rule_coverage(rules: list[MailRule]) -> set[tuple[str, str, DestinationKind]
     return covered
 
 
+def covered_by_rule(coverage: set[tuple[str, str, DestinationKind]], condition: str, value: str, kind: DestinationKind) -> bool:
+    if (condition, value, kind) in coverage:
+        return True
+    matcher = {"sender_address": matches_sender_address, "sender_domain": matches_sender_domain}.get(condition)
+    return matcher is not None and any(
+        field == condition and target == kind and "*" in pattern and matcher(value, pattern)
+        for field, pattern, target in coverage
+    )
+
+
 def destinations_by_name(rows: list[MailFolder]) -> dict[tuple[str, str], MailFolder]:
     existing = {}
     for row in sorted(rows, key=lambda row: row.id):
@@ -118,18 +129,27 @@ async def _suggest(ids: list[str], result: MailSetup) -> None:
     stats = await mail_message.setup_mail_stats(ids)
     existing = destinations_by_name(await mail_filing.list_destinations())
     covered = rule_coverage(await mail_rule.list_rules())
-    # A new domain folder would overlap any address already covered by a folder rule.
-    covered_folder_domains = {
-        value.rsplit("@", 1)[-1] for condition, value, kind in covered
-        if condition == "sender_address" and kind == "folder"
-    }
+    # A domain folder can overlap an existing address rule. For patterns that span domains,
+    # count overlap only where the ranked senders include a matching address.
+    ranked_senders = [sender.casefold() for sender, _ in stats.senders]
+    covered_folder_domains = set()
+    for condition, value, kind in covered:
+        if condition != "sender_address" or kind != "folder" or not valid_sender_address_pattern(value):
+            continue
+        domain = value.rsplit("@", 1)[-1]
+        if "*" in domain:
+            covered_folder_domains.update(
+                sender.rsplit("@", 1)[-1] for sender in ranked_senders if matches_sender_address(sender, value)
+            )
+        else:
+            covered_folder_domains.add(domain)
     added: Counter[DestinationKind] = Counter()
     seen = set()
 
     def add(kind: DestinationKind, name: str, reason: RuleCondition | Literal["provider_label"], count: int):
         value = name.casefold() if reason in ("sender_address", "sender_domain") else ""
         key = (kind, name.casefold())
-        if key in seen or (reason, value, kind) in covered:
+        if key in seen or covered_by_rule(covered, reason, value, kind):
             return False
         row = existing.get(key)
         if row is None:

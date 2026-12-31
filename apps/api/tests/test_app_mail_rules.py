@@ -136,6 +136,51 @@ def test_rule_conditions(fields, expected):
     assert matches(rule, message) is expected
 
 
+@pytest.mark.parametrize(("field", "pattern", "sender", "expected"), [
+    ("sender_domain", "*.example.org", "me@news.example.org", True),
+    ("sender_domain", "@*.EXAMPLE.ORG", "me@a.b.example.org", True),
+    ("sender_domain", "*.example.org", "me@example.org", False),
+    ("sender_domain", "*.example.org", "me@badexample.org", False),
+    ("sender_domain", "*.example.org", "me@.example.org", False),
+    ("sender_domain", "example.org", "me@news.example.org", False),
+    ("sender_domain", "news.*.example.org", "me@news.sales.example.org", False),
+    ("sender_address", "*@example.org", "me@example.org", True),
+    ("sender_address", "*@example.org", "me@example.org.test", False),
+    ("sender_address", "billing@*", "Billing@example.org", True),
+    ("sender_address", "me**.*tag@example.org", "me.tag@example.org", True),
+    ("sender_address", "a*ab@example.org", "ab@example.org", False),
+    ("sender_address", "a*ab@example.org", "aab@example.org", True),
+    ("sender_address", "[?]*@example.org", "[?]tag@example.org", True),
+    ("sender_address", "[?]*@example.org", "atag@example.org", False),
+    ("sender_address", "*@*", "me@example.org", False),
+    ("sender_address", "*" + "a*" * 100 + "b*@example.org", "a" * 200 + "@example.org", False),
+    ("except_sender_domain", "*.example.org", "me@news.example.org", False),
+    ("except_sender_domain", "*.example.org", "me@example.org", True),
+    ("except_sender_address", "*@example.org", "me@example.org", False),
+    ("except_sender_address", "*@example.org", "me@example.org.test", True),
+])
+def test_stored_sender_placeholder_conditions(field, pattern, sender, expected):
+    from api.mail.rules import matches
+
+    message = MailMessage(account_id="a", provider_uid="m", sender_address=sender)
+    rule = MailRule(name="Mail", account_id="a", folder_id="folder", label_ids=["label"],
+                    archive=True, mark_read=True, **{field: [pattern]})
+    assert matches(rule, message) is expected
+    assignments = select_assignments([rule], message)
+    assert (assignments.folder_id, assignments.label_ids) == (
+        ("folder", ["label"]) if expected else (None, [])
+    )
+
+
+@pytest.mark.parametrize(("subject", "expected"), [("Tag ***SPAM*** detected", True), ("SPAM detected", False)])
+def test_subject_asterisks_stay_literal(subject, expected):
+    from api.mail.rules import matches
+
+    message = MailMessage(account_id="a", provider_uid="m", subject=subject)
+    rule = MailRule(name="Mail", subject_contains=["***SPAM***"], archive=True)
+    assert matches(rule, message) is expected
+
+
 @pytest.mark.parametrize("header", ["", "  "])
 def test_newsletter_requires_header_on_this_message(header):
     from api.mail.rules import matches
