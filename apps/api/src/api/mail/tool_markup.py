@@ -5,8 +5,14 @@ tool round offers none, and a skill may leave it out) the system prompt still na
 models then write the call at the end of their answer in their chat template's own syntax. No server
 parses that without ``tools``, so it would be streamed and stored as answer text.
 
-Only calls of registered tools that end a round's text are removed. A quoted example is followed by
-the rest of its code block, code span or sentence and therefore stays, so no Markdown is parsed.
+The rule is deliberately narrow, because deleting part of a real answer is worse than showing markup.
+Removed is only a block that
+- is in the last round of a turn (a round that made a real tool call is left alone),
+- is complete and ends the round's text with ``</tool_call>``, and
+- names a registered tool right after ``<tool_call>``.
+Everything else stays visible by design. That covers quoted examples, which the rest of their code
+block, code span or sentence follows, so no Markdown is parsed. A cut-off answer fails the model
+call anyway (finish reason ``length``).
 """
 
 import json
@@ -16,10 +22,7 @@ from collections.abc import Callable
 _OPEN = '<tool_call>'
 _CLOSE = '</tool_call>'
 # Qwen3 writes ``<function=name>``, Hermes a JSON object with ``name`` and ``arguments``.
-_FUNCTION = re.compile(r'<function=([A-Za-z0-9_]+)>')
-_PARAMETER = re.compile(r'<parameter=[^<>]*>')
-# The start of a JSON call that was cut off; only its first member is certainly the tool's name.
-_CUT_JSON = re.compile(r'\{\s*"name"\s*:\s*"([A-Za-z0-9_]+)"')
+_FUNCTION = re.compile(r'\s*<function=([A-Za-z0-9_]+)>')
 
 
 def _partial_open(text: str) -> int:
@@ -27,71 +30,29 @@ def _partial_open(text: str) -> int:
     return next((n for n in range(min(len(_OPEN) - 1, len(text)), 0, -1) if _OPEN.startswith(text[-n:])), 0)
 
 
-def _skip_space(text: str, position: int) -> int:
-    return len(text) - len(text[position:].lstrip())
-
-
-def _close_after(text: str, position: int) -> int:
-    end = text.find(_CLOSE, position)
-    return len(text) if end < 0 else end + len(_CLOSE)
-
-
-def _function_end(text: str, position: int) -> int | None:
-    """Where the call ends whose body starts at ``position``; ``None`` when prose follows instead."""
-    while True:
-        position = _skip_space(text, position)
-        rest = text[position:]
-        if not rest:
-            return position
-        if rest.startswith(_CLOSE):
-            return position + len(_CLOSE)
-        if rest.startswith('</function>'):
-            position += len('</function>')
-        elif parameter := _PARAMETER.match(text, position):
-            # A closed value may hold anything, the closing tag of the call included.
-            end = text.find('</parameter>', parameter.end())
-            following = text.find('<parameter=', parameter.end())
-            if end < 0 or 0 <= following < end:
-                return _close_after(text, parameter.end())
-            position = end + len('</parameter>')
-        else:
-            return None
-
-
-def _call(text: str, start: int, known: Callable[[str], bool]) -> tuple[bool, int]:
-    """Whether a call of a known tool begins at the opening tag at ``start``, and where the search
-    goes on: after the call, or after whatever was read as something else."""
-    body = _skip_space(text, start + len(_OPEN))
-    if named := _FUNCTION.match(text, body):
-        end = _function_end(text, named.end()) if known(named[1]) else None
-        return (False, named.end()) if end is None else (True, end)
-    if not text.startswith('{', body):
-        return False, body
+def _called(block: str) -> str | None:
+    """The tool named by ``block``, the text between the two tags, or ``None`` when it is no call."""
+    # A closing tag inside the block is part of an argument only if its parameter is closed after it.
+    if _CLOSE in block and block.rfind(_CLOSE) > block.rfind('</parameter>'):
+        return None
+    if named := _FUNCTION.match(block):
+        return named[1]
     try:
-        value, end = json.JSONDecoder().raw_decode(text, body)
+        value = json.loads(block)
     except (ValueError, RecursionError):
-        cut = _CUT_JSON.match(text, body)
-        found = bool(cut) and known(cut[1]) and text.find(_CLOSE, body) < 0
-        return found, len(text) if found else body
-    name = value.get('name')
-    after = _skip_space(text, end)
-    closed = text.startswith(_CLOSE, after)
-    end = after + len(_CLOSE) if closed else end
-    return isinstance(name, str) and known(name) and (closed or after == len(text)), end
+        return None
+    name = value.get('name') if isinstance(value, dict) else None
+    return name if isinstance(name, str) else None
 
 
-def _trailing_calls(text: str, known: Callable[[str], bool]) -> int | None:
-    """Where the calls that end ``text`` begin, or ``None``."""
-    first, position = None, 0
-    while (start := text.find(_OPEN, position)) >= 0:
-        if first is not None and text[position:start].strip():
-            first = None
-        found, position = _call(text, start, known)
-        if not found:
-            first = None
-        elif first is None:
-            first = start
-    return None if first is None or text[position:].strip() else first
+def _without_trailing_calls(text: str, known: Callable[[str], bool]) -> str:
+    while text.rstrip().endswith(_CLOSE):
+        start = text.rfind(_OPEN)
+        name = _called(text.rstrip()[start + len(_OPEN):-len(_CLOSE)]) if start >= 0 else None
+        if name is None or not known(name):
+            break
+        text = text[:start]
+    return text
 
 
 class ToolMarkupFilter:
@@ -113,9 +74,10 @@ class ToolMarkupFilter:
         released, self._pending = self._pending[:end], self._pending[end:]
         return released
 
-    def flush(self) -> str:
-        start = _trailing_calls(self._pending, self._known)
-        if start is not None:
+    def flush(self, *, strip: bool = True) -> str:
+        """The held text; ``strip=False`` for a round that made real tool calls."""
+        text, self._pending = self._pending, ''
+        if strip and (kept := _without_trailing_calls(text, self._known)) != text:
             self.dropped = True
-        text, self._pending = self._pending[:start], ''
+            return kept
         return text

@@ -21,12 +21,8 @@ def test_a_leaked_call_is_removed_however_the_stream_is_cut(size):
     assert feed(*(text[i:i + size] for i in range(0, len(text), size))) == ('Nothing failed.\n', True)
 
 
-@pytest.mark.parametrize('leak', [
-    '<tool_call>\n{"name": "search_messages", "arguments": {}}\n</tool_call>',
-    '<tool_call>\n<function=suggest_followups>\n<parameter=steps>\n[]',
-], ids=['json-form', 'never-closed'])
-def test_other_forms_of_a_leaked_call_are_removed(leak):
-    assert feed('Done. ', leak) == ('Done. ', True)
+def test_the_json_form_of_a_leaked_call_is_removed():
+    assert feed('Done. ', '<tool_call>\n{"arguments": {}, "name": "search_messages"}\n</tool_call>') == ('Done. ', True)
 
 
 def test_several_calls_at_the_end_are_removed_together():
@@ -57,15 +53,25 @@ def test_quoted_and_foreign_markup_is_left_alone(text):
 
 
 @pytest.mark.parametrize('leak', [
-    '<tool_call>{"arguments": {}, "name": "search_messages"}</tool_call>',
-    '<tool_call>{"name": "search_messages", "arguments": {"query": "</tool_call> } \\" {"}}</tool_call>',
+    '<tool_call>{"name": "search_messages", "arguments": {"query": "</tool_call></parameter> x"}}</tool_call>',
+    '<tool_call><function=search_messages><parameter=query>Compare <parameter=x> with </tool_call> literally.'
+    '</parameter></function></tool_call>',
     '<tool_call>' + ' ' * 500 + '<function=search_messages></tool_call>',
-    '<tool_call>{"name": "search_messages", "arguments": {',
-], ids=['name-last', 'closing-tag-in-argument', 'much-space', 'cut-off-json'])
+], ids=['closing-tag-in-json', 'markers-in-parameter', 'much-space'])
 @pytest.mark.parametrize('size', [1, 201, 10000])
 def test_every_shape_is_removed_however_the_stream_is_cut(leak, size):
     text = f'Done. {leak}'
     assert feed(*(text[i:i + size] for i in range(0, len(text), size))) == ('Done. ', True)
+
+
+@pytest.mark.parametrize('text', [
+    '```\n<tool_call><function=search_messages><parameter=query>\n```\nThen more prose.',
+    '<tool_call><function=search_messages></tool_call> ends with </tool_call>',
+    '<tool_call>{"arguments": {"name": "unknown"}, "name": "search_messages"',
+    '<tool_call>\n<function=suggest_followups>\n<parameter=steps>\n[]',
+], ids=['fenced-unclosed', 'prose-between-tags', 'cut-off-json', 'never-closed'])
+def test_incomplete_or_ambiguous_markup_is_left_alone(text):
+    assert feed(*text) == (text, False)
 
 
 def test_a_backtick_of_an_earlier_paragraph_does_not_protect_a_leak():
