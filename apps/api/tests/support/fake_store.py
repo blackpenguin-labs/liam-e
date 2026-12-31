@@ -479,12 +479,13 @@ class FakeStore:
         monkeypatch.setattr(mail_credential, "delete_for_account", delete_credentials)
         monkeypatch.setattr(mail_sync_state, "delete_for_account", delete_state)
 
-    async def get_message(self, message_id, *, include_html=False):
+    async def get_message(self, message_id, *, include_html=False, owner_view=False, local_spam=False):
         row = self.messages.get(message_id)
         if row is None:
             target = (await self.resolve_aliases([message_id])).get(message_id)
             row = self.messages.get(target)
-        return row.model_copy() if row else None
+        from db.models.mail_message import READ_ONLY_FOLDERS
+        return row.model_copy() if row and (owner_view or row.folder not in READ_ONLY_FOLDERS or (local_spam and row.folder == "SPAM")) else None
 
     async def known_uids(self, account_id, folder, *, verified_only=False, session=None):
         return {row.provider_uid: row.id for row in self.messages.values()

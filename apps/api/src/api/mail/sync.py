@@ -13,7 +13,7 @@ from db.accessors import mail_message as message_access
 from db.accessors import mail_rule_run
 from db.accessors import mail_sync_state as sync_state_access
 from db.models.mail_account import MailAccount
-from db.models.mail_message import IMAP_RETIRED
+from db.models.mail_message import IMAP_RETIRED, IMPORTED_FOLDERS
 from env.mail import env as mail_env
 from utils.mistral import MistralNotConfiguredError
 
@@ -448,14 +448,15 @@ async def _apply_page(account, changes, session, verified, native_moves, refused
         await message_access.apply_imap_hidden(session, account_id, imap_validity, changes.imap_hidden, changes.imap_retired)
         moved.difference_update(changes.imap_hidden)
     if changes.deleted:
-        # Gmail reports a permanent deletion. A loaded archive or sent mail leaves the index with it.
-        await message_access.drop_gone(session, account_id, backfill.CHECK_FOLDERS, changes.deleted)
+        # A Gmail deletion also retires any copy held by the history import.
+        await message_access.drop_gone(session, account_id, (*backfill.CHECK_FOLDERS, *IMPORTED_FOLDERS), changes.deleted)
     if label_folders and not changes.incomplete:
         upserts = [row for row in upserts if row["provider_uid"] not in moved]
         # A refused mail is no evidence for a move: its row stays in the folder it is stored in.
         blocked, restored_ids = await message_access.reconcile_label_folders(session, account_id,
             ({row["provider_uid"] for row in upserts} | changes.confirmed_inbox) - refused, moved,
-            verified=not unverified, restored=changes.confirmed_inbox - refused, trashed=changes.trashed)
+            verified=not unverified, restored=changes.confirmed_inbox - refused, trashed=changes.trashed,
+            spam=None if connector else changes.spam)
         upserts = [row for row in upserts if row["provider_uid"] not in blocked]
     if changes.label_updates:
         await message_access.apply_gmail_labels(session, account_id, changes.label_updates, inbox_only=changes.incomplete)

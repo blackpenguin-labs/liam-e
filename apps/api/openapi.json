@@ -6048,6 +6048,12 @@
             "title": "Id",
             "type": "string"
           },
+          "imported_read_only": {
+            "default": false,
+            "description": "Provider spam or trash for the browser's plain-text reader only.",
+            "title": "Imported Read Only",
+            "type": "boolean"
+          },
           "internal_date": {
             "anyOf": [
               {
@@ -6303,6 +6309,12 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "imported_read_only": {
+            "default": false,
+            "description": "Provider spam or trash for the browser's plain-text reader only.",
+            "title": "Imported Read Only",
+            "type": "boolean"
           },
           "internal_date": {
             "anyOf": [
@@ -19071,7 +19083,7 @@
     },
     "/api/v1/mail/messages": {
       "get": {
-        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Sent mail\nand named folder filters are browser-only.",
+        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, SPAM, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Sent, spam and named folder filters are\nbrowser-only. Only the browser trash list includes mail trashed outside the app.",
         "operationId": "mail_messages_list",
         "parameters": [
           {

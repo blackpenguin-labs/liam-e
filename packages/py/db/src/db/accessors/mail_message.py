@@ -28,8 +28,8 @@ from db.models.mail_label_assignment import MailLabelAssignment
 from db.engine import get_session_maker
 from db.models._common import new_id
 from db.models.mail_message import (
-    HTML_IDENTITY_VERSION, IMAP_RETIRED, LIST_DATE_EPOCH, LIST_DATE_SQL, LIST_FOLDER_SQL, PROVIDER_FOLDER,
-    SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage,
+    HTML_IDENTITY_VERSION, IMAP_RETIRED, IMPORTED_FOLDERS, LIST_DATE_EPOCH, LIST_DATE_SQL, LIST_FOLDER_SQL, PROVIDER_FOLDER,
+    READ_ONLY_FOLDERS, SEARCH_JSON_CHARS, SEARCH_PUNCTUATION, MailMessage,
 )
 from db.models.mail_sync_state import MailSyncState
 from db.models.notification_settings import NotificationSettings
@@ -213,7 +213,7 @@ async def search_messages(
     *, query: str = "", account_id: str = "", limit: int = 50
 ) -> list[MailMessage]:
     """Case-insensitive substring search over subject, sender, and body across accounts."""
-    stmt = select(MailMessage).where(MailMessage.folder.not_in(("SPAM", "SENT")))
+    stmt = select(MailMessage).where(MailMessage.folder.not_in(("SENT", *READ_ONLY_FOLDERS)))
     if account_id:
         stmt = stmt.where(MailMessage.account_id == account_id)
     if query:
@@ -234,13 +234,22 @@ async def search_messages(
 def matches_ids(message_ids: Collection[str]):
     """Match public local IDs, including links retained on a proven connector message."""
     ids = list(message_ids)
-    return or_(MailMessage.id.in_(ids), and_(MailMessage.unverified_connector.is_(False),
-        func.cardinality(MailMessage.connector_alias_ids) > 0, MailMessage.connector_alias_ids.overlap(ids)))
+    alias = and_(MailMessage.unverified_connector.is_(False),
+                 func.cardinality(MailMessage.connector_alias_ids) > 0, MailMessage.connector_alias_ids.overlap(ids))
+    return and_(MailMessage.folder.not_in(READ_ONLY_FOLDERS), or_(MailMessage.id.in_(ids), alias))
 
 
-async def get_message(message_id: str, session: AsyncSession | None = None, *, include_html: bool = False) -> MailMessage | None:
+async def get_message(message_id: str, session: AsyncSession | None = None, *, include_html: bool = False,
+                      owner_view: bool = False, local_spam: bool = False) -> MailMessage | None:
     async with (nullcontext(session) if session is not None else get_session_maker()()) as reader:
-        stmt = select(MailMessage).where(matches_ids([message_id]))
+        match = matches_ids([message_id])
+        if owner_view:
+            # Browser detail only, never resolve an alias to an imported message.
+            match = or_(match, MailMessage.id == message_id)
+        elif local_spam:
+            # Publication, rollback and Undo of a local spam action.
+            match = or_(match, and_(MailMessage.id == message_id, MailMessage.folder == "SPAM"))
+        stmt = select(MailMessage).where(match)
         if include_html:
             stmt = stmt.options(undefer(MailMessage.body_html))
         return (await reader.execute(stmt)).scalar_one_or_none()
@@ -1185,6 +1194,7 @@ class ProposalSearchFilters:
         return found
 
     def _conditions(self):
+        yield MailMessage.folder.not_in(READ_ONLY_FOLDERS)
         yield _listed_folder(self.folder)
         yield MailMessage.account_id.in_(self.account_ids)
         yield MailMessage.unverified_connector.is_(False)
@@ -1250,7 +1260,7 @@ async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection
 
 
 async def _page_statement(*, chat_only, folder, account_ids, unread_only, important_only, query, before,
-                          limit, sender_address, date_from, date_to, include_archive=False):
+                          limit, sender_address, date_from, date_to, include_archive=False, owner_view=False):
     # Keep both index expressions literal so they also match under a generic prepared plan.
     date_key = literal_column(LIST_DATE_SQL, DateTime(timezone=True))
     folder_key = literal_column(LIST_FOLDER_SQL, String)
@@ -1258,6 +1268,10 @@ async def _page_statement(*, chat_only, folder, account_ids, unread_only, import
     # App classifications span the locally indexed inbox and archive; trash remains separate.
     if folder == "INBOX" and include_archive:
         indexed = folder_key.in_(("INBOX", "ARCHIVE"))
+    if owner_view and not chat_only and folder in IMPORTED_FOLDERS.values():
+        indexed = folder_key.in_((folder, "IMPORTED_" + folder))
+    elif folder in READ_ONLY_FOLDERS:
+        indexed = false()
     stmt = select(MailMessage).where(indexed)
     if folder == IMAP_RETIRED:
         stmt = stmt.where(MailMessage.folder == IMAP_RETIRED)
@@ -1282,11 +1296,11 @@ async def _page_statement(*, chat_only, folder, account_ids, unread_only, import
     return stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
 
 
-async def list_page(*, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
+async def list_page(*, owner_view: bool = False, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
     stmt = await _page_statement(
         chat_only=chat_only, folder=folder, account_ids=account_ids, unread_only=unread_only,
         important_only=important_only, query=query, before=before, limit=limit, sender_address=sender_address,
-        date_from=date_from, date_to=date_to, include_archive=bool(app_folder_id or app_label_id),
+        date_from=date_from, date_to=date_to, include_archive=bool(app_folder_id or app_label_id), owner_view=owner_view,
     )
     filing = select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id)
     if app_folder_id is not None:
@@ -1332,7 +1346,7 @@ async def list_chat_thread(message_id: str, account_ids: list[str], *, limit: in
     ).subquery()
     stmt = select(MailMessage).join(anchor, and_(
         MailMessage.account_id == anchor.c.account_id, MailMessage.thread_id == anchor.c.thread_id,
-    )).where(MailMessage.unverified_connector.is_(False)).order_by(
+    )).where(MailMessage.unverified_connector.is_(False), MailMessage.folder.not_in(READ_ONLY_FOLDERS)).order_by(
         MailMessage.internal_date.asc().nulls_last(), MailMessage.id.asc(),
     ).limit(limit)
     async with get_session_maker()() as session:
@@ -1355,7 +1369,7 @@ async def count_unread(*, chat_only: bool = False, folder: str = "INBOX", accoun
 
 async def set_state(message_id: str, *, session: AsyncSession | None = None, folder: str | None = None, is_read: bool | None = None, is_flagged: bool | None = None, provider_uid: str | None = None, imap_uidvalidity: str | None = None, labels_json: str | None = None, connector_labels: bool = False) -> MailMessage | None:
     async with _writer(session) as session:
-        row = await get_message(message_id, session)
+        row = await get_message(message_id, session, local_spam=True)
         if row is None:
             return None
         if connector_labels and labels_json is None:
@@ -1542,7 +1556,7 @@ async def newest_unsubscribe_mails(account_id: str, *, after_sender: str, limit:
 
 async def message_ids_from_sender(account_id: str, sender_address: str, *, folder: str = "INBOX") -> list[str]:
     async with get_session_maker()() as session:
-        return list((await session.execute(select(MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.sender_address == sender_address.lower(), MailMessage.folder == folder, MailMessage.unverified_connector.is_(False)))).scalars().all())
+        return list((await session.execute(select(MailMessage.id).where(MailMessage.account_id == account_id, MailMessage.sender_address == sender_address.lower(), MailMessage.folder == folder, MailMessage.folder.not_in(READ_ONLY_FOLDERS), MailMessage.unverified_connector.is_(False)))).scalars().all())
 
 
 async def unread_without_insight(*, since: datetime, limit: int, exclude_account_ids: Collection[str] = (),
@@ -1554,7 +1568,7 @@ async def unread_without_insight(*, since: datetime, limit: int, exclude_account
     delivery time, and a late delivery carries an old date or none at all.
     """
     candidate = MailMessage.important_candidate_at.is_not(None)
-    stmt = select(MailMessage).where(MailMessage.backfilled.is_(False), MailMessage.folder.not_in(("SPAM", "SENT")), MailMessage.is_read.is_(False), or_(MailMessage.internal_date >= since, candidate), ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
+    stmt = select(MailMessage).where(MailMessage.backfilled.is_(False), MailMessage.folder.not_in(("SENT", *READ_ONLY_FOLDERS)), MailMessage.is_read.is_(False), or_(MailMessage.internal_date >= since, candidate), ~exists(select(MailInsight.id).where(MailInsight.message_id == MailMessage.id)))
     if account_id is not None:
         stmt = stmt.where(MailMessage.account_id == account_id)
     if verified_ids is not None:
@@ -1635,16 +1649,26 @@ async def imap_generation_reset(session: AsyncSession, account_id: str, generati
     return bool(cursor) and cursor.partition(':')[0] != generation
 
 
+async def _restrict(session: AsyncSession, row: MailMessage, folder: str) -> None:
+    """A provider move can also affect a previously indexed, actionable delivery."""
+    row.folder = folder
+    row.backfilled = True
+    row.important_candidate_at = row.important_batch = row.important_waiting_since = None
+    await _drop_insight(session, row.id)
+
+
 async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox: set[str], archived: set[str],
-                                  *, verified: bool, restored: set[str], trashed: set[str]) -> tuple[set[str], dict[str, str]]:
+                                  *, verified: bool, restored: set[str], trashed: set[str], spam: set[str] | None = None) -> tuple[set[str], dict[str, str]]:
     """A label provider's UID follows the message. Only a point read can restore a trashed UID."""
+    native = spam is not None
     if not inbox and not archived:
         return set(), {}
     rows = (await session.scalars(select(MailMessage).where(
         MailMessage.account_id == account_id, MailMessage.provider_uid.in_(inbox | archived),
         or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", "TRASH")),
+            MailMessage.folder.in_(tuple(IMPORTED_FOLDERS)) if native else false(),
             # A loaded sent mail follows its message to the inbox or to the trash.
-            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed)),
+            and_(MailMessage.folder == "SENT", MailMessage.provider_uid.in_(inbox | trashed | (spam or set()))),
             # A point read can bring a stored spam mail back without fetching its body.
             and_(MailMessage.folder == "SPAM", MailMessage.provider_uid.in_(inbox & restored))),
     ).order_by(MailMessage.id).with_for_update())).all()
@@ -1656,6 +1680,26 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
     restored_ids = {}
     for uid, copies in by_uid.items():
         target = "TRASH" if uid in trashed else "ARCHIVE" if uid in archived else "INBOX"
+        if native and "TRASH" not in copies:
+            imported = [row for key, row in copies.items() if key in IMPORTED_FOLDERS]
+            if uid in trashed or uid in (spam or set()):
+                destination = "IMPORTED_TRASH" if uid in trashed else "IMPORTED_SPAM"
+                keep = copies.get(destination) or next(iter(copies.values()))
+                await _delete_rows(session, [row.id for row in copies.values() if row is not keep])
+                if keep.folder != destination:
+                    await _restrict(session, keep, destination)
+                continue
+            if imported:
+                if uid in inbox and len(copies) == 1:
+                    moves.append((imported[0], "INBOX"))
+                    restored_ids[uid] = imported[0].id
+                    continue
+                # A removal alone proves no other destination. The history check
+                # resolves it, without exposing this row in the archive.
+                if uid not in inbox:
+                    continue
+                await _delete_rows(session, [row.id for row in imported])
+                copies = {key: row for key, row in copies.items() if key not in IMPORTED_FOLDERS}
         active = copies.get("INBOX")
         stored = copies.get("ARCHIVE") or copies.get("SENT")
         if trash := copies.get("TRASH"):
@@ -1676,8 +1720,8 @@ async def reconcile_label_folders(session: AsyncSession, account_id: str, inbox:
             await _merge_copy(session, keep, duplicate, verified=verified)
         else:
             keep = active or stored or copies["SPAM"]
-        if trash is None and (spam := copies.get("SPAM")) is not None and spam is not keep:
-            await _merge_copy(session, keep, spam, verified=verified)
+        if trash is None and (local_spam := copies.get("SPAM")) is not None and local_spam is not keep:
+            await _merge_copy(session, keep, local_spam, verified=verified)
         if uid in restored and target == "INBOX":
             restored_ids[uid] = keep.id
         if keep.folder != target:
@@ -1897,7 +1941,7 @@ async def commit_trash_move(
                 raise LookupError("Folder move has no action record")
             record.inbox_source_uid = message.provider_uid
             record.imap_source_uidvalidity = validity
-        keep = await get_message(message.id, session)
+        keep = await get_message(message.id, session, owner_view=True)
         if keep is None:
             if account.auth_type == "mistral_connector":
                 raise LookupError("Connector message identity changed during move")
@@ -1916,7 +1960,10 @@ async def commit_trash_move(
             if stable_uid:
                 match = MailMessage.provider_uid == message.provider_uid
             else:
-                match = and_(MailMessage.folder == updates["folder"], MailMessage.provider_uid == target_uid)
+                destinations = [updates["folder"]]
+                if updates["folder"] == "TRASH":
+                    destinations.append("IMPORTED_TRASH")
+                match = and_(MailMessage.folder.in_(destinations), MailMessage.provider_uid == target_uid)
                 if account.provider == "microsoft":
                     match = or_(match, MailMessage.provider_uid == message.provider_uid)
                 elif left_inbox and validity:
@@ -2072,7 +2119,7 @@ async def delete_folder(
 
 async def find_by_rfc_message_id(account_id: str, rfc_message_id: str) -> MailMessage | None:
     async with get_session_maker()() as session:
-        return (await session.execute(select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.rfc_message_id == rfc_message_id).limit(1))).scalar_one_or_none()
+        return (await session.execute(select(MailMessage).where(MailMessage.account_id == account_id, MailMessage.rfc_message_id == rfc_message_id, MailMessage.folder.not_in(READ_ONLY_FOLDERS)).limit(1))).scalar_one_or_none()
 
 
 async def delete_message(message: MailMessage) -> bool:
@@ -2149,7 +2196,7 @@ async def mark_important_candidates(
         result = await session.execute(
             update(MailMessage).where(
                 MailMessage.id == message_id, MailMessage.is_read.is_(False), MailMessage.unverified_connector.is_(False),
-                MailMessage.backfilled.is_(False), MailMessage.folder != "SENT",
+                MailMessage.backfilled.is_(False), MailMessage.folder.not_in(("SENT", *READ_ONLY_FOLDERS)),
                 MailMessage.important_notified_at.is_(None), or_(MailMessage.rfc_message_id == "", ~held))
             .values(important_candidate_at=delivered_at, important_batch=batch, important_waiting_since=None)
             .execution_options(synchronize_session=False))
@@ -2431,7 +2478,7 @@ async def unproven_archive_uids(account_id: str, rows: Collection[Mapping], *, b
     has a mail under it. The caller asks the provider and passes the IDs it no longer has in the
     archive to `insert_history` as ``dead``.
     """
-    archive = [row for row in rows if row["folder"] == "ARCHIVE" or row["folder"].startswith(PROVIDER_FOLDER)]
+    archive = [row for row in rows if row["folder"] in ("ARCHIVE", *IMPORTED_FOLDERS) or row["folder"].startswith(PROVIDER_FOLDER)]
     if not archive:
         return []
     listed = {row["provider_uid"] for row in archive}
@@ -2469,7 +2516,7 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
     # a second copy at the provider: the archive copy is stored beside it, and
     # `absorb_loaded_copies` removes it again once that row moves to the archive.
     archive = [row for row in sound if row["folder"] == "ARCHIVE"]
-    named = [row for row in sound if row["folder"].startswith(PROVIDER_FOLDER)] if imap or dead else []
+    named = [row for row in sound if row["folder"].startswith(PROVIDER_FOLDER) or row["folder"] in IMPORTED_FOLDERS] if imap or dead else []
     unbound: list[MailMessage] = []
     if (archive or named) and (imap or (await session.get(MailAccount, account_id)).provider == "microsoft"):
         candidates = _unbound(account_id, archive + named, imap=imap).order_by(MailMessage.id).with_for_update()
@@ -2488,11 +2535,25 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
         if uid.startswith(SEEN_IN_ARCHIVE):
             # The archive row that remembers this copy is its row.
             folder, uid = "ARCHIVE", uid.removeprefix(SEEN_IN_ARCHIVE)
-        known.setdefault((folder if imap else None, uid), []).append(message)
+        # IMAP UIDs are scoped to a physical mailbox. A local trash action
+        # records its destination UID, so it wins over a later history listing.
+        physical = IMPORTED_FOLDERS.get(folder, folder)
+        known.setdefault((physical if imap else None, uid), []).append(message)
     for candidate in rows:
         row = {key: value for key, value in candidate.items() if key != EARLIER_TEXTS}
-        identity = (row["folder"] if imap else None, row["provider_uid"])
+        physical = IMPORTED_FOLDERS.get(row["folder"], row["folder"])
+        identity = (physical if imap else None, row["provider_uid"])
         if copies := known.get(identity):
+            if not imap and len(copies) == 1:
+                stored = copies[0]
+                if row["folder"] in IMPORTED_FOLDERS:
+                    if stored.folder not in ("TRASH", "SPAM", row["folder"]):
+                        await _restrict(session, stored, row["folder"])
+                    continue
+                if stored.folder in IMPORTED_FOLDERS:
+                    stored.folder = row["folder"]
+                    stored.labels_json = row.get("labels_json", "[]")
+                    continue
             # A Graph ID that survived a move still identifies the same message.
             if (not imap and len(copies) == 1 and row["folder"].startswith(PROVIDER_FOLDER)
                     and copies[0].folder.startswith(PROVIDER_FOLDER)):
@@ -2529,7 +2590,7 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
             continue
         message.backfilled = True
         known[identity] = [message]
-        if row["folder"].startswith(PROVIDER_FOLDER):
+        if row["folder"].startswith(PROVIDER_FOLDER) or row["folder"] in IMPORTED_FOLDERS:
             # The live poll puts an inbox disappearance in the archive view until
             # history locates it. Preserve its old reference without giving it
             # access to the named folder's physical message or its actions.
@@ -2539,7 +2600,8 @@ async def insert_history(session: AsyncSession, account_id: str, rows: list[dict
                            and _same_mail(old, candidate, body_version)), None)
             if marker is not None:
                 unbound.remove(marker)
-                await mail_reference_snapshot.preserve(session, marker)
+                if row["folder"] not in IMPORTED_FOLDERS:
+                    await mail_reference_snapshot.preserve(session, marker)
                 await _delete_rows(session, [marker.id])
         if replaced:
             # The scan stored this mail again under the mailbox's new UIDVALIDITY. Only now the
@@ -2573,7 +2635,7 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
               else ~MailMessage.provider_uid.startswith(SEEN_IN_ARCHIVE, autoescape=True))
     copies = await session.scalars(select(MailMessage).options(undefer(MailMessage.body_html)).where(
         MailMessage.account_id == keep.account_id, MailMessage.backfilled.is_(True),
-        or_(MailMessage.folder == "ARCHIVE", MailMessage.folder.startswith(PROVIDER_FOLDER)),
+        or_(MailMessage.folder.in_(("ARCHIVE", *IMPORTED_FOLDERS)), MailMessage.folder.startswith(PROVIDER_FOLDER)),
         MailMessage.id != keep.id, own_id, _mail_keys([fields])).order_by(
             (MailMessage.folder == "ARCHIVE").desc(), MailMessage.id).with_for_update())
     for copy in copies.all():
@@ -2584,6 +2646,10 @@ async def absorb_loaded_copies(session: AsyncSession, message_id: str) -> None:
         # Both texts are stored ones: they can be compared only when one extraction produced
         # both, and they agree only when they are equal and both rows prove their text whole.
         if _rememberable(copy.provider_uid) and _same_mail(keep, loaded, copy.body_version):
+            if copy.folder in IMPORTED_FOLDERS:
+                # Leave no archive reference to a confirmed spam or trash copy.
+                await _delete_rows(session, [keep.id])
+                return
             if copy.folder.startswith(PROVIDER_FOLDER):
                 # The named copy arrived before the live poll saw the inbox removal.
                 await mail_reference_snapshot.preserve(session, keep)
@@ -2613,6 +2679,14 @@ async def retire_imap_generation(session: AsyncSession, account_id: str, folder:
     """
     if not generation.isdigit():
         raise ValueError("Invalid IMAP mailbox generation")
+    if folder in IMPORTED_FOLDERS:
+        # Imported rows have no undo receipts or references to preserve.
+        obsolete = (await session.scalars(select(MailMessage.id).where(
+            MailMessage.account_id == account_id, MailMessage.folder == folder,
+            ~MailMessage.provider_uid.startswith(f"{generation}:", autoescape=True),
+        ).with_for_update())).all()
+        await _delete_rows(session, obsolete)
+        return len(obsolete)
     if folder.startswith(PROVIDER_FOLDER):
         # A previous generation stays in its own folder until replaced by insert_history.
         # It never belongs to the archive view or its automatic classification queue.
@@ -2685,8 +2759,8 @@ async def apply_gmail_labels(session: AsyncSession, account_id: str, observed: d
         # A partial page may update Inbox flags, but cannot move the message out. A local trash
         # entry only leaves trash when the normal folder reconciliation settles its return.
         trashed = "TRASH" in labels
-        in_inbox = "INBOX" in labels and not trashed
-        if (row.folder == "TRASH") != trashed or (row.folder == "INBOX") != in_inbox:
+        in_inbox = "INBOX" in labels and not trashed and "SPAM" not in labels
+        if (row.folder in ("TRASH", "IMPORTED_TRASH")) != trashed or (row.folder == "INBOX") != in_inbox:
             continue
         row.labels_json = json.dumps(labels)
         row.is_read = "UNREAD" not in labels

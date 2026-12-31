@@ -294,6 +294,12 @@ After a round it checks for newer sent, archived and named-folder mail at the sy
 five minutes apart. Search and chat accept `folder=SENT` explicitly. The default inbox,
 unread counts, newsletter detection and the INBOX-only agent read facade exclude sent mail.
 
+Native Gmail, Outlook and IMAP include spam and trash in the same page rotation and
+removal checks. Gmail and Graph also sweep the configured span for moves that keep the
+delivery date. IMAP follows mailbox UIDs and checks the special-use roles before falling
+back to conventional names. Imported spam and trash stay outside chat, automation and
+the inbox count. Studio connectors have no such import.
+
 On Outlook with own OAuth and on IMAP each round also discovers named folders, including
 subfolders. Discovery uses a leased step (`folders:`) and Graph queues each continuation and
 child collection separately. A new folder starts with the account's full span even when the
@@ -588,9 +594,9 @@ be confirmed gone there. The named row keeps its own ID for provider actions.
   provider ID, and the copy the scan meets is recognized as that mail. A row that remembers
   a copy of the old generation forgets it and remembers the copy the scan meets next; one
   in the `ARCHIVE` folder stays there (`UNBOUND_IN_ARCHIVE`).
-- Gmail asks for each mail's labels (`format=minimal`), 50 per batch: `404`, `TRASH` or
-  `SPAM` removes the row. The live poll's history reports the same sooner: a deleted mail
-  leaves the index, and a trashed sent mail moves to the trash like a trashed archive mail.
+- Gmail checks 50 messages per batch using minimal label reads. A 404 removes the row.
+  An imported spam or trash row also leaves that view when Gmail confirms another folder.
+  The live poll can move an existing delivery into either restricted view or back to the inbox.
 - Microsoft Graph asks for each ID in its folder (`$select=id`), 50 per batch. Only `404`
   removes the row. A mail that moved back in under a new ID is loaded again by the next
   sweep.

@@ -234,7 +234,7 @@ def test_spam_excluded_from_search_and_insight_backlog(pg_db):
         from db.accessors import mail_message as m
 
         now = datetime.now(UTC)
-        for folder in ("INBOX", "ARCHIVE", "TRASH", "SPAM"):
+        for folder in ("INBOX", "ARCHIVE", "TRASH", "SPAM", "IMPORTED_SPAM", "IMPORTED_TRASH"):
             await m.upsert_message(account_id="a", folder=folder, provider_uid=folder, subject="needle", internal_date=now)
         expected = {"INBOX", "ARCHIVE", "TRASH"}
         assert {row.folder for row in await m.search_messages(query="needle")} == expected
@@ -573,7 +573,7 @@ def test_imap_alias_index_queries_keep_local_and_unrelated_mail(pg_db):
         for row in (named, *indexed[:3]):
             assert await m.get_message(row.id) is None
         for row in (*retained, later, indexed[3]):
-            assert (await m.get_message(row.id)).folder == row.folder
+            assert (await m.get_message(row.id, owner_view=True)).folder == row.folder
         async with get_session_maker()() as session:
             for filing, label, insight, action, verdict in (removed_dependents, kept_dependents):
                 found = (

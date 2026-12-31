@@ -26,14 +26,19 @@ _IMAP_SPECIAL_USE = {
     # Older servers may use XLIST attributes.
     r"\inbox", r"\allmail", r"\spam", r"\starred",
 }
-_IMAP_EXCLUDED_TREES = {
-    "draft", "drafts", "entwurf", "entwürfe", "entwuerfe",
+_IMAP_TRASH_NAMES = {
     "trash", "deleted", "deleted items", "deleted messages", "papierkorb", "gelöscht", "gelöschte elemente",
     "gelöschte nachrichten", "gelöschte e-mails", "gelöschte objekte",
+    "corbeille", "papelera", "cestino",
+}
+_IMAP_SPAM_NAMES = {
     "junk", "junk mail", "junk email", "junk e-mail", "junk-e-mail", "junk-e-mails", "spam", "bulk", "bulk mail",
     "spamverdacht", "unerwünscht",
-    "brouillons", "corbeille", "indésirables", "borradores", "papelera", "correo no deseado",
-    "bozze", "cestino", "posta indesiderata",
+    "indésirables", "correo no deseado", "posta indesiderata",
+}
+_IMAP_EXCLUDED_TREES = {
+    *_IMAP_TRASH_NAMES, *_IMAP_SPAM_NAMES,
+    "draft", "drafts", "entwurf", "entwürfe", "entwuerfe", "brouillons", "borradores", "bozze",
 }
 _IMAP_SYSTEM_NAMES = {
     *_IMAP_EXCLUDED_TREES,
@@ -501,6 +506,29 @@ def _parse_imap_mailboxes(
         # Duplicate rows can supply a role even when the other row does not carry it.
         return list({wire: (flags, wire) for flags, wire in parsed if wire not in protected}.values())
     return parsed
+
+
+def imap_import_mailbox(listing: list, role: str) -> str | None:
+    """Prefer a unique selectable special-use mailbox over a conventional root name."""
+    inventory = []
+    selectable = _parse_imap_mailboxes(listing, mutable_only=False, strict=True, protected_ids=None, inventory=inventory)
+    roles = {r"\junk", r"\spam"} if role == "SPAM" else {r"\trash"}
+    names = _IMAP_SPAM_NAMES if role == "SPAM" else _IMAP_TRASH_NAMES
+    marked, fallback, excluded = set(), set(), set()
+    for wire, delimiter, flags in inventory:
+        if roles.intersection(flags):
+            marked.add(wire)
+        if (_IMAP_SPECIAL_USE - roles).intersection(flags) or wire.upper() == "INBOX":
+            excluded.add(wire)
+        parts = wire.split(delimiter) if delimiter else [wire]
+        if len(parts) == 1 or (len(parts) == 2 and parts[0].casefold() in {"inbox", "[gmail]", "[google mail]"}):
+            try:
+                if imap_display_name(parts[-1]).casefold() in names:
+                    fallback.add(wire)
+            except ValueError:
+                continue
+    candidates = ((marked or fallback) & {wire for _, wire in selectable}) - excluded
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def imap_history_folders(listing: list) -> tuple[set[str], list[str]]:

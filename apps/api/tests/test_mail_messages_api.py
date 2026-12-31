@@ -48,7 +48,7 @@ def test_messages_list_rejects_bad_cursor(client, access, cursor):
 def test_messages_list_maps_filters_to_accessor(client, access):
     response = client.get("/api/v1/mail/messages", params=[("account_id", "a1"), ("account_id", "a2"), ("unread", "true"), ("important", "true"), ("attachments", "true"), ("q", "Rechnung"), ("folder", "ARCHIVE")])
     assert response.status_code == 200
-    access.page.assert_awaited_once_with(folder="ARCHIVE", account_ids=["a1", "a2"], unread_only=True, important_only=True, with_attachments=True, query="Rechnung", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
+    access.page.assert_awaited_once_with(owner_view=True, folder="ARCHIVE", account_ids=["a1", "a2"], unread_only=True, important_only=True, with_attachments=True, query="Rechnung", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
 
 
 def test_messages_list_accepts_500_search_characters(client, access):
@@ -70,7 +70,7 @@ def test_messages_list_rejects_long_search_without_echoing_it(client, access):
 def test_messages_list_accepts_named_provider_folder(client, access):
     response = client.get("/api/v1/mail/messages", params=[("folder", "PROVIDER:child"), ("account_id", "a1")])
     assert response.status_code == 200
-    access.page.assert_awaited_once_with(folder="PROVIDER:child", account_ids=["a1"], unread_only=False, important_only=False, with_attachments=False, query="", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
+    access.page.assert_awaited_once_with(owner_view=True, folder="PROVIDER:child", account_ids=["a1"], unread_only=False, important_only=False, with_attachments=False, query="", before=None, limit=50, hide_filed=False, app_folder_id=None, app_label_id=None)
 
 
 def test_messages_list_accepts_folder_key_just_below_the_shared_limit(client, access):
@@ -120,7 +120,7 @@ def test_messages_list_named_folder_stays_browser_only(client, access, monkeypat
     access.page.assert_awaited_once()
 
 
-@pytest.mark.parametrize("folder", ["SPAM", "PROVIDER:", "provider:child", "INBOX "])
+@pytest.mark.parametrize("folder", ["IMPORTED_SPAM", "IMPORTED_TRASH", "PROVIDER:", "provider:child", "INBOX "])
 def test_messages_list_rejects_unknown_folder(client, access, folder):
     response = client.get("/api/v1/mail/messages", params={"folder": folder})
     assert response.status_code == 422

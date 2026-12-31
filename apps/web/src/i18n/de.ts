@@ -1565,7 +1565,7 @@ export const de = {
   },
   assistant: { name: 'liam-e' },
   inbox: {
-    folders: { SENT: 'Gesendet', ARCHIVE: 'Archiv', TRASH: 'Papierkorb' },
+    folders: { SENT: 'Gesendet', ARCHIVE: 'Archiv', SPAM: 'Spam', TRASH: 'Papierkorb' },
     startSelection: 'Auswählen', selectTip: 'Mails auswählen, um mehrere auf einmal zu bearbeiten', endSelection: 'Auswahl beenden', endSelectionTip: 'Beendet die Auswahl, ohne Mails zu ändern', selectAll: 'Alle auswählen', selectionCount: (n: number) => plural(n, { zero: 'Keine ausgewählt', one: '# ausgewählt', other: '# ausgewählt' }), selectMail: (subject: string) => `Auswählen: ${subjectText(subject)}`, selectLimit: 'Höchstens 100 Mails auf einmal.',
     bulkTips: { archive: 'Archiviert die ausgewählten Mails (E)', mark_read: 'Markiert die ausgewählten Mails als gelesen (U)', mark_unread: 'Markiert die ausgewählten Mails als ungelesen (U)', trash: 'Legt die ausgewählten Mails in den Papierkorb (Entf)', spam: 'Markiert die ausgewählten Mails als Spam' },
     bulkResult: (kind: 'archive' | 'trash' | 'spam' | 'mark_read' | 'mark_unread', done: number, total: number) => {
@@ -1644,6 +1644,7 @@ export const de = {
     gmailActionsPaused: 'Mail-Aktionen für dieses Konto sind pausiert.',
     gmailActionsPending: 'Verfügbar, sobald die Verbindung geprüft ist.',
     studioGmailActionsUnavailable: 'Mail-Aktionen sind für dieses Gmail-Konto erst nach Prüfung der Verbindung verfügbar.',
+    importedReadOnly: 'Du kannst diese Mail nur als Text lesen. Der Chat hat keinen Zugriff darauf.',
     localReference: 'Gespeicherte lokale Kopie. Die Zuordnung zum verbundenen Konto ist ungeprüft.',
     originalTitle: 'Original der Mail', originalLoading: 'Original wird abgerufen …', originalHeaders: 'Kopfzeilen', originalSource: 'Quelltext',
     originalTruncated: 'Die Mail ist groß, deshalb siehst du hier nur den Anfang des Quelltexts.', originalEmpty: 'Der Anbieter hat zu dieser Mail keinen Quelltext geliefert.',

@@ -27,7 +27,7 @@ export function MailHtml({ id, text, localOnly }: { id: string; text: string; lo
     queryFn: ({ signal }) => unwrap(mailMessageHtmlGet({ path: { message_id: id }, signal, throwOnError: true })),
     retry: false, gcTime: 0,
   })
-  const html = query.data?.html
+  const html = localOnly ? undefined : query.data?.html
   const prepared = useMemo(() => html && typeof window !== 'undefined' ? prepareMailDocument(html, images, texts.mailHtml.imagePlaceholder, dark && !original) : null, [html, images, texts.mailHtml.imagePlaceholder, dark, original])
   if (!prepared) {
     return text ? <div className="le-mail-text body">{paragraphs(text).map((part, index) => <p key={index}>{part}</p>)}</div> : null

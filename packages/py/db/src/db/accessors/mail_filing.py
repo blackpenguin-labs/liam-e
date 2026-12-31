@@ -6,7 +6,7 @@ import re
 import unicodedata
 from typing import get_args
 
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from db.accessors import user_preference
@@ -185,8 +185,9 @@ async def _writer(session):
 
 async def resolve_selection(session, ids: list[str], account_ids: list[str] | None) -> list[str]:
     """Lock and validate the whole selection before any filing batch can commit."""
-    query = select(MailMessage).where(or_(MailMessage.id.in_(ids),
-        (MailMessage.unverified_connector.is_(False) & MailMessage.connector_alias_ids.overlap(ids))))
+    from db.accessors import mail_message
+
+    query = select(MailMessage).where(mail_message.matches_ids(ids))
     if account_ids is not None:
         query = query.where(MailMessage.account_id.in_(account_ids), MailMessage.unverified_connector.is_(False))
     messages = (await session.scalars(query.order_by(MailMessage.id).with_for_update())).all()

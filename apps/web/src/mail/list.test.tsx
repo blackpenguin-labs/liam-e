@@ -11,7 +11,7 @@ import { shortcutHint } from './inboxShortcuts'
 const originalMatchMedia = window.matchMedia
 const row = { id: 'm1', account_id: 'a', folder: 'INBOX', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', subject: 'Termin', snippet: '', internal_date: null, deadline: null, has_attachments: false, is_flagged: false, is_read: false, needs_reply: false }
 // `width` is the viewport in px for min-width queries (640, 1024, 1440); a phone (`mobile`) matches none.
-function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false, synced = false, width = 1280, folders: Record<string, { key: string; name: string }[]> = {}, mailFolder?: string) {
+function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' | 'mixedTrash' = 'empty', path = '/mail', coarse = false, mobile = false, limited = false, paused = false, synced = false, width = 1280, folders: Record<string, { key: string; name: string }[]> = {}, mailFolder?: string) {
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   spyOn(sdk, 'mailFoldersList').mockImplementation((async () => ({ data: [{ id: 'folder', name: 'Projects', kind: 'folder' }, { id: 'label', name: 'Projects', kind: 'label' }] })) as never)
   // Named provider folders per account; an account without folder support answers 409.
@@ -26,6 +26,10 @@ function setup(mode: 'empty' | 'error' | 'loading' | 'row' | 'rows' | 'many' = '
   spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: { accounts: [{ id: 'a', display_name: '', email_address: 'ich@example.com', provider: 'gmail', color_index: 0, state: 'ok' }, ...(limited ? [{ id: 'limited', display_name: 'Studio', email_address: 'studio@example.test', provider: 'gmail', connection: 'connector', color_index: 1, state: 'ok', provider_actions_blocked: paused, action_capabilities: mailCapabilities(false) }] : [])], unread_total: 1, last_sync_at: synced ? '2026-12-21T08:00:00Z' : null } })) as never)
   const listed = mailFolder ? { ...row, folder: mailFolder } : row
   const list = spyOn(sdk, 'mailMessagesList').mockImplementation((async () => {
+    if (mode === 'mixedTrash') return { data: { items: [
+      { ...row, folder: 'TRASH', imported_read_only: true, provider_actions_read_only: true },
+      { ...row, id: 'm2', folder: 'TRASH', subject: 'Zweite' },
+    ], next_cursor: null } }
     if (mode === 'loading') return await new Promise(() => {})
     if (mode === 'error') throw new Error('unavailable')
     return { data: { items: mode === 'row' ? [listed] : mode === 'rows' ? [listed, { ...listed, id: 'm2', account_id: limited ? 'limited' : listed.account_id, subject: 'Zweite' }, { ...listed, id: 'm3', subject: 'Dritte' }] : mode === 'many' ? Array.from({ length: 101 }, (_, i) => ({ ...listed, id: `m${i}`, subject: `Mail ${i}` })) : [], next_cursor: null } }
@@ -460,6 +464,17 @@ test('selection mode, row tap, avatar range and escape', async () => {
   expect(fireEvent.keyDown(document.body, { key: 'Escape' })).toBe(true)
 })
 
+test('select all in trash skips provider imports and keeps local actions', async () => {
+  setup('mixedTrash', '/mail?folder=TRASH')
+  const imported = await rowOf('Termin')
+  expect(imported.querySelector('button:not(.le-mailrow-link)')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Auswählen' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Alle auswählen' }))
+  expect(screen.getByText('1 ausgewählt')).toBeTruthy()
+  expect(imported.querySelector('button:not(.le-mailrow-link)')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Als gelesen markieren' }).hasAttribute('disabled')).toBe(false)
+})
+
 test('select all caps at 100 and coarse controls are large', async () => {
   setup('many', '/mail', true)
   await screen.findByText('Mail 0')
@@ -638,7 +653,7 @@ test.each([false, true])('the folder menu switches between indexed folders and i
   const path = '/mail?app_folder=folder' + (account ? '&account=' + encodeURIComponent(JSON.stringify(account)) : '')
   const { list } = setup('empty', path, mobile, mobile)
   let current = 'Ordner: Projects'
-  for (const [name, folder] of [['Gesendet', 'SENT'], ['Archiv', 'ARCHIVE'], ['Papierkorb', 'TRASH'], ['Posteingang', undefined]] as const) {
+  for (const [name, folder] of [['Gesendet', 'SENT'], ['Archiv', 'ARCHIVE'], ['Spam', 'SPAM'], ['Papierkorb', 'TRASH'], ['Posteingang', undefined]] as const) {
     fireEvent.click(await screen.findByRole('button', { name: current }))
     fireEvent.click(await within(screen.getByRole('menu')).findByText(name, { exact: true }))
     await waitFor(() => expect(list.mock.lastCall?.[0]?.query).toEqual({

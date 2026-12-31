@@ -642,6 +642,10 @@ def _folder(folder: str, listing: list, *, strict: bool = False) -> str:
     special = {"SENT": "\\sent", "ARCHIVE": "\\archive", "TRASH": "\\trash", "SPAM": "\\junk", "DRAFTS": "\\drafts"}.get(folder)
     if special is None:
         raise ActionUnsupportedError()
+    if folder in ("ARCHIVE", "SENT"):
+        # A mailbox name cannot override a protected role, even on a repeated LIST entry.
+        protected = {name for flags, name in parsed if {r"\junk", r"\spam", r"\trash", r"\drafts"}.intersection(flags)}
+        parsed = [(flags, name) for flags, name in parsed if name not in protected]
     for flags, name in parsed:
         if special in flags:
             return name
@@ -1384,7 +1388,7 @@ class ImapBackend:
                         validity, copied_uid = match[1].decode(), match[3].decode()
                 # Archive history uses the destination UIDVALIDITY and UID as well.
                 # Without COPYUID keep the existing Message-ID lookup for archive.
-                if folder == "TRASH" or named or (folder == "ARCHIVE" and copied_uid is not None):
+                if folder == "TRASH" or named or (folder in ("ARCHIVE", "SPAM") and copied_uid is not None):
                     if copied_uid is None:
                         _ok(connection.select(_quoted(target)))
                         copied_uid = _search(connection, message)
