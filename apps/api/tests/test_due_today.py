@@ -75,14 +75,11 @@ async def test_due_today_turn_separates_mail_calendar_tasks_and_enforces_grants(
         )
     }
 
-    async def list_page(**kwargs):
+    async def list_chat_page(**kwargs):
         assert set(kwargs["account_ids"]) <= {granted_ok.id, granted_error.id}
-        if kwargs.get("important_only"):
-            return [due_mail]
-        return [due_mail]
+        return [(due_mail, None)]
 
-    monkeypatch.setattr(agent.mail_message, "list_page", list_page)
-    monkeypatch.setattr("api.mail.agent_tools.mail_message.list_page", list_page)
+    monkeypatch.setattr(agent.mail_message, "list_chat_page", list_chat_page)
     monkeypatch.setattr("api.mail.agent_tools.mail_insight.get_for_messages", AsyncMock(return_value=insights))
     monkeypatch.setattr(agent.mail_insight, "get_for_messages", AsyncMock(return_value=insights))
 
@@ -264,10 +261,11 @@ async def test_due_today_excluded_empty_paused_unreachable_incomplete_and_missin
     plain_mail = MailMessage(account_id=acc_syncing.id, provider_uid="p1", subject="Info", internal_date=now)
     store.mail.messages[plain_mail.id] = plain_mail
 
-    async def mixed_list_page(**kwargs):
-        return [] if kwargs.get("important_only") else [plain_mail]
+    async def mixed_list_chat_page(**kwargs):
+        return [] if kwargs.get("important_only") else [(plain_mail, None)]
 
-    monkeypatch.setattr("api.mail.agent_tools.mail_message.list_page", mixed_list_page)
+    monkeypatch.setattr("api.mail.agent_tools.mail_message.list_chat_page", mixed_list_chat_page)
+    monkeypatch.setattr("api.mail.agent_tools.mail_message.list_page", AsyncMock(return_value=[plain_mail]))
     monkeypatch.setattr("api.mail.agent_tools.mail_insight.get_for_messages", AsyncMock(return_value={}))
 
     active_ctx = TurnContext("conv", None, today, account_ids=[acc_syncing.id, acc_never.id])
@@ -362,7 +360,7 @@ def test_due_today_prompt_enforces_separation_and_no_false_empty_claims():
     from api.skills.registry import TOOL_REGISTRY
 
     prompt = system_prompt(today=date(2026, 11, 21), account_scope=None, locale="de")
-    assert APP_PROMPT_VERSION == "36"
+    assert APP_PROMPT_VERSION == "37"
     assert "Aktiver Skill:" in prompt
     for phrase in (
         "streng getrennt",
@@ -385,6 +383,7 @@ async def test_due_today_skill_scope_blocks_disallowed_tool_while_keeping_handle
     today = date(2026, 11, 21)
     store.mail.states[store.account.id] = MailSyncState(account_id=store.account.id, status="error", last_error="auth_expired")
     monkeypatch.setattr("api.mail.agent_tools.mail_message.list_page", AsyncMock(return_value=[]))
+    monkeypatch.setattr("api.mail.agent_tools.mail_message.list_chat_page", AsyncMock(return_value=[]))
     ctx = TurnContext("conv", None, today, account_ids=[store.account.id], allowed_tools=("list_accounts", "search_messages"))
 
     assert json.loads((await execute_tool("search_calendar", {"from": "2026-11-21", "to": "2026-11-22"}, ctx)).content) == {
