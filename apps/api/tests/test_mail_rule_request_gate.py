@@ -171,6 +171,23 @@ async def test_request_phrasing_returns_a_pending_rule_card(stored_user_message,
     assert json.loads(outcome.content)["status"] == "pending"
 
 
+@pytest.mark.parametrize(("fields", "valid"), [
+    ({"sender_domain": ["*.example.org"], "except_sender_address": ["billing@*"]}, True),
+    ({"sender_domain": ["news.*.example.org"]}, False),
+    ({"except_sender_address": ["*@*"]}, False),
+])
+async def test_chat_rule_sender_patterns_use_editor_validation(stored_user_message, fields, valid):
+    stored_user_message.content = "Create a rule"
+    outcome = await execute_tool("propose_rule", _rule_arguments() | fields, _context())
+    if valid:
+        assert outcome.proposal_message.proposal_status == "pending"
+        rule = json.loads(outcome.proposal_message.proposal_json)["rule"]
+        assert {field: rule[field] for field in fields} == fields
+    else:
+        assert outcome.proposal_message is None
+        assert json.loads(outcome.content)["error"] == "rule_invalid"
+
+
 @pytest.mark.parametrize("phrase", MENTION_ONLY)
 def test_message_with_rule_word_passes_gate(phrase):
     assert _mentions_rule(phrase)

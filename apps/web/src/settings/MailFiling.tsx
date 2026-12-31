@@ -396,6 +396,7 @@ function RuleSettingsForm() {
         <TextField label={t.ruleName} value={draft.name} onChange={event => update({ name: event.target.value })} maxLength={120} required />
         {choose('account_id', t.account, (accounts.data ?? []).map(account => ({ id: account.id, name: account.display_name || account.email_address })))}
         <span className="le-hint">{t.conditionHint}</span>
+        <span className="le-hint">{t.senderPatternHint}</span>
         {conditionFields.map(([key, , label]) => <div key={key} className="le-rule-condition">
           {valueInput(key, t[label])}
           {sourceActive && !editing && key !== 'recipient' && <Switch checked={sourceEnabled[key]} label={t.useCondition(t[label])} onChange={next => { setSourceEnabled(old => ({ ...old, [key]: next })); setMatched(undefined) }} />}

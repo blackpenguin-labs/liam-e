@@ -1,9 +1,42 @@
-"""Both rule-creation routes reject a rule without any action."""
+"""Validate mail rule inputs for creation and previews."""
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from api.routers.api.v1.mail.rules import router
+from api.mail.rule_schemas import RuleIn, RuleSnapshot
+from api.routers.api.v1.mail.rules import RulePreviewIn, router
+
+
+@pytest.mark.parametrize(("field", "value", "normalized"), [
+    ("sender_domain", " @*.EXAMPLE.ORG ", "*.example.org"),
+    ("except_sender_domain", "*.example.org", "*.example.org"),
+    ("sender_address", " *@EXAMPLE.ORG ", "*@example.org"),
+    ("except_sender_address", "billing@*", "billing@*"),
+    ("subject_contains", "***SPAM***", "***SPAM***"),
+    ("recipient", "*@example.org", "*@example.org"),
+    ("sender_domain", "news.*.example.org", None),
+    ("sender_domain", "*example.org", None),
+    ("except_sender_domain", "*.news.*.example.org", None),
+    ("except_sender_domain", "*.", None),
+    ("sender_address", "*@*", None),
+    ("except_sender_address", "**@**", None),
+])
+def test_sender_pattern_input(field, value, normalized):
+    body = {"name": "Example", "account_id": "a", "archive": True, field: [value]}
+    if normalized is None:
+        with pytest.raises(ValidationError):
+            RuleIn.model_validate(body)
+        with pytest.raises(ValidationError):
+            RulePreviewIn.model_validate(body | {"saved_rule_id": ""})
+        with pytest.raises(ValidationError):
+            RulePreviewIn.model_validate(body | {"saved_rule_id": "rule", "preview_draft": True})
+        # Already stored values remain readable and can be used in a saved-rule preview.
+        assert getattr(RuleSnapshot.model_validate(body | {"id": "rule", "version": 1}), field) == [value]
+        assert getattr(RulePreviewIn.model_validate(body | {"saved_rule_id": "rule"}), field) == [value]
+    else:
+        assert getattr(RuleIn.model_validate(body), field) == [normalized]
 
 
 def test_rule_creation_requires_one_action_on_both_routes():

@@ -157,6 +157,7 @@ export const de = {
     sourceAccountGone: 'Das Konto dieser Mail ist nicht mehr verfügbar. Erstelle bei Bedarf eine neue Regel ohne diesen Bezug.',
     sourceLoadManual: 'Die Quellmail konnte nicht geladen werden. Du kannst die Regel manuell erstellen.',
     conditionHint: 'Ein Wert pro Zeile. Pro Feld genügt ein Treffer. Alle ausgefüllten Felder müssen passen.',
+    senderPatternHint: 'Bei Absenderadressen steht * für beliebig viele Zeichen, auch für keins, etwa in *@example.org. *.example.org erfasst alle Subdomains von example.org. Das gilt auch für Ausnahmen.',
     conditionRequired: 'Wähle ein Konto oder gib mindestens eine Bedingung an.',
     newsletter: 'Nur Newsletter', newsletterHint: 'Gilt für Mails mit einem Abmeldehinweis im Mailkopf.',
     exceptions: 'Ausnahmen', exceptionField: (name: string) => `Ausnahme – ${name}`,
