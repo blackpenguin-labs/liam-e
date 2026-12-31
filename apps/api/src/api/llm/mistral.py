@@ -126,6 +126,8 @@ class MistralChatProvider:
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
         response = await self.client.chat.complete_async(**kwargs)
+        if not response.choices:
+            raise ChatProviderResponseError("Unreadable chat completion")
         choice = response.choices[0]
         reason = _reason(getattr(choice, "finish_reason", None))
         if reason in ("length", "model_length"):
