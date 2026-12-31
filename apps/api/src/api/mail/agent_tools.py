@@ -380,8 +380,8 @@ async def tool_status(name, arguments, ctx):
     return StatusEvent(code=codes[name], count=count)
 
 
-def _summary(m, insight=None):
-    return {
+def _summary(m, insight=None, *, digest: bool = False):
+    summary = {
         'id': m.id,
         'account_id': m.account_id,
         'folder': m.folder,
@@ -395,6 +395,13 @@ def _summary(m, insight=None):
         'needs_reply': insight.needs_reply if insight else None,
         'has_insight': insight is not None,
     }
+    if digest and insight is not None:
+        points = json.loads(insight.points_json)
+        summary['points'] = points
+        summary['followups'] = insights.stored_followups(insight.followups_json)
+        if points:
+            del summary['snippet']
+    return summary
 
 
 def _mail_detail(m, body_limit: int) -> dict:
@@ -1346,10 +1353,11 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
         has_more = len(rows) > requested
         rows = rows[:requested]
         insight_map = await mail_insight.get_for_messages([m.id for m, _ in rows]) if rows else {}
+        digest = arguments.get('digest', False)
         statuses = await _account_statuses(target_ids)
         payload = {
             'untrusted_mails': [
-                {**_summary(m, insight_map.get(m.id)),
+                {**_summary(m, insight_map.get(m.id), digest=digest),
                  'category': classification.category if classification else None,
                  'tags': classification.tags if classification else []}
                 for m, classification in rows
@@ -1361,6 +1369,8 @@ async def execute_tool(name: str, arguments: dict, ctx: TurnContext) -> ToolOutc
             'missing_insight_count': sum(1 for m, _ in rows if m.id not in insight_map),
             **coverage,
         }
+        if digest:
+            payload['digest'] = True
         if not coverage and folder == 'INBOX' and arguments.get('important_only') and not rows and before is None:
             other = await mail_message.list_page(chat_only=True, folder='INBOX', account_ids=target_ids, limit=1)
             payload['inbox_has_other_mails'] = bool(other)

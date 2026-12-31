@@ -28,8 +28,14 @@ def _cost(value, *, prose=False) -> int:
 def _message_cost(message: dict) -> int:
     # These reads return bounded mail prose. Charging each non-ASCII byte as a token
     # would price an 8,000-character CJK mail at 24,000 tokens before the app rules.
-    mail_read = message['role'] == 'tool' and message.get('name') in ('get_message', 'get_thread', 'inbox_overview')
-    return _cost(message, prose=message['role'] == 'system' or mail_read)
+    prose = message['role'] == 'system'
+    if message['role'] == 'tool':
+        name = message.get('name')
+        prose = name in ('get_message', 'get_thread', 'inbox_overview')
+        if name == 'search_messages':
+            payload = _tool_payload(message)
+            prose = isinstance(payload, dict) and payload.get('digest') is True
+    return _cost(message, prose=prose)
 
 
 def _mail_reference(mail: dict) -> dict:
@@ -43,7 +49,7 @@ def _short_result(payload) -> dict:
             short['untrusted_mail'] = _mail_reference(mail)
         if isinstance(mails := payload.get('untrusted_mails'), list):
             short['untrusted_mails'] = [_mail_reference(m) for m in mails if isinstance(m, dict)]
-            short.update({key: payload[key] for key in ('has_more', 'next_cursor', 'classified_only') if key in payload})
+            short.update({key: payload[key] for key in ('has_more', 'next_cursor', 'classified_only', 'digest') if key in payload})
     return short
 
 

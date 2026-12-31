@@ -13,7 +13,9 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from db.accessors import chat_message, mail_message
+from db.accessors import chat_message, mail_insight, mail_message
+from db.models.mail_classification import MailClassification
+from db.models.mail_insight import MailInsight
 from db.models.mail_message import MailMessage
 from db.models.routine_run import RoutineRun
 from mistralai.client.errors import SDKError
@@ -726,6 +728,57 @@ async def test_a_scheduled_routine_answers_after_a_full_mail_search(lane, monkey
     assert all("snippet" not in m for m in result["untrusted_mails"])
     stored = next(json.loads(m.content) for m in lane.chat.rows if m.role == "tool")
     assert [m["snippet"] for m in stored["untrusted_mails"]] == [m.snippet for m in mails[:50]]
+
+
+@pytest.mark.parametrize("window", [None, 28000], ids=["default", "shorten"])
+async def test_a_scheduled_routine_fits_a_mail_digest(lane, monkeypatch, record_property, window):
+    monkeypatch.delenv("MAIL_CHAT_CONTEXT_TOKENS", raising=False)
+    if window is not None:
+        monkeypatch.setenv("MAIL_CHAT_CONTEXT_TOKENS", str(window))
+    budget = Env()
+    budgeting = agent.chat_budget
+    monkeypatch.setattr(budgeting, "env", budget)
+    assert budget.mail_chat_context_tokens == (window or 32768)
+    daily(lane)
+    mails = [MailMessage(account_id=lane.chat.account.id, provider_uid=str(i), subject=f"Planning {i}",
+                         sender="team@example.org", internal_date=lane.now,
+                         snippet=("Meeting notes for the team. " * 20)[:400])
+             for i in range(51)]
+    points = ["Review the agenda.", "Confirm the meeting time.", "Send the updated notes."]
+    mail_message.list_chat_page.return_value = [
+        (mail, MailClassification(message_id=mail.id, category="appointment", tags=["booking"], model="test-only"))
+        for mail in mails
+    ]
+    mail_insight.get_for_messages.return_value = {
+        mail.id: MailInsight(message_id=mail.id, points_json=json.dumps(points), needs_reply=True,
+                             followups_json='["add_to_calendar"]', model="test-only")
+        for mail in mails[:50]
+    }
+    fake = lane.model([[chunk("search_messages", {"digest": True, "limit": 50})], ["Here is the mail digest."]])
+    lane.now = utc("2027-03-26T06:00")
+    assert await lane.tick()
+
+    run, = lane.routines.runs.values()
+    assert (run.status, run.error_code, run.origin) == ("done", "", "schedule")
+    assert len(fake.requests) == 2
+    request = fake.requests[-1]
+    assert_budget_and_pairs(request, budget.mail_chat_context_tokens)
+    result = json.loads(request["messages"][-1]["content"])
+    assert result["digest"] and result["missing_insight_count"] == 0 and result["has_more"]
+    assert result["next_cursor"] == chat_search.next_cursor(mails[49], None)
+    assert [mail["id"] for mail in result["untrusted_mails"]] == [mail.id for mail in mails[:50]]
+    stored = next(json.loads(m.content) for m in lane.chat.rows if m.role == "tool")
+    assert all(mail["points"] == points and "snippet" not in mail for mail in stored["untrusted_mails"])
+    if window is None:
+        # The full request estimates about 30,200 tokens, including the reply reserve.
+        estimated = (budgeting._cost({**request, "messages": []}, prose=True)
+                     + sum(budgeting._message_cost(m) for m in request["messages"]) + budgeting.REPLY_RESERVE)
+        record_property("estimated_request_tokens_with_reply_reserve", estimated)
+        assert estimated <= budget.mail_chat_context_tokens
+        assert "shortened" not in result and result == stored
+    else:
+        assert result["shortened"]
+        assert all("points" not in mail and "followups" not in mail for mail in result["untrusted_mails"])
 
 
 def unread_mails(lane):

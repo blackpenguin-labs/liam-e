@@ -93,9 +93,10 @@ provider (positive integer, default 32,768). Choose the smallest window the mode
 actually allocates to any configured chat model. Before each call `api/mail/chat_budget.py`
 reserves 2,048 tokens for the reply and estimates the assembled request, including that round's
 tool schemas and refreshed card states. It estimates one token per 2.5 UTF-8 bytes for the app
-prompt, request options and results from `get_message`, `get_thread` or `inbox_overview`. For other conversation data
-it counts two ASCII letters or spaces per token and other bytes individually. Each message also
-includes a framing allowance. The server's tokenizer and chat template can differ.
+prompt, request options and results from `get_message`, `get_thread`, `inbox_overview` or a
+mail digest. For other conversation data it counts two ASCII letters or spaces per token and
+other bytes individually. Each message also includes a framing allowance. The server's
+tokenizer and chat template can differ.
 
 The agent checks the entire history for scope changes before fitting it. Only the outgoing
 copy changes. It shortens older tool results first, keeping mail references under their
@@ -342,6 +343,14 @@ combine with the existing filters and the turn's mail scope. A cursor rejects ch
 or omitted classification filters. Results include `category` and `tags`, with null and an
 empty list for unclassified mail. Filtered results report `classified_only` even with no matches.
 The assistant explains that the search covers classified mail and older mail may be missing.
+
+For overviews of many mails in chat or routine runs, pass `digest: true` to `search_messages`.
+Each entry in `untrusted_mails` includes the stored summary's `points` and `followups` when an
+insight exists, alongside the usual `category` and `tags`. The digest drops the snippet only
+when there are summary points. It reads stored rows without calling the model. Mails with no
+stored insight keep their snippets and count toward `missing_insight_count`. Use `get_insights`
+when a missing summary is needed and `get_message` when an individual mail needs a closer read.
+Digests use the same search scope, filters, pagination and context budget as ordinary searches.
 
 `get_thread` takes the local ID of a verified message and reads up to ten verified messages
 with its indexed thread ID in the same granted account, oldest first. It returns up to 2,000

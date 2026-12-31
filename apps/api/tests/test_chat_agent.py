@@ -15,6 +15,8 @@ from mistralai.client.models import DeltaMessage, FunctionCall, ToolCall
 from db.models.chat_conversation import ChatConversation
 from db.models.chat_context import ChatContext
 from db.models.chat_message import ChatMessage
+from db.models.mail_classification import MailClassification
+from db.models.mail_insight import MailInsight
 from db.models.mail_message import MailMessage
 from db.models.calendar_occurrence import CalendarOccurrence
 from support.fake_mistral import FakeMistral
@@ -257,6 +259,84 @@ async def test_tool_round_emits_status_then_continues(store, monkeypatch):
     events, _ = await run(store, monkeypatch, [[chunk('search_messages', {})], ['Ergebnis']])
     assert any(e.event == 'status' and e.code == 'searching' and e.count == 1 for e in events)
     assert events[-1].event == 'done'
+
+
+@pytest.mark.parametrize('arguments', [{}, {'digest': False}, {'digest': True}, {'digest': True, 'account_id': 'foreign'}])
+async def test_search_digest_reads_only_stored_insights_in_scope(store, monkeypatch, arguments):
+    from api.mail import insights
+
+    compute = AsyncMock(side_effect=AssertionError('search must use only stored insights'))
+    monkeypatch.setattr(insights, 'get_or_compute', compute)
+    summarized = MailMessage(id='summarized', account_id=store.account.id, provider_uid='1',
+                             subject='Planning', sender='team@example.org', snippet='Original preview')
+    unsummarized = MailMessage(id='unsummarized', account_id=store.account.id, provider_uid='2',
+                               snippet='Preview without a summary')
+    empty = MailMessage(id='empty-points', account_id=store.account.id, provider_uid='3', snippet='Still visible')
+    foreign = MailMessage(id='foreign-mail', account_id='foreign', provider_uid='4', snippet='Outside the grant')
+    classification = MailClassification(message_id=summarized.id, category='appointment', tags=['booking'],
+                                        model='test-only')
+    candidates = [(summarized, classification), (unsummarized, None), (empty, None), (foreign, None)]
+    mail_message.list_chat_page.side_effect = lambda *, account_ids, **_: [
+        (mail, classified) for mail, classified in candidates if mail.account_id in account_ids
+    ]
+    stored = {mail.id: MailInsight(message_id=mail.id, points_json=json.dumps(points),
+                                   followups_json=json.dumps(followups), model='test-only')
+              for mail, points, followups in [(summarized, ['Review the agenda.'], ['add_to_calendar', 'Old free text']),
+                                             (empty, [], []), (foreign, ['Outside the grant'], [])]}
+    mail_insight.get_for_messages.side_effect = lambda ids: {id: stored[id] for id in ids if id in stored}
+
+    events, fake = await run(store, monkeypatch, [[chunk('search_messages', arguments)], ['Done']])
+
+    assert events[-1].event == 'done'
+    assert len(fake.requests) == 2
+    compute.assert_not_awaited()
+    result = json.loads(fake.requests[-1]['messages'][-1]['content'])
+    saved, = [row for row in store.rows if row.role == 'tool']
+    assert json.loads(saved.content) == result
+    if 'account_id' in arguments:
+        assert result == {'error': 'account_out_of_scope'}
+        mail_message.list_chat_page.assert_not_awaited()
+        mail_insight.get_for_messages.assert_not_awaited()
+        return
+    assert mail_message.list_chat_page.await_args.kwargs['account_ids'] == [store.account.id]
+    mail_insight.get_for_messages.assert_awaited_once_with([summarized.id, unsummarized.id, empty.id])
+    assert result['missing_insight_count'] == 1
+    first, second, third = result['untrusted_mails']
+    assert [first['id'], second['id'], third['id']] == [summarized.id, unsummarized.id, empty.id]
+    assert first['category'] == 'appointment' and first['tags'] == ['booking']
+    assert second['snippet'] == unsummarized.snippet and second['has_insight'] is False
+    assert 'points' not in second and 'followups' not in second
+    assert third['snippet'] == empty.snippet and third['has_insight'] is True
+    if arguments.get('digest'):
+        assert first['points'] == ['Review the agenda.']
+        assert first['followups'] == ['add_to_calendar']
+        assert 'snippet' not in first
+    else:
+        assert first == {
+            'id': summarized.id, 'account_id': store.account.id, 'folder': summarized.folder,
+            'subject': summarized.subject, 'sender': summarized.sender, 'date': None,
+            'snippet': summarized.snippet, 'is_read': summarized.is_read, 'is_flagged': summarized.is_flagged,
+            'deadline': None, 'needs_reply': False, 'has_insight': True,
+            'category': 'appointment', 'tags': ['booking'],
+        }
+
+
+async def test_digest_is_discarded_if_context_is_revoked_during_search(store, monkeypatch):
+    mail = MailMessage(account_id=store.account.id, provider_uid='1')
+    mail_message.list_chat_page.return_value = [(mail, None)]
+
+    async def read_insights(ids):
+        assert ids == [mail.id]
+        agent.chat_context.is_live.return_value = False
+        return {mail.id: MailInsight(message_id=mail.id, points_json='["Review the agenda."]', model='test-only')}
+
+    mail_insight.get_for_messages.side_effect = read_insights
+    events, fake = await run(store, monkeypatch, [[chunk('search_messages', {'digest': True})]])
+
+    mail_insight.get_for_messages.assert_awaited_once()
+    assert events[-1].event == 'error' and events[-1].code == 'context_revoked'
+    assert len(fake.requests) == 1
+    assert all(row.role != 'tool' for row in store.rows)
 
 
 STEPS = [{'text': 'Mehr', 'tool': 'search_messages'}]
@@ -616,7 +696,7 @@ async def test_shortened_history_keeps_read_errors_thread_and_search_continuatio
     assert events[-1].event == 'done'
     original = [row.content for row in store.rows]
 
-    budget = 26750
+    budget = 27000
     monkeypatch.setattr(chat_budget.env, 'mail_chat_context_tokens', budget)
     events, fake = await run(store, monkeypatch, [['Done']],
                              resolved_context=(conversation, store.snapshot('current'), None))
