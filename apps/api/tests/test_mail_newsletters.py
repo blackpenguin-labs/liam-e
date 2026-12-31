@@ -172,6 +172,17 @@ def test_unsubscribe_method_http_link_is_manual_only():
     assert not newsletters.route_usable('one_click', 'https://198.51.100.7/u') and newsletters.route_usable('one_click', 'https://example.test/u')
 
 
+def test_seed_unsubscribe_does_not_dispatch(monkeypatch):
+    post = AsyncMock()
+    send = AsyncMock()
+    monkeypatch.setattr(newsletters.netguard, 'safe_https_post', post)
+    monkeypatch.setattr(newsletters.send, 'send_message', send)
+    outcome = run(newsletters.unsubscribe(sender('mailto', 'mailto:news@example.test'), SimpleNamespace(id=seed_id('account', 'privat'))))
+    assert (outcome.status, outcome.error_code) == ('failed', 'unsubscribe_seed')
+    post.assert_not_called()
+    send.assert_not_called()
+
+
 def test_one_click_to_private_target_fails_and_does_not_archive(monkeypatch):
     # The signed URL itself must pass the netguard checks; a private target is never posted to.
     pem, dns = _key_and_dns()

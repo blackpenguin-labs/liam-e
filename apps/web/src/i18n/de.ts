@@ -1555,6 +1555,7 @@ export const de = {
     account_gone: 'Die Mail wurde nicht gesendet, weil das Konto nicht mehr verbunden ist.',
     credentials_invalid: 'Die Mail wurde nicht gesendet, weil die Anmeldung für dieses Konto nicht mehr gilt. Melde dich unter Konten erneut an.',
     unsubscribe_rejected: 'Der Absender hat die Abmeldung abgelehnt. Öffne die Abmeldeseite im Newsletter.',
+    unsubscribe_seed: 'Für Beispielkonten kannst du dich nicht abmelden.',
     unsubscribe_blocked: 'liam-e hat die Abmeldeadresse aus Sicherheitsgründen blockiert. Ein DNS-Filter kann das auslösen.',
     unsubscribe_unreachable: 'Die Abmeldeadresse ist gerade nicht erreichbar. Versuch es später noch mal.',
     unsubscribe_failed: 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.',

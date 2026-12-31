@@ -608,6 +608,7 @@ test.each([
   ['send_unconfirmed', 'Der Anbieter hat den Versand nicht bestätigt. Schau unter Gesendet nach, bevor du die Mail erneut sendest.'],
   ['account_gone', 'Die Mail wurde nicht gesendet, weil das Konto nicht mehr verbunden ist.'],
   ['unsubscribe_rejected', 'Der Absender hat die Abmeldung abgelehnt. Öffne die Abmeldeseite im Newsletter.'],
+  ['unsubscribe_seed', 'Für Beispielkonten kannst du dich nicht abmelden.'],
   ['unsubscribe_blocked', 'liam-e hat die Abmeldeadresse aus Sicherheitsgründen blockiert. Ein DNS-Filter kann das auslösen.'],
   ['unsubscribe_unreachable', 'Die Abmeldeadresse ist gerade nicht erreichbar. Versuch es später noch mal.'],
   ...['unsubscribe_invalid', 'unsubscribe_send_failed', 'unsubscribe_unverified'].map(code => [code, 'Der Newsletter ließ sich nicht abbestellen. Öffne die Abmeldeseite im Newsletter.']),

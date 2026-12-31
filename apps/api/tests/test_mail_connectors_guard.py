@@ -241,6 +241,8 @@ async def test_connector_write_rejects_unflagged_permission_diagnostic(monkeypat
     assert [request.url.path for request in requests] == [f'/v1/connectors/gmail/tools/{tool}/call']
     diagnostics = [record.getMessage() for record in caplog.records if record.name == connectors.__name__]
     assert diagnostics == ['connector_tool_call_failed provider=connector code=provider_permission_missing']
+    for private in ('reader@example.test', 'Sample newsletter', 'https://example.test/leave'):
+        assert private not in caplog.text
 
 
 @pytest.mark.anyio

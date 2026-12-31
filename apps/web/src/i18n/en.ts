@@ -1561,6 +1561,7 @@ export const en = {
     account_gone: 'Connect the account again before sending this email.',
     credentials_invalid: 'Sign in again under Accounts before sending this email.',
     unsubscribe_rejected: 'The sender refused the unsubscribe request. Open the unsubscribe page in the newsletter.',
+    unsubscribe_seed: 'You cannot unsubscribe from sample accounts.',
     unsubscribe_blocked: 'liam-e blocked the unsubscribe address for safety. A DNS filter can cause this.',
     unsubscribe_unreachable: 'The unsubscribe address is unreachable right now. Try again later.',
     unsubscribe_failed: 'The automatic unsubscribe failed. Open the unsubscribe page in the newsletter.',

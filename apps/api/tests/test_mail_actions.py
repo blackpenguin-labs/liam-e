@@ -54,6 +54,18 @@ def test_optimistic_write_conflict_returns_502_and_changes_nothing(client, setup
 
 
 @pytest.mark.anyio
+async def test_undo_failure_logs_step_and_provider_without_diagnostic(setup, caplog):
+    store, backend = setup
+    action = await actions.apply_action("m", "archive")
+    backend.revert.side_effect = RuntimeError("private diagnostic")
+    result = await actions.undo_actions([action.id], now=datetime.now(UTC))
+    assert result.failed == [action.id]
+    assert "mail_action_undo_failed provider=google error=RuntimeError" in caplog.messages
+    assert "private diagnostic" not in caplog.text
+    assert store.actions[action.id].undone_at is None
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("undo", [False, True])
 async def test_post_provider_duplicate_from_sync_is_merged(setup, undo):
     store, backend = setup

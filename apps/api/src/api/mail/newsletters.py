@@ -642,7 +642,7 @@ async def unsubscribe(sender: NewsletterSender, account: MailAccount) -> Unsubsc
     """Deliver the unsubscribe request so the caller can record it before archiving."""
     outcome = UnsubscribeOutcome(sender.sender_id, 'failed')
     if is_seed_account(account.id) or is_seed_account(sender.account_id):
-        outcome.error_code = 'unsubscribe_blocked'
+        outcome.error_code = 'unsubscribe_seed'
         return outcome
     if sender.error_code:
         # The one-click check could not run when the route was resolved: the error state is
