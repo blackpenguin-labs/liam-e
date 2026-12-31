@@ -3348,6 +3348,12 @@ export type MessageDetailOut = {
      */
     id: string;
     /**
+     * Imported Read Only
+     *
+     * Provider spam or trash for the browser's plain-text reader only.
+     */
+    imported_read_only?: boolean;
+    /**
      * Internal Date
      */
     internal_date: string | null;
@@ -3508,6 +3514,12 @@ export type MessageListItemOut = {
      * Id
      */
     id: string;
+    /**
+     * Imported Read Only
+     *
+     * Provider spam or trash for the browser's plain-text reader only.
+     */
+    imported_read_only?: boolean;
     /**
      * Internal Date
      */

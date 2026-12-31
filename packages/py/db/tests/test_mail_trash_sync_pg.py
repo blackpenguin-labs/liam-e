@@ -1759,7 +1759,8 @@ def test_gmail_undo_restore_reconciles_live_spam_without_dispatch(pg_db, monkeyp
             assert undo.json()["failed"] == [token]
             assert provider.writes == writes
             assert provider.labels["target"] == {"SPAM", "UNREAD", "STARRED"}
-            actual = await mail_message.get_message(target)
+            assert await mail_message.get_message(target) is None
+            actual = await mail_message.get_message(target, owner_view=True)
             assert actual.folder == "SPAM" and actual.is_flagged and not actual.is_read
             assert await listed(browser, "INBOX") == {ids["sibling"]}
             assert (await mail_action.latest_open(target)).id == token
@@ -1874,7 +1875,7 @@ def test_gmail_trash_reconciles_a_disallowed_live_source_without_writing(pg_db, 
             assert detail["folder"] == live_folder and detail["reconciled"] is True
             assert not provider.writes
             assert provider.labels["target"] == labels
-            actual = await mail_message.get_message(target)
+            actual = await mail_message.get_message(target, owner_view=True)
             assert actual.folder == live_folder
             assert set(json.loads(actual.labels_json)) == labels
             assert await listed(browser, "INBOX") == {ids["sibling"]}

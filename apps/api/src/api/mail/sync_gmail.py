@@ -10,10 +10,10 @@ from urllib.parse import quote
 import httpx
 from db.accessors import mail_message
 from db.models.mail_account import MailAccount
-from db.models.mail_message import MailMessage
+from db.models.mail_message import IMPORTED_FOLDERS, MailMessage
 
 from api.mail import gmail_requests, providers, service
-from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, addresses, body_text, html_body, common, gmail_attachment_key, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
+from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, addresses, body_text, html_body, common, gmail_attachment_key, gmail_folder, inbox_labels, one_mail, reread_http, storable, unstorable, usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -118,11 +118,11 @@ async def fetch_changes(account: MailAccount, *, cursor: str, folders: list[str]
                 # The answer names its mail by an ID no request or row can carry: nothing is asked
                 # for under it, and its labels move no stored mail.
                 continue
-            await _hydrate_html_parts(client, message, headers)
             labels = message.get("labelIds") or []
             if not inbox_labels(labels):
                 changes.moved_from_inbox(uid, labels)
                 continue
+            await _hydrate_html_parts(client, message, headers)
             changes.upserts.append(parse_message(message, max_body_chars=max_body_chars))
     poll.mark(changes)
     return changes
@@ -173,21 +173,21 @@ async def current_labels(account: MailAccount, candidates: set[str]) -> dict[str
 
 
 @gmail_requests.private_transport()
-async def _labels(client: httpx.AsyncClient, uid: str) -> list[str] | None:
+async def _labels(client: httpx.AsyncClient, uid: str, *, require_labels: bool = False) -> list[str] | None:
     """The labels of one mail, from a ``format=minimal`` read; None when Gmail no longer has it."""
     response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "minimal"})
     if response.status_code == 404:
         return None
     gmail_requests.raise_for_status(response)
     item = response.json()
-    labels = item.get("labelIds", []) if isinstance(item, dict) else None
+    labels = item.get("labelIds", None if require_labels else []) if isinstance(item, dict) else None
     if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels) or item.get("id") != uid:
         raise ValueError("Missing Gmail message labels")
     return labels
 
 
 async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
-    """Which of these loaded archive or sent mails Gmail has deleted or moved to trash or spam.
+    """Which loaded messages Gmail no longer holds in the indexed scope.
 
     One ``format=minimal`` read per mail: labels only, no content. The history delta reports the
     same changes sooner; this covers what a history gap lost. A mail whose question fails for a
@@ -200,8 +200,13 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
     async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers={"Authorization": f"Bearer {token}"}) as client:
         for uid in dict.fromkeys(uids):
             with one_mail(unanswered):
-                labels = await _labels(client, uid)
-                if labels is None or {"TRASH", "SPAM"}.intersection(labels):
+                labels = await _labels(client, uid, require_labels=folder in IMPORTED_FOLDERS)
+                if labels is None:
+                    gone.add(uid)
+                elif folder in IMPORTED_FOLDERS:
+                    if gmail_folder(labels) != folder:
+                        gone.add(uid)
+                elif {"TRASH", "SPAM"}.intersection(labels):
                     gone.add(uid)
     if unanswered:
         logger.warning("Gmail history: stored mail without an answer keeps its row (%s)", ", ".join(sorted(unanswered)))
@@ -313,6 +318,8 @@ async def fetch_history(account: MailAccount, request: HistoryRequest) -> Histor
     token = await service.valid_access_token(account, await service.load_credentials(account))
     headers = {"Authorization": f"Bearer {token}"}
     params = {"q": request.gmail_query(), "maxResults": str(request.limit)}
+    if request.folder in IMPORTED_FOLDERS:
+        params["includeSpamTrash"] = "true"
     if request.cursor:
         params["pageToken"] = request.cursor
     async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:

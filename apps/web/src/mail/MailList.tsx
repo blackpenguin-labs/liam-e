@@ -57,7 +57,8 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   const selected = messageId ?? localSelected
   const items = messages.data?.pages.flatMap(page => page.items) ?? []
   const selectedIndex = items.findIndex(item => item.id === selected)
-  const itemIds = items.map(item => item.id).join('\u0000')
+  const selectable = items.filter(item => !item.imported_read_only)
+  const itemIds = selectable.map(item => item.id).join('\u0000')
   const filterKey = JSON.stringify(toMessageFilters(search))
   const endSelection = () => { setSelectionMode(false); setSelection(new Set()); setFilingRequest(undefined); anchor.current = undefined }
   useEffect(() => { endSelection() }, [filterKey])
@@ -67,11 +68,12 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
     if (anchor.current && !present.has(anchor.current)) anchor.current = undefined
   }, [itemIds])
   const toggleSelection = (id: string, shift = false) => {
+    if (!selectable.some(item => item.id === id)) return
     setFilingRequest(undefined)
     setSelectionMode(true)
     const next = new Set(selection)
-    const from = items.findIndex(item => item.id === anchor.current), to = items.findIndex(item => item.id === id)
-    const ids = shift && from >= 0 && to >= 0 ? items.slice(Math.min(from, to), Math.max(from, to) + 1).map(item => item.id) : [id]
+    const from = selectable.findIndex(item => item.id === anchor.current), to = selectable.findIndex(item => item.id === id)
+    const ids = shift && from >= 0 && to >= 0 ? selectable.slice(Math.min(from, to), Math.max(from, to) + 1).map(item => item.id) : [id]
     const add = shift || !next.has(id)
     for (const candidate of ids) {
       if (!add) next.delete(candidate)
@@ -101,7 +103,7 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
     notify(hint ?? texts.errors.provider_action_unsupported, 'danger', Boolean(hint))
     return false
   }
-  const selectedMails = items.filter(item => selection.has(item.id))
+  const selectedMails = selectable.filter(item => selection.has(item.id))
   const bulkBlocked = (kind: ListAction) => selectedMails.some(mail => !supports(mail, kind))
   const selectionPaused = selectedMails.some(mail => listedAccounts.get(mail.account_id)?.provider_actions_blocked)
   const selectionHint = selectionPaused ? texts.mail.gmailActionsPaused : texts.inbox.unsupportedSelection
@@ -174,7 +176,8 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
     if (allow(mail, kind)) void run(mail.id, kind)
   }
   const current = items[selectedIndex]
-  const filingCurrent = current ?? (openedMessage.data?.local_reference_only ? undefined : openedMessage.data)
+  const candidate = current ?? (openedMessage.data?.local_reference_only ? undefined : openedMessage.data)
+  const filingCurrent = candidate?.imported_read_only ? undefined : candidate
   const select = (id: string | undefined) => {
     setFilingRequest(undefined)
     if (messageId && id) onOpen(id)
@@ -219,9 +222,9 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
   const selectionBar = <div className="le-inbox-selection">
     <IconButton icon="x" label={texts.inbox.endSelection} tip={texts.inbox.endSelectionTip} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('escape', locale) : undefined} size={controlSize} onClick={endSelection} />
     <span className="le-inbox-selection-count" role="status">{texts.inbox.selectionCount(selection.size)}</span>
-    <Chip style={breakpoint === 'mobile' ? { minHeight: 'var(--control-height-lg)' } : undefined} onClick={() => { setSelection(new Set(items.slice(0, 100).map(item => item.id))); if (items.length > 100) notify(texts.inbox.selectLimit) }}>{texts.inbox.selectAll}</Chip>
+    <Chip style={breakpoint === 'mobile' ? { minHeight: 'var(--control-height-lg)' } : undefined} onClick={() => { setSelection(new Set(selectable.slice(0, 100).map(item => item.id))); if (selectable.length > 100) notify(texts.inbox.selectLimit) }}>{texts.inbox.selectAll}</Chip>
     <div className="le-inbox-selection-actions">
-      <FilingMenu ids={[...selection]} messages={selectedMails} onDone={endSelection} request={selectionMode ? filingRequest : undefined} showShortcuts={breakpoint === 'desktop' || breakpoint === 'wide'} />
+      <FilingMenu ids={selectedMails.map(item => item.id)} messages={selectedMails} onDone={endSelection} request={selectionMode ? filingRequest : undefined} showShortcuts={breakpoint === 'desktop' || breakpoint === 'wide'} />
       <QuickActions messages={selectedMails} onSuccess={endSelection} />
       {showBulk('archive') && <IconButton icon="archive" label={texts.controls.archive} tip={texts.inbox.bulkTips.archive} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('archive', locale) : undefined} size={controlSize} disabled={!selection.size || bulkBlocked('archive')} onClick={() => bulk('archive')} />}
       {showBulk(bulkRead) && <IconButton icon="mail-open" label={bulkRead === 'mark_read' ? texts.controls.markRead : texts.controls.markUnread} tip={texts.inbox.bulkTips[bulkRead]} shortcut={breakpoint === 'desktop' || breakpoint === 'wide' ? shortcutHint('read', locale) : undefined} size={controlSize} disabled={!selection.size || bulkBlocked(bulkRead)} onClick={() => bulk(bulkRead)} />}
@@ -231,10 +234,10 @@ export function MailList({ onOpen }: { onOpen(id: string): void }) {
     </div>
   </div>
   const buttons = <div className="le-inbox-controls">
-    {(breakpoint === 'desktop' || breakpoint === 'wide') && <FilingMenu ids={filingCurrent ? [filingCurrent.id] : []} messages={filingCurrent ? [filingCurrent] : []} compact request={!selectionMode ? filingRequest : undefined} showShortcuts />}
-    {breakpoint === 'mobile'
+    {(breakpoint === 'desktop' || breakpoint === 'wide') && !candidate?.imported_read_only && <FilingMenu ids={filingCurrent ? [filingCurrent.id] : []} messages={filingCurrent ? [filingCurrent] : []} compact request={!selectionMode ? filingRequest : undefined} showShortcuts />}
+    {(items.length === 0 || selectable.length > 0) && (breakpoint === 'mobile'
       ? <Tooltip content={texts.inbox.selectTip}><Button className="le-inbox-control" variant="secondary" icon="list-checks" onClick={() => setSelectionMode(true)}>{texts.inbox.startSelection}</Button></Tooltip>
-      : <IconButton className="le-inbox-control" icon="list-checks" label={texts.inbox.startSelection} tip={texts.inbox.selectTip} size={controlSize} onClick={() => setSelectionMode(true)} />}
+      : <IconButton className="le-inbox-control" icon="list-checks" label={texts.inbox.startSelection} tip={texts.inbox.selectTip} size={controlSize} onClick={() => setSelectionMode(true)} />)}
     <IconButton className="le-inbox-control" icon="search" label={texts.inbox.search} tip={texts.inbox.searchTip} size={controlSize} onClick={() => { setSearchOpen(true); searchRef.current?.querySelector('input')?.focus() }} />
     <IconButton className="le-inbox-control" icon="refresh-cw" label={texts.inbox.refresh} tip={texts.inbox.refreshTip} size={controlSize} disabled={syncing} onClick={() => { void refresh() }} />
     {shortcutsButton('le-inbox-control')}

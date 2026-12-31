@@ -54,6 +54,7 @@ export function MailView({ id }: { id: string }) {
   const data = message.data
   const account = summary.data?.accounts.find(item => item.id === data?.account_id)
   const capabilities = account?.action_capabilities
+  const readOnly = data?.local_reference_only || data?.imported_read_only
   const sent = data?.folder === 'sent'
   const readKind = data?.is_read ? 'mark_unread' : 'mark_read'
   const flagKind = data?.is_flagged ? 'unflag' : 'flag'
@@ -61,10 +62,10 @@ export function MailView({ id }: { id: string }) {
   const unsupported = texts.errors.provider_action_unsupported
   const hint = actionHint ?? unsupported
   useEffect(() => {
-    if (!data || !summary.data || !providerActionAllowedInFolder(data, 'mark_read') || data.local_reference_only || opened.current.has(id)) return
+    if (!data || !summary.data || !providerActionAllowedInFolder(data, 'mark_read') || readOnly || opened.current.has(id)) return
     opened.current.add(id)
     if (!data.is_read && capabilities?.mark_read !== false) void run(id, 'mark_read', { silent: true })
-  }, [id, data, summary.data, capabilities, run])
+  }, [id, data, readOnly, summary.data, capabilities, run])
   useEffect(() => {
     if (started && state.conversationId) {
       setStarted(false)
@@ -114,7 +115,7 @@ export function MailView({ id }: { id: string }) {
     ...(calendarWritable ? { add_to_calendar: () => start(texts.mail.calendarPrompt) } : {}),
     ...(data?.can_unsubscribe ? { unsubscribe: () => start(texts.mail.unsubscribePrompt) } : {}),
   }
-  const actions = data && !data.local_reference_only && <>
+  const actions = data && !readOnly && <>
     <FilingMenu ids={[id]} messages={[data]} compact iconSize={iconSize} showShortcuts={split} create={[{ label: texts.mailFiling.createFolderForMail, icon: 'folder', onSelect: () => setCreateFiling({ messageId: id, kind: 'folder' }) }, { label: texts.mailFiling.createLabelForMail, icon: 'tag', onSelect: () => setCreateFiling({ messageId: id, kind: 'label' }) }, { label: texts.mailFiling.createRuleForMail, icon: 'list-checks', onSelect: () => { void navigate({ to: '/settings/rules/new', search: { source_mail: id } }) } }]} />
     {providerActionAllowedInFolder(data, 'archive') && <IconButton label={texts.controls.archive} icon="archive" size={iconSize} shortcut={split ? shortcutHint('archive', locale) : undefined} disabled={capabilities?.archive === false} tip={capabilities?.archive === false ? hint : undefined} onClick={() => remove('archive')} />}
     {providerActionAllowedInFolder(data, readKind) && <IconButton label={data.is_read ? texts.controls.markUnread : texts.controls.markRead} icon="mail-open" size={iconSize} shortcut={split ? shortcutHint('read', locale) : undefined} disabled={capabilities?.[readKind] === false} tip={capabilities?.[readKind] === false ? hint : undefined} onClick={() => { void run(id, readKind) }} />}
@@ -122,12 +123,12 @@ export function MailView({ id }: { id: string }) {
     <Menu placement={split ? 'down-start' : 'down-end'} trigger={props => <IconButton {...props} label={texts.mail.more} icon="more-horizontal" size={iconSize} disabled={busy} />} items={[{ label: texts.taskChat.ask, icon: 'check', disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: proposeTask }, ...(providerActionAllowedInFolder(data, flagKind) ? [{ label: texts.mail[flagKind], icon: 'flag' as const, disabled: capabilities?.[flagKind] !== true, hint: capabilities?.[flagKind] === false ? hint : undefined, onSelect: () => { void run(id, flagKind) } }] : []), ...(!sent ? [{ label: texts.mail.forward, icon: 'forward' as const, disabled: outsideChat, hint: outsideChat ? outsideReason : undefined, onSelect: () => start(texts.mail.forwardPrompt) }, { label: texts.mail.unsubscribe, icon: 'newspaper' as const, disabled: outsideChat || !data.can_unsubscribe, hint: outsideChat ? outsideReason : data.can_unsubscribe ? undefined : texts.mail.unsubscribeUnavailable, onSelect: () => start(texts.mail.unsubscribePrompt) }] : []), ...(providerActionAllowedInFolder(data, 'spam') ? [{ label: texts.mail.spam, icon: 'ban' as const, disabled: capabilities?.spam === false, hint: capabilities?.spam === false ? unsupported : undefined, onSelect: () => remove('spam') }] : []), { label: texts.mail.original, icon: 'file-code', disabled: !data.can_show_original, hint: data.can_show_original ? undefined : texts.mail.originalUnavailable, onSelect: () => setOriginal(id) }]} />
   </>
   // Keep the reviewed envelope fixed even if the message refreshes behind the dialog.
-  const reply = data && !data.local_reference_only && !sent ? data.reply : null
+  const reply = data && !readOnly && !sent ? data.reply : null
   const replyButtons = reply && <div className="le-reply-actions">
     <Button variant="primary" icon="reply" onClick={() => setEditor({ id, preview: reply, mode: 'reply' })}>{texts.mail.reply}</Button>
     {reply.cc.length > 0 && <Button variant="secondary" onClick={() => setEditor({ id, preview: reply, mode: 'reply_all' })}>{texts.mail.replyAll}</Button>}
   </div>
-  const chatButtons = data && !data.local_reference_only && <>
+  const chatButtons = data && !readOnly && <>
     <Tooltip content={outsideChat ? outsideReason : texts.mail.askTip}><Button variant="secondary" icon="message-circle" className={split ? 'le-btn--sm' : ''} disabled={busy || outsideChat} onClick={ask}>{texts.mail.askInChat}</Button></Tooltip>
     {!sent && <Tooltip content={outsideChat ? outsideReason : texts.mail.draftTip}><Button variant={reply ? 'secondary' : 'primary'} icon="pencil" className={split ? 'le-btn--sm' : ''} disabled={busy || outsideChat} onClick={() => start(texts.mail.draftPrompt)}>{texts.mail.draftReply}</Button></Tooltip>}
   </>
@@ -136,7 +137,7 @@ export function MailView({ id }: { id: string }) {
   return <div className="le-mail-view">
     <div className="le-topbar le-mail-topbar">{!split && <IconButton label={texts.mail.back} icon="arrow-left" size="lg" onClick={back} />}{!split && <span className="le-grow" />}{actions}{split && <><span className="le-grow" />{data && chatButtons}</>}</div>
     <div className="le-mail-scroll">
-      {data && !sent && !data.local_reference_only && actionHint && capabilities && Object.values(capabilities).every(supported => !supported) && <div className="le-mail-action-notice">
+      {data && !sent && !readOnly && actionHint && capabilities && Object.values(capabilities).every(supported => !supported) && <div className="le-mail-action-notice">
         <Notice tone="info" action={account?.provider_actions_blocked ? { label: texts.shell.accounts, onClick: () => { void navigate({ to: '/accounts' }) } } : undefined}>
           {account?.provider_actions_blocked ? actionHint : texts.mail.studioGmailActionsUnavailable}
         </Notice>
@@ -145,20 +146,20 @@ export function MailView({ id }: { id: string }) {
       {message.isPending && <><span className="le-sr" role="status">{texts.mail.loading}</span><div className="le-mail-placeholder" aria-hidden="true"><div className="le-mail-placeholder-head"><span /><div><span /><span /></div></div><span /><span /><span /><span /></div></>}
       {message.isError && <div className="le-mail-error">{message.error instanceof MessageNotFoundError ? <Notice tone="danger" action={{ label: texts.mail.toInbox, onClick: back }}>{texts.proposalErrors.item_gone}</Notice> : <><Notice tone="danger" action={{ label: texts.chat.retry, onClick: () => { void message.refetch() } }}>{texts.mail.loadError}</Notice><Button variant="secondary" className="le-mail-to-inbox" onClick={back}>{texts.mail.toInbox}</Button></>}</div>}
       {data && <article className="le-mail-article"><h1 className="title">{texts.mail.subjectText(data.subject)}</h1><div className="le-mail-header"><Avatar name={data.sender_name || data.sender_address} address={data.sender_address} colorIndex={data.color_index} size="lg" /><div className="le-mail-sender"><div className="body-strong">{data.sender_name || data.sender_address}</div>{breakpoint === 'mobile' ? <div className="le-mail-meta">{meta}</div> : <div className="small le-muted le-mail-address">{data.to.length ? texts.mail.addressTo(data.sender_address, data.to.join(', ')) : data.sender_address}</div>}</div>{breakpoint !== 'mobile' && meta}</div>
-        <div className="le-mail-filing"><RemovableFilingTags key={data.id} message={data} destinations={destinations.data ?? []} />{!data.local_reference_only && <QuickActions messages={[data]} showEmpty labelled />}</div>
-        {outsideChat && !data.local_reference_only && <p className="le-hint" role="note">{outsideReason}</p>}
-        {data.local_reference_only ? <Notice tone="info">{texts.mail.localReference}</Notice> : <InsightBox id={id} followups={followups} />}
-        <MailHtml key={id} id={id} text={data.body_text} localOnly={data.local_reference_only ?? false} />
+        {!data.imported_read_only && <div className="le-mail-filing"><RemovableFilingTags key={data.id} message={data} destinations={destinations.data ?? []} />{!readOnly && <QuickActions messages={[data]} showEmpty labelled />}</div>}
+        {outsideChat && !readOnly && <p className="le-hint" role="note">{outsideReason}</p>}
+        {data.imported_read_only ? <Notice tone="info">{texts.mail.importedReadOnly}</Notice> : data.local_reference_only ? <Notice tone="info">{texts.mail.localReference}</Notice> : <InsightBox id={id} followups={followups} />}
+        <MailHtml key={id} id={id} text={data.body_text} localOnly={readOnly ?? false} />
         {/* Attachments are readable exactly where the original is (the API applies the same rule). */}
-        {data.attachments.length > 0 && <Attachments key={id} messageId={id} items={data.attachments} downloadable={data.can_show_original ?? false} />}
+        {!data.imported_read_only && data.attachments.length > 0 && <Attachments key={id} messageId={id} items={data.attachments} downloadable={data.can_show_original ?? false} />}
       </article>}
     </div>
-    {editor?.id === id && <ReplyDialog editor={editor} onClose={() => setEditor(undefined)} onSent={() => {
+    {!readOnly && editor?.id === id && <ReplyDialog editor={editor} onClose={() => setEditor(undefined)} onSent={() => {
       setEditor(undefined)
       notify(texts.mail.replySent, 'success')
     }} />}
     {original === id && data?.can_show_original && <OriginalDialog id={id} onClose={() => setOriginal(null)} />}
-    {createFiling?.messageId === id && <CreateFilingDialog messageId={id} message={data} kind={createFiling.kind} onClose={() => setCreateFiling(undefined)} />}
+    {!readOnly && createFiling?.messageId === id && <CreateFilingDialog messageId={id} message={data} kind={createFiling.kind} onClose={() => setCreateFiling(undefined)} />}
     {!split && <ActionToast inline />}
     {!split && chatButtons && <div className="le-mail-bottom">{chatButtons}</div>}
     {replyButtons}

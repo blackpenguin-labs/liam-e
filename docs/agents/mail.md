@@ -258,6 +258,13 @@ providers compare the exact message ID, Graph uses the recorded pre-move ID, and
 the current INBOX UID flags. An ambiguous Studio thread keeps its existing rows until the
 provider supplies message-specific evidence.
 
+Provider spam and externally trashed mail use distinct folder keys in the existing index,
+`IMPORTED_SPAM` and `IMPORTED_TRASH`. Only the browser list and detail map them to Spam and
+Trash. The reader shows plain text and offers no actions, chat, HTML, original or attachments.
+A local spam action keeps its `SPAM` row for undo. Mail moved to `TRASH` in the app keeps its
+existing chat, undo and deletion behavior. Both the chat trash search and the empty-trash
+proposal select only these local trash rows.
+
 Permanent deletion is a separate, irreversible step that only a confirmed proposal card may run —
 there is deliberately no REST route for it, and it is never covered by a standing approval. The
 chat tools `propose_action` with `kind=delete` (trash mail only) and `propose_empty_trash` (one

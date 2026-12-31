@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 from db.accessors import mail_account, mail_message, mail_sync_state
 from db.models.mail_account import MailAccount, gmail_studio, inbox_only
-from db.models.mail_message import PROVIDER_FOLDER
+from db.models.mail_message import IMPORTED_FOLDERS, PROVIDER_FOLDER
 from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
 from env.mail import env as mail_env
 from env.mail_backfill_days import env
@@ -35,11 +35,9 @@ CHECK_INTERVAL = timedelta(hours=24)
 CHECK_FOLDERS = ("SENT", "ARCHIVE")
 DISCOVER = "folders:"
 CHECK = "check:"
-# Graph lists historical mail by its date, and a move into the folder leaves that date as
-# it was. A later round, which lists only the time since the round before, never meets such a
-# mail. Once per interval the whole span is therefore listed again (a sweep): IDs and dates
-# only, and the content of the mail the index does not hold yet. A sweep is a step of its own
-# beside the round's pages, like a check, so it never holds back the next round.
+# Moves preserve delivery dates, so incremental date windows miss older arrivals.
+# Sweep Graph folders and Gmail spam and trash over the whole span, fetching
+# content only for missing IDs. Sweeps rotate alongside pages and removal checks.
 SWEEP_INTERVAL = timedelta(hours=24)
 SWEEP = "sweep:"
 # Rows per check: IMAP reads one FLAGS range, the others ask once per mail or thread.
@@ -113,7 +111,9 @@ class Progress:
     error: str = ""
     # When this round began. The next one may begin one round interval later.
     started: int = 0
-    # Graph only, the running sweep: per folder the continuation of its listing, the
+    # Older checkpoints have never listed provider spam and trash.
+    includes_imports: bool = False
+    # The running sweep: per folder the continuation of its listing, the
     # [since, until) all of them list, and when the sweep began. A checkpoint from before these
     # fields is swept from its next turn on.
     sweeps: dict[str, str] = field(default_factory=dict)
@@ -173,6 +173,7 @@ class Progress:
         inbox_until = min(upper, gmail_inbox_until) if gmail_inbox_until is not None else upper
         since = int((now - timedelta(days=days)).timestamp()) if days is not None else None
         graph = account.provider == providers.MICROSOFT
+        imports = not gmail_studio(account)
         if previous and previous.steps():
             # A round ends with its pages. A page that keeps failing, a sweep or a long check of
             # loaded mail holds the next round back for one round interval only.
@@ -182,7 +183,7 @@ class Progress:
                 # expiring starts over each time. A check or a sweep that is due does not wait
                 # for the end of the round: it is queued here and takes the next turn, before
                 # the listing continues.
-                if previous.begin_due(since, stamp, graph=graph):
+                if previous.begin_due(since, stamp, graph=graph, gmail=account.provider == providers.GOOGLE):
                     previous.page_ran = True
                 return previous
         if days == 0:
@@ -197,18 +198,23 @@ class Progress:
             upper = stamp
         if graph or account.provider == providers.IMAP:
             folders.append(DISCOVER)
+        if imports:
+            folders.extend(IMPORTED_FOLDERS)
         span = since
         if previous and account.provider != providers.IMAP:
             since = max(since, previous.until - 1) if since is not None else previous.until - 1
         # The first round lists the whole span itself.
         current = cls(days, since, upper, dict.fromkeys(folders, ""),
                       dict(previous.next_watermarks) if previous else {}, checked=stamp, started=stamp, swept=stamp,
-                      gmail_inbox_until=gmail_inbox_until)
+                      gmail_inbox_until=gmail_inbox_until, includes_imports=imports)
         if not previous and gmail_inbox and inbox_until != upper:
             current.windows["INBOX"] = [since, inbox_until]
         if previous:
             current.carry(previous)
-            current.begin_due(span, stamp, graph=graph)
+            if imports and not previous.includes_imports:
+                for folder in IMPORTED_FOLDERS:
+                    current.windows[folder] = [span, upper]
+            current.begin_due(span, stamp, graph=graph, gmail=account.provider == providers.GOOGLE)
         return current
 
     def carry(self, previous: "Progress") -> None:
@@ -237,20 +243,22 @@ class Progress:
         self.expired = {step: count for step, count in previous.expired.items() if step in open_steps}
         self.error = previous.error if self._standing() else ""
 
-    def begin_due(self, since: int | None, stamp: int, *, graph: bool) -> bool:
-        """Queue due checks and Graph sweeps. Keep each unfinished folder's position."""
+    def begin_due(self, since: int | None, stamp: int, *, graph: bool, gmail: bool = False) -> bool:
+        """Queue checks and sweeps for moves that preserve the delivery date. Keep each unfinished folder's position."""
         began = False
-        folders = (*CHECK_FOLDERS, *self.named)
+        imports = tuple(IMPORTED_FOLDERS) if self.includes_imports else ()
+        folders = (*CHECK_FOLDERS, *imports, *self.named)
         # A permanently refused folder must not prevent later passes of the others.
         named_checks = self.named or any(key.startswith(PROVIDER_FOLDER) for key in self.checks)
-        if (not self.checks or named_checks) and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
+        if (not self.checks or named_checks or imports) and stamp - self.checked >= CHECK_INTERVAL.total_seconds():
             for folder in folders:
                 self.checks.setdefault(folder, "")
             self.checked, began = stamp, True
-        if graph and (not self.sweeps or self.named) and stamp - self.swept >= SWEEP_INTERVAL.total_seconds():
+        sweep_folders = folders if graph else imports if gmail else ()
+        if sweep_folders and (not self.sweeps or self.named or imports) and stamp - self.swept >= SWEEP_INTERVAL.total_seconds():
             for folder in self.sweeps:
                 self.windows.setdefault(SWEEP + folder, self.sweep_window)
-            for folder in folders:
+            for folder in sweep_folders:
                 self.sweeps.setdefault(folder, "")
             self.sweep_window, self.swept, began = [since, stamp], stamp, True
         return began
@@ -387,7 +395,7 @@ class Progress:
         window = self.windows.pop(folder, None)
         # A listing that outlived its round ended at an older moment. A provider that lists by
         # date continues from there, so nothing between the two rounds is skipped.
-        if catch_up and window and (folder in CHECK_FOLDERS or folder.startswith(PROVIDER_FOLDER)) and window[1] < self.until:
+        if catch_up and window and (folder in CHECK_FOLDERS or folder in IMPORTED_FOLDERS or folder.startswith(PROVIDER_FOLDER)) and window[1] < self.until:
             self.windows[folder] = [window[1] - 1, self.until]
             self.pages[folder] = ""
 

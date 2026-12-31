@@ -148,7 +148,7 @@ export function useFilingUndo() {
       const canonical = known[index]
       if (canonical !== undefined) return { id: canonical }
       const mail = await filingRequest(signal => unwrap(mailMessageGet({ path: { message_id: id }, signal, throwOnError: true })))
-      if (mail.local_reference_only) throw new Error()
+      if (mail.local_reference_only || mail.imported_read_only) throw new Error()
       return { id: mail.id, mail }
     })).then(results => queueResolved(results.map(result => result.id),
       [...fallback, ...results.flatMap(result => result.mail ? [result.mail] : [])]))

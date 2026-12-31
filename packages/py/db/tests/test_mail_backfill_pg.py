@@ -73,7 +73,7 @@ def test_gmail_resumes_beyond_first_hundred_without_delivery_effects(pg_db, monk
         state = await mail_sync_state.get_state(account.id)
         assert json.loads(state.backfill_cursor)["pages"]["INBOX"] == "25"
         await engine.dispose_engine()
-        for _ in range(6):
+        for _ in range(8):
             await backfill.run_page(account)
         state = await mail_sync_state.get_state(account.id)
         assert state.cursor == "live" and not json.loads(state.backfill_cursor)["pages"]
@@ -156,6 +156,8 @@ def test_graph_quota_survives_restart_then_retries_same_link(pg_db, monkeypatch)
     calls = []
 
     def respond(request):
+        if request.url.path.endswith(("/deleteditems/messages", "/junkemail/messages")):
+            return httpx.Response(200, json={"value": []})
         calls.append(str(request.url))
         if len(calls) == 1:
             return httpx.Response(200, json={"value": [], "@odata.nextLink": link})
@@ -182,7 +184,7 @@ def test_graph_quota_survives_restart_then_retries_same_link(pg_db, monkeypatch)
         assert (await sync.sync_account(account.id)).status == "ok"
         # Graph's existing inbox delta (including the first page) stays a regular poll.
         assert not (await mail_message.list_page())[0].backfilled
-        for _ in range(4):
+        for _ in range(6):
             await backfill.run_page(account)
         await engine.dispose_engine()
         state = await mail_sync_state.get_state(account.id)
@@ -391,7 +393,71 @@ def test_gmail_self_delivery_preserves_existing_references(pg_db):
     asyncio.run(run())
 
 
-def test_gmail_label_history_restores_spam_to_inbox(pg_db, monkeypatch):
+@pytest.mark.parametrize(("provider", "auth"), [("microsoft", "oauth2"), ("imap", "imap_password")])
+def test_restored_delivery_and_provider_purge_after_mailbox_check(pg_db, provider, auth):
+    from api.mail import sync
+    from api.mail.sync_types import SyncChanges
+
+    async def run():
+        account = await mail_account.create_account(provider=provider, auth_type=auth, email_address="owner@example.test")
+        imap = provider == "imap"
+        spam, trash = ("7:3", "7:3") if imap else ("junk", "deleted")
+        rows = [dict(folder="IMPORTED_SPAM", provider_uid=spam, subject="Restored"),
+                dict(folder="IMPORTED_TRASH", provider_uid=trash, subject="Purged")]
+        async with mail_message.writing() as session:
+            await mail_message.insert_history(session, account.id, rows, imap=imap, body_version=1)
+        for replay in (False, True):
+            async with mail_message.writing() as session:
+                returned = dict(folder="INBOX", provider_uid="4" if imap else "returned", subject="Restored")
+                changes = SyncChanges(cursor="7:4" if imap else "delta", upserts=[returned])
+                await sync._apply_changes(account, changes, session, False, {})
+                for row in rows:
+                    removed = await mail_message.drop_gone(session, account.id, [row["folder"]], [row["provider_uid"]])
+                    assert removed == (0 if replay else 1)
+            item, = await mail_message.list_page(folder="INBOX")
+            assert item.subject == "Restored"
+            for folder in ("SPAM", "TRASH"):
+                assert not await mail_message.list_page(folder=folder, owner_view=True)
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("label", ["SPAM", "TRASH"])
+def test_gmail_external_move_restricts_existing_delivery_until_restored_or_purged(pg_db, label):
+    from api.mail import sync
+    from api.mail.sync_types import SyncChanges
+    from db.accessors import mail_insight
+
+    async def run():
+        account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
+        now = datetime.now(UTC)
+        row = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="moving",
+                                                is_read=False, body_text="Original")
+        async with mail_message.writing() as session:
+            await session.execute(update(MailMessage).where(MailMessage.id == row.id).values(important_candidate_at=now))
+        assert await mail_insight.store_if_missing(row.id, points=[], deadline=None, needs_reply=False,
+                                                  followups=[], model="synthetic", category="newsletter")
+        for _ in range(2):
+            changes = SyncChanges(cursor="2", label_updates={"moving": [label]})
+            changes.moved_from_inbox("moving", [label])
+            async with mail_message.writing() as session:
+                await sync._apply_changes(account, changes, session, False, {})
+            assert not await mail_message.get_message(row.id)
+            stored = await mail_message.get_message(row.id, owner_view=True)
+            assert stored.folder == "IMPORTED_" + label and stored.important_candidate_at is None
+            assert not await mail_insight.get_for_messages([row.id])
+            assert not await mail_message.list_page(folder="TRASH", chat_only=True)
+        async with mail_message.writing() as session:
+            await sync._apply_changes(account, SyncChanges(cursor="3", deleted={"moving"}), session, False, {})
+        assert not await mail_message.get_message(row.id, owner_view=True)
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("folder", ["SPAM", "IMPORTED_SPAM"])
+def test_gmail_label_history_restores_spam_to_inbox(pg_db, monkeypatch, folder):
     from api.mail import sync
     from api.mail.sync_types import BODY_VERSION, HTML_VERSION
 
@@ -419,13 +485,13 @@ def test_gmail_label_history_restores_spam_to_inbox(pg_db, monkeypatch):
         nonlocal incomplete
         account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
         await mail_sync_state.save_state(account_id=account.id, cursor="1")
-        stored = await mail_message.upsert_message(account_id=account.id, folder="SPAM", provider_uid="returning",
+        stored = await mail_message.upsert_message(account_id=account.id, folder=folder, provider_uid="returning",
             labels_json='["SPAM"]', body_text="Stored content", body_version=BODY_VERSION, html_version=HTML_VERSION,
             html_status="unavailable", is_read=True)
         result = await sync.sync_account(account.id)
         assert result.status == "ok" and result.cursor == "1"
         assert await mail_message.known_uids(account.id, "INBOX") == {}
-        assert (await mail_message.get_message(stored.id)).labels_json == '["SPAM"]'
+        assert (await mail_message.get_message(stored.id, owner_view=True)).labels_json == '["SPAM"]'
 
         incomplete = False
         for replay in (False, True):
@@ -437,6 +503,7 @@ def test_gmail_label_history_restores_spam_to_inbox(pg_db, monkeypatch):
             assert result.status == "ok" and result.cursor == "2" and not result.new_message_ids
             assert await mail_message.known_uids(account.id, "INBOX") == {"returning": stored.id}
             assert await mail_message.known_uids(account.id, "SPAM") == {}
+            assert await mail_message.known_uids(account.id, "IMPORTED_SPAM") == {}
             restored = await mail_message.get_message(stored.id)
             assert restored.body_text == "Stored content"
             assert json.loads(restored.labels_json) == labels and restored.is_flagged and not restored.is_read
@@ -1275,6 +1342,9 @@ def test_imap_check_keeps_a_mail_listed_without_flags_and_removes_the_expunged_o
         def login(self, *args):
             return "OK", []
 
+        def capability(self):
+            return "OK", [b"IMAP4rev1"]
+
         def list(self, *args):
             return "OK", [b'(\\Sent) "/" "Out"']
 
@@ -1351,7 +1421,7 @@ def test_gmail_history_page_is_stored_without_a_mail_whose_html_body_gmail_refus
         account = await mail_account.create_account(provider="google", auth_type="oauth2", email_address="owner@example.test")
         await mail_sync_state.save_state(account_id=account.id, cursor="live")
         with caplog.at_level("WARNING"):
-            for _ in range(3):
+            for _ in range(5):
                 await backfill.run_page(account)
         # The mail after the refused one is stored with its text, and the refused one not at all.
         loaded = await mail_message.list_page(folder="SENT")
@@ -1386,7 +1456,7 @@ def test_gmail_history_removes_deleted_and_trashed_loaded_mail(pg_db):
             await sync._apply_changes(account, changes, session, False, {})
         assert set(await mail_message.known_uids(account.id, "SENT")) == {"kept"}
         assert not await mail_message.known_uids(account.id, "ARCHIVE")
-        assert set(await mail_message.known_uids(account.id, "TRASH")) == {"trashed"}
+        assert set(await mail_message.known_uids(account.id, "IMPORTED_TRASH")) == {"trashed"}
         assert len(await mail_message.list_page(folder="SENT", query="Plan")) == 1
         await engine.dispose_engine()
 
@@ -1447,7 +1517,7 @@ def test_new_generation_of_an_imap_mailbox_leaves_one_row_per_mail(pg_db, monkey
         async def scan():
             state = await mail_sync_state.get_state(account.id)
             await mail_sync_state.defer_backfill(state, datetime.now(UTC) - timedelta(seconds=1))
-            for _ in range(4):
+            for _ in range(6):
                 await backfill.run_page(account)
 
         async def remembered(row):
@@ -1645,7 +1715,7 @@ def test_named_graph_history_search_move_and_removal_without_automatic_actions(p
         await notification_settings.update(1, important_mail=True, now=account.created_at)
 
         async def scan():
-            for _ in range(30):
+            for _ in range(50):
                 await backfill.run_page(account)
                 state = await mail_sync_state.get_state(account.id)
                 progress = backfill.Progress.load(state.backfill_cursor)
@@ -1717,7 +1787,8 @@ def test_named_imap_checks_cover_owner_moves_and_keep_same_uid_in_other_folders(
 
 @pytest.mark.parametrize("provider", ["imap", "microsoft"])
 @pytest.mark.parametrize("history_first", [False, True])
-def test_named_mail_replaces_only_a_proven_inbox_disappearance(pg_db, provider, history_first):
+@pytest.mark.parametrize("key", ["PROVIDER:Receipts", "IMPORTED_SPAM", "IMPORTED_TRASH"])
+def test_history_replaces_only_a_proven_inbox_disappearance(pg_db, provider, history_first, key):
     from api.mail import sync
     from api.mail.sync_types import SyncChanges
     from db.accessors import mail_reference_snapshot
@@ -1732,7 +1803,6 @@ def test_named_mail_replaces_only_a_proven_inbox_disappearance(pg_db, provider, 
                                                   body_version=1, **fields)
         other = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="13",
                                                   body_version=1, **dict(fields, body_text="March"))
-        key = "PROVIDER:Receipts"
         moved = dict(fields, folder=key, provider_uid="7:12" if imap else "new")
         changes = SyncChanges(cursor="4:13" if imap else "delta", moved_out=["12", "13"])
 
@@ -1751,10 +1821,134 @@ def test_named_mail_replaces_only_a_proven_inbox_disappearance(pg_db, provider, 
             await history()
         assert not await mail_message.list_page(folder="INBOX")
         assert [row.id for row in await mail_message.list_page(folder="ARCHIVE")] == [other.id]
-        current, = await mail_message.list_page(folder=key)
+        current, = await mail_message.list_page(folder=key.removeprefix("IMPORTED_"), owner_view=True)
         assert current.id != inbox.id and current.backfilled
         assert not await mail_message.get_message(inbox.id)
-        assert (await mail_reference_snapshot.read(inbox.id)).unverified_connector
+        reference = await mail_reference_snapshot.read(inbox.id)
+        if key.startswith("IMPORTED_"):
+            assert reference is None
+        else:
+            assert reference.unverified_connector
+        await engine.dispose_engine()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("provider", "auth"), [
+    ("google", "oauth2"), ("microsoft", "oauth2"), ("imap", "imap_password"),
+])
+def test_provider_spam_and_trash_are_browser_text_only(pg_db, monkeypatch, provider, auth):
+    from fastapi import FastAPI, HTTPException
+
+    from api.mail import actions, classification, insights, rules
+    from api.mcp import mail as facade
+    from api.mcp.access import ReadGrant
+    from api.routers.api.v1.mail import messages
+    from db.accessors import chat_settings, mail_classification, mail_filing, mail_insight
+    from db.models.mail_rule_run import MailRuleRun
+
+    app = FastAPI()
+    app.include_router(messages.router, prefix="/messages")
+    monkeypatch.setattr(messages, "agent_caller", lambda request: "agent" in request.headers)
+    monkeypatch.setattr(facade, "ensure_agent_access", AsyncMock())
+    monkeypatch.setattr(insights, "compute_insight", AsyncMock())
+    monkeypatch.setattr(classification, "classify_mail", AsyncMock())
+    monkeypatch.setattr(classification.classification_env, "mail_classification_enabled", True)
+    monkeypatch.setattr(agent_tools.chat_attachments, "read", AsyncMock())
+    monkeypatch.setattr(agent_tools.action_capabilities, "require_action", AsyncMock())
+    proposal = AsyncMock()
+    monkeypatch.setattr(agent_tools, "_proposal", proposal)
+
+    async def run():
+        now = datetime.now(UTC)
+        account = await mail_account.create_account(provider=provider, auth_type=auth, email_address="owner@example.test")
+        scope = [account.id]
+        settings = await chat_settings.update((await chat_settings.get()).version, scope)
+        ctx = agent_tools.TurnContext("chat", None, now.date(), account_ids=scope)
+        rule = await mail_rule.create(name="Read", account_id=account.id, mark_read=True)
+        await notification_settings.update(1, important_mail=True, now=now - timedelta(hours=1))
+        imap = provider == "imap"
+        uid = "7:1" if imap else "local"
+        local = await mail_message.upsert_message(account_id=account.id, folder="TRASH", provider_uid=uid,
+                                                  thread_id="mixed", subject="Local", is_read=True)
+        rows = [dict(folder="IMPORTED_" + folder, provider_uid="7:2" if imap else folder,
+                     thread_id="mixed", subject="Restricted", body_text="Private text", is_read=False,
+                     sender_address="news@example.test", list_unsubscribe="<https://example.test/leave>",
+                     attachments_json='[{"name":"note.txt","content_type":"text/plain","size":4}]',
+                     has_attachments=True, internal_date=now) for folder in ("SPAM", "TRASH")]
+        rows.append(dict(rows[1], provider_uid=uid))
+        async with mail_message.writing() as session:
+            for _ in range(2):
+                assert not await mail_message.insert_history(session, account.id, rows, imap=imap, body_version=1)
+        assert not await mail_message.search_messages(query="Restricted")
+        assert not await mail_message.count_unread()
+        assert not await mail_message.newsletter_senders()
+        assert not await mail_message.count_newsletter_senders()
+        assert not await mail_message.setup_recent_subjects(scope)
+        assert not await mail_classification.pending_ids(limit=10, exclude_ids=[], exclude_account_ids=[])
+        assert (await insights.fill_missing(limit=10, days=30)).read == 0
+        await classification.ClassificationBatch().run(asyncio.Event())
+        for digest in (False, True):
+            answer = await agent_tools.execute_tool("search_messages", {"folder": "TRASH", "digest": digest}, ctx)
+            assert [item["id"] for item in json.loads(answer.content)["untrusted_mails"]] == [local.id]
+        thread = await agent_tools.execute_tool("get_thread", {"message_id": local.id}, ctx)
+        assert [item["id"] for item in json.loads(thread.content)["untrusted_mails"]] == [local.id]
+        await agent_tools.execute_tool("propose_empty_trash", {"account_id": account.id}, ctx)
+        assert [item.id for item in proposal.await_args.args[1].items] == [local.id]
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as browser:
+            agent = {"agent": "yes"}
+            assert (await browser.get("/messages?folder=SPAM", headers=agent)).status_code == 403
+            trash = await browser.get("/messages?folder=TRASH", headers=agent)
+            assert [item["id"] for item in trash.json()["items"]] == [local.id]
+            for folder in ("SPAM", "TRASH"):
+                response = await browser.get("/messages", params={"folder": folder, "q": "Restricted"})
+                item, = response.json()["items"]
+                assert item["folder"] == folder and item["imported_read_only"] and item["provider_actions_read_only"]
+                mid = item["id"]
+                path = "/messages/" + mid
+                detail = (await browser.get(path)).json()
+                assert detail["body_text"] == "Private text" and detail["folder"] == folder.lower()
+                assert not any(detail[key] for key in ("reply", "attachments", "can_show_original", "chat_reference", "can_unsubscribe"))
+                assert (await browser.get(path, headers=agent)).status_code == 404
+                for suffix in ("/insight", "/original", "/html", "/attachments/0"):
+                    assert (await browser.get(path + suffix)).status_code == 404
+                assert (await browser.post(path + "/actions", json={"kind": "mark_read"})).status_code == 404
+                with pytest.raises(HTTPException) as denied:
+                    await actions.apply_delete(mid)
+                assert denied.value.status_code == 404
+                with pytest.raises(LookupError):
+                    await mail_filing.assign([mid], folder_id=None)
+                with pytest.raises(LookupError):
+                    await mail_rule.create_from_message(mid, account.id, name="Rule", mark_read=True)
+                assert await chat_settings.mail_preview(mid, settings.version, None) is None
+                with pytest.raises(HTTPException) as denied:
+                    await facade.liam_mail_read(ReadGrant(frozenset(scope)), mid)
+                assert denied.value.status_code == 404
+                for name, args, error in (
+                    ("get_message", {"message_id": mid}, "message_not_found"),
+                    ("get_thread", {"message_id": mid}, "thread_not_found"),
+                    ("get_insights", {"message_ids": [mid]}, "message_not_found"),
+                    ("read_attachment", {"message_id": mid, "index": 0}, "attachment_not_found"),
+                    ("propose_action", {"kind": "delete", "message_ids": [mid]}, "message_not_found"),
+                    ("create_draft", {"reply_to_message_id": mid}, "message_not_found"),
+                ):
+                    assert json.loads((await agent_tools.execute_tool(name, args, ctx)).content) == {"error": error}
+                row = await mail_message.get_message(mid, owner_view=True)
+                assert row.backfilled and not rules.matches(rule, row)
+                assert not await mail_message.get_message(mid)
+                # The folder check must also hold independently of the backfill marker.
+                async with mail_message.writing() as session:
+                    await session.execute(update(MailMessage).where(MailMessage.id == mid).values(backfilled=False))
+                    assert await mail_message.mark_important_candidates(session, {mid: now}) == 0
+                assert not await mail_message.unread_without_insight(since=now - timedelta(days=1), limit=5)
+                assert not await mail_insight.store_if_missing(mid, points=[], deadline=None, needs_reply=False,
+                                                              followups=[], model="synthetic", category="newsletter")
+        insights.compute_insight.assert_not_awaited()
+        classification.classify_mail.assert_not_awaited()
+        agent_tools.chat_attachments.read.assert_not_awaited()
+        async with engine.get_session_maker()() as session:
+            for model in (MailJob, MailRuleRun, MailClassification, Notification):
+                assert not await session.scalar(select(model))
         await engine.dispose_engine()
 
     asyncio.run(run())

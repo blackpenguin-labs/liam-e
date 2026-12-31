@@ -251,13 +251,22 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
     # The mails of every page, in this order: the refused ones lie between ordinary ones.
     mails = [{}, *(fields for _, fields in refused), unnamed, whole]
     before, without_id, after = 0, len(mails) - 2, len(mails) - 1
+    empty_folders = ("INBOX", "IMPORTED_SPAM", "IMPORTED_TRASH")
+    expected_pages = ["SENT", "ARCHIVE", "IMPORTED_SPAM", "IMPORTED_TRASH"]
+    if provider != "microsoft":
+        expected_pages.insert(0, "INBOX")
+    discovers_folders = provider != "google"
+    if discovers_folders:
+        expected_pages.append("PROVIDER:Projects")
+    fetched = []
 
     def uid(folder, number):
         """An IMAP UID counts per mailbox; the other providers name a mail by one ID everywhere."""
         return f"7:{number + 1}" if imap else f"{folder.lower()}-{number}"
 
     async def fetch(account, state, progress, request):
-        if request.folder == "INBOX":
+        fetched.append(request.folder)
+        if request.folder in empty_folders:
             return HistoryPage()
         return HistoryPage(rows=[row(uid(request.folder, number), folder=request.folder, **fields)
                                  for number, fields in enumerate(mails)], generation="7" if imap else "")
@@ -268,7 +277,7 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
 
     monkeypatch.setattr(backfill, "_fetch", fetch)
     monkeypatch.setattr(backfill, "PAGE_DELAY", timedelta())
-    if provider != "google":
+    if discovers_folders:
         inventory = backfill.FolderPage(keys=["PROVIDER:Projects"])
         monkeypatch.setattr(sync_imap if imap else sync_graph, "history_folders", AsyncMock(return_value=inventory))
     monkeypatch.setattr(backfill.env, "mail_backfill_days", 30)
@@ -283,12 +292,15 @@ def test_history_lookups_leave_out_the_mail_the_database_refuses(pg_db, monkeypa
             account_id=account.id, folder="IMAP_RETIRED" if imap else "ARCHIVE", provider_uid="inbox:4:1" if imap else "moved",
             internal_date=DATE, body_version=BODY_VERSION, **ORDINARY, **whole)
         with caplog.at_level(logging.WARNING):
-            for _ in range(5 if imap else 4 if provider == "microsoft" else 3):
+            # Each page takes a worker turn, and folder discovery takes another.
+            for _ in range(len(expected_pages) + int(discovers_folders)):
                 await backfill.run_page(account)
         state = await mail_sync_state.get_state(account.id)
         # Every folder's page is published: no step failed, and none waits for a retry.
         saved = json.loads(state.backfill_cursor)
-        assert (state.status, state.cursor) == ("ok", "live") and not saved["pages"] and not saved["failures"]
+        assert fetched == expected_pages
+        assert (state.status, state.cursor) == ("ok", "live")
+        assert not saved["pages"] and not saved["failures"] and not saved["retry"]
         assert "deferred" not in caplog.text and "hidden" not in caplog.text
         assert (await mail_message.known_uids(account.id, "SENT")).keys() == {
             uid("SENT", number) for number in (before, without_id, after)}

@@ -14,7 +14,7 @@ import { de } from '../i18n/de'
 const originalMatchMedia = window.matchMedia, originalFetch = globalThis.fetch
 const mail = { id: 'm1', account_id: 'a', folder: 'inbox', color_index: 0, sender_name: 'Anna', sender_address: 'anna@example.com', to: ['ich@example.com'], cc: [], subject: 'Termin', snippet: '', body_text: '<b>fett</b>', internal_date: null, deadline: null, has_attachments: true, attachments: [{ name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf' }], is_flagged: false, is_read: true, needs_reply: false, can_unsubscribe: true, can_show_original: true, thread_id: null }
 const preview = { quote_format: 'html' as const, sender: 'ich@example.com', to: ['team@example.org'], cc: ['anna@example.com'], subject: 'Re: Termin', quote: 'Anna schrieb:\n> Original', revision: 'revision' }
-function setup({ reply = preview, mobile = false, unread = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, attachments = mail.attachments, folder = mail.folder, calendarDefault = 's' as string | null }: { reply?: typeof preview; calendarDefault?: string | null; mobile?: boolean; unread?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; attachments?: typeof mail.attachments; folder?: string } = {}) {
+function setup({ reply = preview, mobile = false, unread = false, imported = false, referenceOnly = false, missing = false, loading = false, failed = false, path = '/mail/m1', stream = false, insight, taskDefault, preferencesFail = false, limited = false, paused = false, attachments = mail.attachments, folder = mail.folder, calendarDefault = 's' as string | null }: { reply?: typeof preview; calendarDefault?: string | null; mobile?: boolean; unread?: boolean; imported?: boolean; referenceOnly?: boolean; missing?: boolean; loading?: boolean; failed?: boolean; path?: string; stream?: boolean; insight?: () => Promise<{ data: InsightOut }>; taskDefault?: ChatTaskSettingsOut; preferencesFail?: boolean; limited?: boolean; paused?: boolean; attachments?: typeof mail.attachments; folder?: string } = {}) {
   spyOn(sdk, 'mailMessageQuoteImages').mockResolvedValue({ data: 'omitted' } as never)
   spyOn(sdk, 'mailFilingQuickActions').mockResolvedValue({ data: [] } as never)
   window.matchMedia = ((q: string) => ({ matches: !mobile && (q.includes('1024px') || q.includes('640px')), addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
@@ -27,7 +27,7 @@ function setup({ reply = preview, mobile = false, unread = false, referenceOnly 
     return Promise.resolve(new Response(new ReadableStream({ start(controller) { if (stream) controller.enqueue(new TextEncoder().encode('event: start\ndata: {"event":"start","conversation_id":"c1","user_message_id":"u1"}\n\n')) } })))
   }) as typeof fetch
   // The detail returns the folder as a category; a named provider folder is 'named' and its raw key stays private.
-  const base = { ...mail, folder, attachments, reply }
+  const base = { ...mail, folder, attachments, reply, imported_read_only: imported, provider_actions_read_only: imported }
   const rows = [{ ...base, is_read: !unread }, { ...base, id: 'm2', subject: 'Zweite', is_read: !unread }]
   const getInsight = spyOn(sdk, 'mailMessageInsight').mockImplementation((insight ?? (async () => ({ data: { points: [], deadline: null, followups: [], needs_reply: false, model: '', created_at: '' } }))) as never)
   spyOn(sdk, 'chatSettingsGet').mockResolvedValue({ data: { version: 3, account_ids: ['a'] } } as never)
@@ -994,6 +994,22 @@ test.each([['archive', true], ['trash', false]] as const)('the reader offers the
   fireEvent.click(screen.getByRole('button', { name: de.mail.more }))
   expect(Boolean(within(await screen.findByRole('menu')).queryByRole('menuitem', { name: de.mail.spam }))).toBe(canTrash)
   expect(action).not.toHaveBeenCalled()
+})
+
+test.each(['spam', 'trash'])('imported %s stays plain text without actions, insight or remote content', async folder => {
+  const html = spyOn(sdk, 'mailMessageHtmlGet')
+  const { action, getInsight, client } = setup({ mobile: true, unread: true, folder, imported: true })
+  client.setQueryData(['mail', 'html', 'm1'], { html: '<img src="https://images.example.org/pixel">' })
+  await screen.findByText(de.mail.importedReadOnly)
+  await settle()
+  expect(screen.getByText(mail.body_text)).toBeTruthy()
+  expect(document.querySelector('iframe, img')).toBeNull()
+  for (const name of [de.mail.askInChat, de.mail.more, de.mail.reply, de.controls.markRead]) {
+    expect(screen.queryByRole('button', { name })).toBeNull()
+  }
+  expect(action).not.toHaveBeenCalled()
+  expect(html).not.toHaveBeenCalled()
+  expect(getInsight).not.toHaveBeenCalled()
 })
 
 test('opening unread sent mail keeps it readable without provider actions', async () => {

@@ -507,7 +507,7 @@ Quoted German labels in this section are UI text.
 
 - `desktop`: sidebar (`sidebar-width`) and main surface float side by side.
 - Inbox folders (`desktop`, `wide` and the drawer): a toggle (`chevron-right`/`chevron-down`,
-  „Ordner anzeigen“) beside „Posteingang“ unfolds „Gesendet“, „Archiv“ and „Papierkorb“,
+  „Ordner anzeigen“) beside „Posteingang“ unfolds „Gesendet“, „Archiv“, „Spam“ and „Papierkorb“,
   followed by liam-e's app folders and each account's provider folders under the account name. The list is
   open in the mail view and closed elsewhere, where the
   navigation asks nothing; a toggle holds until the mail view is entered or left. The current folder carries
@@ -543,7 +543,7 @@ Quoted German labels in this section are UI text.
   long folder name ends with „…“.
   Subjects in rows end with „…“ on one line. Below are filter chips: account
   (menu with „Alle Konten“), „Ordner und Labels“, „Ungelesen“, „Wichtig“ and „Mit Anhang“.
-  The folder menu offers „Posteingang“, „Gesendet“, „Archiv“ and „Papierkorb“ for the current account
+  The folder menu offers „Posteingang“, „Gesendet“, „Archiv“, „Spam“ and „Papierkorb“ for the current account
   selection. When accounts have named
   folders at the provider, a further chip menu „Anbieter-Ordner“ lists them grouped by account; a
   choice filters the list to that folder of that account, and „Posteingang“ in that menu returns
