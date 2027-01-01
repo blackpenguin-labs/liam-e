@@ -597,3 +597,25 @@ A confirmed missing or mismatched identity withdraws chat access. Temporary tran
 successful verified sync. A replacement mailbox registers separately and starts without a grant.
 After an anchor is lost, the next sync must establish a fresh verified binding before selection and verify indexed messages page by page. A provider reauthorization under the same credential name
 between the last check and dispatch remains outside the connector's transaction guarantees.
+
+
+## Mail navigation
+
+The folder disclosure introduced in #737 queried only the native move-folder inventory. Gmail
+exposes labels and has no native move folders in that inventory, so an otherwise healthy Gmail
+connection could show no destinations. Browser-only `mail_navigation_account` discovers Gmail
+user labels through own OAuth or the Studio connector's `list_labels` tool. Studio discovery
+uses the pinned, verified mailbox and checks it again before publishing the response. Incoming-only
+connector accounts cannot browse labels. Graph uses parent IDs and IMAP uses each mailbox's LIST
+delimiter. Native discovery reuses the named folder browse rules and indexed fallback. A partial
+inventory carries an explicit status. The focus-outline work remains in #740.
+
+Label selection uses `provider_label_id` and exactly one account in `mail_messages_list`.
+The view shows indexed Inbox, Archive and Sent messages with the selected label and excludes
+drafts, spam, trash and unverified connector rows. The account inventory and its unread aggregate
+use the same label scope. Counts represent readable indexed messages at the last update, within the
+existing sync and backfill coverage. Parent count includes descendants and merges overlapping
+membership once per message. `mail_navigation_unread` batches built-in and app folder counts
+from the index. The app refreshes the tree after sync and rechecks counts after mail actions.
+Viewing the tree or selecting a node issues only reads of provider mail and never creates, moves,
+renames or deletes a destination.

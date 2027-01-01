@@ -41,8 +41,12 @@ test('list dates use the weekday only inside the running week, also across the y
 })
 
 test('formats date-only deadlines without a time zone shift', () => {
-  expect(formatDeadline('2026-11-21', new Date('2026-01-01'))).toBe('Sa., 21.11.')
-  expect(formatDeadline('2027-01-08', new Date('2026-01-01'))).toBe('Fr., 8.1.2027')
+  const beforeNewYear = new Date(2026, 11, 31, 12)
+  const afterNewYear = new Date(2027, 0, 1, 12)
+  expect(formatDeadline('2026-11-21', beforeNewYear)).toBe('Sa., 21.11.')
+  expect(formatDeadline('2026-11-21', afterNewYear)).toBe('Sa., 21.11.2026')
+  expect(formatDeadline('2027-01-08', beforeNewYear)).toBe('Fr., 8.1.2027')
+  expect(formatDeadline('2027-01-08', afterNewYear)).toBe('Fr., 8.1.')
 })
 
 test('formats German dates, numbers and plurals', () => {

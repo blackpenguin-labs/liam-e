@@ -96,6 +96,10 @@ class LabelBackend:
             return "STARRED" in response.json().get("labelIds", [])
 
     async def list_user_labels(self, *, paced: bool = False) -> dict[str, str]:
+        return {label["id"]: label["name"] for label in (await self.label_inventory(paced=paced))["labels"]
+                if label["type"] == "user"}
+
+    async def label_inventory(self, *, paced: bool = False) -> dict:
         headers = await self._action_headers() if paced else await _headers(self.account)
         async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
             if paced:
@@ -103,8 +107,7 @@ class LabelBackend:
             else:
                 response = await client.get("/labels")
                 response.raise_for_status()
-            return {label["id"]: label["name"] for label in response.json()["labels"]
-                    if label["type"] == "user"}
+            return response.json()
 
     async def list_label_names(self) -> list[str]:
         """All label names including system labels (INBOX, TRASH, ...); duplicate checks only.
@@ -1045,7 +1048,9 @@ class ImapBackend:
             for key in ("ARCHIVE", "TRASH", "SPAM"):
                 with suppress(ActionUnsupportedError):
                     special[_folder(key, listing)] = key
-        mailboxes = imap_mailboxes(listing, mutable_only=mutable_only, protected_ids=protected_ids)
+        hierarchy: list[tuple[str, str, list[str]]] = []
+        mailboxes = imap_mailboxes(listing, mutable_only=mutable_only, protected_ids=protected_ids,
+                                  inventory=hierarchy if browsing else None)
         sent_or_drafts = set()
         if browsing:
             for flag in (r"\sent", r"\drafts"):
@@ -1053,10 +1058,16 @@ class ImapBackend:
                 sent_or_drafts.update(assigned or {
                     name for _, name in mailboxes if imap_sent_or_drafts_role(name) == flag
                 })
-        folders = [ProviderFolder(id=name, name=imap_display_name(name),
-                                  special="INBOX" if name.upper() == "INBOX" else special.get(name),
-                                  sent_or_drafts=name in sent_or_drafts)
-                   for _, name in mailboxes]
+        delimiters = {wire: delimiter for wire, delimiter, _ in hierarchy}
+        folders = []
+        for name in dict.fromkeys(name for _, name in mailboxes):
+            delimiter = delimiters.get(name)
+            parent, _, leaf = name.rpartition(delimiter) if delimiter else ("", "", name)
+            folders.append(ProviderFolder(
+                id=name, name=imap_display_name(name), parent_id=parent or None,
+                leaf_name=imap_display_name(leaf) if browsing else None,
+                special="INBOX" if name.upper() == "INBOX" else special.get(name), sent_or_drafts=name in sent_or_drafts,
+            ))
         # Only mailboxes whose key the index can store stay listed: a longer key cannot be
         # indexed, so moves refuse it and discovery does not offer it. The display name has no
         # limit here — a rule shortens a longer name when it stores it. ``all_keys`` lifts the

@@ -1,7 +1,7 @@
 import { infiniteQueryOptions, queryOptions, type QueryClient } from '@tanstack/react-query'
-import { notificationsList, promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailAccountProviderFoldersList, mailAccountProviderLabelsList, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
+import { notificationsList, promptsList, promptGet, skillsList, skillGet, skillToolsList, mailSummary, calendarSettingsGet, chatModelSettingsGet, chatSettingsGet, chatTaskSettingsGet, chatMailReferenceGet, chatConversationsList, mailAccountsList, mailAccountOptions, mailAccountProviderFoldersList, mailAccountProviderLabelsList, mailNavigationAccount, mailNavigationUnread, mailConnectorsList, mailMessagesList, mailMessageGet, mailMessageInsight, mcpSettingsGet, chatHistory, chatModelsList, settingsUiGet, tasksGet, tasksList, tasksOccurrencesList, calendarSourcesList, calendarOccurrencesList, calendarOccurrenceGet } from './generated/sdk.gen'
 import { REFERENCE_LOCALE, type Locale } from '../i18n/locales'
-import type { NotificationPageOut, SourceOut, MailMessagesListData, TasksGetData, TasksListData, TasksOccurrencesListData, UiSettingsOut } from './generated/types.gen'
+import type { AccountNavigationOut, NotificationPageOut, SourceOut, MailMessagesListData, TasksGetData, TasksListData, TasksOccurrencesListData, UiSettingsOut } from './generated/types.gen'
 import { calendarIndexCache, readCalendarIndex, refreshChangedIndexes, sourceScope } from '../calendar/cache'
 import { dataOr404, unwrap } from './unwrap'
 import { identityPauseRemaining, retryUnlessIdentityRefused } from './callerIdentity'
@@ -54,10 +54,8 @@ export const chatModelSettingsQuery = () => queryOptions({ queryKey: ['chat-mode
 export const chatTaskSettingsQuery = () => queryOptions({ queryKey: ['chat-task-settings'], refetchOnWindowFocus: 'always', queryFn: ({ signal }) => unwrap(chatTaskSettingsGet({ signal, throwOnError: true })) })
 export const conversationsQuery = () => queryOptions({ queryKey: ['conversations'], refetchOnWindowFocus: 'always', queryFn: () => unwrap(chatConversationsList({ throwOnError: true })) })
 export const accountsQuery = () => queryOptions({ queryKey: ['accounts'], queryFn: () => unwrap(mailAccountsList({ throwOnError: true })) })
-// Named folders live at the provider and are read live per account. An account without folder
-// support answers 409 (or 404 once gone), and the mail view then shows no folder list for it.
-// A failed live read still returns the folders that hold indexed mail, and the next stale
-// refetch tries the live list again.
+// Rule and proposal editors use the provider destination inventories. Mail navigation has its
+// own query with a completeness status and indexed unread counts.
 export const providerFoldersQuery = (accountId: string, forMove = false) => queryOptions({
   queryKey: forMove ? ['provider-folders', accountId, 'move'] : ['provider-folders', accountId],
   staleTime: 5 * 60_000,
@@ -78,6 +76,18 @@ export const providerLabelsQuery = (accountId: string) => queryOptions({
     const result = await mailAccountProviderLabelsList({ path: { account_id: accountId } })
     return result.response?.ok ? (result.data ?? []) : []
   },
+})
+export const mailNavigationAccountQuery = (accountId: string) => queryOptions<AccountNavigationOut>({
+  queryKey: ['mail-navigation', 'account', accountId],
+  staleTime: query => query.state.data?.status === 'partial' ? 0 : 5 * 60_000,
+  retry: false,
+  refetchOnWindowFocus: 'always',
+  queryFn: ({ signal }) => unwrap(mailNavigationAccount({ path: { account_id: accountId }, signal, throwOnError: true })),
+})
+export const mailNavigationUnreadQuery = () => queryOptions({
+  queryKey: ['mail-navigation', 'local'],
+  retry: false,
+  queryFn: ({ signal }) => unwrap(mailNavigationUnread({ signal, throwOnError: true })),
 })
 export const accountOptionsQuery = () => queryOptions({ queryKey: ['account-options'], queryFn: () => unwrap(mailAccountOptions({ throwOnError: true })) })
 export const connectorsQuery = () => queryOptions({ queryKey: ['connectors'], queryFn: () => unwrap(mailConnectorsList({ throwOnError: true })) })

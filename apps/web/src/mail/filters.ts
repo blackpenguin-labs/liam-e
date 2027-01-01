@@ -21,11 +21,12 @@ export const inboxSearchSchema = z.object({
   // The key of a named provider folder (PROVIDER:…); folder keys are only unique per account,
   // so the view always sets the account filter together with it.
   provider_folder: z.string().optional().catch(undefined),
+  provider_label: z.string().regex(/^Label_[0-9]+$/u).max(128).optional().catch(undefined),
 })
 export type InboxSearch = z.infer<typeof inboxSearchSchema>
 
 export function hasActiveFilters(search: InboxSearch): boolean {
-  return Boolean(search.account?.length || search.unread || search.important || search.attachments || search.q?.trim() || search.app_folder || search.app_label || search.provider_folder || search.folder)
+  return Boolean(search.account?.length || search.unread || search.important || search.attachments || search.q?.trim() || search.app_folder || search.app_label || search.provider_folder || search.provider_label || search.folder)
 }
 
 export function toMessageFilters(search: InboxSearch): Omit<NonNullable<MailMessagesListData['query']>, 'cursor'> {
@@ -38,6 +39,7 @@ export function toMessageFilters(search: InboxSearch): Omit<NonNullable<MailMess
     ...(q ? { q } : {}),
     ...(search.app_folder ? { app_folder_id: search.app_folder } : {}),
     ...(search.app_label ? { app_label_id: search.app_label } : {}),
+    ...(search.provider_label ? { provider_label_id: search.provider_label } : {}),
     ...(search.folder || search.provider_folder ? { folder: search.folder ?? search.provider_folder } : {}),
   }
 }

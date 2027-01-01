@@ -278,6 +278,7 @@ function Result({ message, proposal, clock, onUndone, composer, completeLink, co
       void client.invalidateQueries({ queryKey: ['accounts'] })
       void client.invalidateQueries({ queryKey: ['summary'] })
       void client.invalidateQueries({ queryKey: ['messages'] })
+      void client.invalidateQueries({ queryKey: ['mail-navigation'] })
       void client.invalidateQueries({ queryKey: ['message'] })
       pending.current = false; setBusy(false)
     }
@@ -492,7 +493,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const saved = cardState(client, current.id)
     if (!observedStatus || saved.reloaded === observedStatus) return
     saved.reloaded = observedStatus
-    for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders']) void client.invalidateQueries({ queryKey: [key] })
+    for (const key of ['summary', 'messages', 'message', 'tasks', 'calendar', 'mail-quick-actions', 'mail-folders', 'mail-navigation']) void client.invalidateQueries({ queryKey: [key] })
     void client.invalidateQueries({ queryKey: ['google-tasks', 'snapshot'] })
     // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
     if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })
@@ -577,6 +578,7 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       if (proposal?.kind === 'routine') void client.invalidateQueries({ queryKey: ['routines'] })
       if (proposal?.kind === 'skill') void client.invalidateQueries({ queryKey: skillsQuery().queryKey })
       void client.invalidateQueries({ queryKey: ['messages'] })
+      void client.invalidateQueries({ queryKey: ['mail-navigation'] })
       void client.invalidateQueries({ queryKey: ['message'] })
       // A confirmed move into a named provider folder refreshes the folder list, so it shows up without waiting for the cache.
       if (proposal?.kind === 'move') void client.invalidateQueries({ queryKey: ['provider-folders'] })

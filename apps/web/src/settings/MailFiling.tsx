@@ -30,7 +30,7 @@ export function FolderSettings() {
   const [editing, setEditing] = useState<MailFolder>(), [deleting, setDeleting] = useState<MailFolder>()
   const [busy, setBusy] = useState(false), [error, setError] = useState(false)
   const [deleted, setDeleted] = useState<{ kind: string; unassigned: number; rules: string[] }>()
-  const refresh = () => { void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }) }
+  const refresh = () => { void client.invalidateQueries({ queryKey: ['mail-folders'] }); void client.invalidateQueries({ queryKey: ['mail-rules'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-navigation'] }); void client.invalidateQueries({ queryKey: ['mail-quick-actions'] }) }
   const formOpen = Boolean(editing || kind)
   useEffect(() => { if (formOpen) formRef.current?.querySelector('input')?.focus() }, [formOpen, editing?.id])
   useEffect(() => {
@@ -209,7 +209,7 @@ function RuleSettingsForm() {
     queryKey: ['mail-rule-apply-preview', applying?.id, applying?.version], enabled: Boolean(applying?.id && applying.version), retry: false, staleTime: 0,
     queryFn: () => unwrap(mailRulesPreview({ body: { ...ruleDraft(applying!), saved_rule_id: applying!.id, expected_version: applying!.version }, throwOnError: true })),
   })
-  const refresh = () => { void client.invalidateQueries({ queryKey: ['mail-rules'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-rule-runs'] }) }
+  const refresh = () => { void client.invalidateQueries({ queryKey: ['mail-rules'] }); void client.invalidateQueries({ queryKey: ['messages'] }); void client.invalidateQueries({ queryKey: ['mail-navigation'] }); void client.invalidateQueries({ queryKey: ['mail-rule-runs'] }) }
   const update = (part: Partial<RuleIn>) => { draftTouched.current = true; setDraft(old => ({ ...old, ...part })); setMatched(undefined) }
   const prepared = { ...draft }
   for (const key of valueFields) {

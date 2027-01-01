@@ -28,17 +28,21 @@ export function Shell() {
   const readOnly = useMatches({ select: matches => matches.some(match => match.staticData.readOnlyStartup) })
   const { data: summary } = useQuery({ ...summaryQuery(), enabled: !readOnly })
   useAppBadge(summary?.unread_total)
-  const previousSummary = useRef<{ syncing: boolean, lastSync: number | null } | null>(null)
+  const previousSummary = useRef<{ syncing: boolean, lastSync: number | null, navigation: string } | null>(null)
   useEffect(() => {
     if (!summary) return
     const syncing = summary.accounts.some(account => account.state === 'syncing')
     const parsed = summary.last_sync_at ? Date.parse(summary.last_sync_at) : NaN
     const lastSync = Number.isNaN(parsed) ? null : parsed
+    const navigation = JSON.stringify(summary.accounts.map(account => [account.id, account.state, account.last_sync_at]))
     const previous = previousSummary.current
     if (previous && ((previous.syncing && !syncing) || (lastSync !== null && (previous.lastSync === null || lastSync > previous.lastSync)))) {
       void client.invalidateQueries({ queryKey: ['messages'] })
     }
-    previousSummary.current = { syncing, lastSync }
+    if (previous && (previous.navigation !== navigation || previous.lastSync !== lastSync)) {
+      void client.invalidateQueries({ queryKey: ['mail-navigation'] })
+    }
+    previousSummary.current = { syncing, lastSync, navigation }
   }, [client, summary])
   const path = useLocation({ select: location => location.pathname })
   // The phone bar offers „Neue Unterhaltung“ on the chat start and in a conversation, and restarts from the latter.

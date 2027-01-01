@@ -65,6 +65,9 @@ class ProviderFolder(BaseModel):
     name: str
     special: Literal["INBOX", "ARCHIVE", "TRASH", "SPAM"] | None = None
 
+    # Browse metadata is absent from move inventories, which compare the folder in the confirmed card.
+    parent_id: str | None = Field(default=None, exclude=True)
+    leaf_name: str | None = Field(default=None, exclude=True)
     sent_or_drafts: bool = Field(default=False, exclude=True)
 
     @property
@@ -190,7 +193,7 @@ async def graph_folders(
                 response.raise_for_status()
                 page = response.json()
                 items = page["value"]
-                if mutable_only and (response.status_code != 200 or not isinstance(items, list)):
+                if (browsing or mutable_only) and (response.status_code != 200 or not isinstance(items, list)):
                     raise ValueError("Incomplete Graph folder page")
                 for item in items:
                     uid = item["id"]
@@ -203,8 +206,12 @@ async def graph_folders(
                     is_hidden = below_hidden or bool(item.get("isHidden"))
                     if is_hidden:
                         hidden.add(uid)
-                    folder = ProviderFolder(id=uid, name=path if siblings_of is None else item["displayName"],
-                                            special=special.get(uid), sent_or_drafts=uid in non_browsable)
+                    folder = ProviderFolder(
+                        id=uid, name=path if siblings_of is None else item["displayName"],
+                        special=special.get(uid), sent_or_drafts=uid in non_browsable,
+                        parent_id=parent if browsing else None,
+                        leaf_name=item["displayName"] if browsing else None,
+                    )
                     if all_keys or folder_key_within_limit(folder.key):
                         # The index cannot store a key above the shared byte limit; moves refuse
                         # such a key and discovery hides the folder — but its children may still
@@ -407,6 +414,7 @@ class FolderProtectedError(LookupError):
 
 def imap_mailboxes(
     listing: list, *, mutable_only: bool = False, strict: bool = False, protected_ids: set[str] | None = None,
+    inventory: list[tuple[str, str, list[str]]] | None = None,
 ) -> list[tuple[list[str], str]]:
     """Read selectable LIST entries, including quoted names and IMAP literals.
 
@@ -419,7 +427,7 @@ def imap_mailboxes(
     """
     try:
         return _parse_imap_mailboxes(
-            listing, mutable_only=mutable_only, strict=strict or mutable_only, protected_ids=protected_ids,
+            listing, mutable_only=mutable_only, strict=strict or mutable_only, protected_ids=protected_ids, inventory=inventory,
         )
     except ValueError:
         if strict or not mutable_only or protected_ids is not None:

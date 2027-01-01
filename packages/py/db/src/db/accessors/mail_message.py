@@ -350,7 +350,7 @@ def _setup_scope(account_ids: list[str]):
         MailMessage.unverified_connector.is_(False),
         or_(MailMessage.folder.in_(("INBOX", "ARCHIVE", IMAP_RETIRED)), MailMessage.folder.startswith(PROVIDER_FOLDER)),
         # Gmail can retain a Sent or Draft label on an inbox/archive row.
-        ~_setup_labels().bool_op("?|")(cast(["SENT", "DRAFT", "TRASH", "SPAM"], ARRAY(String))),
+        ~_indexed_labels().bool_op("?|")(cast(["SENT", "DRAFT", "TRASH", "SPAM"], ARRAY(String))),
     )
 
 
@@ -408,7 +408,7 @@ _GMAIL_LABELS = ("INBOX", "UNREAD", "STARRED", "IMPORTANT", "SENT", "DRAFT", "TR
 _SETUP_CANDIDATE_LIMIT = 30
 
 
-def _setup_labels():
+def _indexed_labels():
     raw = MailMessage.labels_json
     # Older rows may contain malformed JSON, non-arrays or escapes that jsonb cannot store.
     parsed = case((case((func.length(raw) <= SEARCH_JSON_CHARS,
@@ -418,7 +418,7 @@ def _setup_labels():
 
 
 def _setup_label_names():
-    entries = func.jsonb_array_elements(_setup_labels()).table_valued(column("value", JSONB), joins_implicitly=True)
+    entries = func.jsonb_array_elements(_indexed_labels()).table_valued(column("value", JSONB), joins_implicitly=True)
     label = func.btrim(entries.c.value.op("#>>")(literal_column("'{}'")))
     return label, (
         func.jsonb_typeof(entries.c.value) == "string",
@@ -1259,11 +1259,58 @@ async def proposal_search_ids(filters: ProposalSearchFilters, *, ids: Collection
         return list((await session.scalars(statement)).all())
 
 
+def _list_folder_key():
+    return literal_column(LIST_FOLDER_SQL, String)
+
+
+def _provider_label_scope():
+    labels = _indexed_labels()
+    return and_(
+        _list_folder_key().in_(("INBOX", "ARCHIVE", "SENT")),
+        MailMessage.unverified_connector.is_(False),
+        ~labels.bool_op("?|")(cast(["TRASH", "SPAM", "DRAFT"], ARRAY(String))),
+    )
+
+
+async def navigation_unread(account_id: str, keys: Collection[str], *, labels: bool) -> list[tuple[list[str], int]]:
+    """One indexed aggregate per account, grouped by the membership of each unread row."""
+    if not keys:
+        return []
+    folder = _list_folder_key()
+    membership = _indexed_labels() if labels else folder
+    scope = (_provider_label_scope() & membership.bool_op("?|")(cast(list(keys), ARRAY(String)))
+             if labels else folder.in_(keys))
+    query = select(membership, func.count()).where(
+        MailMessage.account_id == account_id, MailMessage.is_read.is_(False), scope,
+    ).group_by(membership)
+    async with get_session_maker()() as session:
+        return [(value if labels else [value], count) for value, count in (await session.execute(query)).all()]
+
+
+async def navigation_local_unread(account_ids: list[str]) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
+    """Built-in counts per account and installation-wide app folder counts."""
+    folder = _list_folder_key()
+    builtin = case({stored: public for stored, public in IMPORTED_FOLDERS.items()}, value=folder, else_=folder)
+    scope = (MailMessage.account_id.in_(account_ids), MailMessage.is_read.is_(False))
+    by_folder = select(MailMessage.account_id, builtin, func.count()).where(
+        *scope, builtin.in_(("SENT", "ARCHIVE", "SPAM", "TRASH")),
+    ).group_by(MailMessage.account_id, builtin)
+    by_filing = select(literal(""), MailFiling.folder_id, func.count()).join(
+        MailMessage, MailMessage.id == MailFiling.message_id,
+    ).where(*scope, folder.in_(("INBOX", "ARCHIVE")), MailFiling.folder_id.is_not(None)).group_by(MailFiling.folder_id)
+    accounts: dict[str, dict[str, int]] = {account_id: {} for account_id in account_ids}
+    app: dict[str, int] = {}
+    async with get_session_maker()() as session:
+        for account, key, count in (await session.execute(by_folder.union_all(by_filing))).all():
+            (accounts[account] if account else app)[key] = count
+    return accounts, app
+
+
 async def _page_statement(*, chat_only, folder, account_ids, unread_only, important_only, query, before,
-                          limit, sender_address, date_from, date_to, include_archive=False, owner_view=False):
+                          limit, sender_address, date_from, date_to, include_archive=False, owner_view=False, provider_label_id=None):
     # Keep both index expressions literal so they also match under a generic prepared plan.
     date_key = literal_column(LIST_DATE_SQL, DateTime(timezone=True))
-    folder_key = literal_column(LIST_FOLDER_SQL, String)
+    folder_key = _list_folder_key()
     indexed = folder_key == ("ARCHIVE" if folder == IMAP_RETIRED else folder)
     # App classifications span the locally indexed inbox and archive; trash remains separate.
     if folder == "INBOX" and include_archive:
@@ -1272,6 +1319,8 @@ async def _page_statement(*, chat_only, folder, account_ids, unread_only, import
         indexed = folder_key.in_((folder, "IMPORTED_" + folder))
     elif folder in READ_ONLY_FOLDERS:
         indexed = false()
+    if provider_label_id is not None:
+        indexed = _provider_label_scope() & _indexed_labels().bool_op("?")(provider_label_id)
     stmt = select(MailMessage).where(indexed)
     if folder == IMAP_RETIRED:
         stmt = stmt.where(MailMessage.folder == IMAP_RETIRED)
@@ -1296,11 +1345,11 @@ async def _page_statement(*, chat_only, folder, account_ids, unread_only, import
     return stmt.order_by(date_key.desc(), MailMessage.id.desc()).limit(limit)
 
 
-async def list_page(*, owner_view: bool = False, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
+async def list_page(*, owner_view: bool = False, chat_only: bool = False, folder: str = "INBOX", account_ids: list[str] | None = None, unread_only: bool = False, important_only: bool = False, with_attachments: bool = False, query: str = "", before: tuple[datetime | None, str] | None = None, limit: int = 50, hide_filed: bool = False, app_folder_id: str | None = None, app_label_id: str | None = None, provider_label_id: str | None = None, sender_address: str | None = None, date_from: datetime | None = None, date_to: datetime | None = None) -> list[MailMessage]:
     stmt = await _page_statement(
         chat_only=chat_only, folder=folder, account_ids=account_ids, unread_only=unread_only,
         important_only=important_only, query=query, before=before, limit=limit, sender_address=sender_address,
-        date_from=date_from, date_to=date_to, include_archive=bool(app_folder_id or app_label_id), owner_view=owner_view,
+        date_from=date_from, date_to=date_to, include_archive=bool(app_folder_id or app_label_id), owner_view=owner_view, provider_label_id=provider_label_id,
     )
     filing = select(MailFiling.message_id).where(MailFiling.message_id == MailMessage.id)
     if app_folder_id is not None:

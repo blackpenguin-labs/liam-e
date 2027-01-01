@@ -48,6 +48,24 @@ export type AccountItem = {
 };
 
 /**
+ * AccountNavigationOut
+ */
+export type AccountNavigationOut = {
+    /**
+     * Nodes
+     */
+    nodes: Array<NavigationNode>;
+    /**
+     * Status
+     */
+    status: 'ready' | 'partial' | 'unsupported';
+    /**
+     * Unread
+     */
+    unread?: number | null;
+};
+
+/**
  * AccountOptionsOut
  */
 export type AccountOptionsOut = {
@@ -2851,6 +2869,26 @@ export type LiveStatus = {
 };
 
 /**
+ * LocalNavigationUnreadOut
+ */
+export type LocalNavigationUnreadOut = {
+    /**
+     * Accounts
+     */
+    accounts: {
+        [key: string]: {
+            [key: string]: number;
+        };
+    };
+    /**
+     * App
+     */
+    app: {
+        [key: string]: number;
+    };
+};
+
+/**
  * MailActionCapabilities
  */
 export type MailActionCapabilities = {
@@ -3646,6 +3684,40 @@ export type NamedProviderLabelOut = {
      * Name
      */
     name: string;
+};
+
+/**
+ * NavigationNode
+ */
+export type NavigationNode = {
+    /**
+     * Id
+     */
+    id: string;
+    /**
+     * Kind
+     */
+    kind: 'folder' | 'label' | 'group';
+    /**
+     * Name
+     */
+    name: string;
+    /**
+     * Parent Id
+     */
+    parent_id?: string | null;
+    /**
+     * Path
+     */
+    path: string;
+    /**
+     * Target
+     */
+    target?: string | null;
+    /**
+     * Unread
+     */
+    unread?: number | null;
 };
 
 /**
@@ -10719,6 +10791,10 @@ export type MailMessagesListData = {
          * App Label Id
          */
         app_label_id?: string | null;
+        /**
+         * Provider Label Id
+         */
+        provider_label_id?: string | null;
     };
     url: '/api/v1/mail/messages';
 };
@@ -11050,6 +11126,52 @@ export type MailMessageReplyResponses = {
 };
 
 export type MailMessageReplyResponse = MailMessageReplyResponses[keyof MailMessageReplyResponses];
+
+export type MailNavigationUnreadData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/mail/navigation';
+};
+
+export type MailNavigationUnreadResponses = {
+    /**
+     * Successful Response
+     */
+    200: LocalNavigationUnreadOut;
+};
+
+export type MailNavigationUnreadResponse = MailNavigationUnreadResponses[keyof MailNavigationUnreadResponses];
+
+export type MailNavigationAccountData = {
+    body?: never;
+    path: {
+        /**
+         * Account Id
+         */
+        account_id: string;
+    };
+    query?: never;
+    url: '/api/v1/mail/navigation/{account_id}';
+};
+
+export type MailNavigationAccountErrors = {
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type MailNavigationAccountError = MailNavigationAccountErrors[keyof MailNavigationAccountErrors];
+
+export type MailNavigationAccountResponses = {
+    /**
+     * Successful Response
+     */
+    200: AccountNavigationOut;
+};
+
+export type MailNavigationAccountResponse = MailNavigationAccountResponses[keyof MailNavigationAccountResponses];
 
 export type MailRulesListData = {
     body?: never;

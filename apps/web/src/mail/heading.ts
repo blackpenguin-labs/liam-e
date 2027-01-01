@@ -1,7 +1,7 @@
 import { useQueries, useQuery } from '@tanstack/react-query'
 import { useSearch } from '@tanstack/react-router'
-import { providerFoldersQuery, summaryQuery } from '../api/queries'
-import type { MailFolder, NamedProviderFolderOut } from '../api/generated/types.gen'
+import { mailNavigationAccountQuery, summaryQuery } from '../api/queries'
+import type { MailFolder, AccountNavigationOut, NavigationNode } from '../api/generated/types.gen'
 import { foldersQuery } from '../settings/mailQueries'
 import { useI18n } from '../i18n/I18n'
 import type { BuiltInMailFolder, InboxSearch } from './filters'
@@ -15,27 +15,24 @@ export type HeadingTexts = {
 export type ProviderFolderGroup = {
   accountId: string
   accountLabel: string
-  folders: NamedProviderFolderOut[]
+  folders: NavigationNode[]
 }
 
 type AccountLike = { id: string; display_name: string; email_address: string }
 
-// Named provider folders are read live per account; an account without folder support contributes
-// no group, so it shows no folder list.
-export function providerFolderGroups(accounts: AccountLike[], folderData: (NamedProviderFolderOut[] | undefined)[], unnamed: (number: number) => string): ProviderFolderGroup[] {
+// Destination keys are only unique within one account and one kind.
+export function providerFolderGroups(accounts: AccountLike[], data: (AccountNavigationOut | undefined)[], unnamed: (number: number) => string): ProviderFolderGroup[] {
   return accounts.map((account, index) => {
     let unavailable = 0
-    const folders = (folderData[index] ?? []).map(folder => folder.name ? folder : { ...folder, name: unnamed(++unavailable) })
+    const folders = (data[index]?.nodes ?? []).filter(node => node.target).map(node => node.path ? node : { ...node, path: unnamed(++unavailable) })
     return { accountId: account.id, accountLabel: account.display_name || account.email_address, folders }
   }).filter(group => group.folders.length > 0)
 }
 
-// Folder keys are only unique per account: the selection matches account and key together, so two
-// accounts with the same mailbox name are not confused.
-export function findSelectedProviderFolder(groups: ProviderFolderGroup[], search: InboxSearch): { group: ProviderFolderGroup; folder: NamedProviderFolderOut } | undefined {
-  if (search.folder) return undefined
-  const group = groups.find(candidate => candidate.accountId === search.account?.[0] && candidate.folders.some(folder => folder.key === search.provider_folder))
-  const folder = group?.folders.find(candidate => candidate.key === search.provider_folder)
+export function findSelectedProviderFolder(groups: ProviderFolderGroup[], search: InboxSearch): { group: ProviderFolderGroup; folder: NavigationNode } | undefined {
+  if (search.folder || search.account?.length !== 1) return undefined
+  const group = groups.find(candidate => candidate.accountId === search.account?.[0])
+  const folder = group?.folders.find(candidate => candidate.target === (candidate.kind === 'label' ? search.provider_label : search.provider_folder))
   return group && folder ? { group, folder } : undefined
 }
 
@@ -47,7 +44,7 @@ export function destinationName(row: { kind: string; name: string }, texts: Head
 export function inboxHeading(search: InboxSearch, groups: ProviderFolderGroup[], destinations: MailFolder[] | undefined, texts: HeadingTexts): string {
   if (search.folder) return texts.inbox.folders[search.folder]
   const selected = findSelectedProviderFolder(groups, search)
-  if (selected) return selected.folder.name
+  if (selected) return selected.folder.path
   const destination = destinations?.find(row => row.id === (search.app_folder ?? search.app_label))
   return destination ? destinationName(destination, texts) : texts.inbox.title
 }
@@ -60,7 +57,7 @@ export function useInboxHeading(active: boolean): string {
   const accounts = useQuery({ ...summaryQuery(), enabled: active }).data?.accounts ?? []
   const accountId = search.account?.[0]
   const folderQueries = useQueries({
-    queries: accounts.map(account => ({ ...providerFoldersQuery(account.id), enabled: active && Boolean(search.provider_folder) && account.id === accountId })),
+    queries: accounts.map(account => ({ ...mailNavigationAccountQuery(account.id), enabled: active && Boolean(search.provider_folder || search.provider_label) && account.id === accountId })),
   })
   const groups = providerFolderGroups(accounts, folderQueries.map(query => query.data), texts.inbox.unnamedProviderFolder)
   const destinations = useQuery({ ...foldersQuery(), enabled: active && Boolean(search.app_folder || search.app_label) })
