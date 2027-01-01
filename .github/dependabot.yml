@@ -35,6 +35,10 @@ updates:
       - dependency-name: "@tanstack/react-query"
       - dependency-name: "@tanstack/react-router"
       - dependency-name: "@tanstack/react-start"
+      # Nitro's dev access check rejects Docker's published-port peer (#832).
+      # Remove this hold once the published /mail smoke check passes with the new release.
+      - dependency-name: "nitro"
+        versions: ["3.0.26122300", "3.0.26123000"]
     commit-message:
       prefix: "deps"
   - package-ecosystem: "uv"
