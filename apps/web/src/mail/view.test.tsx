@@ -1,5 +1,5 @@
 import { mailCapabilities } from '../test/mailCapabilities'
-import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { afterEach, expect, mock, setSystemTime, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, Outlet, RouterProvider, useParams } from '@tanstack/react-router'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -52,7 +52,7 @@ function setup({ reply = preview, mobile = false, unread = false, imported = fal
   const view = render(<RouterProvider router={router} />)
   return { client, router, view, action, get, getInsight, request: () => request, requests }
 }
-afterEach(() => { cleanup(); mock.restore(); window.matchMedia = originalMatchMedia; globalThis.fetch = originalFetch })
+afterEach(() => { cleanup(); setSystemTime(); mock.restore(); window.matchMedia = originalMatchMedia; globalThis.fetch = originalFetch })
 // Lets queries a view starts on mount settle inside act() before the test moves on or ends.
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 
@@ -756,7 +756,11 @@ test('other load errors can retry or return to the filtered inbox', async () => 
 
 const insightData: InsightOut = { points: ['Erster Punkt', '**fett**', 'Dritter Punkt', 'Vierter Punkt'], deadline: '2026-11-20', followups: ['sender_mails', 'add_to_calendar', 'create_task'], needs_reply: false, model: 'm', created_at: '' }
 
-test('insight shows loading then up to three literal points and a deadline', async () => {
+test.each([
+  [new Date(2026, 11, 31, 12), 'Frist Fr., 20.11.'],
+  [new Date(2027, 0, 1, 12), 'Frist Fr., 20.11.2026'],
+] as const)('insight shows loading then up to three literal points and a deadline on %s', async (now, deadline) => {
+  setSystemTime(now)
   let finish!: (value: { data: InsightOut }) => void
   const { view } = setup({ insight: () => new Promise(resolve => { finish = resolve }) })
   const section = await screen.findByRole('region', { name: 'Zusammenfassung von liam-e' })
@@ -767,7 +771,7 @@ test('insight shows loading then up to three literal points and a deadline', asy
   expect(await within(section).findByText('Erster Punkt')).toBeTruthy()
   expect(within(section).getByText('**fett**')).toBeTruthy()
   expect(section.querySelector('strong')).toBeNull()
-  expect(within(section).getByText('Frist Fr., 20.11.')).toBeTruthy()
+  expect(within(section).getByText(deadline)).toBeTruthy()
   expect(within(section).queryByText('Vierter Punkt')).toBeNull()
   expect(within(section).getByRole('button', { name: 'Mails vom Absender' })).toBeTruthy()
   expect(within(section).queryByText('Aufgabe anlegen')).toBeNull()

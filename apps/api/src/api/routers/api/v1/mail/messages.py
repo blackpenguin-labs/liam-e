@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from api.errors import quiet_validation_route, refuse
 from api.llm import provider_name
 from api.locales import Locale
-from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, gmail_requests, insights, newsletters, original, proposals, providers, quotes, replies
+from api.mail import actions, attachments, connector_throttle, connector_write_results as write_result, gmail_requests, insights, navigation, newsletters, original, proposals, providers, quotes, replies
 from api.mail.headers import sender_name
 from api.mail.state import color_indexes
 from api.mail.uploads import read_uploads
@@ -110,12 +110,14 @@ async def list_messages(
     folder: str = "INBOX",
     app_folder_id: str | None = None,
     app_label_id: str | None = None,
+    provider_label_id: Annotated[str | None, Query(max_length=128)] = None,
 ) -> MessagePageOut:
     """List messages with filters and an opaque cursor for the next page.
 
     ``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, SPAM, TRASH) or the key of a named provider
     folder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with
     exactly one ``account_id`` because folder keys are only unique per account. Sent, spam and named folder filters are
+    browser-only. A Gmail ``provider_label_id`` also requires exactly one account and is
     browser-only. Only the browser trash list includes mail trashed outside the app.
     """
     if not valid_folder(folder):
@@ -124,13 +126,22 @@ async def list_messages(
         raise agent_operation_refused()
     if folder.startswith(PROVIDER_FOLDER) and len(account_id) != 1:
         raise refuse(422, "folder_account_required", "Für einen Anbieter-Ordner wird genau ein Konto benötigt.")
+    if provider_label_id is not None:
+        if agent_caller(request):
+            raise agent_operation_refused()
+        if (not navigation.GMAIL_USER_LABEL.fullmatch(provider_label_id) or len(account_id) != 1
+                or folder != "INBOX" or app_folder_id is not None or app_label_id is not None):
+            raise refuse(422, "label_filter_invalid", "Wähle ein Gmail-Label mit genau einem Konto.")
+        account = await account_access.get_account(account_id[0])
+        if account is None or not navigation.supports_labels(account):
+            raise refuse(404, "account_not_found", "Das Konto ist nicht verfügbar.")
     before = decode_cursor(cursor) if cursor else None
     messages = await message_access.list_page(
         folder=folder, account_ids=account_id or None, owner_view=not agent_caller(request), unread_only=unread,
         important_only=important, with_attachments=attachments, query=q,
         before=before, limit=limit,
-        hide_filed=folder == "INBOX" and app_folder_id is None and app_label_id is None,
-        app_folder_id=app_folder_id, app_label_id=app_label_id,
+        hide_filed=folder == "INBOX" and app_folder_id is None and app_label_id is None and provider_label_id is None,
+        app_folder_id=app_folder_id, app_label_id=app_label_id, provider_label_id=provider_label_id,
     )
     ids = [message.id for message in messages if message.folder not in READ_ONLY_FOLDERS]
     insights = await insight_access.get_for_messages(ids)

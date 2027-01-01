@@ -6,11 +6,11 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 
 - `/` — chat start with greeting, account status, quick actions and composer; optionally with mail context.
 - `/chat/$conversationId` — conversation with history, replies and proposal cards.
-- `/mail` — inbox, sent, archive and trash with list and filters, including the named provider folders per account
-  („Anbieter-Ordner“); the folder choice filters by account and folder key together, and mail in
-  a named folder offers no archive, trash or spam in list and reader ([mail.md](mail.md)). The
-  folder list reloads on the inbox refresh and after a confirmed move, so a folder that appeared
-  at the provider shows up without waiting for the cache to expire;
+- `/mail` — built-in mail views, global app folders and a provider folder/label tree by account
+  ([DESIGN.md §7.4](../../DESIGN.md#74-inbox-by-breakpoint)). The chosen provider destination
+  filters by account and folder key or Gmail label ID. Expansion lives beside the router and
+  survives a phone drawer remount. The picker shares the account inventory query. See
+  [mail navigation](mail.md#mail-navigation) for visibility, discovery and count semantics.
   `/mail/$messageId` — opened mail with reading pane; the detail returns the folder only as a
   category (`named` for a named provider folder, whose raw key stays private), and the reader
   hides the refused actions from it.

@@ -544,24 +544,30 @@ Quoted German labels in this section are UI text.
   Subjects in rows end with „…“ on one line. Below are filter chips: account
   (menu with „Alle Konten“), „Ordner und Labels“, „Ungelesen“, „Wichtig“ and „Mit Anhang“.
   The folder menu offers „Posteingang“, „Gesendet“, „Archiv“, „Spam“ and „Papierkorb“ for the current account
-  selection. When accounts have named
-  folders at the provider, a further chip menu „Anbieter-Ordner“ lists them grouped by account; a
-  choice filters the list to that folder of that account, and „Posteingang“ in that menu returns
-  to the inbox. The folder list reloads on the inbox fetch and after a confirmed move, so a
-  folder that appeared at the provider shows up without waiting for the cache. An account without
-  folder support adds no group, and while no account has a named folder the menu does not
-  appear. A folder whose key the index cannot store (over 2048 bytes) is not offered by
-  discovery and moving into it is refused — but a folder that already holds indexed mail under
-  such a key stays in the menu, so that mail remains reachable. If the live folder read at the
-  provider fails (timeout or provider error), the menu still shows the folders that hold
-  indexed mail, so that mail stays reachable. In a named provider folder the
-  list and the reader offer no
-  archive, trash or spam (the provider refuses them there); read status, star and „Rückgängig“
-  stay. The top bar's heading and the `mobile` header title are one shared heading: the selected
-  built-in folder, named folder (matched by account and key together), or app folder/label, else
-  „Posteingang“. On `mobile` the header
-  carries that title, and below the filters are „47 ungelesen · Stand 08:57“, a labeled „Auswählen“ button,
-  search and fetch.
+  selection. The „Anbieter-Ordner und Labels“ chip lists named Outlook and IMAP folders and
+  visible Gmail user labels by account and full path. The path names the selected view in both
+  the list heading and the phone header. Choices use the account ID and provider folder key or
+  Gmail label ID. „Posteingang“ in the menu returns to that account's inbox.
+- Under Inbox in the desktop sidebar and phone drawer, built-in views and global app folders
+  precede the per-account provider trees. The tablet rail keeps the Inbox entry with its badge
+  and uses the list's provider picker. Each account and parent has a separate chevron button
+  with a name, expanded state and a 44 px touch target. Clicking a folder or label opens its
+  own messages. Chevrons change child visibility and keep the selected view. The drawer retains
+  expansion when reopened. Provider-defined paths can have grouping rows without destinations
+  when a Gmail parent is missing or hidden. An empty label remains selectable.
+- Unread figures count accessible messages in the local index. A leaf counts its own view.
+  A parent counts the union of its view and its descendant views. The account figure counts
+  the union of the provider views shown under that account. A message on several Gmail labels
+  contributes once to each ancestor. Unread app folder counts cover their own indexed Inbox and
+  Archive mail across accounts. Figures ignore ad hoc filters such as text search. A dash means
+  the count is unavailable, including for incomplete discovery or a missing initial sync.
+  The Inbox and installed app badges use the existing global Inbox count.
+- An empty inventory, unsupported connection, loading and incomplete discovery have distinct
+  states. Indexed native folders stay reachable if the live inventory fails. Stored native
+  keys over 2048 bytes remain readable. Sync, refresh, and read-state changes refresh counts.
+  Provider discovery uses the connected account's read access and skips Gmail system and
+  hidden labels. In a named native folder, list and reader offer read status, star and
+  „Rückgängig“. Gmail label views use the actions of each message's indexed folder.
   Opening sent mail leaves its read status alone. Rows, multi-selection and readers only offer
   provider mutations supported in the indexed folder.
   Search opens a field „In allen Konten suchen …“. The list groups by day: „Heute“, „Gestern“,

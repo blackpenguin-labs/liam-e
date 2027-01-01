@@ -86,27 +86,29 @@ async def _verify(account, thread_id: str, message_id: str) -> None:
 
 
 @asynccontextmanager
-async def _check_identity(account_id: str, generation: int | None, observed):
+async def _check_identity(account_id: str, generation: int | None, observed, *, record_failure: bool = True):
     try:
         yield
     except httpx.HTTPStatusError as error:
         if error.response.status_code != 404:
             raise
-        await chat_settings.invalidate_connector(account_id, generation, observed=observed)
+        if record_failure:
+            await chat_settings.invalidate_connector(account_id, generation, observed=observed)
         raise MailboxUnavailable() from None
     except MailboxUnavailable:
-        await chat_settings.invalidate_connector(account_id, generation, observed=observed)
+        if record_failure:
+            await chat_settings.invalidate_connector(account_id, generation, observed=observed)
         raise
 
 
-async def verify_bound_mailbox(account, binding: tuple[str, str, str], *, generation: int | None, observed) -> None:
+async def verify_bound_mailbox(account, binding: tuple[str, str, str], *, generation: int | None, observed, record_failure: bool = True) -> None:
     """Verify the current bound credential and invalidate an identity mismatch."""
-    async with _check_identity(account.id, generation, observed):
+    async with _check_identity(account.id, generation, observed, record_failure=record_failure):
         await _verify(account, binding[1], binding[2])
 
 
 @asynccontextmanager
-async def bound_mailbox(account, *, cursor: str | None = None, bootstrap: bool = False, check_after: bool = False, generation: int | None = None, observed=None):
+async def bound_mailbox(account, *, cursor: str | None = None, bootstrap: bool = False, check_after: bool = False, generation: int | None = None, observed=None, record_failure: bool = True):
     """Check the provider identity on the pinned credential. Transient failures stop this call."""
     if inbox_only(account):
         raise MailboxUnavailable()
@@ -118,7 +120,7 @@ async def bound_mailbox(account, *, cursor: str | None = None, bootstrap: bool =
         generation = state.connector_generation
         observed = state
     if cursor.startswith(CONNECTOR_CURSOR_PREFIX):
-        async with _check_identity(account.id, generation, observed):
+        async with _check_identity(account.id, generation, observed, record_failure=record_failure):
             (credential, thread_id, message_id), progress = decode(cursor)
     elif bootstrap:
         credential = await _credential(account.provider)
@@ -130,10 +132,10 @@ async def bound_mailbox(account, *, cursor: str | None = None, bootstrap: bool =
         if not thread_id:
             thread_id, message_id = await _anchor(account)
         binding = (credential, thread_id, message_id)
-        await verify_bound_mailbox(account, binding, generation=generation, observed=observed)
+        await verify_bound_mailbox(account, binding, generation=generation, observed=observed, record_failure=record_failure)
         yield binding, progress
         if check_after:
-            await verify_bound_mailbox(account, binding, generation=generation, observed=observed)
+            await verify_bound_mailbox(account, binding, generation=generation, observed=observed, record_failure=record_failure)
     finally:
         connectors.mailbox_credential.reset(token)
 

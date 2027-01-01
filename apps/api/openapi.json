@@ -60,6 +60,43 @@
         "title": "AccountItem",
         "type": "object"
       },
+      "AccountNavigationOut": {
+        "properties": {
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/NavigationNode"
+            },
+            "title": "Nodes",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "ready",
+              "partial",
+              "unsupported"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "unread": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unread"
+          }
+        },
+        "required": [
+          "status",
+          "nodes"
+        ],
+        "title": "AccountNavigationOut",
+        "type": "object"
+      },
       "AccountOptionsOut": {
         "properties": {
           "gmail_connector": {
@@ -5275,6 +5312,33 @@
         "title": "LiveStatus",
         "type": "object"
       },
+      "LocalNavigationUnreadOut": {
+        "properties": {
+          "accounts": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "title": "Accounts",
+            "type": "object"
+          },
+          "app": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "App",
+            "type": "object"
+          }
+        },
+        "required": [
+          "accounts",
+          "app"
+        ],
+        "title": "LocalNavigationUnreadOut",
+        "type": "object"
+      },
       "MailActionCapabilities": {
         "properties": {
           "archive": {
@@ -6507,6 +6571,72 @@
           "name"
         ],
         "title": "NamedProviderLabelOut",
+        "type": "object"
+      },
+      "NavigationNode": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "folder",
+              "label",
+              "group"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "parent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parent Id"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "unread": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unread"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "path",
+          "kind"
+        ],
+        "title": "NavigationNode",
         "type": "object"
       },
       "NewFilingDestination": {
@@ -19083,7 +19213,7 @@
     },
     "/api/v1/mail/messages": {
       "get": {
-        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, SPAM, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Sent, spam and named folder filters are\nbrowser-only. Only the browser trash list includes mail trashed outside the app.",
+        "description": "List messages with filters and an opaque cursor for the next page.\n\n``folder`` is a built-in folder (INBOX, ARCHIVE, SENT, SPAM, TRASH) or the key of a named provider\nfolder (PROVIDER: plus the Graph folder ID or IMAP wire name, #361), combined with\nexactly one ``account_id`` because folder keys are only unique per account. Sent, spam and named folder filters are\nbrowser-only. A Gmail ``provider_label_id`` also requires exactly one account and is\nbrowser-only. Only the browser trash list includes mail trashed outside the app.",
         "operationId": "mail_messages_list",
         "parameters": [
           {
@@ -19202,6 +19332,23 @@
                 }
               ],
               "title": "App Label Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "provider_label_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Provider Label Id"
             }
           }
         ],
@@ -19725,6 +19872,63 @@
           }
         },
         "summary": "Send an owner-written reply"
+      }
+    },
+    "/api/v1/mail/navigation": {
+      "get": {
+        "operationId": "mail_navigation_unread",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalNavigationUnreadOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Count unread indexed mail in local navigation views"
+      }
+    },
+    "/api/v1/mail/navigation/{account_id}": {
+      "get": {
+        "operationId": "mail_navigation_account",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountNavigationOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Browse one account's provider folders or labels"
       }
     },
     "/api/v1/mail/rules": {
