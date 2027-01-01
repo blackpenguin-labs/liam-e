@@ -9,14 +9,14 @@
     "dev": "vite dev"
   },
   "dependencies": {
-    "@fontsource/plus-jakarta-sans": "5.3.1",
+    "@fontsource/plus-jakarta-sans": "6.0.0",
     "@tailwindcss/vite": "^4.3.3",
     "@tanstack/react-query": "5.101.4",
     "@tanstack/react-router": "1.170.42",
     "@tanstack/react-start": "1.168.61",
     "dompurify": "3.5.2",
-    "lucide-react": "1.94.0",
-    "nitro": "^3.0.260903-beta",
+    "lucide-react": "1.96.0",
+    "nitro": "^3.0.26122300",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "10.1.0",
@@ -30,11 +30,11 @@
     "@testing-library/user-event": "^14.6.15",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.7",
-    "@vitejs/plugin-react": "^6.3.1",
+    "@vitejs/plugin-react": "^6.4.0",
     "jsdom": "^31.3.0",
-    "oxc-transform-react": "~0.163.0",
+    "oxc-transform-react": "~0.164.0",
     "postcss": "^8.5.35",
     "typescript": "catalog:",
-    "vite": "^8.4.4"
+    "vite": "^8.4.6"
   }
 }
