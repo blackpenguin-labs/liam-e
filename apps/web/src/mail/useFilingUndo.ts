@@ -65,10 +65,10 @@ function applyFiling<T extends FilingState>(mail: T, change: FilingChange): T {
 }
 
 function matchesFiling(mail: FilingState, filters: ListFilters) {
-  const { app_folder_id, app_label_id, folder = 'INBOX' } = filters ?? {}
+  const { app_folder_id, app_label_id, provider_label_id, folder = 'INBOX' } = filters ?? {}
   if (app_folder_id != null && mail.app_folder_id !== app_folder_id) return false
   if (app_label_id != null && !mail.app_label_ids?.includes(app_label_id)) return false
-  return folder !== 'INBOX' || app_folder_id != null || app_label_id != null || mail.app_folder_id == null
+  return provider_label_id != null || folder !== 'INBOX' || app_folder_id != null || app_label_id != null || mail.app_folder_id == null
 }
 
 function cachedFiling(client: QueryClient, id: string) {
@@ -85,6 +85,7 @@ function cachedFiling(client: QueryClient, id: string) {
 
 function refreshFiling(client: QueryClient) {
   for (const key of filingQueryKeys) void client.invalidateQueries({ queryKey: [key] })
+  void client.invalidateQueries({ queryKey: ['mail-navigation', 'local'] })
 }
 
 async function remember(client: QueryClient, { message_ids, ...change }: FilingIn) {

@@ -42,8 +42,8 @@ test('a long provider folder name uses an ellipsis in the phone header', async (
   const client = new QueryClient()
   spyOn(sdk, 'mailSyncAll').mockResolvedValue({ error: {} } as never)
   spyOn(sdk, 'mailSummary').mockResolvedValue({ data: { ...summary, accounts: [{ id: 'a', state: 'ok' }] } } as never)
-  spyOn(sdk, 'mailAccountProviderFoldersList').mockResolvedValue({
-    data: [{ key: 'PROVIDER:example', name }], response: { ok: true },
+  spyOn(sdk, 'mailNavigationAccount').mockResolvedValue({
+    data: { status: 'ready', nodes: [{ id: 'PROVIDER:example', target: 'PROVIDER:example', kind: 'folder', name, path: name }] },
   } as never)
   setup('/mail?account=%5B%22a%22%5D&provider_folder=PROVIDER%3Aexample', client)
   const title = await screen.findByText(name)

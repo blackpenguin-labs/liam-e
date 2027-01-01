@@ -1,12 +1,13 @@
 // i18n-exempt: synthetic API fixtures.
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, mock, setSystemTime, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { client as api } from '../api/generated/client.gen'
+import type { TaskCreate } from '../api/generated/types.gen'
 import { TaskForm } from './TaskForm'
 
 const originalFetch = globalThis.fetch, originalConfig = api.getConfig()
-afterEach(() => { cleanup(); globalThis.fetch = originalFetch; api.setConfig(originalConfig) })
+afterEach(() => { cleanup(); setSystemTime(); globalThis.fetch = originalFetch; api.setConfig(originalConfig) })
 
 test('the mail picker caps the search before loading results', async () => {
   api.setConfig({ baseUrl: 'https://api.example.test' })
@@ -62,7 +63,11 @@ test('the form renders and accepts a zone without Intl.supportedValuesOf', () =>
   } finally { intl.supportedValuesOf = original }
 })
 
-test('late preview cannot replace a newer schedule and failed save preserves inputs', async () => {
+test.each([
+  [new Date(2026, 11, 31, 12), 'Fr., 1.1.2027', 'Sa., 2.1.2027'],
+  [new Date(2027, 0, 1, 12), 'Fr., 1.1.', 'Sa., 2.1.'],
+] as const)('late preview cannot replace a newer schedule and failed save preserves inputs on %s', async (now, olderDue, newerDue) => {
+  setSystemTime(now)
   api.setConfig({ baseUrl: 'https://api.example.test' })
   const pending: { start: string; resolve: (response: Response) => void }[] = []
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -71,21 +76,29 @@ test('late preview cannot replace a newer schedule and failed save preserves inp
     return await new Promise<Response>(resolve => pending.push({ start: body.start, resolve }))
   }) as typeof fetch
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  let saved = 0
-  const view = render(<QueryClientProvider client={query}><TaskForm busy={false} save={() => { saved++ }} /></QueryClientProvider>)
+  const save = mock((_body: TaskCreate) => {})
+  const view = render(<QueryClientProvider client={query}><TaskForm busy={false} save={save} /></QueryClientProvider>)
   fireEvent.change(screen.getByLabelText('Titel'), { target: { value: 'Plan prüfen' } })
   fireEvent.change(screen.getByLabelText('Erstes Datum'), { target: { value: '2027-01-01' } })
   await waitFor(() => expect(pending.length).toBe(1))
   fireEvent.change(screen.getByLabelText('Erstes Datum'), { target: { value: '2027-01-02' } })
   await waitFor(() => expect(pending.length).toBe(2))
+  const older = pending[0]!, newer = pending[1]!
+  expect([older.start, newer.start]).toEqual(['2027-01-01', '2027-01-02'])
+  const schedule = within(screen.getByRole('region', { name: 'Nächste Fälligkeiten' }))
+  const saveButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Aufgabe speichern' })
+  expect(saveButton.disabled).toBe(true)
   const answer = (value: string) => Response.json({ occurrences: [value], exceptions: [], through: value, complete: true })
-  await act(async () => pending[1]!.resolve(answer('2027-01-02')))
-  await screen.findByText(/2\.1\.2027/)
-  await act(async () => pending[0]!.resolve(answer('2027-01-01')))
-  expect(screen.queryByText(/1\.1\.2027/)).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: 'Aufgabe speichern' }))
-  expect(saved).toBe(1)
-  view.rerender(<QueryClientProvider client={query}><TaskForm busy={false} save={() => { saved++ }} error="Nicht gespeichert" /></QueryClientProvider>)
+  await act(async () => newer.resolve(answer(newer.start)))
+  await schedule.findByText(newerDue)
+  await act(async () => older.resolve(answer(older.start)))
+  expect(schedule.queryByText(olderDue)).toBeNull()
+  expect(schedule.getByText(newerDue)).toBeTruthy()
+  fireEvent.click(saveButton)
+  expect(save).toHaveBeenCalledTimes(1)
+  expect(save.mock.calls[0]?.[0]).toMatchObject({ title: 'Plan prüfen', start: '2027-01-02' })
+  view.rerender(<QueryClientProvider client={query}><TaskForm busy={false} save={save} error="Nicht gespeichert" /></QueryClientProvider>)
   expect((screen.getByLabelText('Titel') as HTMLInputElement).value).toBe('Plan prüfen')
+  expect((screen.getByLabelText('Erstes Datum') as HTMLInputElement).value).toBe('2027-01-02')
   expect(screen.getByText('Nicht gespeichert')).toBeTruthy()
 })

@@ -111,7 +111,7 @@ test.each([
   width = 375
   spyOn(sdk, 'mailSyncAll').mockImplementation((async () => ({ data: {} })) as never)
   spyOn(sdk, 'mailSummary').mockImplementation((async () => ({ data: summary })) as never)
-  spyOn(sdk, 'mailAccountProviderFoldersList').mockImplementation((async () => ({ data: [{ key: 'PROVIDER:child', name: 'April' }], response: { ok: true, status: 200 } })) as never)
+  spyOn(sdk, 'mailNavigationAccount').mockImplementation((async () => ({ data: { status: 'ready', nodes: [{ id: 'PROVIDER:child', target: 'PROVIDER:child', kind: 'folder', name: 'April', path: 'April' }] } })) as never)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   client.setQueryData(['summary'], summary)
   const root = createRootRoute({ component: Shell })
