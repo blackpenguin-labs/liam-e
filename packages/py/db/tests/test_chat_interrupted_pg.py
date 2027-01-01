@@ -61,8 +61,9 @@ def test_a_claim_that_is_rolled_back_leaves_no_time_and_the_next_claim_has_its_o
 
 @pytest.mark.parametrize(("operation", "code"), [
     ("confirm", "send_unconfirmed"), ("save_draft", "draft_save_unconfirmed"),
+    ("attachment_reread", None),
 ])
-def test_recovery_distinguishes_send_from_save_and_leaves_live_and_legacy_claims_alone(
+def test_recovery_distinguishes_send_save_and_reread_and_leaves_live_and_legacy_claims_alone(
     pg_db, monkeypatch, operation, code,
 ):
     async def run():
@@ -133,10 +134,15 @@ asyncio.run(run())
         monkeypatch.setattr(m, "_CLAIM_SESSION_LOSS_GRACE", timedelta(0))
         settled, repeated = await asyncio.gather(
             m.end_interrupted_proposal(claimed), m.end_interrupted_proposal(claimed))
-        assert settled.proposal_status == repeated.proposal_status == "failed"
         assert settled.claimed_at == claimed.claimed_at
-        assert json.loads(settled.proposal_json)["result"]["failed"] == [{"id": "draft", "code": code}]
-        assert await m.claim_proposal(card.id) is None
+        if code is None:
+            assert settled.proposal_status == repeated.proposal_status == "pending"
+            assert json.loads(settled.proposal_json) == json.loads(card.proposal_json)
+            assert await m.claim_proposal(card.id) is not None
+        else:
+            assert settled.proposal_status == repeated.proposal_status == "failed"
+            assert json.loads(settled.proposal_json)["result"]["failed"] == [{"id": "draft", "code": code}]
+            assert await m.claim_proposal(card.id) is None
 
     asyncio.run(run())
 

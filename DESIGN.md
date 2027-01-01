@@ -884,6 +884,9 @@ from the end; if you scroll further up it stays still and a „Zum Ende“ butto
   A deletion states that it cannot be undone. The card never carries the standing-approval checkbox.
 - After the click a notice replaces the card, with result and „Rückgängig“ where possible. Never
   confirm automatically without a standing approval, never two open cards at once.
+- If an older forward is refused because same-named attachments lack keys, keep the card open.
+  Explain the reason and offer „Mail erneut abrufen“ to fetch the attachment list from the provider.
+  Ask the owner to select the newly identified attachments and confirm the forward again.
 - **Standing approval:** an open card of a kind that can be approved carries the checkbox „Ab jetzt
   immer erlauben“ above its buttons, unticked. Ticked, it names the consequence and where to turn
   it off; it changes nothing until the card is confirmed with its own click, and then a notice

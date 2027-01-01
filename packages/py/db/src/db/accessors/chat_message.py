@@ -531,6 +531,9 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
     if kind in {"calendar", "google_task"}:
         # Keep the existing provider receipt check available.
         status = "unknown"
+    elif kind == "send" and claim.get("operation") == "attachment_reread":
+        # A reread cannot send or save a draft. Keep its selection and uploads available.
+        status = "cancelled" if extras.get("replacement") else "pending"
     else:
         code = "interrupted"
         item_id = message.id
@@ -578,7 +581,7 @@ async def end_interrupted_proposal(message: ChatMessage) -> ChatMessage:
         settled = (await session.execute(observed.values(
             proposal_status=status, proposal_json=json.dumps(proposal), extras_json=json.dumps(extras)
         ))).scalar_one_or_none()
-        if settled is not None and kind == "send":
+        if settled is not None and kind == "send" and status != "pending":
             await mail_draft_attachment.delete_for_proposal_in_session(session, settled.id)
         await calendar_proposal_queue.release(session, settled)
         current = settled or await session.get(ChatMessage, message.id) or message
