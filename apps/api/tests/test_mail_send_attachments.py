@@ -1223,6 +1223,7 @@ async def store(fake_store, monkeypatch):
 
     for name, fn in [("add_message", add), ("get_message", get), ("claim_proposal", claim), ("cancel_proposal", cancel), ("replace_with_proposal", replace_card), ("set_proposal", update)]:
         monkeypatch.setattr(proposals.message_access, name, fn)
+    monkeypatch.setattr(proposals.message_access, "open_proposal", AsyncMock(return_value=None))
     fake_store.rows = rows
     account = await fake_store.create_account(provider="google", auth_type="oauth2", email_address="mira@example.org")
     return account
@@ -1325,6 +1326,7 @@ async def test_confirm_binds_duplicate_names_to_the_original_provider_id(store, 
 
 
 async def test_legacy_card_never_substitutes_a_surviving_duplicate(store, original_message, monkeypatch):
+    original_message.account_id = store.id
     metadata = {"name": "same.txt", "size": 3}
     original_message.attachments_json = json.dumps([metadata, metadata])
     entries = [proposals.DraftAttachment(source="original", **entry)
@@ -1336,9 +1338,98 @@ async def test_legacy_card_never_substitutes_a_surviving_duplicate(store, origin
     sent = AsyncMock()
     monkeypatch.setattr(send, "send_message", sent)
     result = await proposals.confirm(row.id, selected_ids=[], attachment_ids=[entries[0].id])
-    assert proposals.proposal_view(result).result.failed[0].code == "attachment_unavailable"
+    assert result.proposal_status == "pending"
+    assert proposals.proposal_view(result).result.failed[0].code == "attachment_reread_required"
     load.assert_not_awaited()
     sent.assert_not_awaited()
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+async def test_forward_api_rereads_legacy_duplicate_attachments_before_a_new_confirmation(
+    store, original_message, monkeypatch, provider,
+):
+    store.provider = provider
+    original_message.account_id = store.id
+    metadata = {"name": "same.txt", "size": 3, "content_type": "text/plain"}
+    original_message.attachments_json = json.dumps([metadata, metadata])
+    entries = [proposals.DraftAttachment(source="original", **entry)
+               for entry in attachments.draft_attachments_of_original(original_message)]
+    row = await proposals.create_proposal("chat", forward_draft(store, attachments=entries))
+    payloads = {"first": b"one", "second": b"two"}
+    live_keys = ["first", "second"]
+    calls = []
+
+    def handle(request):
+        assert request.method == "GET"
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/provider-id"):
+            return httpx.Response(200, json={"id": "provider-id", "payload": {"parts": [
+                {"partId": key, "filename": "same.txt", "mimeType": "text/plain",
+                 "body": {"size": 3, "attachmentId": key}} for key in live_keys
+            ]}})
+        if path.endswith("/attachments"):
+            return httpx.Response(200, json={"value": [
+                {"id": key, "name": "same.txt", "size": 3, "contentType": "text/plain"} for key in live_keys
+            ]})
+        key = path.rsplit("/", 1)[-1]
+        encoded = base64.b64encode(payloads[key]).decode()
+        return httpx.Response(200, json={"id": key, "contentBytes": encoded, "data": encoded})
+
+    from fastapi import FastAPI
+    from api.routers.api.v1.chat.proposals import router
+
+    app = FastAPI()
+    app.include_router(router, prefix="/proposals")
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(attachments.httpx, "AsyncClient", lambda **kwargs: client_type(
+        transport=httpx.MockTransport(handle), **kwargs))
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={}))
+    monkeypatch.setattr(service, "valid_access_token", AsyncMock(return_value="test-only"))
+    sent = AsyncMock()
+    monkeypatch.setattr(send, "send_message", sent)
+
+    async with client_type(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+        path = f"/proposals/{row.id}"
+        legacy = {"selected_ids": [], "attachment_ids": [file.id for file in entries]}
+        refused = (await api.post(f"{path}/confirm", json=legacy)).raise_for_status().json()
+        assert refused["proposal_status"] == "pending"
+        assert refused["proposal"]["result"]["failed"][0]["code"] == "attachment_reread_required"
+        assert calls == []
+        sent.assert_not_awaited()
+
+        with monkeypatch.context() as revoked:
+            claim = AsyncMock(side_effect=proposals.chat_settings.AccountNotGranted)
+            revoked.setattr(proposals.message_access, "claim_proposal", claim)
+            denied = await api.post(f"{path}/check")
+            assert denied.status_code == 409 and denied.json()["detail"]["code"] == "proposal_context_revoked"
+            claim.assert_awaited_once_with(row.id, required_accounts={store.id}, mail_ids={original_message.id},
+                                           operation="attachment_reread")
+            assert calls == []
+
+        live_keys.pop()
+        incomplete = await api.post(f"{path}/check")
+        assert incomplete.status_code == 409 and incomplete.json()["detail"]["code"] == "attachment_reread_changed"
+        assert row.proposal_status == "pending"
+        sent.assert_not_awaited()
+
+        live_keys.append("second")
+        reread = (await api.post(f"{path}/check")).raise_for_status().json()
+        assert reread["proposal_status"] == "pending"
+        files = reread["proposal"]["draft"]["attachments"]
+        assert all(not file["selected"] for file in files)
+        assert not {file["id"] for file in files}.intersection(legacy["attachment_ids"])
+        assert (await api.post(f"{path}/check")).status_code == 409
+        assert (await api.post(f"{path}/confirm", json=legacy)).status_code == 422
+        assert len(calls) == 2  # Only the two metadata reads.
+        sent.assert_not_awaited()
+
+        live_keys.reverse()
+        confirmed = await api.post(f"{path}/confirm", json={"selected_ids": [], "attachment_ids": [file["id"] for file in files]})
+        assert confirmed.raise_for_status().json()["proposal_status"] == "done"
+        assert (await api.post(f"{path}/confirm", json=legacy)).status_code == 422
+        sent.assert_awaited_once()
+        assert [file.data for file in sent.await_args.kwargs["attachments"]] == [b"one", b"two"]
 
 
 @pytest.mark.anyio

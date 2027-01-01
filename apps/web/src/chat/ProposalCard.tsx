@@ -56,7 +56,7 @@ function useRunningLong(client: QueryClient, message: ChatMessageOut, clock: Clo
 // After a confirmation or cancellation the clicked button is gone; `focus` moves the focus to the outcome.
 // `handoff` passes a held focus to the history row that replaces a settled card in the same commit.
 // `reloaded`: the status under which a card carried out without a click last reloaded what it changed.
-type CardState = { sawRunning?: boolean; undoClaim?: string | null; undoStart?: number; deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean; sawOpenDestination?: boolean; refreshedDestination?: boolean }
+type CardState = { sawRunning?: boolean; undoClaim?: string | null; undoStart?: number; deadline?: number; reloaded?: string; deselected?: Set<string>; attachmentDeselected?: Set<string>; reviewedAttachments?: Set<string>; uploading?: boolean; body?: string; task?: TaskFormDraft; skill?: SkillEdit; focus?: boolean; handoff?: boolean; noDraftSaving?: boolean; sawOpenDestination?: boolean; refreshedDestination?: boolean }
 const cards = new WeakMap<QueryClient, Map<string, CardState>>()
 function cardState(client: QueryClient, id: string): CardState {
   let entries = cards.get(client)
@@ -177,7 +177,8 @@ function failureText(code: string | undefined, kind: Proposal['kind'], texts: Ca
     case 'draft_save_unsupported': return texts.proposalErrors.draft_save_unsupported
     case 'draft_credentials_invalid': return texts.proposalErrors.draft_credentials_invalid
     case 'draft_account_gone': return texts.proposalErrors.draft_account_gone
-    case 'attachment_unavailable': return texts.proposalErrors.attachment_unavailable
+    case 'attachment_unavailable': case 'attachment_reread_required': case 'attachment_reread_failed':
+    case 'attachment_reread_changed': case 'attachment_selection_changed': return texts.proposalErrors[code]
     case 'attachment_unsupported': return texts.proposalErrors.attachment_unsupported
     case 'attachment_too_large': return texts.proposalErrors.attachment_too_large
     case 'attachment_limit': return texts.proposalErrors.attachment_limit
@@ -420,11 +421,11 @@ const claimTime = (row: ChatMessageOut) => (row.claimed_at ? Date.parse(row.clai
 // An upload can finish after history has already replaced or claimed the card.
 function canApplyResult(row: ChatMessageOut, result: ChatMessageOut): boolean {
   if (row.id !== result.id) return false
-  if (result.proposal_status === 'pending') return row.proposal_status === 'pending'
   // The card was claimed again after the answer this tab holds, in another tab or by a request whose
   // answer was lost: the history row wins, whatever it reads, also with the same `done` count.
   const claimed = claimTime(row), answered = claimTime(result)
   if (claimed > answered || (!Number.isNaN(claimed) && Number.isNaN(answered))) return false
+  if (result.proposal_status === 'pending') return row.proposal_status === 'pending'
   // A later click in another tab can have completed another manual step on this same card.
   if (result.proposal?.kind === 'unsubscribe' && (row.proposal?.result?.done ?? 0) > (result.proposal.result?.done ?? 0)) return false
   if (result.proposal_status === 'running') {
@@ -622,6 +623,10 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
       }
       const code = refusal ?? 'action_failed'
       setError(code)
+      if (code === 'attachment_selection_changed') {
+        setUpdated(null)
+        void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
+      }
       if (searchCard && confirm) void client.invalidateQueries({ queryKey: ['history', current.conversation_id] })
       if (code === 'provider_permission_missing') {
         void client.invalidateQueries({ queryKey: ['accounts'] })
@@ -890,6 +895,24 @@ export function ProposalCard({ message, clock = systemClock, oldGrant = false, g
     const saveDraft = proposal.kind === 'send' && proposal.draft?.draft_save_supported === true && !saved.noDraftSaving
       ? (body: string, attachment_ids: string[]) => { void apply(() => unwrap(chatProposalSaveDraft({ path: { proposal_id: current.id }, body: { body, attachment_ids }, throwOnError: true })), false, true) }
       : undefined
-    return <><ConfirmCard key={current.id} proposalId={current.id} option={approval.option} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmTone={deleteKind ? 'danger' : 'primary'} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={saved.attachmentDeselected ?? new Set<string>()} onAttachmentDeselectedChange={value => { saved.attachmentDeselected = value; refresh(n => n + 1) }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids, acknowledge: deleteKind ? proposal.kind : undefined }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
+    const rereadNeeded = proposal.kind === 'send'
+      && proposal.result?.failed?.some(problem => problem.code === 'attachment_reread_required')
+    const rereadFiles = proposal.draft?.attachments?.filter(file => file.source === 'original' && file.selected === false) ?? []
+    const attachmentDeselected = new Set(saved.attachmentDeselected)
+    for (const file of rereadFiles) {
+      if (!saved.reviewedAttachments?.has(file.id)) attachmentDeselected.add(file.id)
+    }
+    const reread = () => {
+      void apply(() => unwrap(chatProposalCheck({ path: { proposal_id: current.id }, throwOnError: true })), false, true)
+    }
+    return <>{rereadNeeded && <Notice tone="danger" action={!busy && !oldGrant ? { label: texts.proposal.rereadOriginal, onClick: reread } : undefined}>
+      {texts.proposalErrors.attachment_reread_required}
+    </Notice>}
+    {rereadFiles.length > 0 && <Notice tone="info">{texts.proposal.originalReread}</Notice>}
+    <ConfirmCard key={current.id} proposalId={current.id} option={approval.option} onSaveDraft={saveDraft} title={title(items.length)} reason={reason} items={items} irreversibleNote={irreversibleNote} confirmTone={deleteKind ? 'danger' : 'primary'} confirmLabel={confirmLabel} draft={proposal.kind === 'send' ? proposal.draft ?? undefined : undefined} deselected={saved.deselected ?? new Set<string>()} onDeselectedChange={value => { saved.deselected = value; refresh(n => n + 1) }} attachmentDeselected={attachmentDeselected} onAttachmentDeselectedChange={value => {
+      saved.attachmentDeselected = value
+      saved.reviewedAttachments = new Set(rereadFiles.map(file => file.id))
+      refresh(n => n + 1)
+    }} onUpload={proposal.kind === 'send' ? uploadFiles : undefined} uploadBusy={saved.uploading ?? false} body={saved.body ?? proposal.draft?.body ?? ''} onBodyChange={value => { saved.body = value; refresh(n => n + 1) }} busy={busy} onConfirm={(selected_ids, body, attachment_ids) => { void apply(() => unwrap(chatProposalConfirm({ path: { proposal_id: current.id }, body: { selected_ids, body, attachment_ids, acknowledge: deleteKind ? proposal.kind : undefined }, throwOnError: true })), true) }} onCancel={() => { void apply(() => unwrap(chatProposalCancel({ path: { proposal_id: current.id }, throwOnError: true }))) }} />{error && <Notice tone="danger" action={error === 'proposal_context_revoked' ? { label: texts.shell.newConversation, onClick: restart } : undefined}>{failureText(error, proposal.kind, texts)}</Notice>}</>
   }
 }

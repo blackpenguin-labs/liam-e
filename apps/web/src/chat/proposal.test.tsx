@@ -35,14 +35,14 @@ function TypeDraft() {
   const { setComposerText } = useChatSession()
   return <button onClick={() => setComposerText('c', 'Noch offen')}>type</button>
 }
-function setup(initial: ChatMessageOut, clock?: { now: () => number; setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimeout: (id: ReturnType<typeof setTimeout>) => void }, loadHistory?: () => Promise<ChatMessageOut[]>) {
+function setup(initial: ChatMessageOut, clock?: { now: () => number; setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>; clearTimeout: (id: ReturnType<typeof setTimeout>) => void }, loadHistory?: () => Promise<ChatMessageOut[]>, locale: 'de' | 'en' = 'de') {
   const client = testClient()
   client.setQueryData(['history', 'c'], [initial])
   function Page() {
     const { data } = useQuery({ queryKey: ['history', 'c'], queryFn: loadHistory ?? (async () => client.getQueryData<ChatMessageOut[]>(['history', 'c']) ?? []), staleTime: Infinity })
     return <><ProposalCard message={data![0]!} clock={clock} /><TypeDraft /><StartProbe /></>
   }
-  const root = createRootRoute({ component: () => <QueryClientProvider client={client}><ChatSessionProvider><Page /></ChatSessionProvider></QueryClientProvider> })
+  const root = createRootRoute({ component: () => <QueryClientProvider client={client}><I18nProvider locale={locale}><ChatSessionProvider><Page /></ChatSessionProvider></I18nProvider></QueryClientProvider> })
   const router = createRouter({ routeTree: root, history: createMemoryHistory({ initialEntries: ['/'] }) })
   render(<RouterProvider router={router} />)
   return client
@@ -1120,6 +1120,31 @@ const forwardAttachments = [
   { id: 'original-0', name: 'Abrechnung_2025.pdf', size: 217088, content_type: 'application/pdf', source: 'original' as const, selected: true, index: 0, upload_id: null },
   { id: 'original-1', name: 'Foto.png', size: 25600, content_type: 'image/png', source: 'original' as const, selected: true, index: 1, upload_id: null },
 ]
+
+test.each([
+  ['de', 'Senden', 'Mehrere Anhänge dieser älteren Mail haben denselben Namen.', 'Mail erneut abrufen', 'Wähle die Anhänge für die Weiterleitung erneut aus.'],
+  ['en', 'Send', 'Several attachments in this older email have the same name.', 'Fetch email again', 'Select the attachments for the forward again.'],
+] as const)('a refused legacy forward offers to reread the original in %s', async (locale, send, reason, reread, review) => {
+  const initial = sendMessage(forwardAttachments.map(file => ({ ...file, name: 'same.txt' })))
+  initial.proposal!.draft!.quote_format = 'plain'
+  const proposal = initial.proposal!
+  const refused = { ...initial, proposal: { ...proposal, result: { done: 0, failed: [{ id: 'draft', code: 'attachment_reread_required' }] } } }
+  const fresh = { ...initial, proposal: { ...proposal, draft: { ...proposal.draft!, attachments: proposal.draft!.attachments!.map((file, index) => ({ ...file, id: `file-${index}`, selected: false })) } } }
+  const confirm = spyOn(sdk, 'chatProposalConfirm').mockResolvedValue({ data: refused } as never)
+  const check = spyOn(sdk, 'chatProposalCheck').mockResolvedValue({ data: fresh } as never)
+  setup(initial, undefined, undefined, locale)
+  fireEvent.click(await screen.findByRole('button', { name: send }))
+  expect((await screen.findByRole('alert')).textContent).toContain(reason)
+  fireEvent.click(screen.getByRole('button', { name: reread }))
+  expect(await screen.findByText(review)).toBeTruthy()
+  expect(check).toHaveBeenCalledTimes(1)
+  expect(confirm).toHaveBeenCalledTimes(1)
+  const boxes = screen.getAllByRole<HTMLInputElement>('checkbox', { name: /same.txt/ })
+  expect(boxes.map(box => box.checked)).toEqual([false, false])
+  fireEvent.click(boxes[1]!)
+  fireEvent.click(screen.getByRole('button', { name: send }))
+  await waitFor(() => expect(confirm.mock.calls[1]?.[0]?.body.attachment_ids).toEqual(['file-1']))
+})
 
 test('a forward card lists the original attachments by name and confirms only the selected ones', async () => {
   const initial = sendMessage(forwardAttachments)

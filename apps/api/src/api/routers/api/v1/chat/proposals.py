@@ -81,6 +81,7 @@ _DRAFT_SAVE_REFUSALS = {
     "item_gone": (409, "Die Mail ist nicht mehr da."),
     "quote_unavailable": (409, "Die ursprüngliche Mail ließ sich nicht vollständig übernehmen. Öffne sie beim Anbieter."),
     "attachment_unavailable": (409, "Ein Anhang ließ sich nicht mehr abrufen. Es wurde nichts gespeichert."),
+    "attachment_selection_changed": (409, "Die Anhänge wurden neu eingelesen. Prüfe deine Auswahl erneut."),
     "attachment_unsupported": (409, "Anhänge sind für dieses Konto nicht verfügbar."),
 }
 
@@ -93,6 +94,8 @@ def _refuse(error: Exception):
     if isinstance(error, proposals.ProposalContextRevokedError):
         raise refuse(409, "proposal_context_revoked", "Dieser Vorschlag stammt aus einem widerrufenen Kontext. Starte eine neue Unterhaltung.")
     if isinstance(error, proposals.ProposalSelectionError):
+        if error.code == "attachment_selection_changed":
+            raise refuse(409, error.code, _DRAFT_SAVE_REFUSALS[error.code][1])
         if error.code == "selection_empty":
             text = "Wähle mindestens einen Eintrag aus."
         elif error.code == "acknowledge_required":
@@ -170,7 +173,7 @@ async def check(proposal_id: str) -> ChatMessageOut:
         return to_message_out(await proposals.recheck_card(proposal_id))
     except WriteError as error:
         raise refuse(error.status, error.code, "Der Stand konnte nicht geprüft werden. Versuch es später erneut.") from None
-    except (proposals.ProposalNotFoundError, proposals.ProposalStateError) as error:
+    except (proposals.ProposalNotFoundError, proposals.ProposalStateError, proposals.ProposalContextRevokedError) as error:
         _refuse(error)
 
 
