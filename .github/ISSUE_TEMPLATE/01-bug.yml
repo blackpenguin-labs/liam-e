@@ -53,9 +53,52 @@ body:
     id: acceptance
     attributes:
       label: Acceptance criteria
-      description: How a reviewer can tell the bug is fixed, and which test or command proves it.
+      description: How a reviewer can tell the bug is fixed, and which test or command proves it. For automated intake, use one verifiable bullet per criterion, including a negative case.
     validations:
       required: true
+  - type: markdown
+    attributes:
+      value: |
+        ## Agent brief
+        Complete every field below for automated intake. Manual issues may leave these fields
+        blank. See the [intake contract](https://github.com/blackpenguin-labs/liam-e/blob/main/CONTRIBUTING.md#automated-intake).
+  - type: textarea
+    id: write_areas
+    attributes:
+      label: Write areas
+      description: One literal repository-relative file or directory per line. End directories with a slash. No globs, absolute paths or whole-repository scope.
+      placeholder: docs/example.md
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Write none or list one prerequisite issue in this repository per line as "#12".
+      placeholder: none
+  - type: dropdown
+    id: blocked
+    attributes:
+      label: Blocked
+      description: Choose Yes if work must wait for a dependency, decision, access or other prerequisite.
+      options:
+        - "Yes"
+        - "No"
+  - type: dropdown
+    id: work_type
+    attributes:
+      label: Work type
+      description: Choose Bug fix for automated intake from this form.
+      options:
+        - Bug fix
+        - Change
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk
+      description: Low is the only class eligible for automated intake. Elevated and High require an explicit owner decision.
+      options:
+        - Low
+        - Elevated
+        - High
   - type: markdown
     attributes:
       value: |
