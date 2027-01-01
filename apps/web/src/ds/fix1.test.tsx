@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from 'bun:test'
+import { afterEach, expect, mock, setSystemTime, test } from 'bun:test'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { MessageListItemOut } from '../api/generated/types.gen'
 import { MailRow } from './MailRow'
@@ -7,13 +7,18 @@ import { QuickAction } from './QuickAction'
 import { providerLabel } from './providerLabel'
 import { formatTime } from '../i18n/format'
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); setSystemTime() })
 const mail: MessageListItemOut = { id: '1', account_id: '1', folder: 'INBOX', color_index: 2, deadline: '2026-11-21', has_attachments: false, internal_date: null, is_flagged: false, is_read: false, needs_reply: false, sender_address: 'a@example.org', sender_name: 'Anna', snippet: '', subject: 'Betreff' }
 const actions = { onOpen: () => {}, onArchive: () => {}, onToggleRead: () => {}, onTrash: () => {} }
+const deadlineCases = [
+  [new Date(2026, 11, 31, 12), 'Frist Sa., 21.11.'],
+  [new Date(2027, 0, 1, 12), 'Frist Sa., 21.11.2026'],
+] as const
 
-test('mail row formats deadline and displays account tag', () => {
+test.each(deadlineCases)('mail row formats deadline and displays account tag on %s', (now, deadline) => {
+  setSystemTime(now)
   render(<MailRow mail={mail} selected={false} coarse accountLabel="Privat" {...actions} />)
-  expect(screen.getByText('Frist Sa., 21.11.')).toBeTruthy()
+  expect(screen.getByText(deadline)).toBeTruthy()
   expect(screen.getByText('Privat').className).toContain('le-tag--on-surface')
   expect(screen.getByText('Privat').querySelector('.le-dot--a3')).toBeTruthy()
 })
@@ -31,9 +36,10 @@ test('mobile row places the account and deadline beneath the snippet', async () 
   expect(css).toMatch(/\.le-mailrow-deadline \{ grid-row: 4; grid-column: 2; \}/u)
 })
 
-test('mail reference formats deadline and displays account tag', () => {
+test.each(deadlineCases)('mail reference formats deadline and displays account tag on %s', (now, deadline) => {
+  setSystemTime(now)
   render(<MailReference mail={mail} accountLabel="Privat" onOpen={() => {}} />)
-  expect(screen.getByText('Frist Sa., 21.11.')).toBeTruthy()
+  expect(screen.getByText(deadline)).toBeTruthy()
   expect(screen.getByText('Privat').className).toContain('le-tag--on-surface')
   expect(screen.getByText('Privat').querySelector('.le-dot--a3')).toBeTruthy()
 })
