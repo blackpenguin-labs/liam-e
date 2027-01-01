@@ -41,7 +41,7 @@ from db.models.mail_message import MailMessage
 from env.mail import env as mail_env
 
 from api.mail import connectors, providers, service, transport
-from api.mail.sync_types import attachment_key, gmail_attachment_key, gmail_legacy_attachment_key
+from api.mail.sync_types import attachment_key, attachments as graph_attachment_metadata, gmail_attachment_key, gmail_legacy_attachment_key
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,10 @@ class MessageSizeError(RuntimeError):
 
 class AttachmentUnavailableError(RuntimeError):
     """An original attachment can no longer be fetched; nothing may be dispatched."""
+
+
+class AmbiguousLegacyAttachment(AttachmentUnavailableError):
+    """A forward has same-named originals without keys on the card."""
 
 
 class AttachmentTooLarge(AttachmentUnavailableError):
@@ -353,6 +357,27 @@ def _gmail_parts(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
     walk(payload)
     return found
+
+
+async def reread_original_metadata(account: MailAccount, message: MailMessage) -> list[dict[str, Any]]:
+    """Read the attachment inventory of one OAuth message without downloading separate files."""
+    credentials = await service.load_credentials(account)
+    token = await service.valid_access_token(account, credentials)
+    uid = quote(message.provider_uid, safe="")
+    headers = {"Authorization": f"Bearer {token}"}
+    if account.provider == providers.GOOGLE:
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API) as client:
+            data = json.loads(await _bounded_get(
+                client, f"/messages/{uid}", headers, max_bytes=MAX_FETCH_BYTES, params={"format": "full"},
+            ))
+        if data.get("id") != message.provider_uid or not isinstance(data.get("payload"), dict):
+            raise AttachmentUnavailableError()
+        return [{"id": gmail_attachment_key(part), "name": part["filename"],
+                 "size": (part.get("body") or {}).get("size", 0), "content_type": part.get("mimeType", "")}
+                for part in _gmail_parts(data["payload"])]
+    async with httpx.AsyncClient(timeout=30, base_url=providers.GRAPH_API) as client:
+        items = await graph_list_attachments(client, f"/me/messages/{uid}/attachments", headers, metadata_only=True)
+    return graph_attachment_metadata(items)
 
 
 def _original_item(items: list[dict[str, Any]], *, key: str | None, name: str, gmail: bool) -> dict[str, Any]:

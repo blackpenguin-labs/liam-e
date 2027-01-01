@@ -40,7 +40,7 @@ from api.mail.seed_ids import is_seed_account
 from api.mail import attachments as attachments_module
 from api.mail import drafts
 from api.mail.rule_schemas import NewFilingDestination, RuleCommand, RuleIn
-from api.mail import action_backends, actions, connector_write_results as write_result, gmail_requests, netguard, newsletters, providers, quotes, send, service, transport
+from api.mail import action_backends, actions, connectors, connector_write_results as write_result, gmail_requests, netguard, newsletters, providers, quotes, send, service, transport
 from api.errors import refuse
 from api.tasks import google_chat, google_connection, google_provider, google_write
 from api.tasks import patch as task_patch
@@ -593,6 +593,14 @@ async def cancel(proposal_id: str) -> ChatMessage:
 
 async def _resolve_attachments(draft: SendDraft, account, original) -> list:
     """Resolve every selected attachment before dispatch; one failure stops the whole send."""
+    # A legacy card may be the only remaining record of a duplicate name.
+    if account.provider != providers.IMAP and any(
+        file.selected and _ambiguous_legacy_attachment(draft, file) for file in draft.attachments
+    ):
+        if (draft.mode == "forward" and original is not None and original.account_id == account.id
+                and account.provider in providers.OAUTH_PROVIDERS and account.auth_type != connectors.CONNECTOR):
+            raise attachments_module.AmbiguousLegacyAttachment()
+        raise attachments_module.AttachmentUnavailableError()
     resolved = []
     for attachment in draft.attachments:
         if not attachment.selected:
@@ -605,16 +613,17 @@ async def _resolve_attachments(draft: SendDraft, account, original) -> list:
         else:
             if draft.mode != "forward" or original is None:
                 raise attachments_module.AttachmentUnavailableError()
-            # A legacy card may be the only remaining record of a duplicate name.
-            if account.provider != providers.IMAP and attachment.id == f"original-{attachment.index}":
-                if sum(item.source == "original" and item.name == attachment.name for item in draft.attachments) != 1:
-                    raise attachments_module.AttachmentUnavailableError()
             with quotes.provider_read():
                 file = await attachments_module.fetch_original(
                     account, original, index=attachment.index if attachment.index is not None else 0,
                     name=attachment.name, draft_id=attachment.id)
             resolved.append(replace(file, original=True))
     return resolved
+
+
+def _ambiguous_legacy_attachment(draft: SendDraft, attachment: DraftAttachment) -> bool:
+    return (attachment.source == "original" and attachment.id == f"original-{attachment.index}"
+            and sum(item.source == "original" and item.name == attachment.name for item in draft.attachments) > 1)
 
 
 def quote_matches(draft: SendDraft, account, original) -> bool:
@@ -678,6 +687,9 @@ async def _send(draft: SendDraft, result: ProposalResult) -> None:
             resolved = await _resolve_attachments(draft, account, original) if draft.attachments else []
         except attachments_module.AttachmentsUnsupportedError:
             fail("attachment_unsupported")
+            return
+        except attachments_module.AmbiguousLegacyAttachment:
+            fail("attachment_reread_required")
             return
         except attachments_module.AttachmentUnavailableError:
             fail("attachment_unavailable")
@@ -783,7 +795,7 @@ async def _reopen_send_card(claimed: ChatMessage, stored_json: str) -> ChatMessa
     slot_taken = await message_access.open_proposal(claimed.conversation_id) is not None
     stored = await message_access.set_proposal(
         claimed.id, proposal_json=stored_json, proposal_status="cancelled" if slot_taken else "pending",
-        expected_statuses=("running",))
+        expected_statuses=("running",), expected_claimed_at=claimed.claimed_at)
     if stored is None:
         raise ProposalStateError
     # The locked write also detects a replacement whose successor has already closed.
@@ -842,6 +854,8 @@ async def save_draft(proposal_id: str, *, body: str | None = None, attachment_id
 
     async with _Ending(proposal_id, proposal.kind, settle) as ending:
         try:
+            if not selection.issubset({file.id for file in proposal.draft.attachments}):
+                raise DraftSaveError("attachment_selection_changed")
             await _store_draft(proposal.draft)
             proposal.result = ProposalResult(done=1, draft_saved=True)
             status = "done"
@@ -1663,7 +1677,57 @@ async def recheck_card(proposal_id: str) -> ChatMessage:
     proposal = proposal_view(message)
     if proposal and proposal.google_task:
         return await _google_task_card(message, proposal, check=True)
+    if proposal and proposal.kind == "send" and proposal.draft and proposal.draft.mode == "forward":
+        return await _reread_forward_attachments(message, proposal.draft)
     return await recheck_calendar_card(proposal_id)
+
+
+async def _reread_forward_attachments(message: ChatMessage, draft: SendDraft) -> ChatMessage:
+    if not draft.reply_to_message_id or not any(_ambiguous_legacy_attachment(draft, file) for file in draft.attachments):
+        raise ProposalStateError
+    claimed = await _claim_mail_card(message.id, required_accounts={draft.account_id},
+                                     mail_ids={draft.reply_to_message_id}, operation="attachment_reread")
+    stored_json = claimed.proposal_json
+
+    async def settle() -> ChatMessage:
+        return await _reopen_send_card(claimed, stored_json)
+
+    async with _Ending(message.id, "send", settle) as ending:
+        proposal = proposal_view(claimed)
+        assert proposal is not None and proposal.draft is not None
+        draft = proposal.draft
+        original = await mail_access.get_message(draft.reply_to_message_id) if draft.reply_to_message_id else None
+        account = await account_access.get_account(draft.account_id)
+        if (account is None or account.provider not in providers.OAUTH_PROVIDERS
+                or account.auth_type == connectors.CONNECTOR or is_seed_account(account.id)
+                or original is None or original.account_id != account.id or original.unverified_connector
+                or not any(_ambiguous_legacy_attachment(draft, file) for file in draft.attachments)):
+            raise ProposalStateError
+        try:
+            metadata = await attachments_module.reread_original_metadata(account, original)
+            fresh = attachments_module.draft_attachments_of_original(
+                original.model_copy(update={"attachments_json": json.dumps(metadata)}))
+        except Exception as error:
+            logger.warning("Forward attachment reread failed (%s)", type(error).__name__)
+            raise refuse(502, "attachment_reread_failed", "Die Anhänge ließen sich nicht erneut abrufen.") from None
+        originals = [file for file in draft.attachments if file.source == "original"]
+        keys = {entry["id"] for entry in metadata}
+        # A partial or changed inventory cannot repair this proposal. Already keyed files keep
+        # their identity. The owner selects the newly identified files again before any write.
+        if (None in keys or len(keys) != len(metadata) or len(fresh) != len(originals)
+                or any(old.index != new["index"] or old.name != new["name"] or old.size != new["size"]
+                       or (old.content_type or "") != new["content_type"]
+                       or (old.id != f"original-{old.index}" and old.id != new["id"])
+                       for old, new in zip(originals, fresh))):
+            raise refuse(409, "attachment_reread_changed", "Die Anhänge passen nicht mehr zum Entwurf.")
+        for old, new in zip(originals, fresh):
+            if old.id != new["id"]:
+                old.id = new["id"]
+                old.selected = False
+        proposal.result = None
+        stored_json = proposal.model_dump_json()
+    assert ending.stored is not None
+    return ending.stored
 
 
 async def _store_calendar(message: ChatMessage, proposal: Proposal, outcome: calendar_writes.WriteOutcome) -> ChatMessage:
@@ -2152,7 +2216,7 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
     claimed = await _claim_mail_card(proposal_id, required_accounts=required_accounts, mail_ids=mail_ids,
                                      label_write=proposal.kind if proposal.kind in MAIL_ACTION_FOLDERS else None,
                                      **_claim_options(proposal.kind, standing))
-    read_failure: quotes.QuoteReadError | None = None
+    read_failure: quotes.QuoteReadError | ProposalSelectionError | None = None
     result = ProposalResult()
     proposal.result = result
     proposal.standing_approval = standing
@@ -2168,6 +2232,11 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
     async def settle() -> ChatMessage | None:
         if read_failure is not None:
             return await _reopen_send_card(claimed, claimed.proposal_json)
+        if any(problem.code == "attachment_reread_required" for problem in result.failed):
+            pending = proposal_view(claimed)
+            assert pending is not None
+            pending.result = result
+            return await _reopen_send_card(claimed, pending.model_dump_json())
         stored = await message_access.set_proposal(proposal_id, proposal_json=proposal.model_dump_json(), proposal_status=status,
                                                    expected_statuses=("running",), expected_claimed_at=claimed.claimed_at)
         if stored is None:
@@ -2200,15 +2269,22 @@ async def _confirm_items(proposal_id: str, proposal: Proposal, selected_ids: lis
     ):
         items = _select_items(proposal, selected)
         if proposal.kind == "send":
+            # A reread or an upload may have updated the card since the initial selection check.
+            current = proposal_view(claimed)
+            assert current is not None
+            proposal.draft = current.draft
             assert proposal.draft is not None
-            if body is not None:
-                proposal.draft.body = body
-            for attachment in proposal.draft.attachments:
-                attachment.selected = attachment.id in attachment_selection
-            try:
-                await _send(proposal.draft, result)
-            except quotes.QuoteReadError as error:
-                read_failure = error
+            if not attachment_selection.issubset({file.id for file in proposal.draft.attachments}):
+                read_failure = ProposalSelectionError("attachment_selection_changed")
+            else:
+                if body is not None:
+                    proposal.draft.body = body
+                for attachment in proposal.draft.attachments:
+                    attachment.selected = attachment.id in attachment_selection
+                try:
+                    await _send(proposal.draft, result)
+                except quotes.QuoteReadError as error:
+                    read_failure = error
         else:
             mail_targets: set[str] = set()
             label_lists: dict[str, dict[str, str]] = {}
