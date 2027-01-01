@@ -4,7 +4,12 @@ Never include credentials, tokens, real mail or appointments, Mistral IDs, local
 provider responses.
 -->
 
-<!-- One closing keyword per issue, e.g. "Closes #12. Closes #13." -->
+<!--
+For automated work, the first visible line must be exactly "Closes #12." with the number
+of the one eligible issue delivered in full. Additional issue links require manual handling.
+For manual work, use one closing keyword per completed issue, e.g. "Closes #12. Closes #13."
+For a partial PR, reference the issue without closing it and state the remaining work.
+-->
 Closes #
 
 ## Summary
@@ -27,7 +32,7 @@ Closes #
 
 ## Contracts
 
-- [ ] One task, one branch, this one PR; each issue has its own commits and closing keyword above
+- [ ] One task, one branch, this one PR; each issue has its own commits, with a closing keyword above for each completed issue
 - [ ] API changed: `apps/api/openapi.json` and `apps/web/src/api/generated/` regenerated and committed (`bash tools/gen-types.sh --check` passes)
 - [ ] Tables changed: migration generated with `bunx nx run db:revision`, not written by hand, and applied with `bunx nx run db:migrate`
 - [ ] New settings as a module under `packages/py/env/src/env/`, each name empty in `.env.example`, secrets as `WorkspaceSecret`

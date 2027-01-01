@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import runpy
 import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import AbstractSet
 
 import pytest
 import yaml
@@ -15,6 +18,15 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools" / "issue_form.py"
 FORMS = sorted(path.stem for path in (ROOT / ".github" / "ISSUE_TEMPLATE").glob("[0-9]*.yml"))
+ISSUE_FORM = runpy.run_path(str(SCRIPT))
+TASK_TYPES = {"01-bug": "Bug fix", "02-change": "Change"}
+BRIEF_ANSWERS = {
+    "acceptance": "- The guide lists the supported formats.\n- The guide omits unsupported formats.",
+    "write_areas": "CONTRIBUTING.md\n.github/ISSUE_TEMPLATE/",
+    "dependencies": "none",
+    "blocked": "No",
+    "risk": "Low",
+}
 
 FAKE_GH = """#!/usr/bin/env bash
 set -euo pipefail
@@ -41,14 +53,18 @@ def form(stem: str) -> dict:
     return yaml.safe_load((ROOT / ".github" / "ISSUE_TEMPLATE" / f"{stem}.yml").read_text())
 
 
-def filled(stem: str) -> str:
+def filled(stem: str, **answers: str | None) -> str:
     """A body in the browser's shape with every field answered with synthetic text."""
     parts = []
     for field in form(stem)["body"]:
         if field["type"] == "markdown":
             continue
         attributes = field["attributes"]
-        if field["type"] == "checkboxes":
+        if field["id"] in answers:
+            value = answers[field["id"]]
+            if value is None:
+                continue
+        elif field["type"] == "checkboxes":
             value = "\n".join(f"- [{'X' if i == 0 else ' '}] {o['label']}" for i, o in enumerate(attributes["options"]))
         elif field["type"] == "dropdown":
             value = attributes["options"][0]
@@ -58,6 +74,109 @@ def filled(stem: str) -> str:
             value = "Synthetic text."
         parts.append(f"### {attributes['label']}\n\n{value}")
     return "\n\n".join(parts) + "\n"
+
+
+def brief_body(stem: str, **overrides: str | None) -> str:
+    return filled(stem, **(BRIEF_ANSWERS | {"work_type": TASK_TYPES[stem]} | overrides))
+
+
+def fixture_is_eligible(
+    stem: str,
+    body: str,
+    *,
+    labels: set[str],
+    resolved: AbstractSet[str] = frozenset(),
+    brief_verified: bool = True,
+) -> bool:
+    """Exercise the documented intake contract with synthetic evidence and the real form checker."""
+    schema = form(stem)
+    if stem not in TASK_TYPES or ISSUE_FORM["check"](schema, body) or not set(schema["labels"]) <= labels:
+        return False
+    fields = dict(ISSUE_FORM["split_sections"](body)[1])
+    if fields["Risk"] != "Low" or fields["Blocked"] != "No" or fields["Work type"] != TASK_TYPES[stem]:
+        return False
+
+    areas = fields["Write areas"].splitlines()
+    if fields["Write areas"] == "_No response_" or len(areas) != len(set(areas)):
+        return False
+    for path in areas:
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*/?", path):
+            return False
+        if {".", ".."} & set(path.split("/")):
+            return False
+
+    if fields["Dependencies"] != "none":
+        dependencies = fields["Dependencies"].splitlines()
+        if len(dependencies) != len(set(dependencies)) or "#12" in dependencies:
+            return False
+        if not all(re.fullmatch(r"#[1-9][0-9]*", issue) and issue in resolved for issue in dependencies):
+            return False
+
+    criteria = fields["Acceptance criteria"].splitlines()
+    return brief_verified and all(line.startswith("- ") and line[2:].strip() for line in criteria)
+
+
+@pytest.mark.parametrize("stem", TASK_TYPES)
+def test_complete_agent_brief_is_eligible(stem: str, tmp_path: Path) -> None:
+    body = brief_body(stem)
+    path = tmp_path / "body.md"
+    path.write_text(body)
+    result = run("check", stem, str(path))
+    assert result.returncode == 0, result.stderr
+    assert fixture_is_eligible(stem, body, labels=set(form(stem)["labels"]))
+
+
+@pytest.mark.parametrize("field_id", [*BRIEF_ANSWERS, "work_type"])
+@pytest.mark.parametrize("missing", [None, "_No response_"])
+def test_missing_brief_fields_are_ineligible(field_id: str, missing: str | None) -> None:
+    body = brief_body("02-change", **{field_id: missing})
+    assert not fixture_is_eligible("02-change", body, labels={"enhancement", "cloud-ok"})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"risk": "Elevated"}, {"risk": "High"}, {"risk": "Low / High"}, {"risk": "Unknown"},
+        {"blocked": "Yes"}, {"blocked": "No or Yes"}, {"work_type": "Bug fix"}, {"work_type": "Bug fix, Change"},
+        {"write_areas": "/"}, {"write_areas": "."}, {"write_areas": "/docs/"}, {"write_areas": "docs/../tools/"},
+        {"write_areas": "docs//example.md"}, {"write_areas": "docs/*.md"},
+        {"write_areas": "docs/\ndocs/"}, {"write_areas": "docs/, tests/"},
+        {"write_areas": "CONTRIBUTING.md\n\n### Risk\n\nHigh"},
+        {"dependencies": "example/example#23"}, {"dependencies": "#23, #24"}, {"dependencies": "#023"},
+        {"dependencies": "#12"}, {"dependencies": "#23\n#23"}, {"dependencies": "none\n#23"},
+        {"acceptance": "Synthetic text."},
+    ],
+)
+def test_ambiguous_blocked_or_higher_risk_brief_is_ineligible(overrides: dict[str, str]) -> None:
+    body = brief_body("02-change", **overrides)
+    assert not fixture_is_eligible(
+        "02-change", body, labels={"enhancement", "cloud-ok"}, resolved={"#12", "#23", "#24"},
+    )
+
+
+def test_dependencies_require_resolution_and_scope_requires_verification() -> None:
+    body = brief_body("02-change", dependencies="#23\n#24")
+    assert fixture_is_eligible("02-change", body, labels={"enhancement"}, resolved={"#23", "#24"})
+    assert not fixture_is_eligible("02-change", body, labels={"enhancement"}, resolved={"#23"})
+    assert not fixture_is_eligible("02-change", body, labels={"enhancement"}, resolved={"#23", "#24"}, brief_verified=False)
+    assert not fixture_is_eligible("02-change", body, labels={"cloud-ok"}, resolved={"#23", "#24"})
+
+
+@pytest.mark.parametrize("stem", TASK_TYPES)
+def test_manual_brief_can_be_left_blank_and_legacy_body_stays_ineligible(stem: str) -> None:
+    brief_ids = ("write_areas", "dependencies", "blocked", "work_type", "risk")
+    manual = filled(stem, **dict.fromkeys(brief_ids, "_No response_"))
+    assert ISSUE_FORM["check"](form(stem), manual) == []
+    assert not fixture_is_eligible(stem, manual, labels=set(form(stem)["labels"]))
+    legacy = filled(stem, **dict.fromkeys(brief_ids))
+    assert not fixture_is_eligible(stem, legacy, labels=set(form(stem)["labels"]))
+
+
+@pytest.mark.parametrize("stem", ["03-evaluation", "04-subtask"])
+def test_other_forms_stay_manual(stem: str) -> None:
+    body = filled(stem)
+    assert ISSUE_FORM["check"](form(stem), body) == []
+    assert not fixture_is_eligible(stem, body, labels={"enhancement", "cloud-ok"})
 
 
 @pytest.fixture

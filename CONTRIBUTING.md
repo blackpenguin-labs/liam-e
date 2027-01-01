@@ -36,6 +36,46 @@ field answered, and adds the form's label. Like the browser, it starts the title
 title prefix, `Eval: ` for evaluations. `verify <number>` checks an existing issue, for example
 after an edit.
 
+### Automated intake
+
+The bug and change forms share an agent brief. Use the current form in the browser or generate
+its skeleton locally on your checkout. Keep the existing headings in order and complete the
+brief before requesting automated work. Intake requires a valid current form and its
+corresponding `bug` or `enhancement` label. The form checker validates the issue's shape.
+Confirm that the declared scope, risk and acceptance criteria match the requested work.
+
+| Heading | Required for automated intake |
+| --- | --- |
+| `Acceptance criteria` | One verifiable `- ` bullet per outcome, including a negative case. Name how to verify the outcomes in the acceptance or verification section of the form. |
+| `Write areas` | One literal repository-relative path per line, using ASCII letters, digits, dots, underscores, hyphens and slash separators. End directory paths with `/`. List each path once. Absolute paths, empty path components, `.` and `..` components, globs and whole-repository scope are invalid. The intended writes must fit these paths, including after resolving links. |
+| `Dependencies` | Exactly `none` or one distinct same-repository prerequisite per line as `#12`, using positive issue numbers without leading zeroes. A self-reference is invalid. Every listed prerequisite must be confirmed resolved before work starts. |
+| `Blocked` | Exactly `No` or `Yes`. Only `No` is eligible, and any unresolved or unverified prerequisite still blocks intake. |
+| `Work type` | Exactly `Bug fix` for the bug form or `Change` for the change form. |
+| `Risk` | Exactly `Low`, `Elevated` or `High`. Only `Low` can qualify for automated intake. |
+
+- **Low** is bounded, reversible work with local verification using synthetic data, such as a
+  documentation fix or a regression test. It leaves access, permissions, sensitive data,
+  product approval behavior and operational or review controls untouched.
+- **Elevated** covers broader behavioral changes, shared contracts, migrations or changes
+  requiring operational validation. The owner must explicitly decide whether and how to proceed.
+- **High** covers security and access, credentials or private data, destructive operations,
+  live writes, and changes to approval, release or review controls. The owner must explicitly
+  decide whether and how to proceed.
+
+An owner decision for elevated or high risk goes through manual handling. Record the decision
+and approved scope on the issue before starting. If multiple risk descriptions apply, use the
+highest one. The owner-only `cloud-ok` label governs cloud execution under the agent assignment
+contract. Work approval and access decisions are separate from that label and the issue's risk
+selection. CI and independent review still apply.
+
+Missing, ambiguous, contradictory or unverified information leaves the issue in the manual
+workflow. For manual reports, leave unknown brief fields blank in the browser or use
+`_No response_` in their corresponding sections when filling out the skeleton locally.
+Existing issues that predate the brief remain manual as filed. Evaluation and subtask forms
+remain available for manual work. To request intake again, the issue author or maintainer can
+clarify the brief and resolve the blocker, then have the full issue reassessed. If work expands
+beyond the brief, stop automated handling and return it to the maintainer for manual handling.
+
 ## Set up and check your change
 
 The [local development guide](docs/local-development.md) covers installation, the database,
@@ -92,6 +132,12 @@ is responsible for it. In brief:
 
 Pull requests follow [`.github/pull_request_template.md`](.github/pull_request_template.md).
 
+- An automated PR delivers the full scope of exactly one eligible issue. Its first visible
+  line is `Closes #12.` with that issue's number in this repository. Require this single
+  closing reference and verify that the PR has no other linked issues. Missing or conflicting
+  links, partial delivery and multi-issue PRs use the manual workflow. For a partial PR,
+  describe the remaining work and reference the issue without closing it. For a manual PR
+  completing several issues, retain a closing keyword for each.
 - Describe what changed in terms of behavior, and list the checks you ran with their results.
   Tests with fakes do not prove behavior in Studio, at a mail provider or on a device; state what
   you did not check.
