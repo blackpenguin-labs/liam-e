@@ -781,12 +781,18 @@ async function run() {
       });
       try {
         const navPage = await navContext.newPage();
+        const drawer = navPage.getByRole("dialog", { name: "Menü" });
+        const openDrawer = async () => {
+          await navPage.getByRole("button", { name: "Menü öffnen" }).tap();
+          // A fractional translation during the slide can round a 44 px bounding box below 44.
+          await drawer.evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
+        };
         for (const theme of ["light", "dark"]) {
           await navPage.goto(`${origin}/mail`, { waitUntil: "networkidle" });
           await navPage.evaluate(mode => localStorage.setItem("liam-e-theme", mode), theme);
           await navPage.reload({ waitUntil: "networkidle" });
           assert.equal(await navPage.locator("html").getAttribute("data-theme"), theme);
-          if (mobile) await navPage.getByRole("button", { name: "Menü öffnen" }).tap();
+          if (mobile) await openDrawer();
           await navPage.getByRole("link", { name: "Ablage 1 ungelesen" }).waitFor();
           const account = navPage.getByRole("group", { name: "Privat" });
           const parent = account.getByRole("link", { name: /^Projekte 1 ungelesen/ });
@@ -797,7 +803,8 @@ async function run() {
           const initial = navPage.url();
           if (mobile) {
             const box = await expand.boundingBox();
-            assert.ok(box && box.width >= 44 && box.height >= 44);
+            assert.ok(box && box.width >= 44 && box.height >= 44,
+              `folder toggle must be at least 44 × 44 px at 390 px (${theme}): ${JSON.stringify(box)}`);
             await expand.tap();
           } else {
             await expand.focus();
@@ -813,7 +820,7 @@ async function run() {
           if (mobile) {
             if (process.env.PWA_MATRIX_SCREENSHOTS) {
               fs.mkdirSync(process.env.PWA_MATRIX_SCREENSHOTS, { recursive: true });
-              await navPage.getByRole("dialog", { name: "Menü" }).screenshot({
+              await drawer.screenshot({
                 path: path.join(process.env.PWA_MATRIX_SCREENSHOTS, `mail-navigation-${theme}.png`),
               });
             }
@@ -823,7 +830,7 @@ async function run() {
             await child.press("Enter");
           }
           await navPage.waitForFunction(() => new URL(location.href).searchParams.get("provider_label") === "Label_2");
-          if (mobile) await navPage.getByRole("button", { name: "Menü öffnen" }).tap();
+          if (mobile) await openDrawer();
           assert.equal(await child.getAttribute("aria-current"), "page");
           assert.equal(await parent.getAttribute("aria-current"), null);
           const collapse = account.getByRole("button", { name: "Projekte zuklappen" });
