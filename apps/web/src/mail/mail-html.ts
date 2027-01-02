@@ -225,20 +225,31 @@ function supportsColor(value: string): boolean {
   return fallbackColors.has(value.toLowerCase()) || /^rgba?\([^()]*\)$/iu.test(value)
 }
 
-function isZeroAlpha(token: string): boolean {
+function isOpaque(token: string): boolean {
   if (token.startsWith('#')) {
-    if (token.length === 5) return token[4] === '0'
-    if (token.length === 9) return token.slice(7) === '00'
-    return false
+    if (token.length === 5) return token[4]!.toLowerCase() === 'f'
+    if (token.length === 9) return token.slice(7).toLowerCase() === 'ff'
+    return true
   }
   const open = token.indexOf('(')
-  if (open < 0 || !token.endsWith(')')) return false
-  const fn = token.slice(0, open).toLowerCase()
-  if (fn !== 'rgba' && fn !== 'hsla') return false
-  const parts = token.slice(open + 1, -1).split(',')
-  if (parts.length !== 4) return false
-  const alpha = Number.parseFloat(parts[3]!.trim())
-  return Number.isFinite(alpha) && alpha === 0
+  if (open < 0 || !token.endsWith(')')) return true
+  const color = token.slice(open + 1, -1)
+  let alpha: string | undefined
+  if (color.includes('/')) {
+    const parts = color.split('/')
+    if (parts.length !== 2) return false
+    alpha = parts[1]!.trim()
+  } else {
+    const parts = color.split(',')
+    if (parts.length === 4) alpha = parts[3]!.trim()
+  }
+  if (alpha === undefined) return true
+  if (alpha.endsWith('%')) {
+    const percent = Number.parseFloat(alpha)
+    return Number.isFinite(percent) && percent >= 100
+  }
+  const value = Number.parseFloat(alpha)
+  return Number.isFinite(value) && value === 1
 }
 
 // A gradient would paint over the colour the contrast pass of the dark appearance reads, so it
@@ -249,11 +260,11 @@ function gradientColor(background: string): string | null {
   for (const match of background.matchAll(tokenPattern)) {
     const token = match[0]
     if (token.startsWith('#')) {
-      if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/iu.test(token) && !isZeroAlpha(token)) return token
+      if (/^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/iu.test(token) && isOpaque(token)) return token
       continue
     }
     if (token.includes('(')) {
-      if (checked++ < 64 && supportsColor(token) && !isZeroAlpha(token)) return token
+      if (checked++ < 64 && supportsColor(token) && isOpaque(token)) return token
       continue
     }
     // CSS named colours are 3–20 ASCII letters with no digits or hyphens.
@@ -343,8 +354,7 @@ function adaptPresentation(fragment: DocumentFragment): void {
       if (node.parentElement) hasLongText.add(node.parentElement)
       const whiteSpace = declarations.get('white-space')?.value
       if (whiteSpace && nonWrappingWhiteSpace(whiteSpace)) {
-        if (/\bpreserve\b|^pre$/iu.test(whiteSpace)) declarations.set('white-space', { value: 'pre-wrap', important: '' })
-        else if (/\bpreserve-breaks\b/iu.test(whiteSpace)) declarations.set('white-space', { value: 'pre-line', important: '' })
+        if (node.nodeName === 'PRE' || /^pre$/iu.test(whiteSpace)) declarations.set('white-space', { value: 'pre-wrap', important: '' })
         else declarations.delete('white-space')
       } else if (node.nodeName === 'PRE' && !whiteSpace) {
         declarations.set('white-space', { value: 'pre-wrap', important: '' })
