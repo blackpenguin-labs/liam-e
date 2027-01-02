@@ -204,36 +204,25 @@ def test_shared_rule_stays_and_keeps_the_other_accounts_actions(pg_db):
     asyncio.run(run())
 
 
-def test_insight_of_mail_an_inbox_rebuild_removed_goes_with_the_account(pg_db):
+def test_account_delete_clears_indexed_and_orphaned_insights_and_classifications(pg_db):
     async def run():
         from api.routers.api.v1.mail import accounts as routes
 
         account = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="a@example.org")
         other = await mail_account.create_account(provider="imap", auth_type="imap_password", email_address="b@example.org")
-        removed = await mail_message.upsert_message(account_id=account.id, folder="INBOX", provider_uid="1")
         indexed = await mail_message.upsert_message(account_id=account.id, folder="ARCHIVE", provider_uid="2")
         kept = await mail_message.upsert_message(account_id=other.id, folder="INBOX", provider_uid="1")
-        for message in (removed, indexed, kept):
-            async with get_session_maker().begin() as session:
-                session.add(MailInsight(message_id=message.id, model="synthetic"))
-                session.add(MailClassification(message_id=message.id, category="other", tags=[], model="synthetic"))
-
-        # An inbox rebuild removes the mail and leaves its insight, which then names no account.
-        assert await mail_message.delete_folder(account.id, "INBOX") == 1
-        assert await _count(MailMessage, MailMessage.id == removed.id) == 0
-        assert await _count(MailInsight, MailInsight.message_id == removed.id) == 1
-        assert await _count(MailClassification, MailClassification.message_id == removed.id) == 0
-
-        # A stale orphan has no account reference. The account sweep removes it too.
         async with get_session_maker().begin() as session:
-            session.add(MailClassification(message_id="orphan", category="other", tags=[], model="synthetic"))
+            # Seed older orphan rows directly. They have no live message or account reference.
+            for message_id in (indexed.id, kept.id, "orphan"):
+                session.add(MailInsight(message_id=message_id, model="synthetic"))
+                session.add(MailClassification(message_id=message_id, category="other", tags=[], model="synthetic"))
 
         await routes.delete_account(account.id)
-        assert await _count(MailInsight, MailInsight.message_id.in_([removed.id, indexed.id])) == 0
+        assert await _count(MailInsight) == 1
+        assert await _count(MailInsight, MailInsight.message_id == kept.id) == 1
         assert await _count(MailClassification) == 1
         assert await _count(MailClassification, MailClassification.message_id == kept.id) == 1
-        # The other account's mail is still in the index and keeps its insight.
-        assert await _count(MailInsight, MailInsight.message_id == kept.id) == 1
 
     asyncio.run(run())
 

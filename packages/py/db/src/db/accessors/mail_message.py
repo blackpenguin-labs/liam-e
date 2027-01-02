@@ -2135,7 +2135,7 @@ async def delete_folder(
     exclude_uids: Collection[str] = (), provider_deleted: bool = False, indexed_before: datetime | None = None,
     imap_aliases: Collection[str] = (), alias_indexed_before: datetime | None = None,
 ) -> int:
-    """Drop the indexed rows, atomically across all keys of a confirmed provider deletion."""
+    """Drop indexed rows and their insights in one transaction."""
     if isinstance(folder, str):
         folder_match = MailMessage.folder == folder
     else:
@@ -2158,9 +2158,9 @@ async def delete_folder(
         await session.execute(delete(MailFiling).where(MailFiling.message_id.in_(ids)))
         await session.execute(delete(MailLabelAssignment).where(MailLabelAssignment.message_id.in_(ids)))
         if provider_deleted:
-            await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(ids)))
             await session.execute(delete(MailAction).where(MailAction.message_id.in_(ids)))
         removed = (await session.scalars(delete(MailMessage).where(*conditions).returning(MailMessage.id))).all()
+        await session.execute(delete(MailInsight).where(MailInsight.message_id.in_(removed)))
         await mail_classification.delete_for_messages(session, removed)
         await mail_unsubscribe_verdict.delete_for_messages(session, removed)
         return len(removed)
