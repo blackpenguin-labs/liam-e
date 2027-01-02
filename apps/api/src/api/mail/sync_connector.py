@@ -9,7 +9,8 @@ for an unfinished window. Window boundaries overlap by one second.
 
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -20,11 +21,11 @@ import httpx
 
 from db.accessors import mail_job
 from db.accessors import mail_message as message_access
-from db.models.mail_account import MailAccount
+from db.models.mail_account import MailAccount, inbox_only
 from db.models.mail_job import MailJob
 from db.models.mail_message import MailMessage
 
-from api.mail import connectors
+from api.mail import connector_mailbox, connectors
 from api.mail.sync_types import HTML_VERSION, HistoryPage, HistoryRequest, PollFlag, Reread, SyncChanges, absent_id, attachments, body_text, html_body, common, inbox_labels, one_mail, storable, usable_id
 
 
@@ -431,8 +432,7 @@ async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str,
                     continue
                 thread_latest = None
                 members = _member_labels(thread)
-                for message in messages:
-                    parsed = _indexed_message(message, thread_id, max_body_chars)
+                for message, parsed in _indexed_members(account, thread_id, messages, max_body_chars):
                     if parsed is None:
                         if thread_id not in changes.deferred_threads:
                             changes.deferred_threads.append(thread_id)
@@ -531,7 +531,19 @@ async def _read_page(account: MailAccount, changes: SyncChanges, *, cursor: str,
                                          if thread_id in unread or not search.incomplete})
 
 
-def _indexed_message(row, thread_id, max_body_chars):
+def _indexed_members(
+    account: MailAccount, thread_id: str, members: list, max_body_chars: int,
+) -> Iterator[tuple[Any, dict[str, Any] | None]]:
+    counts = Counter()
+    if inbox_only(account):
+        counts.update(row['id'] for row in members if isinstance(row, dict) and usable_id(row.get('id')))
+    for row in members:
+        uid = row.get('id') if isinstance(row, dict) else None
+        proof_account_id = account.id if isinstance(uid, str) and counts[uid] == 1 else None
+        yield row, _indexed_message(row, thread_id, max_body_chars, proof_account_id=proof_account_id)
+
+
+def _indexed_message(row, thread_id, max_body_chars, *, proof_account_id: str | None = None):
     if _no_member_id(row):
         # The member states no message ID: it is skipped and the poll stays complete.
         return None
@@ -541,7 +553,10 @@ def _indexed_message(row, thread_id, max_body_chars):
         _left_out()
         return None
     try:
+        proof = connector_mailbox.inbox_header_proof(proof_account_id, thread_id, row) if proof_account_id is not None else None
         parsed = parse_message({"htmlBody": None, **row}, thread_id=thread_id, folder="INBOX", max_body_chars=max_body_chars)
+        if proof is not None:
+            parsed['connector_inbox_header_proof'] = proof
     except (KeyError, TypeError, ValueError):
         return None
     return parsed if parsed["internal_date"] is not None else None
@@ -650,8 +665,7 @@ async def _retry_threads(account: MailAccount, recovered: SyncChanges, thread_id
         pending = messages is None
         evidence = {}
         restored = (restored_members or {}).get(thread_id, {})
-        for row in messages or []:
-            parsed = _indexed_message(row, thread_id, max_body_chars)
+        for row, parsed in _indexed_members(account, thread_id, messages or [], max_body_chars):
             if parsed is None:
                 pending = True
                 continue

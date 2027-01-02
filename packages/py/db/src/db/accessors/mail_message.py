@@ -125,6 +125,7 @@ async def upsert_message(
     body_complete: bool = False,
     drop_insight: bool = False,
     unverified_connector: bool = False,
+    connector_inbox_header_proof: bytes | None = None,
     session: AsyncSession | None = None,
     invalidated_insights: list[str] | None = None,
     created: set[str] | None = None,
@@ -164,6 +165,7 @@ async def upsert_message(
                 message.thread_id = thread_id
                 message.subject = subject
                 message.sender = sender
+                message.connector_inbox_header_proof = connector_inbox_header_proof
                 message.sender_address = sender_address.lower()
                 message.list_unsubscribe = list_unsubscribe
                 message.list_unsubscribe_post = list_unsubscribe_post

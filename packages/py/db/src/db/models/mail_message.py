@@ -237,6 +237,8 @@ class MailMessage(SQLModel, table=True):
     # sync re-reads older bodies from the provider. 0 marks rows from before versioning.
     # Legacy Studio rows keep their ordinary inbox identity until a bound provider read verifies them.
     unverified_connector: bool = Field(default=False, sa_column_kwargs={"server_default": "false"})
+    # Exact header evidence for incoming-only connector label actions, separate from chat eligibility.
+    connector_inbox_header_proof: bytes | None = Field(default=None, exclude=True, repr=False)
     # Previous local UUIDs of verified copies of this same provider message and mailbox.
     connector_alias_ids: list[str] = Field(default_factory=list, sa_column=Column(
         ARRAY(String), nullable=False, server_default=text("'{}'")))

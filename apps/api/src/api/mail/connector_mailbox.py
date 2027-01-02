@@ -4,6 +4,8 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from email.utils import parseaddr
+from hashlib import sha256
+from hmac import compare_digest
 from urllib.parse import quote
 
 import httpx
@@ -11,6 +13,7 @@ from db.accessors import chat_settings, mail_sync_state
 from db.models.mail_account import inbox_only
 from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
 from api.mail import connectors
+from api.mail.sync_types import usable_id
 
 logger = logging.getLogger(__name__)
 
@@ -171,10 +174,24 @@ async def sync_sign_in_works(account, *, state: MailSyncState | None = None) -> 
     return True
 
 
+def inbox_header_proof(account_id: str, thread_id: str, row: dict) -> bytes | None:
+    """Fingerprint a connector member before its headers are normalized for storage."""
+    sender, subject = row.get('sender'), row.get('subject')
+    if not isinstance(sender, str) or not isinstance(subject, str):
+        return None
+    # Keep every code point distinct, including a literal surrogate and an astral character.
+    data = json.dumps(['connector-inbox-headers-v1', account_id, thread_id, row['id'], sender, subject],
+                      ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'surrogatepass')
+    return sha256(data).digest()
+
+
 @asynccontextmanager
 async def bound_inbox_message(account, message):
     """A direct label action on an incoming-only mailbox needs proof of this provider message."""
-    if message.account_id != account.id or not message.provider_uid or not message.thread_id:
+    if message.account_id != account.id or not usable_id(message.provider_uid) or not usable_id(message.thread_id):
+        raise MailboxUnavailable()
+    stored = message.connector_inbox_header_proof
+    if not isinstance(stored, bytes) or len(stored) != sha256().digest_size:
         raise MailboxUnavailable()
     try:
         credential = await _credential(account.provider)
@@ -184,9 +201,14 @@ async def bound_inbox_message(account, message):
     try:
         thread = await connectors.call_read_tool_json(account.provider, 'get_thread',
             {'threadId': message.thread_id, 'messageFormat': 'MINIMAL'})
-        if thread.get('id') != message.thread_id or not any(
-                row.get('id') == message.provider_uid and row.get('sender', '') == message.sender
-                and row.get('subject', '') == message.subject for row in thread.get('messages', [])):
+        members = thread.get('messages') if isinstance(thread, dict) and thread.get('id') == message.thread_id else None
+        if not isinstance(members, list):
+            raise MailboxUnavailable()
+        matches = [row for row in members if isinstance(row, dict) and row.get('id') == message.provider_uid]
+        if len(matches) != 1:
+            raise MailboxUnavailable()
+        live = inbox_header_proof(account.id, message.thread_id, matches[0])
+        if live is None or not compare_digest(stored, live):
             raise MailboxUnavailable()
         yield
     finally:
