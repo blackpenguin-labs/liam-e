@@ -72,6 +72,26 @@ async def test_json_roundtrip_reexpansion_without_raw_ics(name):
 
 
 @pytest.mark.anyio
+async def test_display_text_in_moved_exception_and_cached_components():
+    body = (FIXTURES / "calendar.ics").read_bytes()
+    start, end = instant("2026-03-28"), instant("2026-04-05")
+    original = await ics.parse(body, start, end, fallback_zone="UTC")
+    dirty = body.replace(b"SUMMARY:Moved meeting", b"SUMMARY:Moved\x00meeting\nLOCATION:Room\x00B")
+    cleaned = await ics.parse(dirty, start, end, fallback_zone="UTC")
+    moved = next(row for row in original.occurrences if row.title == "Moved meeting")
+    assert next(row for row in cleaned.occurrences if row.external_id == moved.external_id).title == "Moved\ufffdmeeting"
+    series = next(event for event in cleaned.events if event.external_id == moved.event_external_id)
+    exception = series.recurrence["exceptions"][0]
+    assert (exception["summary"], exception["location"]) == ("Moved\ufffdmeeting", "Room\ufffdB")
+
+    # Older recurrence JSON could hold NUL in a description or location, even when titles were storable.
+    cached = [Event(**event) for event in json.loads(json.dumps([asdict(event) for event in cleaned.events]))]
+    cached_series = next(event for event in cached if event.external_id == series.external_id)
+    cached_series.recurrence["exceptions"][0]["location"] = "Room\x00B"
+    assert await ics.reexpand(cached, start, end) == cleaned
+
+
+@pytest.mark.anyio
 async def test_monthly_bysetpos_dst_gap_count_and_until():
     result = await ics.parse((FIXTURES / "rules.ics").read_bytes(), instant("2026-01-01"),
                              instant("2026-05-01"), fallback_zone="UTC")

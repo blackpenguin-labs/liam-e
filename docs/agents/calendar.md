@@ -58,6 +58,11 @@ independently of encrypted ICS HTTP validators. `CALENDAR_GOOGLE_SYNC_INTERVAL_M
 to 5. The shared worker checks Google and ICS every minute. `reconnect_required` and
 `calendar_unavailable` stop automatic attempts until manual sync or resume;
 `provider_unavailable` uses bounded backoff. Removal cleans up only locally, never at Google.
+The event mapper replaces U+0000 and surrogate code points in `summary` with U+FFFD for event
+and occurrence titles. Live details and index updates after writes use the same title mapping.
+The mapper preserves provider IDs verbatim. An unusable event or series ID,
+a duplicate occurrence ID or a collision between an occurrence and series ID rejects the entire
+snapshot as `provider_unavailable` and preserves the previous window and coverage.
 Read evidence and open live questions are in `docs/superpowers/probes/2026-11-18-google-kalender.md`.
 
 ## Own Google sign-in when self-hosted (#259)

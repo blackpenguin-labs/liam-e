@@ -396,6 +396,19 @@ async def test_live_reads_description_as_text(state):
     assert result.description == "Example text" and result.description_was_html
 
 
+async def test_provider_title_is_storable_in_live_detail_and_write_index(state):
+    state.event["summary"] = "Example\x00\ud83d"
+    live = await writes.live("synthetic-occurrence")
+    assert live.title == "Example\ufffd\ufffd"
+
+    outcome = await writes.execute(request("update", title=None, location="Room B"))
+    assert outcome.status == "done"
+    event, occurrence = state.applied[0]["upsert"]
+    assert event.title == occurrence.title == live.title
+    assert event.external_id == occurrence.external_id == state.event["id"]
+    assert state.event["summary"] == "Example\x00\ud83d"
+
+
 async def test_logs_contain_no_titles(state, caplog):
     state.mode = "timeout"
     await writes.execute(request(title="Synthetic private title"))

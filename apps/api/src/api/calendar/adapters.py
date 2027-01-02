@@ -4,10 +4,23 @@ Adapters must return the complete requested window, including an explicit comple
 Network access and recurrence expansion belong to provider implementations, not this contract.
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Protocol
 from zoneinfo import ZoneInfo
+
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def display_text(value: str) -> str:
+    """Replace NUL and surrogate code points, which PostgreSQL UTF-8 text cannot store."""
+    return _UNSTORABLE_TEXT.sub("\ufffd", value)
+
+
+def valid_identity(value: object) -> bool:
+    """Allow opaque IDs only when they can be retained verbatim."""
+    return isinstance(value, str) and bool(value) and _UNSTORABLE_TEXT.search(value) is None
 
 
 @dataclass(frozen=True)

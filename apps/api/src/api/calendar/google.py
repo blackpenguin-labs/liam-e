@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
-from api.calendar.adapters import Event, Occurrence, Snapshot, normalize, timed_overlaps
+from api.calendar.adapters import Event, Occurrence, Snapshot, display_text, normalize, timed_overlaps, valid_identity
 
 READ_TOOLS = frozenset({"list_calendars", "list_events"})
 Call = Callable[[str, dict[str, Any]], Awaitable[Any]]
@@ -129,14 +129,21 @@ def editable(raw: dict) -> tuple[bool, str | None]:
     return True, None
 
 
+def _event_ids(raw: dict) -> tuple[str, str]:
+    oid, series = raw.get("id"), raw.get("recurringEventId")
+    if not valid_identity(oid) or (series is not None and not valid_identity(series)):
+        raise GoogleError()
+    return oid, oid if series is None else series
+
+
 def map_event(raw: dict, page_timezone: str | None, source_timezone: str) -> Occurrence:
     """Map a single provider event, retaining its stable instance identity."""
     try:
-        oid = raw.get("id")
-        eid = raw.get("recurringEventId") or oid
+        oid, eid = _event_ids(raw)
         title = raw.get("summary") or ""
-        if not isinstance(oid, str) or not oid or not isinstance(eid, str) or not eid or not isinstance(title, str):
+        if not isinstance(title, str):
             raise GoogleError()
+        title = display_text(title)
         begin, finish = raw["start"], raw["end"]
         allowed = editable(raw)[0]
         if begin.get("date") is not None:
@@ -158,28 +165,36 @@ def map_pages(listing: list[dict], start: datetime, end: datetime,
     events: dict[str, Event] = {}
     occurrences: list[Occurrence] = []
     ids: set[str] = set()
+    series_ids: set[str] = set()
     try:
         for page in listing:
             if not isinstance(page.get("events"), list):
                 raise GoogleError()
             for raw in page["events"]:
                 if raw.get("status") == "cancelled":
-                    continue
-                row = map_event(raw, page.get("timeZone"), source_timezone)
-                oid, eid, title = row.external_id, row.event_external_id, row.title
+                    oid, eid = _event_ids(raw)
+                    row = None
+                else:
+                    row = map_event(raw, page.get("timeZone"), source_timezone)
+                    oid, eid = row.external_id, row.event_external_id
                 if oid in ids:
                     raise GoogleError()
                 ids.add(oid)
+                recurring = raw.get("recurringEventId") is not None
+                if recurring:
+                    series_ids.add(eid)
+                if row is None:
+                    continue
                 if row.start_date is not None:
                     overlaps = row.start_date < end.date() and row.end_date > start.date()
                 else:
                     overlaps = timed_overlaps(row.start_at, row.end_at, start, end)
                 if overlaps:
                     occurrences.append(row)
-                    events.setdefault(eid, Event(eid, title, {
-                        "schema": "google-1", "recurring": bool(raw.get("recurringEventId")),
+                    events.setdefault(eid, Event(eid, row.title, {
+                        "schema": "google-1", "recurring": recurring,
                     }))
-        if len(ids) > 10_000:
+        if len(ids) > 10_000 or ids & series_ids:
             raise GoogleError()
     except (KeyError, TypeError, ValueError, AttributeError):
         raise GoogleError() from None
