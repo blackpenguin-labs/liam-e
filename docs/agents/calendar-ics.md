@@ -71,6 +71,13 @@ ID (or the non-null master sentinel), so moving an occurrence does not change it
 Custom VTIMEZONE instants use UTC in the shared occurrence contract while retaining the
 original definition in recurrence data. Floating times never use the server's local zone.
 
+The feed requires valid UTF-8. On parsing or re-expanding a cached snapshot, each U+0000 or
+surrogate code point in `SUMMARY`, `DESCRIPTION` and `LOCATION` becomes U+FFFD. This applies to
+masters and exceptions, including the indexed event and occurrence titles. The text policy
+preserves UIDs and recurrence identities verbatim. An unusable UID or ambiguous recurrence
+identity rejects the whole feed and preserves the previous window, coverage and HTTP validators.
+The feed reports `feed_unavailable` and waits for the regular sync interval.
+
 Each parse/re-expansion uses a fresh exec subprocess (`ics_worker.py`), limited to 256 MiB
 address space, 5 CPU seconds and 8 wall seconds. Timeout/cancellation kills, drains and
 reaps the process before returning. IPC is capped at 16 MiB input and 32 MiB output, feed

@@ -27,7 +27,7 @@ from icalendar import Calendar, Timezone, TimezoneDaylight, TimezoneStandard, vR
 from icalendar.parser import Contentlines
 from icalendar.prop.dt.duration import DURATION_REGEX
 
-from api.calendar.adapters import Event, Occurrence, Snapshot, normalize, timed_overlaps
+from api.calendar.adapters import Event, Occurrence, Snapshot, display_text, normalize, timed_overlaps, valid_identity
 
 MAX_COMPONENTS = 10_000
 MAX_OCCURRENCES = 50_000
@@ -213,6 +213,8 @@ def _zones(calendar, raw_zones):
 def _zone_map(definitions):
     result = {}
     for identifier, observances in definitions.items():
+        if not valid_identity(identifier):
+            fail()
         zone = Timezone()
         zone.add("TZID", identifier)
         for obs in observances:
@@ -259,7 +261,7 @@ def _component(component, raw, zones, fallback):
     if any(name in component for name in ("EXRULE", "RSCALE")):
         fail("unsupported_semantics")
     uid = str(_one(component, "UID", True))
-    if not uid:
+    if not valid_identity(uid):
         fail()
     status = str(_one(component, "STATUS") or "CONFIRMED").upper()
     if status not in ("TENTATIVE", "CONFIRMED", "CANCELLED"):
@@ -417,11 +419,16 @@ def _candidates(master, zones, fallback, until, spend):
         yield extra.astimezone(start.tzinfo) if isinstance(extra, datetime) else extra
 
 
+def _display_component(item):
+    return {**item, **{key: display_text(item[key]) for key in ("summary", "description", "location")}}
+
+
 def expand(events: list[Event], start: datetime, end: datetime, occurrence_limit=MAX_OCCURRENCES):
     start, end = window(start, end)
     if len({event.external_id for event in events}) != len(events):
         fail()
     rows, spent = [], 0
+    display_events = []
 
     def spend():
         nonlocal spent
@@ -433,11 +440,15 @@ def expand(events: list[Event], start: datetime, end: datetime, occurrence_limit
         data = event.recurrence
         if data["version"] != 1:
             fail("unsupported_semantics")
-        master, exceptions, fallback = data["master"], data["exceptions"], data["fallback"]
+        # Both freshly parsed feeds and components replayed after a 304 pass here.
+        master = _display_component(data["master"])
+        exceptions = [_display_component(item) for item in data["exceptions"]]
+        fallback = data["fallback"]
         zones = _zone_map(data["zones"])
         initial = _value(master["start"], zones, fallback)
         exception_map = {_key(_value(item["rid"], zones, fallback)): item for item in exceptions}
-        if len(exception_map) != len(exceptions) or event.external_id != _id(master["uid"], "master"):
+        if (len(exception_map) != len(exceptions) or not valid_identity(master["uid"])
+                or event.external_id != _id(master["uid"], "master")):
             fail()
         for item in exceptions:
             if item["uid"] != master["uid"] or type(_value(item["rid"], zones, fallback)) is not type(initial):
@@ -484,7 +495,10 @@ def expand(events: list[Event], start: datetime, end: datetime, occurrence_limit
                 rows.append(row)
         if matched != set(exception_map):
             fail()
+        display_events.append(Event(event.external_id, display_text(event.title), {
+            **data, "master": master, "exceptions": exceptions,
+        }))
     if len(rows) > occurrence_limit or len({row.external_id for row in rows}) != len(rows):
         fail("expansion_limit")
     rows.sort(key=lambda row: (row.start_at or datetime.combine(row.start_date, time(), UTC), row.external_id))
-    return Snapshot(events, rows, True)
+    return Snapshot(display_events, rows, True)

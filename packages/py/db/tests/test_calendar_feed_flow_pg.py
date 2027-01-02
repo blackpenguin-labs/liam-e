@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -63,6 +64,92 @@ def test_setup_ttl_binding_cleanup_and_replacement(pg_db, monkeypatch, caplog):
         async with get_session_maker()() as session:
             assert not (await session.execute(select(CalendarFeedValidation))).scalars().all()
         assert "calendar.example" not in caplog.text
+    asyncio.run(run())
+
+
+def test_mixed_ics_snapshot_replaces_window_with_normalized_text(pg_db, monkeypatch):
+    async def run():
+        from api.calendar import feeds, ics, sync
+        from api.calendar.feed_jobs import StoredICSAdapter
+        from api.calendar.ics_fetch import FetchResult
+        from db.accessors import calendar_feed_sync, mail_job
+        from db.accessors.calendar_occurrence import overlapping
+        from env.mail import env
+
+        monkeypatch.setattr(env, "mail_token_encryption_key", Fernet.generate_key().decode())
+        start, end = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 8, tzinfo=UTC)
+        monkeypatch.setattr(ics, "default_window", lambda: (start, end))
+        monkeypatch.setitem(sync._adapters, "ics", StoredICSAdapter())
+
+        def event(uid, summary, extra=""):
+            return (f"BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:20261002T100000Z\r\n"
+                    f"SUMMARY:{summary}\r\n{extra}END:VEVENT\r\n")
+
+        def response(*events, etag):
+            body = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + "".join(events) + "END:VCALENDAR\r\n").encode()
+            return FetchResult("ok", body=body, etag=etag)
+
+        fetch = AsyncMock(return_value=response(event("ordinary", "Original"), etag="initial"))
+        monkeypatch.setattr(ics, "fetch", fetch)
+        config = feeds.configuration(name="Example", url="https://calendar.example/feed", timezone="UTC")
+        proof = await feeds.validate(config)
+        source = await feeds.subscribe(proof["validation_id"], config)
+
+        async def execute():
+            await mail_job.enqueue("calendar_sync", {"source_id": source.id}, dedupe_key=f"calendar_sync:{source.id}")
+            claim = await mail_job.claim_next(datetime.now(UTC) + timedelta(seconds=1), stale_after=timedelta(minutes=5))
+            try:
+                await sync.run_sync({"source_id": source.id}, claim.id, claim.attempts)
+            finally:
+                await mail_job.finish(claim.id, claim.attempts)
+
+        async def stored_window():
+            rows = await overlapping([source.id], start=start, end=end, start_date=start.date(), end_date=end.date())
+            return {row.title: (row.id, row.external_id, row.event_id) for row in rows}
+
+        await execute()
+        initial = await stored_window()
+        assert set(initial) == {"Original"}
+        ordinary = event("ordinary", "Updated")
+        affected = event("second", "Réunion\x00😀", "DESCRIPTION:First\x00line\r\nLOCATION:Room\x00B\r\n")
+        fetch.return_value = response(ordinary, affected, etag="mixed")
+        for _ in range(2):
+            await execute()
+            mixed = await stored_window()
+            assert set(mixed) == {"Updated", "Réunion\ufffd😀"}
+            assert mixed["Updated"] == initial["Original"]
+
+        _, _, state, events = await calendar_feed_sync.inputs(source.id)
+        second = next(event for event in events if event.id == mixed["Réunion\ufffd😀"][2])
+        assert second.title == "Réunion\ufffd😀"
+        component = json.loads(second.recurrence_json)["master"]
+        assert (component["uid"], component["summary"], component["description"], component["location"]) == (
+            "second", "Réunion\ufffd😀", "First\ufffdline", "Room\ufffdB",
+        )
+        assert state.data_revision == 3 and not state.incomplete
+        assert (state.coverage_start, state.coverage_end) == (start, end)
+
+        fetch.return_value = FetchResult("not_modified")
+        await execute()
+        assert fetch.call_args.kwargs["etag"] == "mixed"
+        assert await stored_window() == mixed
+
+        fetch.return_value = response(ordinary, affected.replace("\x00", "\ufffd"), etag="control")
+        await execute()
+        assert await stored_window() == mixed
+        _, _, control, _ = await calendar_feed_sync.inputs(source.id)
+
+        fetch.return_value = response(event("ordinary", "Must stay unpublished"),
+                                      event("ordi\x00nary", "Ambiguous"), etag="invalid")
+        with pytest.raises(LookupError, match="calendar_feed_unavailable"):
+            await execute()
+        assert await stored_window() == mixed
+        _, _, failed, _ = await calendar_feed_sync.inputs(source.id)
+        assert failed.data_revision == control.data_revision
+        assert failed.encrypted_validators == control.encrypted_validators
+        assert (failed.coverage_start, failed.coverage_end, failed.incomplete) == (start, end, False)
+        assert failed.last_error == "feed_unavailable"
+
     asyncio.run(run())
 
 
