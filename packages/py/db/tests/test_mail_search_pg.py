@@ -551,6 +551,23 @@ def test_colon_codes_stay_within_one_search_value(pg_db):
     _run(scenario)
 
 
+def test_colon_codes_with_punctuation_stay_within_one_search_value(pg_db):
+    async def scenario():
+        from db.accessors import mail_message as m
+
+        await m.upsert_message(account_id="codes-punct", folder="INBOX", provider_uid="split",
+                               subject="Kunde AB", sender="12345", body_text="Entwurf")
+        hit = await m.upsert_message(account_id="codes-punct", folder="INBOX", provider_uid="match",
+                                     subject="Kunde:AB/123456", body_text="Entwurf")
+        exact = await m.upsert_message(account_id="codes-punct", folder="INBOX", provider_uid="exact",
+                                       subject="Kunde AB 12345", body_text="Entwurf")
+        for query in ("Kunde:AB/12345", "Entwurf Kunde:AB/12345", "Unbekannt or Kunde:AB/12345"):
+            found = {row.id for row in await m.list_page(query=query)}
+            assert found == {hit.id, exact.id}, query
+
+    _run(scenario)
+
+
 def test_postgres_can_split_a_term_python_treats_as_one_word(pg_db):
     async def scenario():
         from db.accessors import mail_message as m
