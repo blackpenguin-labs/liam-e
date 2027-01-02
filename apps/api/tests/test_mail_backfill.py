@@ -2264,11 +2264,14 @@ async def test_check_step_removes_only_what_the_provider_proves_gone(monkeypatch
     monkeypatch.setattr(backfill.mail_sync_state, "backfill_transaction", lambda *_: Transaction(state))
     monkeypatch.setattr(backfill.mail_message, "loaded_rows", loaded_rows)
     monkeypatch.setattr(backfill.mail_message, "drop_gone", drop_gone)
+    missing_bodies = AsyncMock(return_value=[])
+    monkeypatch.setattr(backfill.mail_message, "missing_gmail_history_bodies", missing_bodies)
     monkeypatch.setattr(sync_gmail, "gone_from", AsyncMock(return_value={"deleted"}))
     await backfill.run_page(owner)
     await backfill.run_page(owner)
     assert loaded == [("SENT", "", backfill.CHECK_ROWS), ("ARCHIVE", "", backfill.CHECK_ROWS)]
     assert dropped == [(["SENT"], {"deleted"}), (["ARCHIVE"], set())]
+    missing_bodies.assert_awaited_once_with(owner.id, "SENT", ["m1", "m2"], version=backfill.BODY_VERSION)
     sync_gmail.gone_from.assert_awaited_once_with(owner, "SENT", ["kept", "deleted"])
     assert not json.loads(state.backfill_cursor)["checks"]
 

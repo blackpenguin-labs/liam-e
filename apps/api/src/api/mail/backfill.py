@@ -3,20 +3,21 @@
 import asyncio
 import json
 import logging
+from contextlib import aclosing
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 
 import httpx
 from db.accessors import mail_account, mail_message, mail_sync_state
 from db.models.mail_account import MailAccount, gmail_studio, inbox_only
-from db.models.mail_message import IMPORTED_FOLDERS, PROVIDER_FOLDER
+from db.models.mail_message import IMPORTED_FOLDERS, PROVIDER_FOLDER, MailMessage
 from db.models.mail_sync_state import CONNECTOR_CURSOR_PREFIX, MailSyncState
 from env.mail import env as mail_env
 from env.mail_backfill_days import env
 
 from api.mail import connector_mailbox, connector_throttle, providers, sync_connector, sync_gmail, sync_graph, sync_imap
 from api.mail.seed_ids import is_seed_account
-from api.mail.sync_types import BODY_VERSION, FolderPage, HistoryCursorExpired, HistoryPage, HistoryRequest
+from api.mail.sync_types import BODY_VERSION, HTML_VERSION, FolderPage, HistoryCursorExpired, HistoryPage, HistoryRequest
 
 logger = logging.getLogger(__name__)
 PAGE_DELAY = timedelta(seconds=30)
@@ -478,6 +479,25 @@ async def _gone(account: MailAccount, state: MailSyncState, folder: str, rows: l
     return await provider.gone_from(account, folder, [uid for _, uid, _ in rows])
 
 
+async def _recover_gmail_history_bodies(account: MailAccount, state: MailSyncState, messages: list[MailMessage]) -> None:
+    if not messages:
+        return
+    reads = sync_gmail.reread_history_bodies(account, messages, max_body_chars=mail_env.mail_sync_max_body_chars)
+    async with aclosing(reads):
+        async for message, parsed, reason in reads:
+            # Settle each item under the current lease. A later account failure must not undo an
+            # earlier item's refusal and make the next check spend its one retry again.
+            async with mail_sync_state.backfill_transaction(account, state) as (session, _):
+                try:
+                    await mail_message.settle_gmail_history_body(
+                        session, message, parsed, body_version=BODY_VERSION, html_version=HTML_VERSION,
+                    )
+                except mail_message.UnstorableMessage as error:
+                    reason = error.reason
+            if reason:
+                logger.warning("Gmail history body unavailable after reread (%s)", reason)
+
+
 async def run_page(account: MailAccount) -> None:
     if not supported(account) or effective_days(account) == 0:
         return
@@ -520,8 +540,18 @@ async def run_page(account: MailAccount) -> None:
         if step.startswith(CHECK):
             folder, limit = step.removeprefix(CHECK), _check_rows(account)
             rows = await mail_message.loaded_rows(account.id, folder, after=progress.checks[folder], limit=limit)
+            candidates: list[MailMessage] = []
+            if rows and account.provider == providers.GOOGLE and account.auth_type == "oauth2":
+                candidates = await mail_message.missing_gmail_history_bodies(
+                    account.id, folder, [message_id for message_id, _, _ in rows], version=BODY_VERSION,
+                )
             async with asyncio.timeout(PAGE_TIMEOUT):
-                gone = await _gone(account, state, folder, rows)
+                if candidates:
+                    present: set[str] = set()
+                    gone = await sync_gmail.gone_from(account, folder, [uid for _, uid, _ in rows], present=present)
+                    await _recover_gmail_history_bodies(account, state, [row for row in candidates if row.provider_uid in present])
+                else:
+                    gone = await _gone(account, state, folder, rows)
             async with mail_sync_state.backfill_transaction(account, state) as (session, locked):
                 await mail_message.drop_gone(session, account.id, [folder], gone)
                 progress.checked_rows(folder, rows, limit)
