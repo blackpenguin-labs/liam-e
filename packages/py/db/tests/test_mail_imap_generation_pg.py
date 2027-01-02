@@ -3,18 +3,157 @@
 import asyncio
 import json
 import os
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
-from api.mail import service, sync
+from api.mail import backfill, service, sync, transport
 from bulk_mailboxes import Mailboxes, YahooConnection
-from db.accessors import mail_action, mail_insight, mail_message, mail_sync_state
-from db.engine import get_session_maker
+from db.accessors import mail_account, mail_action, mail_insight, mail_message, mail_sync_state
+from db.engine import dispose_engine, get_session_maker
 from db.models.mail_message import MailMessage
 from env.mail import env as mail_env
 from test_mail_trash_sync_pg import MAIL, client, listed
 
 pytestmark = pytest.mark.skipif(not os.getenv("RUN_PG_CONTRACT"), reason="RUN_PG_CONTRACT is not set")
+
+
+def test_imap_inbox_generation_change_reopens_completed_history(pg_db, monkeypatch):
+    now = datetime(2026, 1, 25, tzinfo=UTC)
+    provider = Mailboxes(["Yahoo"], False, "move")
+    provider.date = now - timedelta(days=14)
+    provider.yahoo_folders["INBOX"]["10"] = "outside-span"
+    provider.yahoo_folders["SENT"] = {"20": "sent"}
+    provider.yahoo_folders["ARCHIVE"] = {"30": "archived"}
+    generation = b"7"
+    incomplete = False
+    writes = []
+    inbox_searches = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    class Server(YahooConnection):
+        def capability(self):
+            return "OK", [b"IMAP4rev1 MOVE UIDPLUS"]
+
+        def list(self, *_):
+            return "OK", [b'() "/" "INBOX"', b'(\\Sent) "/" "Sent"', b'(\\Archive) "/" "Archive"']
+
+        def response(self, name):
+            if name == "UIDVALIDITY" and self.folder == "INBOX":
+                return name, [generation]
+            if name == "UIDNEXT":
+                return name, [str(max(map(int, provider.yahoo_folders[self.folder])) + 1).encode()]
+            return super().response(name)
+
+        def uid(self, command, *args):
+            box = provider.yahoo_folders[self.folder]
+            if command.upper() == "SEARCH" and "UNDELETED" in args:
+                if self.folder == "INBOX":
+                    inbox_searches.append(generation)
+                # All deliveries are possible matches at SEARCH time. The import validates
+                # the lower bound against each delivery's actual INTERNALDATE.
+                low, high = map(int, args[2].split(":"))
+                return "OK", [" ".join(uid for uid in box if low <= int(uid) <= high).encode()]
+            if command.upper() == "SEARCH" and "ALL" in args and incomplete:
+                return "OK", [" ".join([*box, "malformed"]).encode()]
+            if command.upper() == "STORE":
+                writes.append((generation, args[0]))
+            status, data = super().uid(command, *args)
+            if command.upper() == "FETCH" and "BODY.PEEK" in args[1]:
+                header, raw = data[0]
+                delivery = b"01-Dec-2025" if box[args[0]] == "outside-span" else b"11-Jan-2026"
+                data = [(header + b' INTERNALDATE "' + delivery + b' 00:00:00 +0000"', raw)]
+            return status, data
+
+    monkeypatch.setattr(transport, "open_imap", lambda *_: Server(provider))
+    monkeypatch.setattr(transport, "check_mail_host", AsyncMock())
+    monkeypatch.setattr(service, "load_credentials", AsyncMock(return_value={"imap_host": "mail.example.test"}))
+    monkeypatch.setattr(service, "imap_password", AsyncMock(return_value="test-only"))
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    monkeypatch.setattr(backfill.env, "mail_backfill_days", 365)
+    monkeypatch.setattr(mail_env, "mail_sync_interval_minutes", 5)
+    monkeypatch.setattr(mail_env, "mail_sync_page_size", 1)
+
+    async def run():
+        nonlocal now, generation, incomplete
+        account = await mail_account.create_account(provider="imap", auth_type="imap_password",
+                                                    email_address="owner@example.test")
+        account = await mail_account.update_backfill(account.id, enabled=True, span="30d")
+        assert (await sync.sync_account(account.id)).cursor == "7:14"
+        assert set(await mail_message.known_uids(account.id, "INBOX")) == {"14"}
+        for _ in range(12):
+            await backfill.run_page(account)
+            complete = await mail_sync_state.get_state(account.id)
+            saved = backfill.Progress.load(complete.backfill_cursor)
+            if not saved.steps():
+                break
+            now = complete.backfill_after
+        else:
+            pytest.fail("The original history round did not complete")
+        old_ids = await mail_message.known_uids(account.id, "INBOX")
+        assert set(old_ids) == {"11", "12", "13", "14"}
+        folder_rows = {folder: await mail_message.known_uids(account.id, folder) for folder in ("SENT", "ARCHIVE")}
+        assert set(folder_rows["SENT"]) == {"8:20"} and set(folder_rows["ARCHIVE"]) == {"8:30"}
+
+        async with client() as browser:
+            old_url = f"{MAIL}/messages/{old_ids['14']}/actions"
+            action = await browser.post(old_url, json={"kind": "mark_read"})
+            assert action.status_code == 200 and writes == [(b"7", "14")]
+            undo_id = action.json()["action_id"]
+
+            generation = b"8"
+            provider.yahoo_folders["INBOX"]["14"] = "replacement"
+            provider.labels["Yahoo"]["replacement"] = {"INBOX"}
+            incomplete = True
+            assert (await sync.sync_account(account.id)).cursor == "7:14"
+            assert await mail_message.known_uids(account.id, "INBOX") == old_ids
+            assert (await mail_sync_state.get_state(account.id)).backfill_cursor == complete.backfill_cursor
+
+            incomplete = False
+            assert (await sync.sync_account(account.id)).cursor == "8:14"
+            live = await mail_message.known_uids(account.id, "INBOX")
+            assert set(live) == {"14"} and live["14"] != old_ids["14"]
+            state = await mail_sync_state.get_state(account.id)
+            reopened = backfill.Progress.load(state.backfill_cursor)
+            assert reopened.pages == {"INBOX": ""}
+            assert reopened.next_watermarks == {folder: saved.next_watermarks[folder] for folder in folder_rows}
+            undo = await browser.post(MAIL + "/actions/undo", json={"action_ids": [undo_id]})
+            assert undo.status_code == 200 and undo.json()["skipped"] == [undo_id]
+            assert writes == [(b"7", "14")]
+
+        for _ in range(4):
+            now += backfill.PAGE_DELAY
+            assert now < complete.backfill_after
+            await backfill.run_page(account)
+        rows = await mail_message.list_page(folder="INBOX")
+        assert sorted((row.provider_uid, row.imap_uidvalidity, row.subject) for row in rows) == [
+            ("11", "8", "Yahoo 11"), ("12", "8", "Yahoo 12"),
+            ("13", "8", "Yahoo 13"), ("14", "8", "Yahoo replacement"),
+        ]
+        restored_ids = await mail_message.known_uids(account.id, "INBOX")
+        assert restored_ids["14"] == live["14"]
+        inbox_pages = len(inbox_searches)
+        now += timedelta(days=2)
+        for _ in range(12):
+            await backfill.run_page(account)
+            now = (await mail_sync_state.get_state(account.id)).backfill_after
+        assert len(inbox_searches) == inbox_pages
+        assert await mail_message.known_uids(account.id, "INBOX") == restored_ids
+        assert set(restored_ids.values()).isdisjoint(old_ids.values())
+        assert (await mail_account.get_account(account.id)).backfill_span == "30d"
+        for folder, indexed in folder_rows.items():
+            assert await mail_message.known_uids(account.id, folder) == indexed
+
+    with asyncio.Runner() as runner:
+        try:
+            runner.run(run())
+        finally:
+            runner.run(dispose_engine())
 
 
 def flag_inbox_delivery(monkeypatch, provider):

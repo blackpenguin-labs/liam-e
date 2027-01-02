@@ -342,6 +342,17 @@ class Progress:
         since, until = self.windows.get(folder, (self.since, self.until))
         return since, until
 
+    def reopen_inbox(self, stamp: int) -> None:
+        """Replace the old IMAP inbox walk with a fresh listing of the selected span."""
+        self.pages.pop("INBOX", None)
+        self.pages = {"INBOX": "", **self.pages}
+        since = stamp - self.days * 86400 if self.days is not None else None
+        self.windows["INBOX"] = [since, stamp]
+        self.watermarks.pop("INBOX", None)
+        self.next_watermarks.pop("INBOX", None)
+        self.expired.pop("INBOX", None)
+        self.succeeded("INBOX")
+
     def wake(self, stamp: int) -> int:
         """When the worker next has something to do: a step that may run, or the next round."""
         pause = stamp + int(PAGE_DELAY.total_seconds())
@@ -415,6 +426,27 @@ class Progress:
             del self.checks[folder]
         else:
             self.checks[folder] = rows[-1][0]
+
+
+def reopen_imap_inbox(state: MailSyncState, account: MailAccount) -> None:
+    """Reopen inbox history in the transaction publishing a complete UIDVALIDITY change."""
+    try:
+        progress = Progress.load(state.backfill_cursor)
+    except (TypeError, ValueError):
+        state.backfill_cursor = ""
+        return
+    if progress is None:
+        return
+    # A completed round is sleeping until its next regular scan. Wake it now. An
+    # unfinished round may hold a lease or provider cooldown that must still apply.
+    if not progress.steps():
+        state.backfill_after = None
+    days = effective_days(account)
+    if days == 0 or progress.days != days:
+        state.backfill_cursor = ""
+        return
+    progress.reopen_inbox(int(datetime.now(UTC).timestamp()))
+    state.backfill_cursor = progress.encode()
 
 
 async def _fetch(account: MailAccount, state: MailSyncState, progress: Progress, request: HistoryRequest) -> HistoryPage:

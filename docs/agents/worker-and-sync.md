@@ -354,8 +354,13 @@ does no discovery. The browser and chat can still request the live folder list.
   that turn, before the listing's next page.
 - IMAP opens each selectable mailbox read-only and uses descending UID ranges, the server's
   INTERNALDATE and BODY.PEEK. It checks the inbox generation and stops at the live poll's
-  highest UID. Archive, sent and each named folder have independent UIDVALIDITY and UIDNEXT
-  values. A role-aware LIST and fallback names separate ordinary mailboxes from system
+  highest UID. A complete live poll that publishes a new inbox UIDVALIDITY also reopens the
+  inbox history scan at the selected span, with a fresh UID range. A completed round wakes
+  for the next history turn, while an unfinished round keeps its lease or provider cooldown.
+  An incomplete live listing keeps the previous cursor and history checkpoint.
+  Archive, sent and each named folder have independent UIDVALIDITY and UIDNEXT values and keep
+  their own history positions on an inbox generation change within the same active span.
+  A role-aware LIST and fallback names separate ordinary mailboxes from system
   mailboxes. The live poll reads the
   flags of indexed inbox mail to see what was read, flagged, moved or deleted elsewhere: of
   every indexed mail while the inbox holds at most 400; beyond that of the newest 200 on

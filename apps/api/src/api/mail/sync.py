@@ -222,7 +222,10 @@ async def _sync_account(account: MailAccount) -> SyncResult:
                 state.cursor = position
                 complete_rebuild = changes.full_rebuild and not changes.incomplete
                 if complete_rebuild:
-                    state.backfill_cursor = ""
+                    if provider is sync_imap and cursor and cursor.partition(":")[0] != position.partition(":")[0]:
+                        backfill.reopen_imap_inbox(state, account)
+                    else:
+                        state.backfill_cursor = ""
                 # A complete Gmail rebuild takes a new historyId before listing the inbox.
                 # A delta using an older cursor can still have deliveries from before this poll.
                 if provider is sync_gmail and not state.backfill_cursor:
