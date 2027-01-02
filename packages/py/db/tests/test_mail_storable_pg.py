@@ -59,6 +59,76 @@ def stored_values(message):
     return {key: getattr(message, key) for key in ORDINARY}
 
 
+def test_incoming_connector_sync_stores_proof_only_for_new_unambiguous_members(pg_db, monkeypatch, caplog):
+    from api.mail import actions, connector_mailbox, connectors
+    from api.routers.api.v1.mail.messages import list_item
+
+    date = datetime.now(UTC)
+    original = 'x' * MAX_HEADER_CHARS + 'A'
+    sender = 'Synthetic <a@example.test>'
+    fresh = {'id': 'fresh', 'subject': original, 'sender': sender, 'date': date.isoformat(), 'labelIds': ['UNREAD', 'INBOX']}
+    legacy = dict(fresh, id='legacy')
+    ambiguous = dict(fresh, id='duplicate')
+    members = [fresh, legacy, ambiguous, dict(ambiguous, subject=original[:-1] + 'B')]
+
+    async def read(provider, tool, args):
+        assert provider == 'gmail'
+        if tool == 'search_threads':
+            return {'threads': [{'id': 'thread', 'messages': members}]}
+        assert tool == 'get_thread' and args['threadId'] == 'thread'
+        if args['messageFormat'] == 'MINIMAL':
+            assert connectors.mailbox_credential.get() == 'named'
+        return {'id': 'thread', 'messages': members}
+
+    write = AsyncMock(return_value='{}')
+    monkeypatch.setattr(connector_mailbox, '_credential', AsyncMock(return_value='named'))
+    monkeypatch.setattr(connectors, 'call_read_tool_json', read)
+    monkeypatch.setattr(connectors, '_call_tool', write)
+
+    async def run():
+        account = await mail_account.create_account(provider='gmail', auth_type=connectors.CONNECTOR, email_address='')
+        old = await mail_message.upsert_message(account_id=account.id, folder='INBOX', provider_uid='legacy',
+            thread_id='thread', subject=original[:-1], sender=sender, internal_date=date, unverified_connector=True)
+        await mail_sync_state.save_state(account_id=account.id, cursor=str(int(date.timestamp()) - 1))
+
+        result = await sync.sync_account(account.id)
+        assert (result.status, result.synced) == ('ok', 2)
+        indexed = await mail_message.known_uids(account.id, 'INBOX')
+        assert indexed.keys() == {'fresh', 'legacy', 'duplicate'} and indexed['legacy'] == old.id
+        stored = await mail_message.get_message(indexed['fresh'])
+        reread = await mail_message.get_message(old.id)
+        duplicate = await mail_message.get_message(indexed['duplicate'])
+        assert reread.body_version == BODY_VERSION and reread.connector_inbox_header_proof is None
+        assert duplicate.connector_inbox_header_proof is None
+        assert stored.unverified_connector and stored.subject == original[:-1]
+        assert stored.connector_inbox_header_proof is not None
+        field = 'connector_inbox_header_proof'
+        assert field not in stored.model_dump() and field not in repr(stored)
+        assert field not in list_item(stored, {}, None, None, account=account).model_dump()
+
+        await actions.write_connector_labels(account, stored, added=[], removed=['UNREAD'])
+        # A later provider view of the duplicate is now unique, but sync could not prove the row.
+        members.pop()
+        for unproven in (reread, duplicate):
+            with pytest.raises(connector_mailbox.MailboxUnavailable):
+                await actions.write_connector_labels(account, unproven, added=['UNREAD'], removed=[])
+        # A later poll can exercise its label-only update path without changing the saved evidence.
+        again = await sync.sync_account(account.id)
+        assert (again.status, again.synced) == ('ok', 0)
+        after = await mail_message.get_message(stored.id)
+        assert after.connector_inbox_header_proof == stored.connector_inbox_header_proof
+        # Any replacement write that refreshes the indexed headers without evidence clears it.
+        await mail_message.upsert_message(account_id=account.id, folder='INBOX', provider_uid='fresh',
+            thread_id='thread', subject=stored.subject, sender=sender, internal_date=date, unverified_connector=True)
+        replaced = await mail_message.get_message(stored.id)
+        with pytest.raises(connector_mailbox.MailboxUnavailable):
+            await actions.write_connector_labels(account, replaced, added=['UNREAD'], removed=[])
+        assert field not in caplog.text and stored.connector_inbox_header_proof.hex() not in caplog.text
+
+    asyncio.run(run())
+    write.assert_awaited_once_with('gmail', 'unlabel_message', {'messageId': 'fresh', 'labelIds': ['UNREAD']})
+
+
 def test_live_page_is_stored_without_the_mails_the_database_refuses(pg_db, monkeypatch, caplog):
     refused = refused_rows()
     pages = [SyncChanges(full_rebuild=True, cursor="first", upserts=[row("before"), *(mail for _, mail in refused), row("after")]),

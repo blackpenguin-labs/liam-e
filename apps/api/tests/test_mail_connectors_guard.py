@@ -133,22 +133,42 @@ async def test_transient_proof_failure_retains_the_mailbox_binding(monkeypatch, 
 
 
 @pytest.mark.anyio
-async def test_incoming_only_labels_verify_the_target_message_without_allowing_send(monkeypatch):
+@pytest.mark.parametrize('header,original,changed,display', [
+    ('subject', 'Example', 'Edited', 'Example'),
+    ('subject', 'x' * 2001, 'x' * 2000 + 'y', 'x' * 2000),
+    ('subject', 'Ex\x00ample', 'Example', 'Example'),
+    ('sender', 'x' * 2000 + ' <a@example.test>', 'x' * 2000 + ' <b@example.test>', 'x' * 2000),
+    ('sender', 'Test\ud83d <a@example.test>', 'Test <a@example.test>', 'Test <a@example.test>'),
+], ids=['ordinary', 'capped-subject', 'cleaned-subject', 'capped-sender', 'cleaned-sender'])
+async def test_incoming_only_labels_verify_the_target_message_without_allowing_send(
+    monkeypatch, fake_store, header, original, changed, display,
+):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    from api.mail import actions, connector_mailbox
-    account = SimpleNamespace(id='placeholder', provider='outlook', auth_type=connectors.CONNECTOR, email_address='outlook@connector.mistral')
-    mail = SimpleNamespace(account_id=account.id, provider_uid='uid', thread_id='thread', sender='a@example.test', subject='Example')
-    row = {'id': mail.provider_uid, 'sender': mail.sender, 'subject': mail.subject}
-    get = AsyncMock(side_effect=[{'id': 'thread', 'messages': [row]}, {'id': 'thread', 'messages': []}])
+    from api.mail import actions, connector_mailbox, sync_connector
+    account = await fake_store.create_account(provider='outlook', auth_type=connectors.CONNECTOR, email_address='')
+    row = {'id': 'uid', 'sender': 'a@example.test', 'subject': 'Example', 'date': '2026-03-01T12:00:00+00:00',
+           'labelIds': ['INBOX', 'UNREAD']}
+    row[header] = original
+    thread = {'id': 'thread', 'messages': [row]}
+    get = AsyncMock(side_effect=[{'threads': [thread]}, thread, thread,
+                                 {'id': 'thread', 'messages': [{**row, header: changed}]},
+                                 {'id': 'thread', 'messages': []}])
     monkeypatch.setattr(connectors, 'call_read_tool_json', get)
     monkeypatch.setattr(connector_mailbox, '_credential', AsyncMock(return_value='pinned'))
+    changes = await sync_connector.fetch_changes(account, cursor='', folders=['INBOX'], limit=20, max_body_chars=100)
+    parsed, = changes.upserts
+    mail = SimpleNamespace(account_id=account.id, **parsed)
+    assert getattr(mail, header) == display
+
     async def dispatch(*args):
         assert connectors.mailbox_credential.get() == 'pinned'
         return '{}'
     write = AsyncMock(side_effect=dispatch)
     monkeypatch.setattr(connectors, '_call_tool', write)
     await actions.write_connector_labels(account, mail, added=[], removed=['UNREAD'])
+    with pytest.raises(connector_mailbox.MailboxUnavailable):
+        await actions.write_connector_labels(account, mail, added=['TRASH'], removed=[])
     with pytest.raises(connector_mailbox.MailboxUnavailable):
         await actions.write_connector_labels(account, mail, added=['TRASH'], removed=[])
     with pytest.raises(connector_mailbox.MailboxUnavailable):
@@ -161,6 +181,50 @@ async def test_incoming_only_labels_verify_the_target_message_without_allowing_s
         await actions.write_connector_labels(account, mail, added=['TRASH'], removed=[])
     get.assert_not_awaited()
     assert write.await_count == 1
+
+
+@pytest.mark.anyio
+async def test_incoming_only_label_proof_rejects_rebinding_and_ambiguous_evidence(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from api.mail import connector_mailbox
+    from db.models.mail_message import MailMessage
+
+    account = SimpleNamespace(id='account-a', provider='gmail', email_address='')
+    other_account = SimpleNamespace(id='account-b', provider='gmail', email_address='')
+    row = {'id': 'uid', 'sender': 'Synthetic <a@example.test>', 'subject': 'Example'}
+    proof = connector_mailbox.inbox_header_proof(account.id, 'thread', row)
+    mail = MailMessage(account_id=account.id, provider_uid='uid', thread_id='thread', connector_inbox_header_proof=proof)
+    credential = AsyncMock(return_value='named')
+    get = AsyncMock()
+    monkeypatch.setattr(connector_mailbox, '_credential', credential)
+    monkeypatch.setattr(connectors, 'call_read_tool_json', get)
+
+    for selected, stored in [(other_account, mail), (account, mail.model_copy(update={'connector_inbox_header_proof': None})),
+                             (account, mail.model_copy(update={'connector_inbox_header_proof': b'invalid'}))]:
+        with pytest.raises(connector_mailbox.MailboxUnavailable):
+            async with connector_mailbox.bound_inbox_message(selected, stored):
+                pytest.fail('Unproven label target')
+    credential.assert_not_awaited()
+    get.assert_not_awaited()
+
+    for selected, stored, thread in [
+        (other_account, mail.model_copy(update={'account_id': other_account.id}), {'id': 'thread', 'messages': [row]}),
+        (account, mail.model_copy(update={'thread_id': 'other'}), {'id': 'other', 'messages': [row]}),
+        (account, mail.model_copy(update={'provider_uid': 'other'}), {'id': 'thread', 'messages': [dict(row, id='other')]}),
+        (account, mail, {'id': 'other', 'messages': [row]}),
+        (account, mail, {'id': 'thread', 'messages': [dict(row, id='other')]}),
+        (account, mail, {'id': 'thread', 'messages': [row, dict(row, subject='Conflicting duplicate')]}),
+        (account, mail, {'id': 'thread', 'messages': [dict(row, subject=None)]}),
+        (account, mail, {'id': 'thread', 'messages': [{'id': 'uid', 'sender': row['sender']}]}),
+        (account, mail, {'id': 'thread', 'messages': None}),
+    ]:
+        get.return_value = thread
+        with pytest.raises(connector_mailbox.MailboxUnavailable):
+            async with connector_mailbox.bound_inbox_message(selected, stored):
+                pytest.fail('Unproven label target')
+        assert connectors.mailbox_credential.get() is None
 
 
 @pytest.mark.anyio
