@@ -29,6 +29,8 @@ Part of the agent instructions: [AGENTS.md](../../AGENTS.md) links here from its
 - `mail_rule` — versioned owner rule with `name`, `position` and `is_active`, an optional `account_id`, the `newsletter` switch and JSON lists for `sender_address`, `sender_domain`, `subject_contains`, `recipient` and their `except_` counterparts, and the actions `folder_id`, up to 20 `label_ids`, `mark_read` or `mark_unread`, and `archive`; updates and deletion require `expected_version`. Filing and rule behaviour: [mail-filing-and-rules.md](mail-filing-and-rules.md).
 - `mail_rule_run`, `mail_rule_action` — one run per rule version and mail with its local result and per-action outcomes; one provider-action claim per rule, mail and action kind across versions with the owning run, status and whether a dispatch may have happened.
 - `mail_insight` — summary (`points_json`), deadline, reply need, follow-up keys (`InsightFollowup`, older rows may hold free text that readers drop) and model per mail.
+  A folder rebuild deletes insights by the IDs of messages it removes in the same transaction.
+  A standalone sweep of historical orphan rows requires a separate owner decision.
 - `mail_classification` — one row per indexed message with a category and up to three tags from the
   fixed catalogue, plus the model and creation time. The insight call can store both rows in the
   same transaction and keeps the first valid classification for that body. The category has a B-tree
