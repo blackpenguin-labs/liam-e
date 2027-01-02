@@ -2083,6 +2083,68 @@ async def stale_html_bodies(account_id: str, version: int, *, limit: int, exclud
         return list((await session.execute(stmt)).scalars().all())
 
 
+def _missing_gmail_history_body(version: int):
+    return and_(
+        MailMessage.folder.in_(("SENT", "ARCHIVE", *IMPORTED_FOLDERS)),
+        MailMessage.backfilled.is_(True),
+        MailMessage.unverified_connector.is_(False),
+        MailMessage.imap_uidvalidity.is_(None),
+        MailMessage.provider_uid != "",
+        ~MailMessage.provider_uid.contains(":"),
+        ~MailMessage.provider_uid.startswith(UNBOUND_IN_ARCHIVE, autoescape=True),
+        MailMessage.body_version <= version,
+        MailMessage.body_text == "",
+        MailMessage.body_html.is_(None),
+        MailMessage.html_status == "pending",
+        MailMessage.html_version == 0,
+    )
+
+
+async def missing_gmail_history_bodies(account_id: str, folder: str, ids: list[str], *, version: int) -> list[MailMessage]:
+    """Only consider rows of the existing, bounded check of loaded Gmail mail."""
+    if not ids:
+        return []
+    stmt = select(MailMessage).where(
+        MailMessage.account_id == account_id, MailMessage.folder == folder, MailMessage.id.in_(ids),
+        _missing_gmail_history_body(version),
+    ).order_by(MailMessage.id)
+    async with get_session_maker()() as session:
+        return list((await session.scalars(stmt)).all())
+
+
+async def settle_gmail_history_body(
+    session: AsyncSession, expected: MailMessage, parsed: Mapping | None, *, body_version: int, html_version: int,
+) -> None:
+    """Write both bodies or end this row's retry, under the caller's account and history lease fence."""
+    row = await session.scalar(select(MailMessage).where(
+        MailMessage.id == expected.id, MailMessage.account_id == expected.account_id,
+        MailMessage.folder == expected.folder, MailMessage.provider_uid == expected.provider_uid,
+        MailMessage.thread_id == expected.thread_id, MailMessage.rfc_message_id == expected.rfc_message_id,
+        MailMessage.created_at == expected.created_at, MailMessage.body_version == expected.body_version,
+        _missing_gmail_history_body(body_version),
+    ).with_for_update())
+    if row is None:
+        return
+    try:
+        async with savepoint(session):
+            row.html_version = html_version
+            row.body_complete = False
+            if parsed is None:
+                row.html_status = "unavailable"
+                return
+            row.body_version = body_version
+            row.body_text, row.snippet = parsed["body_text"], parsed["snippet"]
+            row.body_html, row.html_status = parsed["body_html"], parsed["html_status"]
+            if row.body_text:
+                await _drop_insight(session, row.id)
+    except DBAPIError as error:
+        reason = _refused_values(error)
+        if reason is None:
+            raise
+        row.html_version, row.html_status, row.body_complete = html_version, "unavailable", False
+        raise UnstorableMessage(reason) from None
+
+
 async def set_html(message_id: str, *, expected_uid: str, expected_message_id: str, expected_uidvalidity: str | None, version: int, status: str, html: str | None, session: AsyncSession | None = None) -> None:
     """Do not attach a late response to a moved, reidentified or already refreshed mail."""
     if status not in {"available", "absent", "too_large", "unavailable"}:

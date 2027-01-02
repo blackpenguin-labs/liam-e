@@ -546,7 +546,7 @@ the copy the scan saw ([above](#one-archive-row-per-mail)): it is checked under 
 ID, whether the live poll or the scan first stored that row. Once every 24 hours
 (`CHECK_INTERVAL`) the worker goes through these rows of an account in
 batches, one batch per turn like a page, and removes the rows whose mail the provider
-proves gone. It reads IDs, flags or labels, never content. A mail without
+proves gone. The removal check reads IDs, flags or labels. A mail without
 an answer keeps its row, also when the question fails for that one mail or its thread:
 Gmail or Graph refuses it, the Studio connector refuses the thread or lists the mail
 without an ID that can be used
@@ -679,14 +679,24 @@ A left-out mail is not loaded. A Graph sweep asks for it again every 24 hours. G
 and the connector do not list its place again in a later round; only a changed span starts a
 new scan. In a check, a mail without an answer keeps its row, and the next check asks again.
 
-A loaded mail is stored once and not read again, so its text has to be there when its page
-is stored. Gmail returns a large HTML part by reference, and the import fetches it with a
+A loaded mail's text has to be there when its page is stored. Gmail returns a large HTML part by
+reference, and the import fetches it with a
 request of its own (`sync_gmail._hydrate_html_parts`). Every failure of that request is
 raised there, and so is an answer that holds no content, and the same rule decides. A failure
 of the account fails the page, which is read again like any failed page; nothing of it is
 stored. Any other one (a `400` or `404` for that part, an answer without the content) is the
 mail's own: the mail is left out and reported, and the page goes on. A history page therefore
-never stores a Gmail mail without a part it could not fetch.
+skips a Gmail mail when fetching one of its parts fails.
+
+The regular check of loaded mail gives older own-OAuth Gmail imports one more chance to recover
+their bodies (#878). It considers only stored, backfilled rows in sent, archive, imported spam or
+imported trash with empty text and pending, missing HTML. Positive folder confirmation is required.
+A full response has to match the provider ID, folder and any stored thread ID and Message-ID before
+the worker fetches referenced parts. Each settled reread takes effect under the history lease and
+account and row identity guards. A success stores text and HTML together. An individual refusal
+marks the HTML unavailable and logs the reason code, so later checks spend no more body reads on
+that row. An account-wide failure leaves the affected row pending and defers the check with the
+normal history backoff. Recovery uses the existing history schedule and batch size.
 
 Known limits:
 
@@ -700,9 +710,7 @@ Known limits:
 - A thread the Studio connector answers with text that is no JSON still fails the page or
   the check, also when the text speaks of that thread alone. A failed listing of a page
   fails the page as before: no thread is known yet.
-- A Gmail mail left out for its HTML part is not loaded later either, like every left-out
-  mail. A mail the import stored without that part at a time when such a failure did not yet
-  leave the mail out keeps its row and its empty text: loaded mail is not read again.
+- A Gmail mail left out for its HTML part follows the same listing rules as every left-out mail.
 - The live poll and the reread of stored bodies are not part of this rule.
 
 ### Leases and failures

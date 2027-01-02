@@ -592,7 +592,7 @@ async def refresh_bodies(account, provider) -> list[str]:
 
 
 async def refresh_html_bodies(account, provider) -> None:
-    """Backfill HTML independently of text; archive rows remain pending until INBOX."""
+    """Backfill INBOX HTML independently of text."""
     now = datetime.now(UTC)
     waiting = [key for key, (_, retry_at) in _html_reread_backoff.items() if retry_at > now]
     stale = await message_access.stale_html_bodies(account.id, HTML_VERSION, limit=BODY_REFRESH_BATCH, exclude=waiting)

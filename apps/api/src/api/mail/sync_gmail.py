@@ -3,6 +3,7 @@
 import base64
 import json
 import logging
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -186,13 +187,14 @@ async def _labels(client: httpx.AsyncClient, uid: str, *, require_labels: bool =
     return labels
 
 
-async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[str]:
+async def gone_from(account: MailAccount, folder: str, uids: list[str], *, present: set[str] | None = None) -> set[str]:
     """Which loaded messages Gmail no longer holds in the indexed scope.
 
     One ``format=minimal`` read per mail: labels only, no content. The history delta reports the
     same changes sooner; this covers what a history gap lost. A mail whose question fails for a
     reason of its own has no answer: it keeps its row and is counted in a log line (`one_mail`).
     A failure that concerns the whole account fails the whole check, which is then retried.
+    ``present`` collects positive proof of the exact folder for a subsequent body reread.
     """
     token = await service.valid_access_token(account, await service.load_credentials(account))
     gone: set[str] = set()
@@ -208,6 +210,8 @@ async def gone_from(account: MailAccount, folder: str, uids: list[str]) -> set[s
                         gone.add(uid)
                 elif {"TRASH", "SPAM"}.intersection(labels):
                     gone.add(uid)
+                if labels is not None and present is not None and gmail_folder(labels) == folder:
+                    present.add(uid)
     if unanswered:
         logger.warning("Gmail history: stored mail without an answer keeps its row (%s)", ", ".join(sorted(unanswered)))
     return gone
@@ -226,16 +230,44 @@ async def fetch_bodies(account: MailAccount, messages: list[MailMessage], *, max
         )
 
 
+async def reread_history_bodies(
+    account: MailAccount, messages: list[MailMessage], *, max_body_chars: int,
+) -> AsyncGenerator[tuple[MailMessage, dict[str, Any] | None, str | None], None]:
+    """Re-read eligible stored history rows, yielding each outcome before asking for the next."""
+    async with gmail_requests.private_transport():
+        token = await service.valid_access_token(account, await service.load_credentials(account))
+        headers = {"Authorization": f"Bearer {token}"}
+        async with httpx.AsyncClient(timeout=30, base_url=providers.GMAIL_API, headers=headers) as client:
+            for stored in messages:
+                skipped: list[str] = []
+                parsed = None
+                with one_mail(skipped):
+                    uid = stored.provider_uid
+                    response = await client.get(f"/messages/{quote(uid, safe='')}", params={"format": "full"})
+                    response.raise_for_status()
+                    message = response.json()
+                    labels = message.get("labelIds", [])
+                    if (message.get("id") != uid or not isinstance(labels, list)
+                            or not all(isinstance(label, str) for label in labels) or gmail_folder(labels) != stored.folder
+                            or (stored.thread_id and message.get("threadId") != stored.thread_id)
+                            or (stored.rfc_message_id and _headers(message).get("message-id") != stored.rfc_message_id)):
+                        logger.warning("Gmail history body reread skipped: message identity or folder changed")
+                        continue
+                    await _hydrate_html_parts(client, message, headers, history=True)
+                    parsed = parse_message(message, max_body_chars=max_body_chars)
+                    if parsed["html_status"] == "pending":
+                        raise ValueError("Gmail HTML body still pending")
+                yield stored, None if skipped else parsed, skipped[0] if skipped else None
+
+
 async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any], headers: dict[str, str], *, history: bool = False) -> None:
     """Fetch only HTML body parts referenced by Gmail, with bounded bytes and part count.
 
-    A part that cannot be fetched stays without its content, and the mail is stored with
-    ``html_status`` ``pending``. The history import (``history``) stores a mail once and never
-    reads it again: a mail whose only text is that part would keep an empty text for good. There
-    every failure to fetch a part is raised, also an answer without the content, and the guard
-    around the mail decides (`sync_types.one_mail`): a failure that concerns the whole account
-    fails the page, which is then read again, and any other one leaves the mail out of the
-    page and reports it. The two bounds below are no failures and apply there too.
+    A part that cannot be fetched leaves ``html_status`` pending in the live poll. The history
+    import and the legacy reread use ``history`` to raise part failures, including an answer
+    without content. The item guard (`sync_types.one_mail`) passes account-wide failures to
+    the worker's backoff and records individual refusals for the caller. The part and byte
+    bounds apply to every read.
     """
     pending = [message.get('payload') or {}]
     checked = 0
@@ -275,9 +307,13 @@ async def _hydrate_html_parts(client: httpx.AsyncClient, message: dict[str, Any]
             continue  # do not silently mark a failed HTML fetch as absent
 
 
+def _headers(message: dict[str, Any]) -> dict[str, str]:
+    return {h["name"].lower(): h["value"] for h in (message.get("payload") or {}).get("headers", [])}
+
+
 def parse_message(message: dict[str, Any], *, max_body_chars: int) -> dict[str, Any]:
     payload = message.get('payload') or {}
-    headers = {h['name'].lower(): h['value'] for h in payload.get('headers', [])}
+    headers = _headers(message)
     files: list[dict[str, Any]] = []
     texts: dict[str, list[str]] = {'text/plain': [], 'text/html': []}
     missing_html = False
